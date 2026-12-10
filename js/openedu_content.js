@@ -1427,6 +1427,7 @@
                 if (invalidPayloads.size > 200) invalidPayloads.delete(invalidPayloads.keys().next().value);
             }
             if (last.status === 429) {
+                last.retryAfterSec = Number(last.retryAfter) || Math.max(0, (Date.parse(last.retryAfter) - Date.now()) / 1000) || 5;
                 const seconds = Number(last.retryAfter);
                 const retryMs = seconds > 0 ? seconds * 1000 : Math.max(0, Date.parse(last.retryAfter) - Date.now()) || 0;
                 rateLimitUntil = Date.now() + Math.max(retryMs, Math.min(300000, 5000 * 2 ** rateLimitCount++));
@@ -1482,6 +1483,7 @@
 
     function setWandsHidden(hidden, persist) {
         wandsHidden = Boolean(hidden);
+        if (window.MoodushStickUI) ensureShadowStickUI().setHidden(wandsHidden);
         const visible = !wandsHidden;
 
         const docs = getSearchDocuments();
@@ -2630,7 +2632,7 @@
             return true;
         }
 
-        return /^(?:выберите|отметьте)\s+(?:один\s+|все\s+|несколько\s+)?(?:правильн\w+|верн\w+)\s+вариант(?:ы)?(?:\s+ответ(?:а|ов)?)?$/i.test(text)
+        return /^(?:выберите|отметьте)\s+(?:один\s+|все\s+|несколько\s+)?(?:правильн[а-яё]+|верн[а-яё]+)\s+вариант(?:ы)?(?:\s+ответ(?:а|ов)?)?$/i.test(text)
             || /^выберите\s+(?:правильный|верный)\s+ответ$/i.test(text)
             || /^выберите\s+ответ$/i.test(text)
             || /^дополните(?:\s+(?:предложение|фразу|текст|утверждение))?$/i.test(text)
@@ -2756,6 +2758,15 @@
         ]);
         if (localPrompt) {
             return mergePromptWithAdjacentContext(root, localPrompt);
+        }
+
+        // CAPA can place the actual instruction immediately before a fieldset,
+        // outside the root selected for its radio buttons. Prefer that response
+        // paragraph over the outer LMS title (for example, "Шаг 5").
+        const response = root.closest('.wrapper-problem-response');
+        if (response && response !== root) {
+            const responsePrompt = getFirstPromptCandidate(response, [':scope > .problem-group-label', ':scope > legend', ':scope > p']);
+            if (responsePrompt) return mergePromptWithAdjacentContext(root, responsePrompt);
         }
 
         const problemContainer = root.closest('.xblock-student_view-problem, [data-problem-id], .problems-wrapper, .vert');
@@ -3525,6 +3536,9 @@
             if (!answerText) {
                 return;
             }
+            // Standalone instruction labels are not answer choices. The same
+            // problem can be visited through both its select and hidden LMS input.
+            if (!input && isGenericQuestionInstructionText(answerText)) return;
             const answerAliases = getOptionAnswerAliases(label, input, mediaDescriptors, answerText);
 
             const dedupeKey = groupKey + '|' + (inputId || answerText);
@@ -4158,6 +4172,7 @@
                 const contextualNearPrompt = nearPrompt ? mergePromptWithAdjacentContext(root, nearPrompt) : '';
                 const prompt = sanitizeQuestionPromptText(
                     (getMatchingTableData(groupRoot) ? getMatchingTablePrompt(groupRoot) : '')
+                        || getInlineInputPrompt(groupRoot, groupOptions)
                         || getMultiInputPrompt(groupRoot)
                         || contextualNearPrompt
                         || getQuestionPrompt(groupRoot)
@@ -4220,7 +4235,11 @@
         });
 
         const dedupedBySignature = new Map();
+        const unsupportedByDocument = new Map();
         rawQuestions.forEach((question) => {
+            const doc = question.ownerDocument || document;
+            if (!unsupportedByDocument.has(doc)) unsupportedByDocument.set(doc, openeduShared.findUnsupportedTasks(doc));
+            if (unsupportedByDocument.get(doc).some(root => root === question.root || root.contains(question.root))) return;
             const previous = dedupedBySignature.get(question.signature);
             if (!previous) {
                 dedupedBySignature.set(question.signature, question);
@@ -4765,9 +4784,10 @@
             return;
         }
 
-        input.checked = checked;
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        input.dispatchEvent(new Event('change', { bubbles: true }));
+        // CAPA binds checkbox readiness to click, not input/change. Native
+        // activation changes the property and emits the expected events once.
+        // It also respects disabled controls instead of editing a closed problem.
+        input.click();
     }
 
     function dispatchAnswerMutationEvents(element) {
@@ -4784,12 +4804,24 @@
         });
     }
 
+    function refreshCapaAnswerState(block) {
+        const wrapper = block?.closest('.problems-wrapper[data-url]');
+        if (!wrapper) return;
+        let marker = wrapper.getAttribute('data-moodush-capa-id');
+        if (!marker) {
+            marker = crypto.randomUUID();
+            wrapper.setAttribute('data-moodush-capa-id', marker);
+        }
+        window.postMessage({ type: 'PARAMEXT_CAPA_REFRESH', id: crypto.randomUUID(), marker }, location.origin);
+    }
+
     function notifyQuestionAnswerChanged(block, primaryControl) {
         if (!(block instanceof HTMLElement)) {
             return;
         }
 
         dispatchAnswerMutationEvents(primaryControl);
+        refreshCapaAnswerState(block);
         const form = block.closest('form');
         dispatchAnswerMutationEvents(form);
         dispatchAnswerMutationEvents(block);
@@ -5810,7 +5842,8 @@
             return null;
         }
 
-        const problem = block.closest('[data-problem-id], .problem, .xblock-student_view-problem, .problems-wrapper');
+        const problem = block.closest('.problems-wrapper[data-url]')
+            || block.closest('[data-problem-id], .problem, .xblock-student_view-problem, .problems-wrapper');
         return problem instanceof HTMLElement ? problem : block;
     }
 
@@ -6936,7 +6969,127 @@
         return merged;
     }
 
+    let shadowStickUI = null;
+    let shadowQuestions = [];
+    let shadowInlineKeys = new Set();
+    let shadowStats = {};
+    let shadowResult = null;
+    let shadowCachedAt = null;
+    function ensureShadowStickUI() {
+        if (!window.MoodushStickUI) return null;
+        if (!shadowStickUI) shadowStickUI = window.MoodushStickUI.createMoodushStickUI({
+            subtitle: 'OpenEdu',
+            onApplyAnswer: ({questionId, answer, mode}) => {
+                const question = shadowQuestions.find(q => q.questionKey === questionId);
+                if (!question) return {ok:false, appliedCount:0, totalCount:1};
+                const ok = requestApplyAnswers(question, [answer.original || answer], mode === 'add' ? 'add' : 'set-all');
+                return {ok, appliedCount:question.applyResult?.applied ?? (ok ? 1 : 0), totalCount:question.applyResult?.total ?? 1};
+            },
+            onApplyAll: () => shadowQuestions.forEach(q => {
+                const answers = getQuestionPresentationState(shadowStats[q.questionKey] || createEmptyStatsEntry()).verifiedAnswers;
+                if (answers.length) requestApplyAnswers(q, answers, 'set-all');
+            }),
+            onRefresh: () => runStickCycle(true),
+            onRetry: () => runStickCycle(true),
+            onToggleWandsVisibility: hidden => setWandsHidden(hidden, true)
+        });
+        shadowStickUI.ensureMounted();
+        return shadowStickUI;
+    }
+
+    function renderShadowStick(stats, questions) {
+        const ui = ensureShadowStickUI();
+        if (!ui) return;
+        shadowQuestions = questions || [];
+        shadowStats = stats || {};
+        const models = shadowQuestions.map((q, index) => {
+            const presentation = getQuestionPresentationState(shadowStats[q.questionKey] || createEmptyStatsEntry());
+            return {id:q.questionKey, number:index+1, prompt:q.prompt || q.questionText || q.questionKey,
+                answers:['verified','fallback','incorrect'].flatMap(source => (presentation[source+'Answers'] || []).map((a, n) => ({
+                    id:source+':'+(a.answerKey || n), text:a.answerText, source, original:a, count:a.count
+                })))};
+        });
+        ui.setQuestions(models);
+        const matchedCount = models.filter(q => q.answers.length).length;
+        const result = shadowResult;
+        let status = !hasOpeneduApiToken() || result?.status === 401 ? 'auth-required'
+            : result?.status === 429 ? 'rate-limited'
+            : result?.status === 422 || result?.isolated?.length ? 'validation-error'
+            : result && !result.ok && shadowCachedAt ? 'offline-with-cache'
+            : !models.length ? (openeduShared.findUnsupportedTasks(document).length ? 'unsupported' : 'empty')
+            : matchedCount === models.length ? 'ready' : matchedCount ? 'partial' : 'empty';
+        ui.setState({status, matchedCount, totalCount:models.length, cachedAt:shadowCachedAt,
+            retryAfterSeconds:result?.retryAfterSec || Number(result?.retryAfter) || Math.max(1, (syncBlockedUntil - Date.now()) / 1000),
+            errors:(result?.isolated || []).map(x => ({questionId:x.questionKey, title:x.questionKey, reason:x.error})).concat(result?.status === 422 ? [{reason:describeRequestError(result)}] : [])});
+        const activeInlineKeys = new Set(shadowQuestions.map(q => q.questionKey));
+        shadowInlineKeys.forEach(key => { if (!activeInlineKeys.has(key)) ui.unmountInlineTrigger(key); });
+        shadowInlineKeys = activeInlineKeys;
+        shadowQuestions.forEach(q => { const block = locateQuestionBlock(q); if (block) ui.mountInlineTrigger(block, q.questionKey); });
+    }
+
+    function getInlineInputPrompt(block, options) {
+        const type = options[0]?.inputType;
+        if (!['text', 'select'].includes(type) || options.some(option => option.inputType !== type)) return '';
+        const selector = type === 'select' ? 'select' : 'input[type="text"], textarea';
+        const scopeSelector = type === 'select' ? '.inline-optionresponse-text-wrap, .inline-optionresponse' : '.inline-input-task';
+        const target = [...block.querySelectorAll(selector)].find(control => options.some(option =>
+            (option.inputId && control.id === option.inputId)
+            || (option.inputName && control.name === option.inputName)));
+        const scope = target?.closest(scopeSelector) || block.closest(scopeSelector);
+        return scope ? (readInputContext(scope, options, selector)?.text || '') : '';
+    }
+
+    function readInputContext(scope, options, selector = 'input[type="text"], textarea') {
+        const controls = [...scope.querySelectorAll(selector)];
+        const targets = controls.filter(control => options.some(option =>
+            (option.inputId && control.id === option.inputId)
+            || (option.inputName && control.name === option.inputName)));
+        if (!targets.length) return null;
+        const clone = scope.cloneNode(true);
+        const markers = [];
+        [...clone.querySelectorAll(selector)].forEach((control, index) => {
+            const marker = (targets.includes(controls[index]) ? 'ANSWER ' : 'BLANK ') + (index + 1);
+            if (targets.includes(controls[index])) markers.push('[' + marker + ']');
+            control.replaceWith(clone.ownerDocument.createTextNode(' [' + marker + '] '));
+        });
+        clone.querySelectorAll([
+            PARAMEXT_WIDGET_SELECTOR, 'script', 'style', 'noscript', 'template', 'button', 'input', 'select',
+            '[hidden]', '[aria-hidden="true"]', '.status', '.status-icon', '.indicator-container',
+            '[id^="answer_"]', '.feedback', '.message', '.notification', '.solution', '.solution-span', '.trailing_text', '.hint',
+            '.problem-progress', '.problem-results', '.submission-feedback', '.action', '.actions',
+            '.sr', '.sr-only', '.MathJax_Preview', '.MJX_Assistive_MathML', 'mjx-assistive-mml'
+        ].join(',')).forEach(node => node.remove());
+        // Keep boundaries between block elements without losing the text nodes
+        // on either side of an inline input. Do not read current input values.
+        const read = node => {
+            if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
+            if (node.nodeType !== Node.ELEMENT_NODE) return '';
+            if (node.tagName === 'BR') return ' ';
+            const text = [...node.childNodes].map(read).join('');
+            return /^(P|DIV|LI|TR|TD|TH|H[1-6]|LEGEND|FIELDSET|SECTION)$/.test(node.tagName) ? ' ' + text + ' ' : text;
+        };
+        const text = collapseWhitespace([read(clone), ...collectPromptMediaTokens(clone)].join(' '))
+            .replace(/\s+([,.;:!?])/g, '$1');
+        if (!text || !markers.every(marker => text.includes(marker))) return null;
+        return { text, markers };
+    }
+
+    function getAiTextInputPrompt(question) {
+        const options = (question.options || []).filter(option => option.inputType === 'text');
+        if (!options.length) return '';
+        const block = question.fromVirtualContent ? question.root : locateQuestionBlock(question);
+        if (!(block instanceof HTMLElement)) return '';
+        // A parsed subquestion may be only the input wrapper. Its sentence can
+        // span sibling text nodes, paragraphs, and other blanks in this problem.
+        const scope = block.closest('.problem')
+            || block.closest('.problems-wrapper[data-url], .xblock-student_view-problem') || block;
+        const context = readInputContext(scope, options);
+        if (!context) return '';
+        return 'Заполни только ' + context.markers.join(', ') + '. Остальные [BLANK N] относятся к другим полям. ' + context.text;
+    }
+
     function renderInlineWands(statsByQuestion, questions) {
+        if (window.MoodushStickUI) { renderShadowStick(statsByQuestion, questions); return; }
         const activeKeys = new Set();
 
         const docsForCleanup = getSearchDocuments();
@@ -7643,6 +7796,7 @@
     }
 
     function renderStick(statsByQuestion, questions) {
+        if (window.MoodushStickUI) { renderShadowStick(statsByQuestion, questions); return; }
         if (!stickBody) {
             return;
         }
@@ -7787,6 +7941,7 @@
     }
 
     function toggleStick(forceState) {
+        if (window.MoodushStickUI) { ensureShadowStickUI().togglePanel(forceState); return; }
         if (!stickRoot || !wandToggle) {
             return;
         }
@@ -7806,6 +7961,7 @@
     }
 
     function ensureStickUi() {
+        if (window.MoodushStickUI) { ensureShadowStickUI(); return; }
         if (!isTopFrame) {
             return;
         }
@@ -7969,6 +8125,7 @@
             if (allowNetwork) {
                 await refreshCourseDiscovery(false);
             }
+            ensureShadowStickUI()?.setState("parsing");
             const questions = parseQuestions();
             iframeQuestionsCache = questions;
             lastParsedQuestionCount = questions.length;
@@ -8178,6 +8335,7 @@
             let didPushUpdate = false;
 
             if (allowNetwork) {
+                ensureShadowStickUI()?.setState("loading");
                 const context = getCourseContext();
                 const normalizedQuestions = questions.map((question) => ({
                     questionKey: String(question.questionKey || ''),
@@ -8306,6 +8464,8 @@
                     : 0
             });
 
+            shadowResult = statsResult;
+            if (statsResult.ok && allowNetwork) shadowCachedAt = new Date();
             renderInlineWands(mergedStatsByQuestion, questions);
             lastMergedStatsByQuestion = mergedStatsByQuestion;
             lastRenderedQuestions = snapshotQuestionReferences(questions);
@@ -8783,7 +8943,7 @@
 
     function installKeyboardToggle() {
         document.addEventListener('keydown', (event) => {
-            if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) {
+            if (event.composedPath().some(node => node?.matches?.("input, textarea, select, [contenteditable]:not([contenteditable=false])"))) {
                 return;
             }
 

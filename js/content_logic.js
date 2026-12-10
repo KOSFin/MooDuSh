@@ -74,6 +74,7 @@
     }
 
     function setWandsVisible(visible) {
+        window.MoodushStickUI?.getRegistry().setAllHidden(!visible);
         getMagicButtons().forEach((button) => {
             button.style.display = visible ? '' : 'none';
         });
