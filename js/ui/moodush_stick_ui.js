@@ -2634,8 +2634,8 @@ button:disabled {
             const summary = computeStatsSummary();
 
             setAttrIfChanged(toggleBtn, 'data-tone', meta.tone);
-            setAttrIfChanged(toggleBtn, 'aria-expanded', String(isOpen && !isHidden));
-            setAttrIfChanged(toggleBtn, 'data-hidden', String(isHidden));
+            setAttrIfChanged(toggleBtn, 'aria-expanded', String(isOpen && !isHidden && !opts.inlineOnly));
+            setAttrIfChanged(toggleBtn, 'data-hidden', String(isHidden || Boolean(opts.inlineOnly)));
 
             const desiredIcon = meta.icon === 'spinner' ? 'spinner' : 'wand';
             if (toggleIconWrap.dataset.iconName !== desiredIcon) {
@@ -2664,15 +2664,15 @@ button:disabled {
             if (!panelEl || !toggleBtn || !restorePillBtn || !popoverEl) {
                 return;
             }
-            setAttrIfChanged(toggleBtn, 'data-hidden', String(isHidden));
-            setAttrIfChanged(panelEl, 'data-hidden', String(isHidden));
-            setAttrIfChanged(panelEl, 'data-open', String(isOpen && !isHidden));
+            setAttrIfChanged(toggleBtn, 'data-hidden', String(isHidden || Boolean(opts.inlineOnly)));
+            setAttrIfChanged(panelEl, 'data-hidden', String(isHidden || Boolean(opts.inlineOnly)));
+            setAttrIfChanged(panelEl, 'data-open', String(isOpen && !isHidden && !opts.inlineOnly));
             setAttrIfChanged(popoverEl, 'data-hidden', String(isHidden));
             setAttrIfChanged(popoverEl, 'data-open', String(Boolean(openPopoverQuestionId) && !isHidden));
-            setAttrIfChanged(restorePillBtn, 'data-visible', String(isHidden && showRestorePill));
+            setAttrIfChanged(restorePillBtn, 'data-visible', String(isHidden && showRestorePill && !opts.inlineOnly));
 
             const isNarrow = Boolean(win && Number(win.innerWidth) > 0 && win.innerWidth < 640);
-            setAttrIfChanged(backdropEl, 'data-visible', String(!isHidden && isOpen && isNarrow));
+            setAttrIfChanged(backdropEl, 'data-visible', String(!isHidden && isOpen && isNarrow && !opts.inlineOnly));
 
             inlineTriggers.forEach((rec) => {
                 if (rec.button) {

@@ -196,7 +196,7 @@
             gap: 12px;
         }
     </style>
-    <style id="hostile-lms-css" disabled>
+    <style id="hostile-lms-css" media="not all">
         /* Имитация агрессивного CSS Moodle/OpenEdu с !important */
         button {
             background: #ff00aa !important;
@@ -4728,6 +4728,8 @@ button:disabled {
             document.getElementById("btn-theme-dark").addEventListener("click", () => ui.setTheme("dark"));
 
             const hostileStyle = document.getElementById("hostile-lms-css");
+            hostileStyle.disabled = true;
+            hostileStyle.media = "all";
             const hostileBtn = document.getElementById("btn-hostile-css");
             hostileBtn.addEventListener("click", () => {
                 hostileStyle.disabled = !hostileStyle.disabled;

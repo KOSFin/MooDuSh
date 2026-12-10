@@ -16,7 +16,7 @@ function pageHtml(body, asFrame = false) {
     for (const file of ['platform_settings', 'openedu_shared', 'openedu_course_api', 'openedu_parser', 'openedu_content']) {
         let code = fs.readFileSync(require.resolve('../js/' + file + '.js'), 'utf8');
         if (file === 'openedu_content' && asFrame) code = code.replace('const isTopFrame = window === window.top;', 'const isTopFrame = false;');
-        if (file === 'openedu_content') code = code.replace('    boot();', 'window.__test = { parseQuestions, buildQuestionAiExport, getAiTextInputPrompt, requestApplyAnswers, syncIframeStateToTop };');
+        if (file === 'openedu_content') code = code.replace('    boot();', 'window.__test = { parseQuestions, buildQuestionAiExport, requestApplyAnswers, syncIframeStateToTop };');
         w.eval(code);
     }
     const questions = w.__test.parseQuestions();

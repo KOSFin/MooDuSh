@@ -490,6 +490,8 @@
                 scheduleActiveTabPostSubmitRefresh(String(event.data.source || 'iframe-request'));
             }
         } else if (event.data.type === 'PARAMEXT_OPENEDU_FORCE_SYNC') {
+            cyclesStopped = false;
+            consecutiveCycleFailures = 0;
             if (!settings) {
                 setTimeout(() => {
                     if (settings) {
@@ -1392,7 +1394,7 @@
         if (rejectedAuthToken && token !== rejectedAuthToken) { rejectedAuthToken = null; clearSyncBlock(); }
         const signature = path + '|' + hash(JSON.stringify(body));
         if (invalidPayloads.has(signature)) return invalidPayloads.get(signature);
-        if (Date.now() < rateLimitUntil) return { ok: false, status: 429, error: 'Слишком много запросов; ожидаем повтор' };
+        if (Date.now() < rateLimitUntil) return { ok: false, status: 429, retryAfterSec: Math.max(1, Math.ceil((rateLimitUntil - Date.now()) / 1000)), error: 'Слишком много запросов; ожидаем повтор' };
 
         let last = {
             ok: false,
@@ -1427,10 +1429,10 @@
                 if (invalidPayloads.size > 200) invalidPayloads.delete(invalidPayloads.keys().next().value);
             }
             if (last.status === 429) {
-                last.retryAfterSec = Number(last.retryAfter) || Math.max(0, (Date.parse(last.retryAfter) - Date.now()) / 1000) || 5;
                 const seconds = Number(last.retryAfter);
-                const retryMs = seconds > 0 ? seconds * 1000 : Math.max(0, Date.parse(last.retryAfter) - Date.now()) || 0;
+                const retryMs = Number.isFinite(seconds) ? (seconds > 0 ? seconds * 1000 : 0) : Math.max(0, Date.parse(last.retryAfter) - Date.now()) || 0;
                 rateLimitUntil = Date.now() + Math.max(retryMs, Math.min(300000, 5000 * 2 ** rateLimitCount++));
+                last.retryAfterSec = Math.max(1, Math.ceil((rateLimitUntil - Date.now()) / 1000));
                 break;
             }
             if (last.status === 401) rejectedAuthToken = token;
@@ -3866,6 +3868,9 @@
             incorrectAnswers: normalizeAnswerStatsList(source?.incorrectAnswers),
             fallbackAnswers: normalizeAnswerStatsList(source?.fallbackAnswers),
             localOnly: Boolean(localOnly),
+            matchSource: source?.matchSource,
+            error: source?.error,
+            status: source?.status,
             similarMatch: Boolean(source?.similarMatch),
             matchedBy: typeof source?.matchedBy === 'string'
                 ? source.matchedBy
@@ -3880,7 +3885,7 @@
         const incorrectAnswers = normalizeAnswerStatsList(stats?.incorrectAnswers);
         const fallbackAnswers = normalizeAnswerStatsList(stats?.fallbackAnswers);
         const hasAnswers = verifiedAnswers.length > 0 || incorrectAnswers.length > 0 || fallbackAnswers.length > 0;
-        const matchKind = String(stats?.matchedBy || (stats?.similarMatch ? 'similar' : 'exact'));
+        const matchKind = String(stats?.matchSource || stats?.matchedBy || (stats?.similarMatch ? 'similar' : 'exact'));
 
         return {
             verifiedAnswers,
@@ -3888,7 +3893,7 @@
             fallbackAnswers,
             hasAnswers,
             matchKind,
-            isSimilar: matchKind === 'similar',
+            isSimilar: matchKind === 'similar' || matchKind === 'course_fallback',
             isContentMatch: matchKind === 'content'
         };
     }
@@ -3935,6 +3940,7 @@
             const localIncorrect = normalizeAnswerStatsList(local?.incorrectAnswers);
             const hasRemoteAnswers = remoteVerified.length > 0 || remoteIncorrect.length > 0 || remoteFallback.length > 0;
 
+            if (remote.status === "isolated") { merged[key] = buildMergedStatsEntry(remote, false); return; }
             if (hasRemoteAnswers || !local) {
                 if (hasRemoteAnswers) {
                     const verifiedAnswers = mergeAnswerStatsLists(remoteVerified, localVerified);
@@ -3946,6 +3952,9 @@
                         incorrectAnswers,
                         fallbackAnswers: remoteFallback,
                         localOnly: false,
+                        matchSource: remote.matchSource,
+                        error: remote.error,
+                        status: remote.status,
                         similarMatch: hasLocalVerified ? false : Boolean(remote.similarMatch),
                         matchedBy: hasLocalVerified
                             ? 'local'
@@ -4548,6 +4557,9 @@
             incorrectAnswers: mergeAnswerStatsLists(previous.incorrectAnswers, next?.incorrectAnswers),
             fallbackAnswers: mergeAnswerStatsLists(previous.fallbackAnswers, next?.fallbackAnswers),
             localOnly: Boolean(previous.localOnly) && Boolean(next?.localOnly),
+            matchSource: [previous.matchSource, next?.matchSource].includes("course_fallback") ? "course_fallback" : previous.matchSource || next?.matchSource,
+            error: next?.error || previous.error,
+            status: next?.status || previous.status,
             similarMatch: Boolean(previous.similarMatch) || Boolean(next?.similarMatch),
             matchedBy: previous.matchedBy || next?.matchedBy || '',
             matchedQuestionKey: previous.matchedQuestionKey || next?.matchedQuestionKey || '',
@@ -4585,6 +4597,13 @@
         topFrameIframeQuestions = questions;
         topFrameIframeStats = stats;
         topFrameIframeSyncAt = latestSyncAt;
+        const snapshots = [...topFrameIframeSnapshots.values()];
+        const failures = snapshots.filter(s => s.result && (!s.result.ok || s.result.isolated?.length));
+        shadowResult = failures[0]?.result || snapshots.find(s => s.result)?.result || null;
+        const dates = snapshots.map(s => new Date(s.cachedAt || 0).getTime()).filter(Boolean);
+        shadowCachedAt = dates.length ? new Date(Math.min(...dates)) : null;
+        shadowUnsupported = snapshots.some(s => s.unsupported);
+        rateLimitUntil = Math.max(0, ...snapshots.map(s => s.retryAt || 0));
     }
 
     function updateTopFrameIframeSnapshot(event) {
@@ -4592,6 +4611,7 @@
         const sourceKey = getTopFrameIframeSourceKey(event);
         topFrameIframeSnapshots.set(sourceKey, {
             updatedAt: now,
+            retryAt: Number(event.data.rateLimitUntil || 0), result: event.data.result || null, cachedAt: event.data.cachedAt || null, unsupported: Boolean(event.data.unsupported),
             stats: event?.data?.stats && typeof event.data.stats === 'object' ? event.data.stats : {},
             questions: Array.isArray(event?.data?.questions) ? event.data.questions : []
         });
@@ -6975,13 +6995,22 @@
     let shadowStats = {};
     let shadowResult = null;
     let shadowCachedAt = null;
+    let shadowUnsupported = false;
+    function refreshShadowStick() {
+        cyclesStopped = false;
+        consecutiveCycleFailures = 0;
+        if (isTopFrame) broadcastOpeneduMessageToChildFrames({type:'PARAMEXT_OPENEDU_FORCE_SYNC', source:'shadow-refresh'});
+        return runStickCycle(true);
+    }
     function ensureShadowStickUI() {
         if (!window.MoodushStickUI) return null;
         if (!shadowStickUI) shadowStickUI = window.MoodushStickUI.createMoodushStickUI({
             subtitle: 'OpenEdu',
+            inlineOnly: !isTopFrame,
             onApplyAnswer: ({questionId, answer, mode}) => {
                 const question = shadowQuestions.find(q => q.questionKey === questionId);
                 if (!question) return {ok:false, appliedCount:0, totalCount:1};
+                delete question.applyResult;
                 const ok = requestApplyAnswers(question, [answer.original || answer], mode === 'add' ? 'add' : 'set-all');
                 return {ok, appliedCount:question.applyResult?.applied ?? (ok ? 1 : 0), totalCount:question.applyResult?.total ?? 1};
             },
@@ -6989,8 +7018,8 @@
                 const answers = getQuestionPresentationState(shadowStats[q.questionKey] || createEmptyStatsEntry()).verifiedAnswers;
                 if (answers.length) requestApplyAnswers(q, answers, 'set-all');
             }),
-            onRefresh: () => runStickCycle(true),
-            onRetry: () => runStickCycle(true),
+            onRefresh: refreshShadowStick,
+            onRetry: refreshShadowStick,
             onToggleWandsVisibility: hidden => setWandsHidden(hidden, true)
         });
         shadowStickUI.ensureMounted();
@@ -7000,13 +7029,18 @@
     function renderShadowStick(stats, questions) {
         const ui = ensureShadowStickUI();
         if (!ui) return;
+        if (isTopFrame && !questions?.length && topFrameIframeQuestions?.length) { questions = topFrameIframeQuestions; stats = topFrameIframeStats; }
         shadowQuestions = questions || [];
         shadowStats = stats || {};
         const models = shadowQuestions.map((q, index) => {
             const presentation = getQuestionPresentationState(shadowStats[q.questionKey] || createEmptyStatsEntry());
             return {id:q.questionKey, number:index+1, prompt:q.prompt || q.questionText || q.questionKey,
+                allowsMultipleAnswers: Boolean(q.allowsMultipleAnswers),
+                hasExistingValue: Boolean(q.options?.some(o => o.selected)),
+                matchKind: presentation.matchKind,
+                validationError: shadowStats[q.questionKey]?.error || null,
                 answers:['verified','fallback','incorrect'].flatMap(source => (presentation[source+'Answers'] || []).map((a, n) => ({
-                    id:source+':'+(a.answerKey || n), text:a.answerText, source, original:a, count:a.count
+                    id:source+':'+(a.answerKey || n), text:a.answerText, source: presentation.isSimilar && source !== "incorrect" ? "similar" : source, matchKind:presentation.matchKind, original:a, count:a.count
                 })))};
         });
         ui.setQuestions(models);
@@ -7016,10 +7050,10 @@
             : result?.status === 429 ? 'rate-limited'
             : result?.status === 422 || result?.isolated?.length ? 'validation-error'
             : result && !result.ok && shadowCachedAt ? 'offline-with-cache'
-            : !models.length ? (openeduShared.findUnsupportedTasks(document).length ? 'unsupported' : 'empty')
+            : !models.length ? ((shadowUnsupported || window.ParamExtOpeneduReminders?.hasSavedUnsupportedTask() || openeduShared.findUnsupportedTasks(document).length) ? 'unsupported' : 'empty')
             : matchedCount === models.length ? 'ready' : matchedCount ? 'partial' : 'empty';
         ui.setState({status, matchedCount, totalCount:models.length, cachedAt:shadowCachedAt,
-            retryAfterSeconds:result?.retryAfterSec || Number(result?.retryAfter) || Math.max(1, (syncBlockedUntil - Date.now()) / 1000),
+            retryAfterSeconds:Math.max(1, Math.ceil(((rateLimitUntil || (Date.now() + (result?.retryAfterSec || 1) * 1000)) - Date.now()) / 1000)),
             errors:(result?.isolated || []).map(x => ({questionId:x.questionKey, title:x.questionKey, reason:x.error})).concat(result?.status === 422 ? [{reason:describeRequestError(result)}] : [])});
         const activeInlineKeys = new Set(shadowQuestions.map(q => q.questionKey));
         shadowInlineKeys.forEach(key => { if (!activeInlineKeys.has(key)) ui.unmountInlineTrigger(key); });
@@ -7074,19 +7108,6 @@
         return { text, markers };
     }
 
-    function getAiTextInputPrompt(question) {
-        const options = (question.options || []).filter(option => option.inputType === 'text');
-        if (!options.length) return '';
-        const block = question.fromVirtualContent ? question.root : locateQuestionBlock(question);
-        if (!(block instanceof HTMLElement)) return '';
-        // A parsed subquestion may be only the input wrapper. Its sentence can
-        // span sibling text nodes, paragraphs, and other blanks in this problem.
-        const scope = block.closest('.problem')
-            || block.closest('.problems-wrapper[data-url], .xblock-student_view-problem') || block;
-        const context = readInputContext(scope, options);
-        if (!context) return '';
-        return 'Заполни только ' + context.markers.join(', ') + '. Остальные [BLANK N] относятся к другим полям. ' + context.text;
-    }
 
     function renderInlineWands(statsByQuestion, questions) {
         if (window.MoodushStickUI) { renderShadowStick(statsByQuestion, questions); return; }
@@ -8083,6 +8104,8 @@
                 type: 'PARAMEXT_OPENEDU_QUESTIONS_SYNC',
                 frameId: frameSyncId,
                 stats: statsByQuestion,
+                result: shadowResult, cachedAt: shadowCachedAt, rateLimitUntil,
+                unsupported: Boolean(openeduShared.findUnsupportedTasks(document).length || window.ParamExtOpeneduReminders?.hasSavedUnsupportedTask()),
                 questions: simplifiedQuestions
             }, '*');
             window.top.postMessage({
@@ -8174,10 +8197,11 @@
                 }
 
                 if (retainRenderedAnswers) {
+                    renderShadowStick(lastMergedStatsByQuestion, lastRenderedQuestions);
                     return;
                 }
 
-                renderInlineWands({}, []);
+                if (!isTopFrame) renderInlineWands({}, []);
                 lastMergedStatsByQuestion = null;
                 lastRenderedQuestions = [];
 
@@ -8208,7 +8232,7 @@
                     source
                 });
 
-                renderInlineWands({}, []);
+                if (!isTopFrame) renderInlineWands({}, []);
                 lastMergedStatsByQuestion = null;
                 lastRenderedQuestions = snapshotQuestionReferences(questions);
 
