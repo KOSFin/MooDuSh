@@ -90,7 +90,30 @@ test('popup reads rule version and reset updates storage and visible status',asy
  w.document.getElementById('btn-reset-rules').click();await new Promise(resolve=>setTimeout(resolve,20));
  assert.equal(store.openeduRulesCache,undefined);assert.equal(w.document.getElementById('rulesVersion').textContent,'Встроенные правила');
  store.openeduRulesCache={rulesVersion:'server-43'};changeListener({openeduRulesCache:{}},'local');await new Promise(resolve=>setTimeout(resolve,20));assert.equal(w.document.getElementById('rulesVersion').textContent,'Правила: server-43');
- assert.match(w.document.getElementById('setupDescription').textContent,/1\..*2\..*3\./);d.window.close();
+ assert.match(w.document.getElementById('setupDescription').textContent,/1\..*2\..*3\./);
+ assert.equal(w.document.querySelectorAll('#setupDescription li').length,3);
+ assert.ok(w.document.getElementById('openeduSettings').querySelector('#open-reminders'));
+ assert.equal(w.document.getElementById('moodleSettings').querySelector('#open-reminders'),null);
+ assert.ok(!w.document.getElementById('diagnosticsPanel').classList.contains('hidden'));
+ d.window.close();
+});
+test('popup live-refreshes server rules version and dark-mode CSS tokens exist',async()=>{
+ const html=fs.readFileSync('html/popup/popup_new.html','utf8');const d=new JSDOM(html,{runScripts:'outside-only',url:'https://extension.invalid/'}),w=d.window;
+ let store={};
+ w.chrome={runtime:{getManifest:()=>({version:'3.2.0'}),getURL:s=>s,sendMessage:async msg=>{if(msg?.type==='PARAMEXT_HTTP'&&String(msg.request?.url).includes('/v2/openedu/rules'))return {ok:true,status:200,etag:'"r1"',json:{rulesVersion:1,rules:{schemaVersion:1}}};return {};},lastError:null},storage:{local:{get:(key,cb)=>{const value=typeof key==='string'?{[key]:store[key]}:store;cb?.(value);return Promise.resolve(value);},set:(o,cb)=>{Object.assign(store,o);cb?.();return Promise.resolve();},remove:async key=>{delete store[key];}},onChanged:{addListener:()=>{}}},tabs:{query:(q,cb)=>cb([])}};
+ w.fetch=async()=>({ok:true,status:200,json:async()=>({stats:{}})});
+ for(const name of ['build_config','platform_settings','openedu_rules_client','popup_new'])w.eval(fs.readFileSync('js/'+name+'.js','utf8'));
+ await new Promise(resolve=>setTimeout(resolve,80));
+ assert.equal(w.document.getElementById('rulesVersion').textContent,'Правила сервера v1');
+ assert.equal(w.document.getElementById('openSetupBtn').textContent.trim(),'Токен?');
+ assert.equal(require('../manifest.json').version,'3.2.0');
+ assert.equal(require('../package.json').version,'3.2.0');
+ const popupCss=fs.readFileSync('css/popup/popup_new.css','utf8');
+ assert.match(popupCss,/@media\s*\(prefers-color-scheme:\s*dark\)/);
+ for(const token of ['--btn-primary-bg','--btn-outline-text','--btn-secondary-text','--tab-bg','.btn-outline-dark','.btn-dark','.setup-steps'])assert.ok(popupCss.includes(token),'missing '+token);
+ const remindersCss=fs.readFileSync('css/reminders.css','utf8');
+ assert.match(remindersCss,/@media\s*\(prefers-color-scheme:\s*dark\)/);
+ d.window.close();
 });
 test('auto navigation stops after partial application on current question',()=>{
  const vm=require('vm');let queried=false;const ctx=vm.createContext({lastRenderedQuestions:[{questionKey:'q',correct:false}],failedApplyQuestionKeys:new Set(['q']),isTopFrame:true,document:{querySelector:()=>{queried=true;return null;}}});

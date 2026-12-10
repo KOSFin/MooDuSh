@@ -235,3 +235,92 @@ body {
     font-size: 13px;
     line-height: 1.5;
 }
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        color-scheme: dark;
+    }
+
+    body {
+        background: linear-gradient(135deg, #0b1320 0%, #132238 100%);
+        color: #f1f5f9;
+    }
+
+    .consent-container {
+        background: #1c2129;
+        color: #f1f5f9;
+        box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+    }
+
+    .header {
+        background: linear-gradient(135deg, #1d4ed8 0%, #2563eb 100%);
+        color: #ffffff;
+    }
+
+    .consent-option {
+        background: #232a35;
+        border-color: #3b4759;
+    }
+
+    .consent-option.required {
+        background: #1f2733;
+        border-color: #425066;
+    }
+
+    .consent-option.optional:hover {
+        border-color: #3b82f6;
+        box-shadow: 0 4px 14px rgba(37, 99, 235, 0.28);
+    }
+
+    .consent-option .option-title {
+        color: #f1f5f9;
+    }
+
+    .consent-option .option-description {
+        color: #cbd5e1;
+    }
+
+    .consent-option .data-list li {
+        color: #cbd5e1;
+    }
+
+    .consent-option .data-list li:before {
+        color: #60a5fa;
+    }
+
+    .privacy-link {
+        background: #1b283b;
+        border: 1px solid #334866;
+    }
+
+    .privacy-link a {
+        color: #93c5fd;
+    }
+
+    .policy-note {
+        background: #1b283b;
+        border-color: #334866;
+        color: #cbd5e1;
+    }
+
+    .btn-accept {
+        background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%);
+        color: #ffffff;
+    }
+
+    .btn-decline {
+        background: #262e3a;
+        border-color: #556377;
+        color: #f1f5f9;
+    }
+
+    .btn-decline:hover {
+        background: #334155;
+        border-color: #64748b;
+        color: #ffffff;
+    }
+
+    .warning-text {
+        color: #cbd5e1;
+    }
+}

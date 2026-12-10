@@ -1,27 +1,234 @@
-:root { color-scheme: light; font-family: system-ui, sans-serif; color: #242139; background: #f6f5fa; }
-* { box-sizing: border-box; }
-body { margin: 0; }
-main { max-width: 940px; margin: 0 auto; padding: 40px 24px; }
-header { display: flex; justify-content: space-between; align-items: center; gap: 20px; }
-.brand { font-weight: 750; font-size: 21px; }
-.tag { font-size: 12px; color: #6551a2; background: #eae4fa; padding: 5px 9px; border-radius: 20px; margin-left: 8px; }
-#count, footer { font-size: 13px; color: #6b657d; }
-.intro { max-width: 640px; margin: 64px 0 32px; }
-.eyebrow { color: #7350b5; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .12em; }
-h1 { margin: 12px 0; font-size: clamp(32px, 5vw, 46px); letter-spacing: -.04em; }
-p { line-height: 1.65; }
-.intro > p:last-child { color: #6b657d; font-size: 17px; }
-#reminders { padding: 0; list-style: none; display: grid; gap: 14px; }
-#reminders li { display: flex; align-items: flex-start; gap: 24px; border: 1px solid #e4dfed; padding: 24px; border-radius: 16px; background: white; }
-.task { flex: 1; min-width: 0; }
-a { color: #5d379f; text-underline-offset: 4px; }
-.task-title { font-size: 18px; font-weight: 650; }
-.task-url { display: block; font-size: 13px; color: #6b657d; margin-top: 12px; overflow-wrap: anywhere; line-height: 1.7; }
-button { border: 1px solid #ddd5eb; background: #fff; border-radius: 9px; padding: 8px 12px; color: #6b657d; cursor: pointer; }
-button:hover { color: #5d379f; background: #f5f1fb; }
-button:focus-visible, a:focus-visible { outline: 3px solid #a789dc; outline-offset: 4px; }
-#empty { border: 1px dashed #d4c9e6; padding: 32px; border-radius: 16px; color: #6b657d; }
-#empty h2 { color: #342b49; margin-top: 0; font-size: 21px; }
-#status:empty { display: none; }
-footer { margin-top: 36px; line-height: 1.7; }
-@media (max-width: 560px) { .intro { margin-top: 40px; } #reminders li { padding: 18px; gap: 12px; flex-direction: column; } }
+:root {
+    color-scheme: light dark;
+    font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+
+    --rem-bg: #f6f5fa;
+    --rem-surface: #ffffff;
+    --rem-border: #dfd9ec;
+    --rem-border-dashed: #cfc3e6;
+    --rem-text: #1f1b33;
+    --rem-muted: #58526c;
+    --rem-eyebrow: #5d3ca3;
+    --rem-tag-bg: #eae4fa;
+    --rem-tag-text: #52398f;
+    --rem-link: #4f2d91;
+    --rem-link-hover: #3b1f73;
+    --rem-btn-bg: #ffffff;
+    --rem-btn-border: #cbc0e2;
+    --rem-btn-text: #382f52;
+    --rem-btn-hover-bg: #f1ecfc;
+    --rem-btn-hover-text: #3b1f73;
+    --rem-focus: #6d4aff;
+
+    color: var(--rem-text);
+    background: var(--rem-bg);
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --rem-bg: #12161c;
+        --rem-surface: #1c2129;
+        --rem-border: #343d4b;
+        --rem-border-dashed: #4c576b;
+        --rem-text: #f1f5f9;
+        --rem-muted: #b8c2d4;
+        --rem-eyebrow: #c4b5fd;
+        --rem-tag-bg: #2c2448;
+        --rem-tag-text: #e4dcff;
+        --rem-link: #c4b5fd;
+        --rem-link-hover: #ede9fe;
+        --rem-btn-bg: #262e3a;
+        --rem-btn-border: #566378;
+        --rem-btn-text: #f1f5f9;
+        --rem-btn-hover-bg: #362e57;
+        --rem-btn-hover-text: #f5f3ff;
+        --rem-focus: #a78bfa;
+    }
+}
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    color: var(--rem-text);
+    background: var(--rem-bg);
+}
+
+main {
+    max-width: 940px;
+    margin: 0 auto;
+    padding: 40px 24px;
+}
+
+header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 20px;
+}
+
+.brand {
+    font-weight: 750;
+    font-size: 21px;
+    color: var(--rem-text);
+}
+
+.tag {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--rem-tag-text);
+    background: var(--rem-tag-bg);
+    padding: 5px 10px;
+    border-radius: 20px;
+    margin-left: 8px;
+}
+
+#count,
+footer {
+    font-size: 13px;
+    color: var(--rem-muted);
+}
+
+.intro {
+    max-width: 640px;
+    margin: 56px 0 32px;
+}
+
+.eyebrow {
+    color: var(--rem-eyebrow);
+    font-size: 12px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.12em;
+}
+
+h1 {
+    margin: 12px 0;
+    font-size: clamp(32px, 5vw, 46px);
+    letter-spacing: -0.04em;
+    color: var(--rem-text);
+}
+
+p {
+    line-height: 1.65;
+}
+
+.intro > p:last-child {
+    color: var(--rem-muted);
+    font-size: 17px;
+}
+
+#status {
+    color: var(--rem-muted);
+}
+
+#reminders {
+    padding: 0;
+    list-style: none;
+    display: grid;
+    gap: 14px;
+}
+
+#reminders li {
+    display: flex;
+    align-items: flex-start;
+    gap: 24px;
+    border: 1px solid var(--rem-border);
+    padding: 22px 24px;
+    border-radius: 16px;
+    background: var(--rem-surface);
+}
+
+.task {
+    flex: 1;
+    min-width: 0;
+}
+
+a {
+    color: var(--rem-link);
+    text-underline-offset: 4px;
+}
+
+a:hover {
+    color: var(--rem-link-hover);
+}
+
+.task-title {
+    font-size: 18px;
+    font-weight: 650;
+}
+
+.task-url {
+    display: block;
+    font-size: 13px;
+    color: var(--rem-muted);
+    margin-top: 10px;
+    overflow-wrap: anywhere;
+    line-height: 1.65;
+}
+
+button {
+    border: 1px solid var(--rem-btn-border);
+    background: var(--rem-btn-bg);
+    border-radius: 9px;
+    padding: 8px 14px;
+    color: var(--rem-btn-text);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+button:hover {
+    color: var(--rem-btn-hover-text);
+    background: var(--rem-btn-hover-bg);
+    border-color: var(--rem-focus);
+}
+
+button:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+button:focus-visible,
+a:focus-visible {
+    outline: 3px solid var(--rem-focus);
+    outline-offset: 3px;
+}
+
+#empty {
+    border: 1px dashed var(--rem-border-dashed);
+    background: var(--rem-surface);
+    padding: 32px;
+    border-radius: 16px;
+    color: var(--rem-muted);
+}
+
+#empty h2 {
+    color: var(--rem-text);
+    margin-top: 0;
+    font-size: 21px;
+}
+
+#status:empty {
+    display: none;
+}
+
+footer {
+    margin-top: 36px;
+    line-height: 1.7;
+}
+
+@media (max-width: 560px) {
+    .intro {
+        margin-top: 36px;
+    }
+
+    #reminders li {
+        padding: 18px;
+        gap: 12px;
+        flex-direction: column;
+    }
+}

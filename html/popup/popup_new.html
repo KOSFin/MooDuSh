@@ -20,7 +20,7 @@
                 <a href="#" id="telegramChannelLink" class="icon-btn telegram-btn" target="_blank" rel="noopener" title="Telegram-канал MooDuSh" aria-label="Telegram-канал MooDuSh">
                     <img src="../../icons/telegram.png" alt="">
                 </a>
-                <button type="button" id="openSetupBtn" class="icon-btn" title="Как получить токен?">Как получить токен?</button>
+                <button type="button" id="openSetupBtn" class="icon-btn" title="Как получить токен?" aria-label="Как получить токен?">Токен?</button>
                 <div class="version-pill" id="versionPill">v...</div>
             </div>
         </header>
@@ -41,9 +41,9 @@
             <div class="screen-copy">
                 <span class="screen-kicker">Подключение</span>
                 <h2>Подключите OpenEdu</h2>
-                <p id="setupDescription">1. Откройте бота @paramext_bot в Telegram.<br>2. Нажмите /start и скопируйте ваш личный токен.<br>3. Вставьте токен ниже и нажмите «Подключить».</p>
+                <ol id="setupDescription" class="setup-steps"><li><span class="step-num">1.</span><span>Откройте бота @paramext_bot в Telegram.</span></li><li><span class="step-num">2.</span><span>Нажмите /start и скопируйте ваш личный токен.</span></li><li><span class="step-num">3.</span><span>Вставьте токен ниже и нажмите «Подключить».</span></li></ol>
             </div>
-            <a id="botLink" href="https://t.me/paramext_bot" target="_blank" class="bot-link btn btn-outline-dark w-100">Открыть @paramext_bot</a>
+            <a id="botLink" href="https://t.me/paramext_bot" target="_blank" rel="noopener noreferrer" class="bot-link btn btn-outline-dark w-100">Открыть @paramext_bot</a>
             <label class="field">
                 <span>Личный токен</span>
                 <input type="password" id="backendApiToken" placeholder="Вставьте токен из @paramext_bot">
@@ -100,10 +100,12 @@
                 <div id="openeduAutoOptions" class="option-block hidden">
                     <label class="check-row"><input type="checkbox" id="openeduAutoAdvanceEnabled"><span>Переходить к следующему разделу</span></label>
                     <label class="check-row dependent" id="requiredCompletionRow"><input type="checkbox" id="openeduRequiredCompletionOnly"><span>Только когда текущий раздел выполнен</span></label>
-                    
-                    
-                    
-                    
+                </div>
+                <div class="option-block reminders-block">
+                    <div class="panel-head">
+                        <h3>Напоминания OpenEdu</h3>
+                        <button id="open-reminders" class="btn btn-sm btn-outline-dark" type="button">Задания для ручного решения</button>
+                    </div>
                 </div>
             </section>
 
@@ -156,11 +158,7 @@
 
             <button id="btnSave" class="btn btn-dark w-100" type="button">Сохранить</button>
         </section>
-        <section class="panel">
-            <div class="panel-head"><h2>Напоминания OpenEdu</h2><button id="open-reminders" class="btn btn-sm btn-outline-dark" type="button">Задания для ручного решения</button></div>
-            
-        </section>
-    <details class="dev-drawer panel"><summary>Для разработчиков</summary><p>Версия 3.2.0 · <span id="rulesVersion">Встроенные правила</span></p><button id="btn-reset-rules" type="button" class="btn btn-outline-secondary w-100">Сбросить кэш правил</button><label class="field">
+    <details class="dev-drawer panel"><summary>Для разработчиков</summary><p class="dev-meta">Версия <span id="devVersion">3.2.0</span> · <span id="rulesVersion">Встроенные правила</span></p><button id="btn-reset-rules" type="button" class="btn btn-outline-secondary w-100">Сбросить кэш правил</button><label class="field">
                 <span>Версия OpenEdu backend</span>
                 <select id="openeduBackendVersion">
                     <option value="v2">V2: новая база и parser reports</option>

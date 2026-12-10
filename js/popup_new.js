@@ -16,6 +16,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         mainLogo: $('mainLogo'),
         headerStatus: $('headerStatus'),
         versionPill: $('versionPill'),
+        devVersion: $('devVersion'),
         telegramChannelLink: $('telegramChannelLink'),
         openSetupBtn: $('openSetupBtn'),
         privacyScreen: $('privacyScreen'),
@@ -85,14 +86,58 @@ document.addEventListener('DOMContentLoaded', async () => {
     let startupEventsReported = false;
 
     refs.versionPill.textContent = 'v' + (manifest.version || 'unknown');
+    if (refs.devVersion) {
+        refs.devVersion.textContent = manifest.version || 'unknown';
+    }
     refs.buildStatus.textContent = String(buildConfig.buildChannel || 'local') + ' / ' + String(buildConfig.buildId || 'local-dev').slice(0, 8);
+    function activeOpeneduBaseUrl() {
+        const customUrl = refs.customBackendToggle?.checked ? refs.backendApiBaseUrl?.value : '';
+        return String(customUrl || settings?.backend?.openedu?.apiBaseUrl || defaultOpeneduUrl() || '').trim().replace(/\/$/, '');
+    }
+
+    function formatRulesVersion(version) {
+        if (version === null || version === undefined || version === '') {
+            return 'Встроенные правила';
+        }
+        const raw = String(version).trim();
+        if (!raw) {
+            return 'Встроенные правила';
+        }
+        return /^\d+$/.test(raw) ? ('Правила сервера v' + raw) : ('Правила: ' + raw);
+    }
+
     async function updateRulesStatus() {
+        const node = document.getElementById('rulesVersion');
+        if (!node) {
+            return;
+        }
         try {
             const cache = (await chrome.storage.local.get('openeduRulesCache')).openeduRulesCache;
-            document.getElementById('rulesVersion').textContent = cache?.rulesVersion ? 'Правила: ' + cache.rulesVersion : 'Встроенные правила';
-        } catch (_) { document.getElementById('rulesVersion').textContent = 'Встроенные правила'; }
+            node.textContent = formatRulesVersion(cache?.rulesVersion);
+        } catch (_) {
+            node.textContent = 'Встроенные правила';
+        }
     }
-    document.getElementById('btn-reset-rules')?.addEventListener('click', async () => { await window.ParamExtOpeneduRules?.reset(); await updateRulesStatus(); });
+
+    async function refreshRulesFromServer() {
+        const baseUrl = activeOpeneduBaseUrl();
+        if (!baseUrl || !window.ParamExtOpeneduRules) {
+            await updateRulesStatus();
+            return;
+        }
+        try {
+            await window.ParamExtOpeneduRules.refresh(baseUrl);
+        } catch (_) {
+            // Keep cached or built-in rules offline.
+        }
+        await updateRulesStatus();
+    }
+
+    document.getElementById('btn-reset-rules')?.addEventListener('click', async () => {
+        await window.ParamExtOpeneduRules?.reset();
+        await updateRulesStatus();
+        await refreshRulesFromServer();
+    });
     chrome.storage.onChanged?.addListener((changes, area) => { if (area === 'local' && changes.openeduRulesCache) void updateRulesStatus(); });
     void updateRulesStatus();
     const configuredBotLink = String(buildConfig.botLink || 'https://t.me/paramext_bot').trim();
@@ -118,7 +163,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     function getVisibleTab(name) {
-        const preferred = ['openedu', 'moodle', 'stats', 'diagnostics'].includes(name) ? name : 'openedu';
+        const preferred = ['openedu', 'moodle', 'stats'].includes(name) ? name : 'openedu';
         if (isMoodleOnlyMode() && (preferred === 'openedu' || preferred === 'stats')) {
             return 'moodle';
         }
@@ -183,7 +228,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.openeduSettings.classList.toggle('hidden', visibleName !== 'openedu');
         refs.moodleSettings.classList.toggle('hidden', visibleName !== 'moodle');
         refs.statsPanel.classList.toggle('hidden', visibleName !== 'stats');
-        refs.diagnosticsPanel.classList.toggle('hidden', visibleName !== 'diagnostics');
         settings.ui = settings.ui || {};
         settings.ui.lastTab = visibleName;
         if (persist) {
@@ -260,7 +304,23 @@ document.addEventListener('DOMContentLoaded', async () => {
         document.querySelectorAll('.tab[data-tab="openedu"], .tab[data-tab="stats"]').forEach((tab) => {
             tab.classList.toggle('hidden', moodleOnly);
         });
-        refs.setupDescription.textContent = '1. Откройте бота @paramext_bot в Telegram. 2. Нажмите /start и скопируйте ваш личный токен. 3. Вставьте токен ниже и нажмите «Подключить».';
+        if (refs.setupDescription && refs.setupDescription.querySelectorAll('li').length !== 3) {
+            const steps = [
+                'Откройте бота @paramext_bot в Telegram.',
+                'Нажмите /start и скопируйте ваш личный токен.',
+                'Вставьте токен ниже и нажмите «Подключить».'
+            ];
+            refs.setupDescription.replaceChildren(...steps.map((text, index) => {
+                const item = document.createElement('li');
+                const num = document.createElement('span');
+                num.className = 'step-num';
+                num.textContent = (index + 1) + '.';
+                const copy = document.createElement('span');
+                copy.textContent = text;
+                item.append(num, copy);
+                return item;
+            }));
+        }
         refs.setupContinueBtn.textContent = 'Подключить';
         refs.setupMoodleOnlyBtn.textContent = 'Мне нужен только Moodle (без токена)';
         refs.setupMoodleOnlyBtn.classList.toggle('hidden', Boolean(refs.backendApiToken.value.trim()));
@@ -417,8 +477,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     function setBackendStatus(text, ok) {
-        refs.headerStatus.textContent = isMoodleOnlyMode() ? 'Режим только Moodle активен' : text;
-        refs.headerStatus.classList.toggle('connected', isMoodleOnlyMode() || (ok === true && Boolean(refs.backendApiToken.value.trim())));
+        const hasToken = Boolean(refs.backendApiToken.value.trim());
+        const headerFallback = settings.onboarding?.privacyAccepted ? 'Нужен токен из @paramext_bot' : 'Нужно согласие';
+        refs.headerStatus.textContent = isMoodleOnlyMode()
+            ? 'Режим только Moodle активен'
+            : ((hasToken || ok === false) ? text : headerFallback);
+        refs.headerStatus.classList.toggle('connected', isMoodleOnlyMode() || (ok === true && hasToken));
         refs.backendPingStatus.textContent = text;
         refs.backendCompactStatus.textContent = text;
         [refs.backendPingStatus, refs.backendCompactStatus].forEach((node) => {
@@ -517,6 +581,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
         } catch (_) {
             refs.versionPill.textContent = 'v' + (manifest.version || 'unknown');
+    if (refs.devVersion) {
+        refs.devVersion.textContent = manifest.version || 'unknown';
+    }
         }
     }
 
@@ -692,6 +759,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     applyStateToUi();
     reportStartupEvents();
     refreshProjectVersion();
+    void refreshRulesFromServer();
     pingBackend();
     checkUpdate();
     refreshStats();
