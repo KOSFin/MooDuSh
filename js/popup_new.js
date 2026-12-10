@@ -86,7 +86,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     refs.versionPill.textContent = 'v' + (manifest.version || 'unknown');
     refs.buildStatus.textContent = String(buildConfig.buildChannel || 'local') + ' / ' + String(buildConfig.buildId || 'local-dev').slice(0, 8);
-    const configuredBotLink = String(buildConfig.botLink || '').trim();
+    document.getElementById('resetRulesCache')?.addEventListener('click', () => window.ParamExtOpeneduRules?.reset());
+    const configuredBotLink = String(buildConfig.botLink || 'https://t.me/paramext_bot').trim();
     const configuredTelegramChannelLink = String(buildConfig.telegramChannelLink || buildConfig.telegramLink || '').trim();
     refs.telegramChannelLink.href = configuredTelegramChannelLink || '#';
     refs.telegramChannelLink.classList.toggle('hidden', !configuredTelegramChannelLink);
@@ -150,7 +151,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.setupBackBtn.classList.toggle('hidden', !setupOpenedFromApp);
         refs.headerStatus.textContent = name === 'privacy'
             ? 'Нужно согласие'
-            : (name === 'setup' ? (isMoodleOnlyMode() ? 'Подключение OpenEdu' : 'Нужно подключение') : 'Готово к работе');
+            : (name === 'setup' ? (isMoodleOnlyMode() ? 'Подключение OpenEdu' : 'Нужен токен из @paramext_bot') : (isMoodleOnlyMode() ? 'Режим только Moodle активен' : 'Токен сохранён · OpenEdu'));
     }
 
     function route() {
@@ -432,7 +433,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 cache: 'no-store'
             });
             const ok = response.ok || response.status === 401 || response.status === 403;
-            setBackendStatus(ok ? 'Онлайн' : 'Ошибка ' + response.status, ok);
+            setBackendStatus(response.status === 401 ? 'Токен не подошёл — получите новый в @paramext_bot' : ok ? 'Подключено к OpenEdu' : 'Сервер временно недоступен', ok);
             return ok;
         } catch (_) {
             setBackendStatus('Оффлайн', false);

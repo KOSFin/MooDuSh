@@ -1,6 +1,5 @@
 <!DOCTYPE html>
-<html lang="ru">
-<head>
+<html lang="ru"><head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MooDuSh</title>
@@ -21,7 +20,7 @@
                 <a href="#" id="telegramChannelLink" class="icon-btn telegram-btn" target="_blank" rel="noopener" title="Telegram-канал MooDuSh" aria-label="Telegram-канал MooDuSh">
                     <img src="../../icons/telegram.png" alt="">
                 </a>
-                <button type="button" id="openSetupBtn" class="icon-btn" title="Подключение и backend">⚙</button>
+                <button type="button" id="openSetupBtn" class="icon-btn" title="Как получить токен?">Как получить токен?</button>
                 <div class="version-pill" id="versionPill">v...</div>
             </div>
         </header>
@@ -41,40 +40,23 @@
         <section id="setupScreen" class="screen hidden">
             <div class="screen-copy">
                 <span class="screen-kicker">Подключение</span>
-                <h2>Войдите через Telegram-ключ</h2>
-                <p id="setupDescription">Откройте бота, получите персональный ключ и вставьте его ниже. Если нужен только Moodle, этот шаг можно пропустить.</p>
+                <h2>Подключите OpenEdu</h2>
+                <p id="setupDescription">1. Откройте бота @paramext_bot в Telegram.<br>2. Нажмите /start и скопируйте ваш личный токен.<br>3. Вставьте токен ниже и нажмите «Подключить».</p>
             </div>
-            <a id="botLink" href="#" target="_blank" class="bot-link">Открыть Telegram-бота</a>
+            <a id="botLink" href="https://t.me/paramext_bot" target="_blank" class="bot-link">Открыть @paramext_bot</a>
             <label class="field">
-                <span>Персональный ключ</span>
-                <input type="password" id="backendApiToken" placeholder="Вставьте ключ">
+                <span>Личный токен</span>
+                <input type="password" id="backendApiToken" placeholder="Вставьте токен из @paramext_bot">
             </label>
-            <label class="field">
-                <span>Версия OpenEdu backend</span>
-                <select id="openeduBackendVersion">
-                    <option value="v2">V2: новая база и parser reports</option>
-                    <option value="v1">V1: legacy-режим</option>
-                </select>
-            </label>
-            <label class="check-row">
-                <input type="checkbox" id="customBackendToggle">
-                <span>Использовать свой backend</span>
-            </label>
-            <div id="customBackendFields" class="hidden">
-                <label class="field">
-                    <span>OpenEdu API URL</span>
-                    <input type="text" id="backendApiBaseUrl" placeholder="https://api.example.com">
-                </label>
-            </div>
-            <input type="number" id="backendRequestTimeoutMs" class="hidden" min="1000" step="250">
-            <div class="backend-check">
-                <button type="button" id="backendResetUrlBtn" class="btn btn-outline-secondary">Сбросить URL</button>
-                <span id="backendPingStatus" class="status-text">Не проверено</span>
-            </div>
+            
+            
+            
+            
+            
             <div class="screen-actions">
                 <button type="button" id="setupBackBtn" class="btn btn-outline-secondary w-100 hidden">Назад</button>
-                <button type="button" id="setupContinueBtn" class="btn btn-dark w-100">Проверить и продолжить</button>
-                <button type="button" id="setupMoodleOnlyBtn" class="btn btn-outline-dark w-100">Использовать только Moodle</button>
+                <button type="button" id="setupContinueBtn" class="btn btn-dark w-100">Подключить</button>
+                <button type="button" id="setupMoodleOnlyBtn" class="btn btn-outline-dark w-100">Мне нужен только Moodle (без токена)</button>
             </div>
         </section>
 
@@ -82,8 +64,8 @@
             <nav class="tabs" aria-label="Разделы расширения">
                 <button type="button" class="tab active" data-tab="openedu">OpenEdu</button>
                 <button type="button" class="tab" data-tab="moodle">Moodle</button>
-                <button type="button" class="tab" data-tab="stats">Stats</button>
-                <button type="button" class="tab" data-tab="diagnostics">Diagnostics</button>
+                <button type="button" class="tab" data-tab="stats">Статистика</button>
+                
             </nav>
 
             <section id="openeduSettings" class="panel tab-panel">
@@ -99,7 +81,7 @@
                 <div id="openeduStickOptions" class="option-block">
                     <label class="field">
                         <span>Горячая клавиша</span>
-                        <input type="text" id="openeduHotkey" class="hotkey-input" readonly>
+                        <input type="text" id="openeduHotkey" class="hotkey-input" readonly="">
                     </label>
                 </div>
                 <div id="openeduAssistOptions" class="option-block hidden">
@@ -118,13 +100,10 @@
                 <div id="openeduAutoOptions" class="option-block hidden">
                     <label class="check-row"><input type="checkbox" id="openeduAutoAdvanceEnabled"><span>Переходить к следующему разделу</span></label>
                     <label class="check-row dependent" id="requiredCompletionRow"><input type="checkbox" id="openeduRequiredCompletionOnly"><span>Только когда текущий раздел выполнен</span></label>
-                    <label class="check-row"><input type="checkbox" id="openeduActiveTabRefreshEnabled"><span>Обновлять активный раздел</span></label>
-                    <label class="check-row"><input type="checkbox" id="openeduActiveTabPostSubmitRefreshEnabled"><span>Обновлять после проверки</span></label>
-                    <label class="check-row"><input type="checkbox" id="openeduShowFallbackStats"><span>Показывать резервную статистику</span></label>
-                    <label class="field">
-                        <span>Задержка перехода, мс</span>
-                        <input type="number" min="500" step="100" id="openeduAutoAdvanceDelayMs">
-                    </label>
+                    
+                    
+                    
+                    
                 </div>
             </section>
 
@@ -144,7 +123,7 @@
                 </div>
                 <label class="field">
                     <span>Клавиша палочки</span>
-                    <input type="text" id="wandKey" class="hotkey-input" readonly>
+                    <input type="text" id="wandKey" class="hotkey-input" readonly="">
                 </label>
                 <label class="check-row">
                     <input type="checkbox" id="moodleAutoInsertOnLoad">
@@ -152,7 +131,7 @@
                 </label>
                 <label class="field">
                     <span>Клавиша вставки ответов</span>
-                    <input type="text" id="moodleInsertKey" class="hotkey-input" readonly>
+                    <input type="text" id="moodleInsertKey" class="hotkey-input" readonly="">
                 </label>
                 <label class="field">
                     <span>Текст кнопки далее</span>
@@ -173,32 +152,53 @@
                 </div>
             </section>
 
-            <section id="diagnosticsPanel" class="panel tab-panel hidden">
+            
+
+            <button id="btnSave" class="btn btn-dark w-100" type="button">Сохранить</button>
+        </section>
+        <section class="panel">
+            <div class="panel-head"><h2>Напоминания OpenEdu</h2><button id="open-reminders" class="btn btn-sm btn-outline-dark" type="button">Задания для ручного решения</button></div>
+            
+        </section>
+    <details class="dev-drawer panel"><summary>Для разработчиков</summary><p>Версия 3.2.0 · <span id="rulesVersion">Встроенные правила</span></p><button id="resetRulesCache" type="button">Сбросить кэш правил</button><label class="field">
+                <span>Версия OpenEdu backend</span>
+                <select id="openeduBackendVersion">
+                    <option value="v2">V2: новая база и parser reports</option>
+                    <option value="v1">V1: legacy-режим</option>
+                </select>
+            </label><label class="check-row">
+                <input type="checkbox" id="customBackendToggle">
+                <span>Использовать свой backend</span>
+            </label><input type="number" id="backendRequestTimeoutMs" class="hidden" min="1000" step="250"><div class="backend-check">
+                <button type="button" id="backendResetUrlBtn" class="btn btn-outline-secondary">Сбросить URL</button>
+                <span id="backendPingStatus" class="status-text">Не проверено</span>
+            </div><label class="check-row"><input type="checkbox" id="openeduDebugOverlay"><span>Показывать разметку вопросов на OpenEdu</span></label><label class="check-row"><input id="reminders-auto-open" type="checkbox"><span>Автоматически открывать напоминания</span></label><label class="field">
+                        <span>Задержка перехода, мс</span>
+                        <input type="number" min="500" step="100" id="openeduAutoAdvanceDelayMs">
+                    </label><label class="check-row"><input type="checkbox" id="openeduActiveTabRefreshEnabled"><span>Обновлять активный раздел</span></label><label class="check-row"><input type="checkbox" id="openeduActiveTabPostSubmitRefreshEnabled"><span>Обновлять после проверки</span></label><label class="check-row"><input type="checkbox" id="openeduShowFallbackStats"><span>Показывать резервную статистику</span></label><div id="customBackendFields" class="hidden">
+                <label class="field">
+                    <span>OpenEdu API URL</span>
+                    <input type="text" id="backendApiBaseUrl" placeholder="https://api.example.com">
+                </label>
+            </div><section id="diagnosticsPanel" class="panel">
                 <div class="panel-head">
                     <h2>Диагностика</h2>
                     <button type="button" id="updateCheckBtn" class="btn btn-sm btn-outline-dark">Обновления</button>
                 </div>
-                <label class="check-row"><input type="checkbox" id="openeduDebugOverlay"><span>Показывать разметку вопросов на OpenEdu</span></label>
+                
                 <div class="diagnostics-list">
                     <div><span>Backend</span><strong id="backendCompactStatus">Не проверено</strong></div>
                     <div><span>OpenEdu API</span><strong id="backendVersionStatus">V2</strong></div>
                     <div><span>Update</span><strong id="updateStatus">Не проверено</strong></div>
                     <div><span>Build</span><strong id="buildStatus">local</strong></div>
                 </div>
-            </section>
-
-            <button id="btnSave" class="btn btn-dark w-100" type="button">Сохранить</button>
-        </section>
-        <section class="panel">
-            <div class="panel-head"><h2>Напоминания OpenEdu</h2><button id="open-reminders" class="btn btn-sm btn-outline-dark" type="button">Открыть</button></div>
-            <label class="check-row"><input id="reminders-auto-open" type="checkbox"><span>Автоматически открывать напоминания</span></label>
-        </section>
-    </main>
+            </section></details></main>
 
     <script src="../../js/build_config.js"></script>
     <script src="../../js/platform_settings.js"></script>
     <script src="../../js/telemetry.js"></script>
-    <script src="../../js/popup_new.js"></script>
+    <script src="../../js/openedu_rules_client.js"></script><script src="../../js/popup_new.js"></script>
 
-</body>
-</html>
+
+
+</body></html>

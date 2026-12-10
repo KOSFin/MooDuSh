@@ -3106,7 +3106,7 @@ button:disabled {
             if (status === STATES.AUTH_REQUIRED && typeof opts.onOpenSettings === 'function') {
                 actionDescriptors.push({
                     key: 'open-settings',
-                    label: 'Открыть настройки',
+                    label: 'Как подключить',
                     variant: 'primary',
                     disabled: false,
                     handler: () => opts.onOpenSettings({ ui: api, reason: 'auth-required' })
@@ -3115,7 +3115,7 @@ button:disabled {
             if (status === STATES.VALIDATION_ERROR && typeof opts.onRetry === 'function') {
                 actionDescriptors.push({
                     key: 'retry-validation',
-                    label: 'Повторить для валидных',
+                    label: 'Повторить проверку',
                     variant: 'primary',
                     disabled: false,
                     handler: () => opts.onRetry({ ui: api, status })
@@ -4600,7 +4600,7 @@ button:disabled {
             const ui = window.createMoodushStickUI({
                 theme: "light",
                 title: "MooDuSh v2",
-                subtitle: "OpenEdu · Shadow DOM",
+                subtitle: "OpenEdu",
                 hotkeyHint: "Alt+Shift+M",
                 initialOpen: true,
                 onApplyAnswer: function (payload) {

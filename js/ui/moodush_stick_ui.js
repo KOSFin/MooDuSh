@@ -1392,28 +1392,28 @@ button:disabled {
             badge: '—'
         },
         [STATES.AUTH_REQUIRED]: {
-            title: 'Нужен токен доступа',
-            description: 'Укажите API-токен в настройках расширения MooDuSh, чтобы получать и сохранять ответы.',
+            title: 'Нужен токен из @paramext_bot',
+            description: 'Откройте @paramext_bot, нажмите /start и вставьте личный токен в настройках.',
             tone: 'warning',
             icon: 'lock',
             badge: '!'
         },
         [STATES.VALIDATION_ERROR]: {
-            title: 'Ошибка проверки вопроса (422)',
+            title: 'Не удалось проверить часть заданий',
             description: 'Сервер отклонил часть данных из-за превышения лимитов или некорректного формата вопроса.',
             tone: 'error',
             icon: 'alert',
             badge: '!'
         },
         [STATES.RATE_LIMITED]: {
-            title: 'Слишком много запросов (429)',
+            title: 'Слишком много запросов — скоро продолжу',
             description: 'Сервер временно ограничил частоту запросов. Дождитесь окончания таймера.',
             tone: 'warning',
             icon: 'clock',
-            badge: '429'
+            badge: 'Пауза'
         },
         [STATES.OFFLINE_WITH_CACHE]: {
-            title: 'Офлайн · локальный кэш',
+            title: 'Нет связи с сервером · показаны сохранённые ответы',
             description: 'Нет связи с сервером — показаны ранее сохранённые локальные данные. Они могут быть устаревшими.',
             tone: 'stale',
             icon: 'wifi-off',
@@ -2790,7 +2790,7 @@ button:disabled {
             if (status === STATES.AUTH_REQUIRED && typeof opts.onOpenSettings === 'function') {
                 actionDescriptors.push({
                     key: 'open-settings',
-                    label: 'Открыть настройки',
+                    label: 'Как подключить',
                     variant: 'primary',
                     disabled: false,
                     handler: () => opts.onOpenSettings({ ui: api, reason: 'auth-required' })
@@ -2799,7 +2799,7 @@ button:disabled {
             if (status === STATES.VALIDATION_ERROR && typeof opts.onRetry === 'function') {
                 actionDescriptors.push({
                     key: 'retry-validation',
-                    label: 'Повторить для валидных',
+                    label: 'Повторить проверку',
                     variant: 'primary',
                     disabled: false,
                     handler: () => opts.onRetry({ ui: api, status })

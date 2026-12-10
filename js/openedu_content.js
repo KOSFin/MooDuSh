@@ -46,8 +46,8 @@
     const MUTATION_TRIGGER_THROTTLE_MS = 3000;
     const DEBUG_SYNC_STORAGE_KEY = 'paramExtOpeneduDebug';
     const PARTICIPANT_KEY_STORAGE = 'paramExtOpeneduParticipantKey';
-    const OPENEDU_TOKEN_REQUIRED_TITLE = 'Нужен токен OpenEdu';
-    const OPENEDU_TOKEN_REQUIRED_TEXT = 'Чтобы синхронизировать ответы и статистику OpenEdu, укажите Bearer токен в настройках расширения: API OpenEdu.';
+    const OPENEDU_TOKEN_REQUIRED_TITLE = 'Нужен токен из @paramext_bot';
+    const OPENEDU_TOKEN_REQUIRED_TEXT = 'Откройте @paramext_bot, нажмите /start и вставьте личный токен в настройках расширения.';
     const OPENEDU_PARSER_VERSION = window.ParamExtOpeneduParser?.VERSION || 'openedu-parser-v2.0.0';
 
     const NEGATIVE_MARK_RE = /(choicegroup_incorrect|[✗✘✕❌×]|(^|[^a-zа-яё])(incorrect|wrong|false|неверн|неправильн|ошиб)([^a-zа-яё]|$))/i;
@@ -1921,7 +1921,7 @@
 
         let current = control;
         while (current && current !== current.ownerDocument.documentElement) {
-            if (current instanceof HTMLElement && current.matches(QUESTION_ROOT_SELECTOR) && isQuestionRootCandidate(current)) {
+            if (current instanceof HTMLElement && current.matches([QUESTION_ROOT_SELECTOR, ...(window.ParamExtOpeneduRules?.get().selectors.roots || [])].join(',')) && isQuestionRootCandidate(current)) {
                 return current;
             }
             current = current.parentElement;
@@ -2634,7 +2634,7 @@
             return true;
         }
 
-        return /^(?:выберите|отметьте)\s+(?:один\s+|все\s+|несколько\s+)?(?:правильн[а-яё]+|верн[а-яё]+)\s+вариант(?:ы)?(?:\s+ответ(?:а|ов)?)?$/i.test(text)
+        return (window.ParamExtOpeneduRules?.get().genericInstructionPatterns || []).some(pattern => new RegExp(pattern, 'i').test(text)) || /^(?:выберите|отметьте)\s+(?:один\s+|все\s+|несколько\s+)?(?:правильн[а-яё]+|верн[а-яё]+)\s+вариант(?:ы)?(?:\s+ответ(?:а|ов)?)?$/i.test(text)
             || /^выберите\s+(?:правильный|верный)\s+ответ$/i.test(text)
             || /^выберите\s+ответ$/i.test(text)
             || /^дополните(?:\s+(?:предложение|фразу|текст|утверждение))?$/i.test(text)
@@ -2647,7 +2647,7 @@
         if (!text) {
             return true;
         }
-        return PROMPT_NOISE_RE.test(text) || looksLikeCssNoiseText(text);
+        return (window.ParamExtOpeneduRules?.get().uiNoisePhrases || []).some(phrase => normalizeText(phrase) === text) || PROMPT_NOISE_RE.test(text) || looksLikeCssNoiseText(text);
     }
 
     function getFirstPromptCandidate(root, selectorGroups) {
@@ -2821,6 +2821,7 @@
 
         const value = normalizeText(option.value || '');
         const text = normalizeText(textOf(option) || option.label || '');
+        if ((window.ParamExtOpeneduRules?.get().placeholderOptionPatterns || []).some(pattern => new RegExp(pattern, 'i').test(text))) return true;
         if (option.disabled) {
             return true;
         }
@@ -3135,7 +3136,7 @@
                 return marker;
             }
 
-            if (current.matches(QUESTION_ROOT_SELECTOR)) {
+            if (current.matches([QUESTION_ROOT_SELECTOR, ...(window.ParamExtOpeneduRules?.get().selectors.roots || [])].join(','))) {
                 break;
             }
 
@@ -4248,6 +4249,7 @@
         rawQuestions.forEach((question) => {
             const doc = question.ownerDocument || document;
             if (!unsupportedByDocument.has(doc)) unsupportedByDocument.set(doc, openeduShared.findUnsupportedTasks(doc));
+            for (const root of unsupportedByDocument.get(doc)) globalThis.ParamExtOpeneduUnknownCapture?.capture(root, 'unsupported_xblock', settings?.backend?.openedu);
             if (unsupportedByDocument.get(doc).some(root => root === question.root || root.contains(question.root))) return;
             const previous = dedupedBySignature.get(question.signature);
             if (!previous) {
@@ -4311,6 +4313,7 @@
 
     async function postQuestionBatches(path, payload, retries) {
         const { chunks, isolated } = openeduShared.preflightQuestions(payload.questions);
+        if (isolated.length) globalThis.ParamExtOpeneduUnknownCapture?.capture(document.querySelector('.problems-wrapper'), 'isolated_oversized', settings?.backend?.openedu);
         const data = { statsByQuestion: {} };
         let failure = null;
         for (const questions of chunks) {
@@ -5448,6 +5451,7 @@
         setNativeInputValue(matchingData.input, JSON.stringify({ answer: nextAnswer }));
         matchingData.input.dispatchEvent(new Event('input', { bubbles: true }));
         matchingData.input.dispatchEvent(new Event('change', { bubbles: true }));
+                input.dispatchEvent(new Event('blur', { bubbles: true }));
         const visualSynced = syncMatchingTableVisualAnswers(matchingData, targets);
         notifyQuestionAnswerChanged(block, matchingData.input);
         highlightQuestionBlock(block);
@@ -5688,6 +5692,25 @@
     }
 
     function applyAnswersToQuestion(question, answers, mode) {
+        let ok = false;
+        delete question.applyResult;
+        try { ok = applyAnswersToQuestionInternal(question, answers, mode); return ok; }
+        finally {
+            const result = question.applyResult || { applied: ok ? 1 : 0, total: 1 };
+            const status = result.applied >= result.total && ok ? 'full' : result.applied ? 'partial' : 'failed';
+            globalThis.ParamExtOpeneduUnknownCapture?.enqueue('apply-events', {
+                courseId: question.courseId || '', questionType: question.questionType || question.type || 'unknown',
+                matchSource: question.matchSource || 'unknown', applyMode: mode || 'manual', status,
+                appliedCount: result.applied, totalCount: result.total
+            }, settings?.backend?.openedu);
+            if (status !== 'full') {
+                const block = locateQuestionBlock(question);
+                globalThis.ParamExtOpeneduUnknownCapture?.capture(block, block?.querySelector('table') ? 'complex_table' : 'apply_failed', settings?.backend?.openedu);
+            }
+        }
+    }
+
+    function applyAnswersToQuestionInternal(question, answers, mode) {
         const block = locateQuestionBlock(question);
         if (!block) {
             debugSync('apply_answers_failed', {
@@ -5720,6 +5743,7 @@
                 setNativeInputValue(input, value);
                 input.dispatchEvent(new Event('input', { bubbles: true }));
                 input.dispatchEvent(new Event('change', { bubbles: true }));
+                input.dispatchEvent(new Event('blur', { bubbles: true }));
                 notifyQuestionAnswerChanged(block, input);
                 if (input.value === value) applied++;
             });
@@ -5759,6 +5783,7 @@
 
             input.click();
             input.dispatchEvent(new Event('change', { bubbles: true }));
+                input.dispatchEvent(new Event('blur', { bubbles: true }));
             notifyQuestionAnswerChanged(block, input);
             highlightQuestionBlock(block);
             debugSync('apply_answers_success', {
@@ -5835,7 +5860,7 @@
     function getAutoAnswerCandidates(stats) {
         const presentation = getQuestionPresentationState(stats);
         const canUseSimilar = Boolean(settings?.openedu?.autoUseSimilarAnswers);
-        const canUseFallback = Boolean(settings?.openedu?.autoUseFallbackAnswers);
+        const canUseFallback = canUseSimilar && Boolean(settings?.openedu?.autoUseFallbackAnswers) && window.ParamExtOpeneduRules?.get().flags.courseFallbackEnabled !== false;
         if (presentation.isSimilar && !canUseSimilar) {
             return [];
         }
@@ -8996,6 +9021,7 @@
             if (hasSettingsChange) {
                 const previousSettings = settings;
                 settings = await window.ParamExtSettings.getSettings();
+        void window.ParamExtOpeneduRules?.start(settings?.backend?.openedu?.apiBaseUrl || window.ParamExtBuildConfig.openeduApiBaseUrl);
                 const backendChanged =
                     String(previousSettings?.backend?.openedu?.apiBaseUrl || '') !== String(settings?.backend?.openedu?.apiBaseUrl || '')
                     || String(previousSettings?.backend?.openedu?.apiToken || '') !== String(settings?.backend?.openedu?.apiToken || '')
@@ -9018,6 +9044,7 @@
 
     async function boot() {
         settings = await window.ParamExtSettings.getSettings();
+        void window.ParamExtOpeneduRules?.start(settings?.backend?.openedu?.apiBaseUrl || window.ParamExtBuildConfig.openeduApiBaseUrl);
         wandsHidden = await loadWandsHiddenState();
 
         if (window.ParamExtTelemetry) {

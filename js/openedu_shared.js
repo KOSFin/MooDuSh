@@ -679,12 +679,12 @@
     function preflightQuestions(questions) {
         const isolated = [], valid = [];
         for (const q of questions || []) {
-            if (!q || !q.questionKey || !Array.isArray(q.answers) || q.answers.length > 80) {
+            if (!q || !q.questionKey || !Array.isArray(q.answers) || q.answers.length > (root.ParamExtOpeneduRules?.get().limits.maxAnswersPerQuestion || 80)) {
                 isolated.push({ questionKey: q?.questionKey || '', error: 'Вопрос изолирован: некорректные данные или более 80 ответов' });
             } else valid.push(q);
         }
         const chunks = [];
-        for (let i = 0; i < valid.length; i += 100) chunks.push(valid.slice(i, i + 100));
+        for (let i = 0; i < valid.length; i += (root.ParamExtOpeneduRules?.get().limits.maxQuestionsPerBatch || 100)) chunks.push(valid.slice(i, i + (root.ParamExtOpeneduRules?.get().limits.maxQuestionsPerBatch || 100)));
         return { chunks, isolated };
     }
 
@@ -693,7 +693,8 @@
     function findUnsupportedTasks(doc) {
         // Inspect decoded problem markup as well: Open edX can mount it later.
         const roots = [...doc.querySelectorAll('.problems-wrapper, [data-block-type="lti"], [data-block-type="lti_consumer"], [data-block-type="drag-and-drop-v2"], [data-block-type="drag_and_drop_v2"], [data-block-type="openassessment"], [data-block-type="peerinstruction"]')];
-        return roots.filter(root => {
+        for (const selector of (root.ParamExtOpeneduRules?.get().selectors.unsupported || [])) { try { roots.push(...doc.querySelectorAll(selector)); } catch (_) {} }
+        return [...new Set(roots)].filter(root => {
             if (root.matches(MARKERS) || root.querySelector(MARKERS)) return true;
             const encoded = root.getAttribute('data-content');
             if (!encoded) return false;

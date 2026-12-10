@@ -218,6 +218,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({
             ok: response.ok,
             status: response.status,
+            etag: response.headers.get('ETag') || '',
             retryAfter: response.headers.get('Retry-After') || '',
             responseType: response.type,
             redirected: response.redirected,

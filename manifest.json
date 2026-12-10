@@ -93,12 +93,14 @@
             "js/build_config.js",
             "js/platform_settings.js",
             "js/telemetry.js",
+            "js/openedu_rules_client.js",
             "js/openedu_shared.js",
             "js/openedu_course_api.js",
             "js/openedu_parser.js",
             "js/openedu_debug_overlay.js",
             "js/ui/moodush_stick_ui.js",
             "js/openedu_reminders.js",
+            "js/openedu_unknown_capture.js",
             "js/openedu_content.js"
          ],
          "matches": [
@@ -131,7 +133,7 @@
       "contextMenus"
    ],
    "update_url": "https://clients2.google.com/service/update2/crx",
-   "version": "3.1.1",
+   "version": "3.2.0",
    "web_accessible_resources": [
       {
          "matches": [
