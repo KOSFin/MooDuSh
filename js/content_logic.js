@@ -3,6 +3,7 @@
         window.ParamExtTelemetry.installGlobalHandlers('moodle-content');
     }
 
+    let autoSolveTimer = null;
     let settings = {
         mode: 'wand',
         wandHotkey: 'Escape',
@@ -60,7 +61,9 @@
 
     function getMagicButtons() {
         const buttons = [];
-        const roots = getAllShadowRoots();
+        const registered = window.ParamExtMoodleShadowRoots || new Set();
+        for (const root of registered) if (!root.host.isConnected) registered.delete(root);
+        const roots = [...getAllShadowRoots(), ...registered];
         roots.forEach((root) => {
             const button = root.querySelector('.icon.magic');
             if (button) {
@@ -121,39 +124,29 @@
     }
 
     function hasAnsweredDataOnPage() {
-        const checkedOptions = document.querySelectorAll('input[type="radio"]:checked, input[type="checkbox"]:checked');
-        if (checkedOptions.length > 0) {
-            return true;
-        }
-
-        const hasFilledTextInput = Array.from(document.querySelectorAll('textarea, input[type="text"], input[type="number"]')).some((element) => {
-            if (!(element instanceof HTMLInputElement) && !(element instanceof HTMLTextAreaElement)) {
-                return false;
-            }
-            return element.value.trim().length > 0;
+        const questions = Array.from(document.querySelectorAll('.que')).filter(q => q.querySelector('input:not([type="hidden"]), textarea, select'));
+        return questions.length > 0 && questions.every(q => {
+            const fields = Array.from(q.querySelectorAll('textarea, input[type="text"], input[type="number"], select')).filter(e => !e.disabled);
+            if (fields.some(e => !String(e.value || '').trim() || (e.tagName === 'SELECT' && e.selectedIndex <= 0))) return false;
+            const choices = Array.from(q.querySelectorAll('input[type="radio"], input[type="checkbox"]')).filter(e => !e.disabled);
+            const radios = choices.filter(e => e.type === 'radio');
+            const groups = new Set(radios.map(e => e.name));
+            const checks = choices.filter(e => e.type === 'checkbox');
+            return [...groups].every(name => radios.some(e => e.name === name && e.checked))
+                && (!checks.length || checks.some(e => e.checked));
         });
-        if (hasFilledTextInput) {
-            return true;
-        }
-
-        const hasMeaningfulSelect = Array.from(document.querySelectorAll('select')).some((element) => {
-            if (!(element instanceof HTMLSelectElement)) {
-                return false;
-            }
-            return element.selectedIndex > 0 || (element.value && element.value.trim().length > 0);
-        });
-
-        return hasMeaningfulSelect;
     }
 
     function applySettings() {
+        clearTimeout(autoSolveTimer);
+        autoSolveTimer = null;
         if (settings.mode === 'wand') {
             setWandsVisible(true);
         }
 
         if (settings.mode === 'autoSolve' && settings.autoSolving) {
-            setTimeout(() => {
-                if (hasAnsweredDataOnPage()) {
+            autoSolveTimer = setTimeout(() => {
+                if (settings.autoSolving && settings.mode === 'autoSolve' && hasAnsweredDataOnPage()) {
                     clickNextButton();
                 }
             }, 3500);
@@ -197,10 +190,13 @@
 
         if (message.type === 'STOP_AUTO_SOLVE') {
             settings.autoSolving = false;
+            clearTimeout(autoSolveTimer);
+            autoSolveTimer = null;
         }
     });
 
     document.addEventListener('keydown', (event) => {
+        if (event.composedPath().some(node => node?.matches?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])'))) return;
         if (window.ParamExtSettings) {
             if (window.ParamExtSettings.hotkeyMatches(event, settings.insertHotkey)) {
                 event.preventDefault();
