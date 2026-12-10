@@ -39,8 +39,9 @@ jobs:
         run: |
           python -m venv .venv
           . .venv/bin/activate
-          pip install -r python/requirements.txt
+          pip install -r python/requirements.txt pytest pytest-asyncio
           python -m compileall -q python/app
+          pytest -q python/tests
 
   package:
     runs-on: ubuntu-latest
