@@ -301,7 +301,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         return settingsApi.normalizeSettings(next);
     }
 
-    async function persistSettings(next, reason) {
+    let saveChain = Promise.resolve();
+    function persistSettings(next, reason) {
+        const snapshot = settingsApi.normalizeSettings(next);
+        saveChain = saveChain.catch(() => {}).then(() => persistSettingsNow(snapshot, reason));
+        return saveChain;
+    }
+
+    async function persistSettingsNow(next, reason) {
         settings = settingsApi.normalizeSettings(next);
         settings = await settingsApi.saveSettings(settings);
         sendToActiveTab({ type: 'SETTINGS_UPDATED', settings, reason: reason || 'popup' });
@@ -497,7 +504,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             const data = await response.json();
             const projectVersion = data.projectVersion || data.latestVersion || '';
             if (projectVersion) {
-                refs.versionPill.textContent = 'v' + projectVersion;
+                refs.versionPill.title = 'Доступная версия: ' + projectVersion;
             }
         } catch (_) {
             refs.versionPill.textContent = 'v' + (manifest.version || 'unknown');
@@ -618,6 +625,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         scheduleAppSave('platform-moodle');
         applyStateToUi();
     });
+    function flushPendingSave() {
+        if (!saveTimer) return;
+        clearTimeout(saveTimer);
+        saveTimer = 0;
+        save('popup-close', true);
+    }
+    document.addEventListener('visibilitychange', () => { if (document.hidden) flushPendingSave(); });
+    window.addEventListener('pagehide', flushPendingSave);
+
     refs.btnSave.addEventListener('click', () => save('save-button', false));
     refs.statsRefreshBtn.addEventListener('click', refreshStats);
     refs.updateCheckBtn.addEventListener('click', checkUpdate);
