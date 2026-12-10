@@ -214,6 +214,9 @@
 
         const hadUiArtifact = containsQuestionUiArtifact(raw);
         let text = stripQuestionUiPhrases(raw);
+        const runtime = root.ParamExtOpeneduRules?.get();
+        for (const phrase of runtime?.uiNoisePhrases || []) if (phrase) text = text.split(phrase).join(' ');
+        for (const pattern of runtime?.genericInstructionPatterns || []) { try { text = text.replace(new RegExp(pattern, 'gi'), ' '); } catch (_) {} }
 
         const answers = Array.isArray(answerTexts) ? answerTexts : [];
         const answerHits = answers.reduce((count, answerText) => {
@@ -668,7 +671,7 @@
 
     function queryAnswers(options) {
         const unique = compactAnswers(options).filter(o => o.inputType !== 'text');
-        if (unique.length <= 80) return unique.map(o => o.answerText);
+        if (unique.length <= (root.ParamExtOpeneduRules?.get().limits.maxAnswersPerQuestion || 80)) return unique.map(o => o.answerText);
         // Matching candidates are represented by their unique cells and titles, not M*N pairs.
         if (unique.every(o => ['matching-table', 'drag-matching-table', 'select'].includes(o.inputType))) {
             return [...new Set(unique.flatMap(o => o.answerAliases?.length ? o.answerAliases : [o.answerText]))];
@@ -680,7 +683,7 @@
         const isolated = [], valid = [];
         for (const q of questions || []) {
             if (!q || !q.questionKey || !Array.isArray(q.answers) || q.answers.length > (root.ParamExtOpeneduRules?.get().limits.maxAnswersPerQuestion || 80)) {
-                isolated.push({ questionKey: q?.questionKey || '', error: 'Вопрос изолирован: некорректные данные или более 80 ответов' });
+                isolated.push({ questionKey: q?.questionKey || '', error: `Вопрос изолирован: некорректные данные или более ${root.ParamExtOpeneduRules?.get().limits.maxAnswersPerQuestion || 80} ответов` });
             } else valid.push(q);
         }
         const chunks = [];
@@ -693,9 +696,10 @@
     function findUnsupportedTasks(doc) {
         // Inspect decoded problem markup as well: Open edX can mount it later.
         const roots = [...doc.querySelectorAll('.problems-wrapper, [data-block-type="lti"], [data-block-type="lti_consumer"], [data-block-type="drag-and-drop-v2"], [data-block-type="drag_and_drop_v2"], [data-block-type="openassessment"], [data-block-type="peerinstruction"]')];
-        for (const selector of (root.ParamExtOpeneduRules?.get().selectors.extraUnsupportedSelectors || [])) { try { roots.push(...doc.querySelectorAll(selector)); } catch (_) {} }
+        const extra = new Set();
+        for (const selector of (root.ParamExtOpeneduRules?.get().selectors.extraUnsupportedSelectors || [])) { try { for (const node of doc.querySelectorAll(selector)) { roots.push(node); extra.add(node); } } catch (_) {} }
         return [...new Set(roots)].filter(root => {
-            if (root.matches(MARKERS) || root.querySelector(MARKERS)) return true;
+            if (extra.has(root) || root.matches(MARKERS) || root.querySelector(MARKERS)) return true;
             const encoded = root.getAttribute('data-content');
             if (!encoded) return false;
             const template = doc.createElement('template');

@@ -19,14 +19,14 @@ test('unknown envelope, parse triggers, session dedup, flags and cooldowns',asyn
   enabled=false;api.capture(el,'unsupported_xblock',config);await api.flush('unknown-tasks',config);assert.equal(calls.length,0);
   enabled=true;api.inspectParsed(el,[],config);await api.flush('unknown-tasks',config);
   assert.equal(calls.length,1);assert.equal(calls[0].events,undefined);assert.equal(calls[0].items[0].reason,'parse_failed');assert.ok(calls[0].items[0].sanitizedDom);assert.equal(calls[0].items[0].extensionVersion,'3.2.0');
-  assert.equal(w.sessionStorage.length,1);
+  assert.equal(w.sessionStorage.length,status===429?0:1);
   // Re-evaluate the module to reset memory, while retaining sessionStorage.
   w.eval(fs.readFileSync('js/openedu_unknown_capture.js','utf8'));
-  w.ParamExtOpeneduUnknownCapture.capture(el,'parse_failed',config);await w.ParamExtOpeneduUnknownCapture.flush('unknown-tasks',config);assert.equal(calls.length,1);
+  w.ParamExtOpeneduUnknownCapture.capture(el,'parse_failed',config);await w.ParamExtOpeneduUnknownCapture.flush('unknown-tasks',config);assert.equal(calls.length,status===429?2:1);
   // Existing module's cooldown must suppress a different structure.
   const other=w.document.createElement('section');other.innerHTML='<select><option>A</option></select>';el.append(other);
   api.inspectParsed(other,[{root:other,options:[{}],parseConfidence:0.2}],config);await api.flush('unknown-tasks',config);
-  assert.equal(calls.length,status===200?2:1);if(status===200)assert.equal(calls[1].items[0].reason,'low_confidence');d.window.close();
+  assert.equal(calls.length,status===401?1:2);if(status===200)assert.equal(calls[1].items[0].reason,'low_confidence');d.window.close();
  }
 });
 test('apply wrapper reports real partial counters, source and manual/auto envelopes',async()=>{

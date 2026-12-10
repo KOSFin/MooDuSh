@@ -1804,9 +1804,10 @@
     }
 
     function getSearchDocuments() {
-        const seen = new Set([document]);
-        const docs = [document];
-        collectVirtualContentDocuments(document, docs, seen);
+        const seen = new Set();
+        const docs = [];
+        collectSameOriginDocuments(document, docs, seen);
+        for (const doc of [...docs]) collectVirtualContentDocuments(doc, docs, seen);
 
         if (!isTopFrame) {
             return docs;
@@ -1815,11 +1816,16 @@
         return docs;
     }
 
+    function runtimeMatches(node, name) {
+        return (window.ParamExtOpeneduRules?.get().selectors[name] || []).some(selector => { try { return node.matches(selector); } catch (_) { return false; } });
+    }
+
     function isQuestionRootCandidate(root) {
         if (!(root instanceof HTMLElement)) {
             return false;
         }
 
+        if (runtimeMatches(root, 'extraQuestionRoots')) return true;
         if (root.matches('table.drag-table, table.answerPlaceStudent') || root.querySelector('table.drag-table, table.answerPlaceStudent .dragAnswer, .dragAnswer')) {
             return true;
         }
@@ -1875,13 +1881,15 @@
             return null;
         }
 
+        let ancestor = control;
+        while (ancestor) { if (runtimeMatches(ancestor, 'extraTableRootSelectors')) return ancestor; ancestor = ancestor.parentElement; }
         const table = control.closest('table');
         if (!(table instanceof HTMLElement)) {
             return null;
         }
 
         const container = table.closest('.wrapper-problem-response, fieldset, [role="group"], [data-problem-id], .problem, .xblock-student_view-problem, .problems-wrapper');
-        if (container instanceof HTMLElement && container.querySelectorAll(QUESTION_INPUT_SELECTOR).length <= 80) {
+        if (container instanceof HTMLElement && container.querySelectorAll(QUESTION_INPUT_SELECTOR).length <= (window.ParamExtOpeneduRules?.get().limits.maxAnswersPerQuestion || 80)) {
             return container;
         }
 
@@ -1928,7 +1936,7 @@
 
         let current = control;
         while (current && current !== current.ownerDocument.documentElement) {
-            if (current instanceof HTMLElement && current.matches([QUESTION_ROOT_SELECTOR, ...(window.ParamExtOpeneduRules?.get().selectors.extraQuestionRoots || [])].join(',')) && isQuestionRootCandidate(current)) {
+            if (current instanceof HTMLElement && (current.matches(QUESTION_ROOT_SELECTOR) || runtimeMatches(current, 'extraQuestionRoots')) && isQuestionRootCandidate(current)) {
                 return current;
             }
             current = current.parentElement;
@@ -2663,14 +2671,17 @@
         }
 
         for (const selector of selectorGroups) {
-            if (root.matches(selector)) {
+            let matches = false;
+            try { matches = root.matches(selector); } catch (_) { continue; }
+            if (matches) {
                 const prompt = normalizePromptCandidateText(promptTextOf(root));
                 if (prompt) {
                     return prompt;
                 }
             }
 
-            const nodes = root.querySelectorAll(selector);
+            let nodes;
+            try { nodes = root.querySelectorAll(selector); } catch (_) { continue; }
             for (const node of nodes) {
                 const prompt = normalizePromptCandidateText(promptTextOf(node));
                 if (prompt) {
@@ -2756,6 +2767,7 @@
 
     function getQuestionPrompt(root) {
         const localPrompt = getFirstPromptCandidate(root, [
+            ...(window.ParamExtOpeneduRules?.get().selectors.extraPromptSelectors || []),
             '.problem-group-label',
             'legend',
             '.problem-header',
@@ -3143,7 +3155,7 @@
                 return marker;
             }
 
-            if (current.matches([QUESTION_ROOT_SELECTOR, ...(window.ParamExtOpeneduRules?.get().selectors.extraQuestionRoots || [])].join(','))) {
+            if ((current.matches(QUESTION_ROOT_SELECTOR) || runtimeMatches(current, 'extraQuestionRoots'))) {
                 break;
             }
 
@@ -3269,7 +3281,7 @@
         if (!(node instanceof Element)) {
             return false;
         }
-        return node.matches(QUESTION_ROOT_SELECTOR);
+        return node.matches(QUESTION_ROOT_SELECTOR) || runtimeMatches(node, 'extraQuestionRoots');
     }
 
     function getInputGroupContainer(root, input) {
@@ -4253,6 +4265,10 @@
 
         const dedupedBySignature = new Map();
         const unsupportedByDocument = new Map();
+        for (const doc of getSearchDocuments()) {
+            unsupportedByDocument.set(doc, openeduShared.findUnsupportedTasks(doc));
+            for (const root of unsupportedByDocument.get(doc)) globalThis.ParamExtOpeneduUnknownCapture?.capture(root, 'unsupported_xblock', settings?.backend?.openedu);
+        }
         rawQuestions.forEach((question) => {
             const doc = question.ownerDocument || document;
             if (!unsupportedByDocument.has(doc)) unsupportedByDocument.set(doc, openeduShared.findUnsupportedTasks(doc));
@@ -5908,7 +5924,10 @@
 
     function getAutoAnswerCandidates(stats) {
         const presentation = getQuestionPresentationState(stats);
-        const canUseSimilar = Boolean(settings?.openedu?.autoUseSimilarAnswers);
+        // A server safety default restricts implicit fallback; explicit user opt-in wins.
+        const verifiedOnly = window.ParamExtOpeneduRules?.get().flags.autoSolveVerifiedOnlyDefault === true
+            && settings?.openedu?.autoUseFallbackAnswers !== true && settings?.openedu?.autoUseSimilarAnswers !== true;
+        const canUseSimilar = !verifiedOnly && Boolean(settings?.openedu?.autoUseSimilarAnswers);
         const canUseFallback = canUseSimilar && Boolean(settings?.openedu?.autoUseFallbackAnswers) && window.ParamExtOpeneduRules?.get().flags.courseFallbackEnabled !== false;
         if (presentation.isSimilar && !canUseSimilar) {
             return [];
@@ -9062,6 +9081,9 @@
     }
 
     function installStorageSync() {
+        window.ParamExtOpeneduRules?.onChange(() => {
+            runStickCycle(true, { source: 'rules', allowNetwork: false });
+        });
         chrome.storage.onChanged.addListener(async (changes, areaName) => {
             if (areaName !== 'local') {
                 return;

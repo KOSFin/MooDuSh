@@ -3,6 +3,9 @@
     const defaults = { schemaVersion: 1, selectors: { extraQuestionRoots: [], extraPromptSelectors: [], extraUnsupportedSelectors: [], extraTableRootSelectors: [] }, uiNoisePhrases: [], genericInstructionPatterns: [], placeholderOptionPatterns: [], limits: { maxAnswersPerQuestion: 80, maxQuestionsPerBatch: 100, unknownCaptureMaxBytes: 24000 }, flags: { unknownCaptureEnabled: true, applyTelemetryEnabled: true, courseFallbackEnabled: true, autoSolveVerifiedOnlyDefault: true }, notice: null };
     const key = 'openeduRulesCache', ttl = 6 * 3600000;
     let rules = defaults, cache = null, pending = null;
+    let baseUrl = "", timer = null, failures = 0, retryAt = 0;
+    const listeners = new Set();
+    function changed() { renderNotice(); for (const fn of listeners) { try { fn(rules); } catch (_) {} } }
     function patterns(list) {
         return (Array.isArray(list) ? list : []).slice(0, 60).filter(s => typeof s === 'string' && s.length <= 200 && !/\([^()]*[+*][^()]*\)[+*{]|\\[1-9]|\(\?<[=!]/.test(s)).filter(s => { try { new RegExp(s, 'i'); return true; } catch (_) { return false; } });
     }
@@ -14,7 +17,7 @@
         for (const name of ['genericInstructionPatterns', 'placeholderOptionPatterns']) next[name] = patterns(value[name]);
         for (const name of Object.keys(next.limits)) next.limits[name] = Math.max(1, Math.min(({maxAnswersPerQuestion:500,maxQuestionsPerBatch:200,unknownCaptureMaxBytes:65536})[name], Number(value.limits?.[name]) || defaults.limits[name]));
         for (const name of Object.keys(next.flags)) if (typeof value.flags?.[name] === 'boolean') next.flags[name] = value.flags[name];
-        if (value.notice?.enabled && typeof value.notice.text === 'string') next.notice = { enabled: true, level: ['info', 'warning', 'danger'].includes(value.notice.level) ? value.notice.level : 'info', text: value.notice.text.slice(0, 500) };
+        if (value.notice?.enabled && typeof value.notice.text === 'string') next.notice = { enabled: true, level: ['info', 'warning', 'error', 'danger'].includes(value.notice.level) ? value.notice.level : 'info', text: value.notice.text.slice(0, 500) };
         return next;
     }
     async function request(request) {
@@ -22,18 +25,18 @@
         const response = await fetch(request.url, request);
         return { status: response.status, json: response.status === 304 ? null : await response.json(), etag: response.headers.get('etag') };
     }
-    async function refresh(baseUrl) {
+    async function refresh(url = baseUrl) {
         if (pending) return pending;
         pending = (async () => {
             try {
-                const result = await request({ url: baseUrl.replace(/\/$/, '') + '/v2/openedu/rules', headers: cache?.etag ? { 'If-None-Match': cache.etag } : {} });
+                const result = await request({ url: url.replace(/\/$/, '') + '/v2/openedu/rules', headers: cache?.etag ? { 'If-None-Match': cache.etag } : {} });
                 if (result.status === 304 && cache) cache.fetchedAt = Date.now();
                 else if (result.status === 200 && (result.json?.rules?.schemaVersion === 1 || result.json?.schemaVersion === 1)) cache = { etag: result.etag || '', rulesVersion: result.json.rulesVersion || '', fetchedAt: Date.now(), updatedAt: result.json.updatedAt || null, rules: validate(result.json.rules || result.json) };
-                else return;
+                else throw new Error('rules HTTP ' + result.status);
                 rules = validate(cache.rules);
                 await root.chrome?.storage?.local?.set({ [key]: cache });
-                renderNotice();
-            } catch (_) { /* Keep last known rules offline. */ }
+                failures = 0; retryAt = 0; changed();
+            } catch (_) { retryAt = Date.now() + Math.min(3600000, 300000 * 2 ** Math.min(failures++, 4)); }
         })().finally(() => { pending = null; });
         return pending;
     }
@@ -43,11 +46,30 @@
         if (!rules.notice?.enabled) { banner?.remove(); return; }
         if (!banner) { banner = root.document.createElement('aside'); banner.id = 'moodush-rules-notice'; banner.setAttribute('role', 'status'); root.document.body?.prepend(banner); }
         banner.textContent = rules.notice.text;
+        banner.dataset.level = rules.notice.level;
+        banner.style.cssText = 'padding:12px;position:relative;z-index:2147483647;color:#fff;background:' + ({info:'#245580',warning:'#805500',error:'#a02020',danger:'#a02020'}[rules.notice.level] || '#245580');
     }
-    async function start(baseUrl) {
+    async function start(url) {
+        baseUrl = url || baseUrl;
+        if (!timer) { timer = root.setInterval(() => {
+            if (baseUrl && Date.now() >= retryAt && (!cache || Date.now() - cache.fetchedAt >= ttl)) void refresh();
+        }, 300000); timer?.unref?.(); }
+
         try { cache = (await root.chrome?.storage?.local?.get(key))?.[key]; if (cache) rules = validate(cache.rules); } catch (_) {}
         renderNotice();
-        if (!cache || Date.now() - cache.fetchedAt >= ttl) void refresh(baseUrl);
+        if (Date.now() >= retryAt && (!cache || Date.now() - cache.fetchedAt >= ttl)) void refresh(baseUrl);
     }
-    root.ParamExtOpeneduRules = { get: () => rules, validate, refresh, start, request, status: () => cache, reset: async () => { cache = null; rules = defaults; renderNotice(); await root.chrome?.storage?.local?.remove(key); } };
+    root.chrome?.storage?.onChanged?.addListener((changes, area) => {
+        if (area !== 'local' || !Object.prototype.hasOwnProperty.call(changes, key)) return;
+        cache = changes[key].newValue || null;
+        rules = cache ? validate(cache.rules) : defaults;
+        changed();
+        if (!cache && baseUrl) void refresh();
+    });
+    async function forceRefresh(url = baseUrl) {
+        if (pending) await pending;
+        if (cache) cache = { ...cache, etag: '' };
+        return refresh(url);
+    }
+    root.ParamExtOpeneduRules = { get: () => rules, getRules: () => rules, onChange: fn => { listeners.add(fn); return () => listeners.delete(fn); }, forceRefresh, validate, refresh, start, request, status: () => cache, reset: async () => { cache = null; rules = defaults; changed(); await root.chrome?.storage?.local?.remove(key); } };
 })(globalThis);
