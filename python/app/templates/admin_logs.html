@@ -1,0 +1,124 @@
+{% extends "admin_base.html" %}
+{% block title %}Логи и карантин{% endblock %}
+{% block page_title %}Логи и карантин{% endblock %}
+{% block content %}
+<div class="section-head">
+    <div>
+        <h2>Клиентские логи и карантин V2</h2>
+        <p class="text-muted">Клиентские логи: {{ data.client_logs_total }} · Карантин V2: {{ data.parse_reports_total }}</p>
+    </div>
+    <div class="header-actions">
+        <a class="btn btn-secondary" href="/admin/metrics" target="_blank">JSON метрики</a>
+    </div>
+</div>
+
+<form method="get" action="/admin/logs" class="search-row" style="flex-wrap: wrap;">
+    <select name="tab" class="search-input" style="max-width: 180px;">
+        <option value="all" {% if data.tab == 'all' %}selected{% endif %}>Все разделы</option>
+        <option value="client_logs" {% if data.tab == 'client_logs' %}selected{% endif %}>Только client_logs</option>
+        <option value="parse_reports" {% if data.tab == 'parse_reports' %}selected{% endif %}>Только карантин V2</option>
+    </select>
+    <input type="text" name="kind" value="{{ data.kind }}" class="search-input" style="max-width: 220px;" placeholder="kind (например openedu_backend_error)" list="log-kinds">
+    <datalist id="log-kinds">
+        {% for k in data.available_kinds %}<option value="{{ k }}">{% endfor %}
+    </datalist>
+    <input type="text" name="status" value="{{ data.status_filter }}" class="search-input" style="max-width: 160px;" placeholder="status / severity (422, error)">
+    <input type="text" name="reason" value="{{ data.reason }}" class="search-input" style="max-width: 220px;" placeholder="reason карантина" list="quarantine-reasons">
+    <datalist id="quarantine-reasons">
+        {% for r in data.available_reasons %}<option value="{{ r }}">{% endfor %}
+    </datalist>
+    <button type="submit" class="btn">Применить</button>
+    {% if data.kind or data.status_filter or data.reason or data.tab != 'all' %}
+        <a class="btn btn-secondary" href="/admin/logs">Сбросить</a>
+    {% endif %}
+</form>
+
+{% if data.tab in ['all', 'client_logs'] %}
+<section class="panel">
+    <div class="panel-head"><h2>Последние client_logs <span class="text-muted">({{ data.client_logs_total }})</span></h2></div>
+    <table>
+        <thead>
+            <tr>
+                <th>Время</th>
+                <th>Пользователь</th>
+                <th>Kind / Severity</th>
+                <th>HTTP / Path</th>
+                <th>Версия</th>
+                <th>Детали</th>
+            </tr>
+        </thead>
+        <tbody>
+        {% for log in data.client_logs %}
+            <tr>
+                <td class="text-muted">{{ log.created_at.strftime('%d.%m.%Y %H:%M:%S') if log.created_at else '-' }}</td>
+                <td>
+                    {% if log.user_id %}
+                        <a href="/admin/users/{{ log.user_id }}">{% if log.telegram_username %}@{{ log.telegram_username }}{% else %}{{ log.telegram_id or log.user_id }}{% endif %}</a>
+                    {% else %}
+                        <span class="text-muted">анонимно</span>
+                    {% endif %}
+                </td>
+                <td>
+                    <div><strong>{{ log.kind }}</strong></div>
+                    <span class="badge {% if log.severity in ['error', 'critical'] %}badge-amber{% else %}badge-gray{% endif %}">{{ log.severity }}</span>
+                </td>
+                <td class="cell-wrap">
+                    {% if log.http_status %}<span class="badge badge-blue">{{ log.http_status }}</span>{% endif %}
+                    <div class="text-muted">{{ log.api_path or log.scope or '-' }}</div>
+                </td>
+                <td class="text-muted">
+                    {{ log.extension_version or '-' }}
+                    {% if log.parser_version %}<div>{{ log.parser_version }}</div>{% endif %}
+                </td>
+                <td class="cell-wrap">
+                    <div>{{ log.summary }}</div>
+                    {% if log.url %}<div class="text-muted">{{ log.url }}</div>{% endif %}
+                </td>
+            </tr>
+        {% else %}
+            <tr><td colspan="6" class="empty">Записей client_logs не найдено.</td></tr>
+        {% endfor %}
+        </tbody>
+    </table>
+</section>
+{% endif %}
+
+{% if data.tab in ['all', 'parse_reports'] %}
+<section class="panel">
+    <div class="panel-head"><h2>Карантин V2 (openedu_v2_parse_reports) <span class="text-muted">({{ data.parse_reports_total }})</span></h2></div>
+    <table>
+        <thead>
+            <tr>
+                <th>Время</th>
+                <th>Причина</th>
+                <th>Тип / Confidence</th>
+                <th>Курс</th>
+                <th>Промпт</th>
+            </tr>
+        </thead>
+        <tbody>
+        {% for rep in data.parse_reports %}
+            <tr>
+                <td class="text-muted">{{ rep.created_at.strftime('%d.%m.%Y %H:%M:%S') if rep.created_at else '-' }}</td>
+                <td><span class="badge badge-amber">{{ rep.reason }}</span></td>
+                <td>
+                    <div>{{ rep.question_type }}</div>
+                    <div class="text-muted">conf={{ '%.2f'|format(rep.parse_confidence or 0) }} · {{ rep.parser_source or '-' }}</div>
+                </td>
+                <td class="cell-wrap">
+                    {% if rep.course_id %}
+                        <a href="/admin/v2/courses/{{ rep.course_id }}">{{ rep.course_id }}</a>
+                    {% else %}
+                        <span class="text-muted">unmapped</span>
+                    {% endif %}
+                </td>
+                <td class="cell-wrap">{{ rep.prompt_preview or '-' }}</td>
+            </tr>
+        {% else %}
+            <tr><td colspan="5" class="empty">Записей карантина не найдено.</td></tr>
+        {% endfor %}
+        </tbody>
+    </table>
+</section>
+{% endif %}
+{% endblock %}

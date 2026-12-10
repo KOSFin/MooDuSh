@@ -6,14 +6,14 @@
     <article class="card"><p>Пользователи</p><h3>{{ data.counters.users_count }}</h3></article>
     <article class="card"><p>Активные за 24ч</p><h3>{{ data.counters.active_users_24h }}</h3></article>
     <article class="card"><p>Активные за 7 дней</p><h3>{{ data.counters.active_users_7d }}</h3></article>
-    <article class="card"><p>Тесты</p><h3>{{ data.counters.tests_count }}</h3></article>
-    <article class="card"><p>Вопросы</p><h3>{{ data.counters.questions_count }}</h3></article>
-    <article class="card"><p>Попытки за 24ч</p><h3>{{ data.counters.attempts_24h }}</h3></article>
-    <article class="card"><p>Подтверждённые ответы</p><h3>{{ data.counters.verified_answers_count }}</h3></article>
-    <article class="card"><p>Неверные ответы</p><h3>{{ data.counters.incorrect_answers_count }}</h3></article>
-    <article class="card"><p>Выбранные ответы</p><h3>{{ data.counters.fallback_answers_count }}</h3></article>
+    <article class="card"><p>Попытки V2 за 24ч</p><h3>{{ data.counters.v2_attempts_24h }}</h3></article>
+    <article class="card"><p>Попытки V2 за 7 дней</p><h3>{{ data.counters.v2_attempts_7d }}</h3></article>
     <article class="card"><p>Курсы V2</p><h3>{{ data.counters.v2_courses_count }}</h3></article>
+    <article class="card"><p>Тесты V2</p><h3>{{ data.counters.v2_tests_count }}</h3></article>
     <article class="card"><p>Вопросы V2</p><h3>{{ data.counters.v2_questions_count }}</h3></article>
+    <article class="card"><p>Подтверждённые V2</p><h3>{{ data.counters.v2_verified_answers_count }}</h3></article>
+    <article class="card"><p>Неверные V2</p><h3>{{ data.counters.v2_incorrect_answers_count }}</h3></article>
+    <article class="card"><p>Выбранные V2</p><h3>{{ data.counters.v2_fallback_answers_count }}</h3></article>
     <article class="card"><p>Карантин V2</p><h3>{{ data.counters.v2_parse_reports_count }}</h3></article>
     <article class="card"><p>Установки расширения</p><h3>{{ data.counters.extension_installs_count }}</h3></article>
     <article class="card"><p>Анонимные установки</p><h3>{{ data.counters.anonymous_extension_installs_count }}</h3></article>
@@ -23,18 +23,18 @@
 
 <div class="grid-2">
     <section class="panel">
-        <div class="panel-head"><h2>Топ тестов</h2><a class="btn btn-secondary" href="/admin/tests">Все тесты</a></div>
+        <div class="panel-head"><h2>Топ курсов V2</h2><a class="btn btn-secondary" href="/admin/v2/courses">Все курсы</a></div>
         <table>
-            <thead><tr><th>Тест</th><th>Вопросов</th><th>Завершений</th></tr></thead>
+            <thead><tr><th>Курс</th><th>Попыток</th><th>Вопросов</th></tr></thead>
             <tbody>
-            {% for t in data.top_tests %}
+            {% for c in data.top_v2_courses %}
                 <tr class="row-link">
-                    <td class="cell-wrap"><a href="/admin/tests/{{ t.test_key }}">{{ t.title or t.path }}</a><div class="text-muted">{{ t.host }}{{ t.path }}</div></td>
-                    <td>{{ t.question_count }}</td>
-                    <td>{{ t.completed_count }}</td>
+                    <td class="cell-wrap"><a href="/admin/v2/courses/{{ c.course_id }}">{{ c.title or c.course_id }}</a><div class="text-muted">{{ c.course_id }}</div></td>
+                    <td>{{ c.attempts_count }}</td>
+                    <td>{{ c.question_count }}</td>
                 </tr>
             {% else %}
-                <tr><td colspan="3" class="empty">Данных пока нет.</td></tr>
+                <tr><td colspan="3" class="empty">Данных V2 пока нет.</td></tr>
             {% endfor %}
             </tbody>
         </table>
@@ -43,15 +43,16 @@
     <section class="panel">
         <div class="panel-head"><h2>Свежие пользователи</h2><a class="btn btn-secondary" href="/admin/users">Открыть</a></div>
         <table>
-            <thead><tr><th>Пользователь</th><th>Активность</th></tr></thead>
+            <thead><tr><th>Пользователь</th><th>Версия</th><th>Активность</th></tr></thead>
             <tbody>
             {% for u in data.latest_users %}
                 <tr class="row-link">
                     <td><a href="/admin/users/{{ u.id }}">{% if u.telegram_username %}@{{ u.telegram_username }}{% else %}{{ u.telegram_id }}{% endif %}</a><div class="text-muted">{{ u.telegram_first_name or 'Без имени' }}</div></td>
+                    <td class="text-muted">{{ u.latest_extension_version or '-' }}</td>
                     <td class="text-muted">{{ u.last_active_at.strftime('%d.%m.%Y %H:%M') if u.last_active_at else '-' }}</td>
                 </tr>
             {% else %}
-                <tr><td colspan="2" class="empty">Пользователей пока нет.</td></tr>
+                <tr><td colspan="3" class="empty">Пользователей пока нет.</td></tr>
             {% endfor %}
             </tbody>
         </table>
@@ -59,19 +60,38 @@
 </div>
 
 <section class="panel">
-    <div class="panel-head"><h2>Последние попытки</h2></div>
+    <div class="panel-head"><h2>Топ тестов V2</h2></div>
     <table>
-        <thead><tr><th>Время</th><th>Пользователь</th><th>Тест</th><th>Статус</th></tr></thead>
+        <thead><tr><th>Тест</th><th>Вопросов</th><th>Завершений</th></tr></thead>
         <tbody>
-        {% for a in data.latest_attempts %}
+        {% for t in data.top_v2_tests %}
+            <tr class="row-link">
+                <td class="cell-wrap">{% if t.course_id %}<a href="/admin/v2/courses/{{ t.course_id }}">{{ t.title or t.path or t.test_key }}</a>{% else %}{{ t.title or t.path or t.test_key }}{% endif %}<div class="text-muted">{{ t.host }}{{ t.path }}</div></td>
+                <td>{{ t.question_count }}</td>
+                <td>{{ t.completed_count }}</td>
+            </tr>
+        {% else %}
+            <tr><td colspan="3" class="empty">Данных пока нет.</td></tr>
+        {% endfor %}
+        </tbody>
+    </table>
+</section>
+
+<section class="panel">
+    <div class="panel-head"><h2>Последние попытки V2</h2><a class="btn btn-secondary" href="/admin/logs">Логи и карантин</a></div>
+    <table>
+        <thead><tr><th>Время</th><th>Пользователь</th><th>Тест</th><th>Версия</th><th>Статус</th></tr></thead>
+        <tbody>
+        {% for a in data.latest_v2_attempts %}
             <tr>
                 <td class="text-muted">{{ a.created_at.strftime('%d.%m.%Y %H:%M') if a.created_at else '-' }}</td>
                 <td>{% if a.user_id %}<a href="/admin/users/{{ a.user_id }}">{% if a.telegram_username %}@{{ a.telegram_username }}{% else %}{{ a.telegram_id }}{% endif %}</a>{% else %}<span class="text-muted">анонимно</span>{% endif %}</td>
-                <td class="cell-wrap"><a href="/admin/tests/{{ a.test_key }}">{{ a.title or a.path or a.test_key }}</a><div class="text-muted">{{ a.host }}{{ a.path }}</div></td>
+                <td class="cell-wrap">{% if a.course_id %}<a href="/admin/v2/courses/{{ a.course_id }}">{{ a.title or a.path or a.test_key }}</a>{% else %}{{ a.title or a.path or a.test_key }}{% endif %}<div class="text-muted">{{ a.host }}{{ a.path }}</div></td>
+                <td class="text-muted">{{ a.extension_version or '-' }}</td>
                 <td>{% if a.completed %}<span class="badge badge-green">завершено</span>{% else %}<span class="badge badge-amber">в процессе</span>{% endif %}</td>
             </tr>
         {% else %}
-            <tr><td colspan="4" class="empty">Попыток пока нет.</td></tr>
+            <tr><td colspan="5" class="empty">Попыток V2 пока нет.</td></tr>
         {% endfor %}
         </tbody>
     </table>

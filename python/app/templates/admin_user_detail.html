@@ -41,7 +41,7 @@
             <tbody>
             {% for t in data.tests %}
                 <tr>
-                    <td class="cell-wrap"><a href="/admin/tests/{{ t.test_key }}">{{ t.title or t.path }}</a><div class="text-muted">{{ t.host }}{{ t.path }}</div></td>
+                    <td class="cell-wrap">{% if t.course_id %}<a href="/admin/v2/courses/{{ t.course_id }}">{{ t.title or t.path or t.test_key }}</a>{% else %}{{ t.title or t.path or t.test_key }}{% endif %}<div class="text-muted">{{ t.host }}{{ t.path }}</div></td>
                     <td>{{ t.questions_count }}</td>
                     <td>{{ t.completions_count }}</td>
                     <td class="text-muted">{{ t.last_activity_at.strftime('%d.%m.%Y %H:%M') if t.last_activity_at else '-' }}</td>
@@ -54,14 +54,14 @@
     </section>
 
     <section class="panel">
-        <div class="panel-head"><h2>Последние попытки</h2></div>
+        <div class="panel-head"><h2>Последние попытки V2</h2></div>
         <table>
             <thead><tr><th>Время</th><th>Тест</th><th>Статус</th></tr></thead>
             <tbody>
             {% for a in data.attempts %}
                 <tr>
                     <td class="text-muted">{{ a.created_at.strftime('%d.%m.%Y %H:%M') if a.created_at else '-' }}</td>
-                    <td class="cell-wrap"><a href="/admin/tests/{{ a.test_key }}">{{ a.title or a.path or a.test_key }}</a></td>
+                    <td class="cell-wrap">{% if a.course_id %}<a href="/admin/v2/courses/{{ a.course_id }}">{{ a.title or a.path or a.test_key }}</a>{% else %}{{ a.title or a.path or a.test_key }}{% endif %}</td>
                     <td>{% if a.completed %}<span class="badge badge-green">завершено</span>{% else %}<span class="badge badge-amber">в процессе</span>{% endif %}</td>
                 </tr>
             {% else %}

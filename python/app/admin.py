@@ -1,10 +1,11 @@
+from pathlib import Path
 import time
-from collections import defaultdict, deque
+from collections import deque
+from urllib.parse import quote, quote_plus
 
 from fastapi import APIRouter, Form, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
-from urllib.parse import quote, quote_plus
 
 from .config import settings
 from .database import database
@@ -13,40 +14,87 @@ from .security import (
     ADMIN_CSRF_FIELD,
     ADMIN_MAX_AGE,
     create_admin_cookie_value,
+    get_client_ip,
     load_admin_session,
     require_admin_session,
     verify_admin_csrf,
     verify_admin_password,
 )
 
-templates = Jinja2Templates(directory='app/templates')
+templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / 'templates'))
 
 admin_router = APIRouter()
 
 PAGE_SIZE = 50
 LOGIN_WINDOW_SECONDS = 300
 LOGIN_MAX_ATTEMPTS = 8
-_login_attempts: dict[str, deque[float]] = defaultdict(deque)
+LOGIN_CLEANUP_INTERVAL_SECONDS = 60.0
+LOGIN_ATTEMPTS_MAX_KEYS = 10000
+_login_attempts: dict[str, deque[float]] = {}
+_login_attempts_last_cleanup: float = 0.0
 
 
 def _client_key(request: Request) -> str:
-    forwarded = request.headers.get('x-forwarded-for', '')
-    if forwarded:
-        return forwarded.split(',', 1)[0].strip()
-    return request.client.host if request.client else 'unknown'
+    return get_client_ip(request)
+
+
+def cleanup_login_attempts(now: float | None = None) -> int:
+    global _login_attempts_last_cleanup
+    current = time.monotonic() if now is None else now
+    cutoff = current - LOGIN_WINDOW_SECONDS
+    removed = 0
+    for key in list(_login_attempts.keys()):
+        attempts = _login_attempts.get(key)
+        if not attempts:
+            _login_attempts.pop(key, None)
+            removed += 1
+            continue
+        while attempts and attempts[0] < cutoff:
+            attempts.popleft()
+        if not attempts:
+            _login_attempts.pop(key, None)
+            removed += 1
+    if len(_login_attempts) > LOGIN_ATTEMPTS_MAX_KEYS:
+        oldest = sorted(
+            _login_attempts.items(),
+            key=lambda item: item[1][-1] if item[1] else 0.0,
+        )
+        for key, _ in oldest[: len(_login_attempts) - LOGIN_ATTEMPTS_MAX_KEYS]:
+            _login_attempts.pop(key, None)
+            removed += 1
+    _login_attempts_last_cleanup = current
+    return removed
+
+
+def _maybe_cleanup_login_attempts(now: float) -> None:
+    if (
+        now - _login_attempts_last_cleanup >= LOGIN_CLEANUP_INTERVAL_SECONDS
+        or len(_login_attempts) > LOGIN_ATTEMPTS_MAX_KEYS
+    ):
+        cleanup_login_attempts(now=now)
 
 
 def _login_limited(request: Request) -> bool:
     key = _client_key(request)
     now = time.monotonic()
-    attempts = _login_attempts[key]
+    _maybe_cleanup_login_attempts(now)
+    attempts = _login_attempts.get(key)
+    if not attempts:
+        return False
     while attempts and now - attempts[0] > LOGIN_WINDOW_SECONDS:
         attempts.popleft()
+    if not attempts:
+        _login_attempts.pop(key, None)
+        return False
     return len(attempts) >= LOGIN_MAX_ATTEMPTS
 
 
 def _record_failed_login(request: Request) -> None:
-    _login_attempts[_client_key(request)].append(time.monotonic())
+    now = time.monotonic()
+    _maybe_cleanup_login_attempts(now)
+    key = _client_key(request)
+    attempts = _login_attempts.setdefault(key, deque())
+    attempts.append(now)
 
 
 def _clear_failed_logins(request: Request) -> None:
@@ -149,6 +197,43 @@ async def admin_overview(request: Request):
     )
 
 
+# ── Logs & Quarantine ─────────────────────────────────────────────
+
+@admin_router.get('/admin/logs', response_class=HTMLResponse)
+@admin_router.get('/api/admin/logs', response_class=HTMLResponse)
+async def admin_logs(
+    request: Request,
+    tab: str = 'all',
+    kind: str = '',
+    status_filter: str = '',
+    status: str = '',
+    reason: str = '',
+    page: int = 1,
+):
+    _require_admin_or_login(request)
+    effective_status = status or status_filter
+    offset = (max(1, page) - 1) * PAGE_SIZE
+    data = await database.get_admin_logs_page(
+        tab=tab,
+        kind=kind,
+        status_filter=effective_status,
+        reason=reason,
+        limit=PAGE_SIZE,
+        offset=offset,
+    )
+    return templates.TemplateResponse(
+        request=request,
+        name='admin_logs.html',
+        context=_admin_context(
+            request,
+            'logs',
+            data=data,
+            page=max(1, page),
+            page_size=PAGE_SIZE,
+        ),
+    )
+
+
 # ── Users ──────────────────────────────────────────────────────────
 
 @admin_router.get('/admin/users', response_class=HTMLResponse)
@@ -186,7 +271,7 @@ async def admin_user_detail(request: Request, user_id: int):
     )
 
 
-# ── Tests ──────────────────────────────────────────────────────────
+# ── Tests (legacy) ─────────────────────────────────────────────────
 
 @admin_router.get('/admin/tests', response_class=HTMLResponse)
 @admin_router.get('/api/admin/tests', response_class=HTMLResponse)
@@ -224,7 +309,7 @@ async def admin_test_detail(request: Request, test_key: str, page: int = 1):
     )
 
 
-# ── Questions ──────────────────────────────────────────────────────
+# ── Questions (legacy) ─────────────────────────────────────────────
 
 @admin_router.get('/admin/questions', response_class=HTMLResponse)
 @admin_router.get('/api/admin/questions', response_class=HTMLResponse)
@@ -377,10 +462,17 @@ async def admin_v2_question_delete(
     return RedirectResponse(url='/admin/v2/courses', status_code=303)
 
 
-# ── Data API (JSON) ───────────────────────────────────────────────
+# ── Data / Metrics API (JSON) ─────────────────────────────────────
 
 @admin_router.get('/admin/data')
 @admin_router.get('/api/admin/data')
 async def admin_data(request: Request):
     require_admin_session(request)
     return await database.get_admin_overview()
+
+
+@admin_router.get('/admin/metrics')
+@admin_router.get('/api/admin/metrics')
+async def admin_metrics(request: Request):
+    require_admin_session(request)
+    return await database.get_admin_metrics()

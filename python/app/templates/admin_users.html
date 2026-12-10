@@ -21,9 +21,10 @@
                 <th>Имя</th>
                 <th>Статус</th>
                 <th>Версия</th>
-                <th>Тестов</th>
-                <th>Вопросов</th>
-                <th>Правильных</th>
+                <th>Тестов V2</th>
+                <th>Вопросов V2</th>
+                <th>Правильных V2</th>
+                <th>Попыток V2</th>
                 <th>Последняя активность</th>
                 <th>Регистрация</th>
             </tr>
@@ -43,11 +44,12 @@
                 <td>{{ u.tests_count }}</td>
                 <td>{{ u.questions_count }}</td>
                 <td>{{ u.completions_count }}</td>
+                <td>{{ u.attempts_count or 0 }}</td>
                 <td class="text-muted">{{ u.last_active_at.strftime('%d.%m.%Y %H:%M') if u.last_active_at else '-' }}</td>
                 <td class="text-muted">{{ u.created_at.strftime('%d.%m.%Y') if u.created_at else '-' }}</td>
             </tr>
         {% else %}
-            <tr><td colspan="10" class="empty">Пользователи не найдены.</td></tr>
+            <tr><td colspan="11" class="empty">Пользователи не найдены.</td></tr>
         {% endfor %}
         </tbody>
     </table>
