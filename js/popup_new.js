@@ -687,3 +687,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     checkUpdate();
     refreshStats();
 });
+
+document.addEventListener('DOMContentLoaded', async () => {
+ const toggle = document.getElementById('reminders-auto-open');
+ toggle.checked = (await chrome.storage.local.get('moodushRemindersAutoOpen')).moodushRemindersAutoOpen === true;
+ toggle.addEventListener('change', () => chrome.storage.local.set({moodushRemindersAutoOpen: toggle.checked}));
+ document.getElementById('open-reminders').addEventListener('click', () => chrome.runtime.sendMessage({type:'MOODUSH_OPEN_REMINDERS'}));
+});
