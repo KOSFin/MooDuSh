@@ -29,7 +29,11 @@
         if (pending) return pending;
         pending = (async () => {
             try {
+                if (!cache) {
+                    try { cache = (await root.chrome?.storage?.local?.get(key))?.[key] || null; } catch (_) {}
+                }
                 const result = await request({ url: url.replace(/\/$/, '') + '/v2/openedu/rules', headers: cache?.etag ? { 'If-None-Match': cache.etag } : {} });
+                if (!result || typeof result.status !== 'number') throw new Error('Invalid rules response');
                 if (result.status === 304 && cache) cache.fetchedAt = Date.now();
                 else if (result.status === 200 && (result.json?.rules?.schemaVersion === 1 || result.json?.schemaVersion === 1)) cache = { etag: result.etag || '', rulesVersion: result.json.rulesVersion || '', fetchedAt: Date.now(), updatedAt: result.json.updatedAt || null, rules: validate(result.json.rules || result.json) };
                 else throw new Error('rules HTTP ' + result.status);
@@ -71,5 +75,6 @@
         if (cache) cache = { ...cache, etag: '' };
         return refresh(url);
     }
-    root.ParamExtOpeneduRules = { get: () => rules, getRules: () => rules, onChange: fn => { listeners.add(fn); return () => listeners.delete(fn); }, forceRefresh, validate, refresh, start, request, status: () => cache, reset: async () => { cache = null; rules = defaults; changed(); await root.chrome?.storage?.local?.remove(key); } };
+    root.ParamExtOpeneduRules = { get: () => rules, getRules: () => rules, onChange: fn => { listeners.add(fn); return () => listeners.delete(fn); }, forceRefresh, validate, refresh, refreshRules: refresh, start, request, status: () => cache, reset: async () => { if (pending) await pending; cache = null; rules = defaults; changed(); await root.chrome?.storage?.local?.remove(key); } };
+
 })(globalThis);
