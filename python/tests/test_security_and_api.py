@@ -296,6 +296,9 @@ async def test_create_user_uses_on_conflict_and_init_schema_is_non_blocking(monk
         'openedu_v2_query_metrics_daily',
         'user_daily_activity',
         'api_error_metrics_daily',
+        'openedu_v2_unknown_tasks',
+        'openedu_runtime_rules',
+        'openedu_v2_apply_metrics_daily',
         'idx_openedu_v2_parse_reports_course_created',
         'idx_openedu_v2_parse_reports_created',
         'idx_openedu_v2_parse_reports_reason',
@@ -303,15 +306,24 @@ async def test_create_user_uses_on_conflict_and_init_schema_is_non_blocking(monk
         'idx_users_last_active_at',
         'idx_client_logs_created_at',
         'idx_openedu_v2_participant_test_question_updated',
+        'idx_openedu_v2_unknown_tasks_last_seen',
+        'idx_openedu_v2_unknown_tasks_status',
+        'idx_openedu_v2_unknown_tasks_reason',
+        'idx_openedu_v2_unknown_tasks_course_id',
+        'idx_openedu_v2_apply_metrics_date',
     ):
         assert expected in all_ddl
 
-    # cleanup_old_records executes retention deletes
+    # cleanup_old_records executes retention deletes (and only deletes ignored unknown tasks > 60d)
     conn.executed.clear()
     removed = await db.cleanup_old_records()
-    assert set(removed.keys()) == {'client_logs', 'parse_reports'}
+    assert set(removed.keys()) == {'client_logs', 'parse_reports', 'unknown_tasks_ignored'}
     assert any('DELETE FROM client_logs' in s for s, _ in conn.executed)
     assert any('DELETE FROM openedu_v2_parse_reports' in s for s, _ in conn.executed)
+    unknown_deletes = [s for s, _ in conn.executed if 'DELETE FROM openedu_v2_unknown_tasks' in s]
+    assert len(unknown_deletes) == 1
+    assert "status = 'ignored'" in unknown_deletes[0]
+    assert "INTERVAL '60 days'" in unknown_deletes[0]
 
 
 @pytest.mark.asyncio
