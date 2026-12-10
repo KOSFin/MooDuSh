@@ -15,6 +15,7 @@
     <article class="card"><p>Неверные V2</p><h3>{{ data.counters.v2_incorrect_answers_count }}</h3></article>
     <article class="card"><p>Выбранные V2</p><h3>{{ data.counters.v2_fallback_answers_count }}</h3></article>
     <article class="card"><p>Карантин V2</p><h3>{{ data.counters.v2_parse_reports_count }}</h3></article>
+    <article class="card"><p>Неизвестные (new)</p><h3>{{ data.counters.get('unknown_tasks_new_count', 0) }}</h3></article>
     <article class="card"><p>Установки расширения</p><h3>{{ data.counters.extension_installs_count }}</h3></article>
     <article class="card"><p>Анонимные установки</p><h3>{{ data.counters.anonymous_extension_installs_count }}</h3></article>
     <article class="card"><p>Moodle-only</p><h3>{{ data.counters.moodle_only_count }}</h3></article>

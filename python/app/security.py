@@ -196,6 +196,21 @@ def enforce_ip_rate_limit(
     _enforce_bucket(f'{scope}:ip:{client_ip}', safe_limit, window_seconds=window_seconds)
 
 
+def enforce_actor_rate_limit(
+    request: Request,
+    user_id: int | None,
+    scope: str,
+    limit: int,
+    window_seconds: int = RATE_WINDOW_SECONDS,
+) -> None:
+    safe_limit = max(1, int(limit))
+    if user_id is not None:
+        _enforce_bucket(f'{scope}:user:{int(user_id)}', safe_limit, window_seconds=window_seconds)
+        return
+    client_ip = get_client_ip(request)
+    _enforce_bucket(f'{scope}:ip:{client_ip}', safe_limit, window_seconds=window_seconds)
+
+
 def _extract_token(authorization: str | None, x_api_token: str | None) -> str:
     if authorization and authorization.lower().startswith('bearer '):
         return authorization[7:].strip()

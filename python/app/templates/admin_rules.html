@@ -1,0 +1,71 @@
+{% extends "admin_base.html" %}
+{% block title %}Правила парсера{% endblock %}
+{% block page_title %}Динамические правила парсера и решения{% endblock %}
+{% block content %}
+<div class="section-head">
+    <div>
+        <h2>Декларативный конфиг <code>GET /v2/openedu/rules</code></h2>
+        <p class="text-muted">Обновляет селекторы, шумовые фразы, фильтры, лимиты и фиче-флаги без переустановки расширения (100% Chrome MV3, только JSON).</p>
+    </div>
+    <div class="header-actions">
+        <a class="btn btn-secondary" href="/v2/openedu/rules" target="_blank">Открыть публичный JSON</a>
+    </div>
+</div>
+
+<section class="cards">
+    <article class="card"><p>Версия правил</p><h3>v{{ rules_version }}</h3></article>
+    <article class="card"><p>ETag</p><h3 style="font-size: 15px; font-family: monospace; margin-top: 10px;">{{ etag }}</h3></article>
+    <article class="card"><p>Обновлено</p><h3 style="font-size: 15px; margin-top: 10px;">{{ updated_at }}</h3></article>
+    <article class="card"><p>Автор</p><h3 style="font-size: 18px; margin-top: 10px;">{{ updated_by }}</h3></article>
+</section>
+
+{% if saved %}
+<div class="panel" style="border-color: #86efac; background: #f0fdf4; padding: 12px 15px; color: #166534; font-weight: 600;">
+    Правила успешно сохранены. Новая версия: v{{ rules_version }}.
+</div>
+{% endif %}
+
+{% if error %}
+<div class="panel" style="border-color: #fca5a5; background: #fef2f2; padding: 12px 15px; color: #991b1b; font-weight: 600;">
+    {{ error }}
+</div>
+{% endif %}
+
+<section class="panel">
+    <div class="panel-head">
+        <h2>JSON-правила (строгая валидация Pydantic + regex)</h2>
+        <button type="button" class="btn btn-secondary btn-small" id="reset-default-rules-btn">Подставить дефолтный шаблон</button>
+    </div>
+    <form method="post" action="/admin/rules" style="padding: 15px; display: grid; gap: 12px;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <textarea
+            id="rules-json-editor"
+            name="rules_json"
+            rows="26"
+            spellcheck="false"
+            style="width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; line-height: 1.45; border: 1px solid #cfd7e2; border-radius: 8px; padding: 12px; color: var(--ink); background: #fbfdff;"
+        >{{ rules_json_text }}</textarea>
+        <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;">
+            <span class="text-muted">При сохранении <code>rules_version</code> автоматически увеличится, а ETag обновится.</span>
+            <button type="submit" class="btn">Сохранить правила</button>
+        </div>
+    </form>
+</section>
+
+<script id="default-rules-template" type="application/json">{{ default_rules_json }}</script>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(() => {
+    const btn = document.getElementById('reset-default-rules-btn');
+    const editor = document.getElementById('rules-json-editor');
+    const tpl = document.getElementById('default-rules-template');
+    if (btn && editor && tpl) {
+        btn.addEventListener('click', () => {
+            editor.value = tpl.textContent || '';
+        });
+    }
+})();
+</script>
+{% endblock %}

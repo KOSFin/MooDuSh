@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     telegram_proxy_url: str = Field(default='', alias='TELEGRAM_PROXY_URL')
 
     extension_project_version: str = Field(default='', alias='EXTENSION_PROJECT_VERSION')
-    extension_latest_version: str = Field(default='3.1.1', alias='EXTENSION_LATEST_VERSION')
+    extension_latest_version: str = Field(default='3.2.0', alias='EXTENSION_LATEST_VERSION')
     extension_release_url: str = Field(default='', alias='EXTENSION_RELEASE_URL')
     extension_repository_url: str = Field(default='', alias='EXTENSION_REPOSITORY_URL')
     extension_required_version: str = Field(default='', alias='EXTENSION_REQUIRED_VERSION')
@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     openedu_known_parser_versions: str = Field(default='', alias='OPENEDU_KNOWN_PARSER_VERSIONS')
     v2_rate_limit_per_minute: int = Field(default=120, alias='V2_RATE_LIMIT_PER_MINUTE')
     extension_events_rate_limit_per_minute: int = Field(default=60, alias='EXTENSION_EVENTS_RATE_LIMIT_PER_MINUTE')
+    unknown_tasks_rate_limit_per_minute: int = Field(default=30, alias='UNKNOWN_TASKS_RATE_LIMIT_PER_MINUTE')
+    apply_events_rate_limit_per_minute: int = Field(default=60, alias='APPLY_EVENTS_RATE_LIMIT_PER_MINUTE')
     trusted_proxy_ips: str = Field(default='', alias='TRUSTED_PROXY_IPS')
     client_logs_retention_days: int = Field(default=30, alias='CLIENT_LOGS_RETENTION_DAYS')
     parse_reports_retention_days: int = Field(default=30, alias='PARSE_REPORTS_RETENTION_DAYS')

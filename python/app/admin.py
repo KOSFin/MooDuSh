@@ -1,14 +1,22 @@
+import json
 from pathlib import Path
 import time
 from collections import deque
-from urllib.parse import quote, quote_plus
+from urllib.parse import quote, quote_plus, urlencode
 
-from fastapi import APIRouter, Form, HTTPException, Request, status
+from fastapi import APIRouter, Form, HTTPException, Request, status as http_status
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
+from pydantic import ValidationError
 
 from .config import settings
 from .database import database
+from .runtime_rules import (
+    compute_rules_etag,
+    get_default_runtime_rules,
+    validate_runtime_rules,
+)
+from .schemas import UNKNOWN_TASK_STATUSES
 from .security import (
     ADMIN_COOKIE,
     ADMIN_CSRF_FIELD,
@@ -116,7 +124,7 @@ def _require_admin_or_login(request: Request):
     session = load_admin_session(request)
     if session:
         return session
-    raise HTTPException(status_code=status.HTTP_303_SEE_OTHER, headers={'Location': '/admin/login'})
+    raise HTTPException(status_code=http_status.HTTP_303_SEE_OTHER, headers={'Location': '/admin/login'})
 
 
 def _safe_admin_redirect(value: str, fallback: str = '/admin') -> str:
@@ -460,6 +468,200 @@ async def admin_v2_question_delete(
     if course_id:
         return RedirectResponse(url=f'/admin/v2/courses/{quote(course_id, safe="")}', status_code=303)
     return RedirectResponse(url='/admin/v2/courses', status_code=303)
+
+
+# ── Unknown Tasks & Runtime Rules (Wave 3) ────────────────────────
+
+@admin_router.get('/admin/unknown-tasks', response_class=HTMLResponse)
+@admin_router.get('/api/admin/unknown-tasks', response_class=HTMLResponse)
+async def admin_unknown_tasks(
+    request: Request,
+    status_filter: str = '',
+    status: str = '',
+    reason: str = '',
+    course_id: str = '',
+    block_type: str = '',
+    page: int = 1,
+):
+    _require_admin_or_login(request)
+    effective_status = (status or status_filter).strip().lower()
+    current_page = max(1, page)
+    offset = (current_page - 1) * PAGE_SIZE
+    data = await database.get_admin_unknown_tasks_page(
+        status_filter=effective_status,
+        reason=reason,
+        course_id=course_id,
+        block_type=block_type,
+        limit=PAGE_SIZE,
+        offset=offset,
+    )
+    total_pages = max(1, (int(data.get('total') or 0) + PAGE_SIZE - 1) // PAGE_SIZE)
+    filter_params = {
+        k: v
+        for k, v in {
+            'status': data.get('status_filter', ''),
+            'reason': data.get('reason', ''),
+            'course_id': data.get('course_id', ''),
+            'block_type': data.get('block_type', ''),
+        }.items()
+        if v
+    }
+    return templates.TemplateResponse(
+        request=request,
+        name='admin_unknown_tasks.html',
+        context=_admin_context(
+            request,
+            'unknown_tasks',
+            data=data,
+            page=current_page,
+            page_size=PAGE_SIZE,
+            total_pages=total_pages,
+            statuses=('new', 'triaged', 'supported', 'ignored'),
+            filter_query=urlencode(filter_params),
+        ),
+    )
+
+
+@admin_router.get('/admin/unknown-tasks.json')
+@admin_router.get('/api/admin/unknown-tasks.json')
+async def admin_unknown_tasks_export(
+    request: Request,
+    status_filter: str = '',
+    status: str = '',
+    reason: str = '',
+    course_id: str = '',
+    block_type: str = '',
+    limit: int = 500,
+):
+    require_admin_session(request)
+    effective_status = (status or status_filter).strip().lower()
+    items = await database.export_unknown_tasks(
+        status_filter=effective_status,
+        reason=reason,
+        course_id=course_id,
+        block_type=block_type,
+        limit=limit,
+    )
+    return JSONResponse(
+        {
+            'count': len(items),
+            'filters': {
+                'status': effective_status,
+                'reason': reason.strip().lower(),
+                'course_id': course_id.strip(),
+                'block_type': block_type.strip(),
+            },
+            'items': items,
+        }
+    )
+
+
+@admin_router.post('/admin/unknown-tasks/status')
+@admin_router.post('/api/admin/unknown-tasks/status')
+async def admin_unknown_task_status_update(
+    request: Request,
+    structure_hash: str = Form(...),
+    status: str = Form(...),
+    return_to: str = Form('/admin/unknown-tasks'),
+    csrf_token: str = Form(..., alias=ADMIN_CSRF_FIELD),
+):
+    _require_admin_or_login(request)
+    verify_admin_csrf(request, csrf_token)
+    clean_status = str(status or '').strip().lower()
+    if clean_status not in UNKNOWN_TASK_STATUSES:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail='Недопустимый статус (разрешены: new, triaged, supported, ignored)',
+        )
+    updated = await database.update_unknown_task_status(structure_hash, clean_status)
+    if _wants_json(request):
+        return JSONResponse({'ok': True, 'updated': updated, 'status': clean_status})
+    return RedirectResponse(url=_safe_admin_redirect(return_to, '/admin/unknown-tasks'), status_code=303)
+
+
+@admin_router.get('/admin/rules', response_class=HTMLResponse)
+@admin_router.get('/api/admin/rules', response_class=HTMLResponse)
+async def admin_rules_page(request: Request):
+    _require_admin_or_login(request)
+    data = await database.get_openedu_runtime_rules()
+    rules = data.get('rules') or get_default_runtime_rules()
+    rules_version = int(data.get('rulesVersion') or 1)
+    etag = compute_rules_etag(rules_version, rules)
+    return templates.TemplateResponse(
+        request=request,
+        name='admin_rules.html',
+        context=_admin_context(
+            request,
+            'rules',
+            rules_version=rules_version,
+            updated_at=data.get('updatedAt') or '-',
+            updated_by=data.get('updatedBy') or 'system',
+            etag=etag,
+            rules_json_text=json.dumps(rules, ensure_ascii=False, indent=2),
+            default_rules_json=json.dumps(get_default_runtime_rules(), ensure_ascii=False, indent=2),
+            error=None,
+            saved=(request.query_params.get('saved') == '1'),
+        ),
+    )
+
+
+@admin_router.post('/admin/rules', response_class=HTMLResponse)
+@admin_router.post('/api/admin/rules', response_class=HTMLResponse)
+async def admin_rules_submit(
+    request: Request,
+    rules_json: str = Form(...),
+    csrf_token: str = Form(..., alias=ADMIN_CSRF_FIELD),
+):
+    _require_admin_or_login(request)
+    verify_admin_csrf(request, csrf_token)
+
+    error_message: str | None = None
+    validated_rules: dict | None = None
+    try:
+        parsed = json.loads(rules_json)
+        if not isinstance(parsed, dict):
+            raise ValueError('Корневой JSON должен быть объектом')
+        validated_rules = validate_runtime_rules(parsed)
+    except json.JSONDecodeError as exc:
+        error_message = f'Ошибка разбора JSON: {exc}'
+    except ValidationError as exc:
+        parts = []
+        for err in exc.errors()[:6]:
+            loc = '.'.join(str(p) for p in (err.get('loc') or []))
+            msg = str(err.get('msg') or 'validation error')
+            parts.append(f'{loc}: {msg}' if loc else msg)
+        error_message = 'Ошибка валидации правил: ' + '; '.join(parts)
+    except ValueError as exc:
+        error_message = f'Ошибка валидации правил: {exc}'
+
+    if error_message is not None or validated_rules is None:
+        if _wants_json(request):
+            return JSONResponse({'ok': False, 'error': error_message}, status_code=400)
+        current = await database.get_openedu_runtime_rules()
+        current_rules = current.get('rules') or get_default_runtime_rules()
+        current_version = int(current.get('rulesVersion') or 1)
+        return templates.TemplateResponse(
+            request=request,
+            name='admin_rules.html',
+            context=_admin_context(
+                request,
+                'rules',
+                rules_version=current_version,
+                updated_at=current.get('updatedAt') or '-',
+                updated_by=current.get('updatedBy') or 'system',
+                etag=compute_rules_etag(current_version, current_rules),
+                rules_json_text=rules_json,
+                default_rules_json=json.dumps(get_default_runtime_rules(), ensure_ascii=False, indent=2),
+                error=error_message,
+                saved=False,
+            ),
+            status_code=400,
+        )
+
+    saved_data = await database.update_openedu_runtime_rules(validated_rules, updated_by='admin')
+    if _wants_json(request):
+        return JSONResponse({'ok': True, **saved_data})
+    return RedirectResponse(url='/admin/rules?saved=1', status_code=303)
 
 
 # ── Data / Metrics API (JSON) ─────────────────────────────────────

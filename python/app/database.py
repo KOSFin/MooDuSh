@@ -12,8 +12,28 @@ from typing import Any
 import asyncpg
 
 from .config import settings
+from .runtime_rules import (
+    DEFAULT_UI_NOISE_PHRASES,
+    get_default_runtime_rules,
+    validate_runtime_rules,
+)
+from .schemas import UNKNOWN_TASK_REASONS, UNKNOWN_TASK_STATUSES
+from .telegram import _SECRET_RE
 
 logger = logging.getLogger(__name__)
+
+_UNKNOWN_DOM_MAX_BYTES = 24000
+_UNKNOWN_PROMPT_MAX_CHARS = 400
+_UNKNOWN_URL_MAX_CHARS = 1000
+_UNKNOWN_SUMMARY_MAX_BYTES = 8192
+_JWT_RE = re.compile(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b')
+_BEARER_RE = re.compile(r'\bBearer\s+[A-Za-z0-9._~+/=-]{6,}', re.IGNORECASE)
+_URL_SECRET_PARAM_RE = re.compile(
+    r'([?&](?:token|access_token|api_token|auth|key|session|sessionid|csrf|csrftoken|email|user_id|participant)=)[^&#\s"\'<>]+',
+    re.IGNORECASE,
+)
+_EMAIL_RE = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b')
+_LONG_DIGIT_ID_RE = re.compile(r'(?<!\d)\d{7,}(?!\d)')
 
 _NORM_PUNCT_RE = re.compile(r'[^\w\s]', re.UNICODE)
 _NORM_WS_RE = re.compile(r'\s+')
@@ -89,35 +109,122 @@ _TEX_COMMANDS = {
     'pm': '±',
     'infty': '∞',
 }
-_QUESTION_UI_PHRASES = sorted(
-    [
-        'Вставить популярные ответы похожего вопроса',
-        'Вставить популярный ответ похожего вопроса',
-        'Вставить правильные ответы',
-        'Вставить правильный ответ',
-        'Вставить популярные ответы',
-        'Вставить популярный ответ',
-        'Вставить ответы похожего вопроса',
-        'Вставить ответ похожего вопроса',
-        'Нет точных ответов, только похожие данные.',
-        'Нет статистики по этому вопросу.',
-        'Для этого вопроса пока нет своей статистики.',
-        'Точный ответ для этого вопроса не найден.',
-        'Показаны данные похожего вопроса.',
-        'Похожий вопрос',
-        'Этот вопрос',
-        'Набрано баллов',
-        'Использовано попыток',
-        'Вы использовали',
-        'Разместите ответ здесь',
-        'MooDuSh OpenEdu',
-        'MooDuSh',
-        'Пока нет ответов.',
-        'Ответы',
-    ],
-    key=len,
-    reverse=True,
-)
+_QUESTION_UI_PHRASES = list(DEFAULT_UI_NOISE_PHRASES)
+
+
+def truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    raw = str(text or '')
+    encoded = raw.encode('utf-8')
+    if len(encoded) <= max_bytes:
+        return raw
+    return encoded[:max_bytes].decode('utf-8', errors='ignore')
+
+
+def redact_unknown_task_text(
+    value: Any,
+    *,
+    max_chars: int | None = None,
+    max_bytes: int | None = None,
+) -> str:
+    text = str(value or '')
+    if not text:
+        return ''
+    text = _SECRET_RE.sub(r'\1=<redacted>', text)
+    text = _JWT_RE.sub('<redacted_jwt>', text)
+    text = _BEARER_RE.sub('Bearer <redacted>', text)
+    text = _URL_SECRET_PARAM_RE.sub(r'\1<redacted>', text)
+    text = _EMAIL_RE.sub('<email>', text)
+    text = _LONG_DIGIT_ID_RE.sub('<id>', text)
+    if max_chars is not None and len(text) > max_chars:
+        text = text[:max_chars]
+    if max_bytes is not None:
+        text = truncate_utf8_bytes(text, max_bytes)
+    return text
+
+
+def sanitize_unknown_task_summary(value: Any, *, depth: int = 0) -> Any:
+    if depth >= 4:
+        return {}
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(value.items()):
+            if idx >= 60:
+                break
+            key = str(k or '').strip()[:64]
+            if not key:
+                continue
+            result[key] = sanitize_unknown_task_summary(v, depth=depth + 1)
+        return result
+    if isinstance(value, list):
+        return [sanitize_unknown_task_summary(item, depth=depth + 1) for item in value[:60]]
+    if isinstance(value, (bool, int, float)) or value is None:
+        return value
+    return redact_unknown_task_text(value, max_chars=200)
+
+
+def prepare_unknown_task_record(
+    item: dict[str, Any],
+    *,
+    user_id: int | None = None,
+    client: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    client_meta = client if isinstance(client, dict) else {}
+    platform = str(item.get('platform') or client_meta.get('platform') or 'openedu').strip().lower()
+    if platform not in {'openedu', 'moodle', 'unknown'}:
+        platform = 'openedu'
+    course_id = str(item.get('courseId') or '').strip()[:256]
+    vertical_id = str(item.get('verticalId') or '').strip()[:256]
+    test_key = str(item.get('testKey') or '').strip()[:256]
+    block_type = str(item.get('blockType') or '').strip()[:128]
+    reason = str(item.get('reason') or 'unknown').strip().lower()
+    if reason not in UNKNOWN_TASK_REASONS:
+        reason = 'unknown'
+    parser_version = str(item.get('parserVersion') or client_meta.get('parserVersion') or '').strip()[:64]
+    extension_version = str(item.get('extensionVersion') or client_meta.get('extensionVersion') or '').strip()[:32]
+    sample_url = redact_unknown_task_text(item.get('sampleUrl') or '', max_chars=_UNKNOWN_URL_MAX_CHARS).strip()
+    prompt_preview = redact_unknown_task_text(
+        collapse_whitespace(item.get('promptPreview') or ''),
+        max_chars=_UNKNOWN_PROMPT_MAX_CHARS,
+    ).strip()
+    sanitized_dom = redact_unknown_task_text(
+        item.get('sanitizedDom') or '',
+        max_bytes=_UNKNOWN_DOM_MAX_BYTES,
+    )
+    raw_summary = item.get('structureSummary')
+    summary_obj = sanitize_unknown_task_summary(raw_summary) if isinstance(raw_summary, dict) else {}
+    summary_json = json.dumps(summary_obj, ensure_ascii=False, sort_keys=True, default=str)
+    if len(summary_json.encode('utf-8')) > _UNKNOWN_SUMMARY_MAX_BYTES:
+        summary_obj = {'truncated': True, 'keys': list(summary_obj.keys())[:25]}
+        summary_json = json.dumps(summary_obj, ensure_ascii=False, sort_keys=True, default=str)
+
+    structure_hash = str(item.get('structureHash') or '').strip()[:128]
+    if not structure_hash:
+        basis = '|'.join([
+            platform,
+            course_id,
+            block_type,
+            reason,
+            sanitized_dom or summary_json or prompt_preview or sample_url,
+        ])
+        structure_hash = hashlib.sha256(basis.encode('utf-8')).hexdigest()[:32]
+
+    return {
+        'structure_hash': structure_hash,
+        'platform': platform,
+        'course_id': course_id,
+        'vertical_id': vertical_id,
+        'test_key': test_key,
+        'block_type': block_type,
+        'reason': reason,
+        'parser_version': parser_version,
+        'extension_version': extension_version,
+        'sample_url': sample_url,
+        'prompt_preview': prompt_preview,
+        'sanitized_dom': sanitized_dom,
+        'structure_summary': summary_obj,
+        'structure_summary_json': summary_json,
+        'last_user_id': int(user_id) if user_id is not None else None,
+    }
 
 
 def collapse_whitespace(value: Any) -> str:
@@ -798,6 +905,48 @@ class Database:
                     PRIMARY KEY (metric_date, endpoint, status_code, error_type)
                 );
 
+                CREATE TABLE IF NOT EXISTS openedu_v2_unknown_tasks (
+                    structure_hash TEXT PRIMARY KEY,
+                    platform TEXT NOT NULL DEFAULT 'openedu',
+                    course_id TEXT NOT NULL DEFAULT '',
+                    vertical_id TEXT NOT NULL DEFAULT '',
+                    test_key TEXT NOT NULL DEFAULT '',
+                    block_type TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL DEFAULT 'unknown',
+                    parser_version TEXT NOT NULL DEFAULT '',
+                    extension_version TEXT NOT NULL DEFAULT '',
+                    sample_url TEXT NOT NULL DEFAULT '',
+                    prompt_preview TEXT NOT NULL DEFAULT '',
+                    sanitized_dom TEXT NOT NULL DEFAULT '',
+                    structure_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    occurrence_count INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'new',
+                    last_user_id INTEGER,
+                    first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+
+                CREATE TABLE IF NOT EXISTS openedu_runtime_rules (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    rules_version INTEGER NOT NULL DEFAULT 1,
+                    rules_json JSONB NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_by TEXT NOT NULL DEFAULT 'system'
+                );
+
+                CREATE TABLE IF NOT EXISTS openedu_v2_apply_metrics_daily (
+                    metric_date DATE NOT NULL DEFAULT CURRENT_DATE,
+                    course_id TEXT NOT NULL DEFAULT '',
+                    question_type TEXT NOT NULL DEFAULT 'unknown',
+                    match_source TEXT NOT NULL DEFAULT 'exact',
+                    apply_mode TEXT NOT NULL DEFAULT 'manual',
+                    attempts_count INTEGER NOT NULL DEFAULT 0,
+                    full_success_count INTEGER NOT NULL DEFAULT 0,
+                    partial_count INTEGER NOT NULL DEFAULT 0,
+                    failed_count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (metric_date, course_id, question_type, match_source, apply_mode)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_tests_course ON openedu_v2_tests (course_id, chapter_id, sequential_id, vertical_id);
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_course ON openedu_v2_questions (course_id, chapter_id, sequential_id, vertical_id);
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_fingerprint ON openedu_v2_questions (test_key, question_fingerprint) WHERE question_fingerprint != '';
@@ -823,7 +972,21 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_extension_event_counters_event_date ON extension_event_counters (event_name, event_date DESC);
                 CREATE INDEX IF NOT EXISTS idx_user_daily_activity_date ON user_daily_activity (activity_date DESC);
                 CREATE INDEX IF NOT EXISTS idx_api_error_metrics_date ON api_error_metrics_daily (metric_date DESC);
+                CREATE INDEX IF NOT EXISTS idx_openedu_v2_unknown_tasks_last_seen ON openedu_v2_unknown_tasks (last_seen_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_openedu_v2_unknown_tasks_status ON openedu_v2_unknown_tasks (status);
+                CREATE INDEX IF NOT EXISTS idx_openedu_v2_unknown_tasks_reason ON openedu_v2_unknown_tasks (reason);
+                CREATE INDEX IF NOT EXISTS idx_openedu_v2_unknown_tasks_course_id ON openedu_v2_unknown_tasks (course_id);
+                CREATE INDEX IF NOT EXISTS idx_openedu_v2_apply_metrics_date ON openedu_v2_apply_metrics_daily (metric_date DESC);
                 """
+            )
+
+            await conn.execute(
+                """
+                INSERT INTO openedu_runtime_rules (id, rules_version, rules_json, updated_by)
+                VALUES (1, 1, $1::jsonb, 'system')
+                ON CONFLICT (id) DO NOTHING
+                """,
+                self._safe_json(get_default_runtime_rules()),
             )
 
             for stmt in [
@@ -1248,9 +1411,19 @@ class Database:
                     parse_reports_days,
                 )
             )
+            deleted_unknown_ignored = self._command_count(
+                await conn.execute(
+                    """
+                    DELETE FROM openedu_v2_unknown_tasks
+                    WHERE status = 'ignored'
+                      AND last_seen_at < NOW() - INTERVAL '60 days'
+                    """
+                )
+            )
         return {
             'client_logs': deleted_logs,
             'parse_reports': deleted_reports,
+            'unknown_tasks_ignored': deleted_unknown_ignored,
         }
 
     async def run_repair_worker(self) -> None:
@@ -1262,11 +1435,16 @@ class Database:
                 logger.exception('OpenEdu repair worker failed')
             try:
                 removed = await self.cleanup_old_records()
-                if removed['client_logs'] or removed['parse_reports']:
+                if (
+                    removed['client_logs']
+                    or removed['parse_reports']
+                    or removed.get('unknown_tasks_ignored')
+                ):
                     logger.info(
-                        'Retention cleanup removed client_logs=%s parse_reports=%s',
+                        'Retention cleanup removed client_logs=%s parse_reports=%s unknown_tasks_ignored=%s',
                         removed['client_logs'],
                         removed['parse_reports'],
+                        removed.get('unknown_tasks_ignored', 0),
                     )
             except Exception:
                 logger.exception('Retention cleanup failed')
@@ -2983,6 +3161,250 @@ class Database:
                 str(payload.get('authMode') or ''),
             )
 
+    @staticmethod
+    def _parse_json_obj(value: Any) -> dict[str, Any]:
+        if isinstance(value, dict):
+            return value
+        if isinstance(value, str) and value.strip():
+            try:
+                parsed = json.loads(value)
+                if isinstance(parsed, dict):
+                    return parsed
+            except (TypeError, ValueError):
+                return {}
+        return {}
+
+    async def upsert_openedu_v2_unknown_tasks(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        user_id: int | None = None,
+        client: dict[str, Any] | None = None,
+    ) -> dict[str, int]:
+        assert self.pool is not None
+        if not items:
+            return {'accepted': 0}
+
+        prepared = [
+            prepare_unknown_task_record(item, user_id=user_id, client=client)
+            for item in items[:20]
+            if isinstance(item, dict)
+        ]
+        if not prepared:
+            return {'accepted': 0}
+
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                if client:
+                    await self._touch_user_client_meta(conn, user_id, client)
+                for rec in prepared:
+                    await conn.execute(
+                        """
+                        INSERT INTO openedu_v2_unknown_tasks (
+                            structure_hash, platform, course_id, vertical_id, test_key,
+                            block_type, reason, parser_version, extension_version,
+                            sample_url, prompt_preview, sanitized_dom, structure_summary,
+                            occurrence_count, status, last_user_id, first_seen_at, last_seen_at
+                        )
+                        VALUES (
+                            $1, $2, $3, $4, $5,
+                            $6, $7, $8, $9,
+                            $10, $11, $12, $13::jsonb,
+                            1, 'new', $14, NOW(), NOW()
+                        )
+                        ON CONFLICT (structure_hash)
+                        DO UPDATE SET
+                            occurrence_count = openedu_v2_unknown_tasks.occurrence_count + 1,
+                            last_seen_at = NOW(),
+                            last_user_id = COALESCE(EXCLUDED.last_user_id, openedu_v2_unknown_tasks.last_user_id),
+                            platform = CASE WHEN EXCLUDED.platform != '' THEN EXCLUDED.platform ELSE openedu_v2_unknown_tasks.platform END,
+                            course_id = CASE WHEN EXCLUDED.course_id != '' THEN EXCLUDED.course_id ELSE openedu_v2_unknown_tasks.course_id END,
+                            vertical_id = CASE WHEN EXCLUDED.vertical_id != '' THEN EXCLUDED.vertical_id ELSE openedu_v2_unknown_tasks.vertical_id END,
+                            test_key = CASE WHEN EXCLUDED.test_key != '' THEN EXCLUDED.test_key ELSE openedu_v2_unknown_tasks.test_key END,
+                            block_type = CASE WHEN EXCLUDED.block_type != '' THEN EXCLUDED.block_type ELSE openedu_v2_unknown_tasks.block_type END,
+                            reason = CASE WHEN EXCLUDED.reason != '' AND EXCLUDED.reason != 'unknown' THEN EXCLUDED.reason ELSE openedu_v2_unknown_tasks.reason END,
+                            parser_version = CASE WHEN EXCLUDED.parser_version != '' THEN EXCLUDED.parser_version ELSE openedu_v2_unknown_tasks.parser_version END,
+                            extension_version = CASE WHEN EXCLUDED.extension_version != '' THEN EXCLUDED.extension_version ELSE openedu_v2_unknown_tasks.extension_version END,
+                            sample_url = CASE WHEN EXCLUDED.sample_url != '' THEN EXCLUDED.sample_url ELSE openedu_v2_unknown_tasks.sample_url END,
+                            prompt_preview = CASE WHEN EXCLUDED.prompt_preview != '' THEN EXCLUDED.prompt_preview ELSE openedu_v2_unknown_tasks.prompt_preview END,
+                            sanitized_dom = CASE WHEN EXCLUDED.sanitized_dom != '' THEN EXCLUDED.sanitized_dom ELSE openedu_v2_unknown_tasks.sanitized_dom END,
+                            structure_summary = CASE WHEN EXCLUDED.structure_summary != '{}'::jsonb THEN EXCLUDED.structure_summary ELSE openedu_v2_unknown_tasks.structure_summary END
+                        """,
+                        rec['structure_hash'],
+                        rec['platform'],
+                        rec['course_id'],
+                        rec['vertical_id'],
+                        rec['test_key'],
+                        rec['block_type'],
+                        rec['reason'],
+                        rec['parser_version'],
+                        rec['extension_version'],
+                        rec['sample_url'],
+                        rec['prompt_preview'],
+                        rec['sanitized_dom'],
+                        rec['structure_summary_json'],
+                        rec['last_user_id'],
+                    )
+        return {'accepted': len(prepared)}
+
+    async def get_openedu_runtime_rules(self) -> dict[str, Any]:
+        default_rules = get_default_runtime_rules()
+        if self.pool is None:
+            return {
+                'rulesVersion': 1,
+                'updatedAt': None,
+                'updatedBy': 'system',
+                'rules': default_rules,
+            }
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT rules_version, rules_json, updated_at, updated_by
+                FROM openedu_runtime_rules
+                WHERE id = 1
+                """
+            )
+        if not row:
+            return {
+                'rulesVersion': 1,
+                'updatedAt': None,
+                'updatedBy': 'system',
+                'rules': default_rules,
+            }
+        raw_rules = self._parse_json_obj(row.get('rules_json'))
+        try:
+            validated_rules = validate_runtime_rules(raw_rules) if raw_rules else default_rules
+        except Exception:
+            logger.warning('Stored openedu_runtime_rules failed validation; falling back to defaults')
+            validated_rules = default_rules
+        updated_at = row.get('updated_at')
+        updated_at_iso = (
+            updated_at.isoformat().replace('+00:00', 'Z')
+            if hasattr(updated_at, 'isoformat')
+            else (str(updated_at) if updated_at else None)
+        )
+        return {
+            'rulesVersion': int(row.get('rules_version') or 1),
+            'updatedAt': updated_at_iso,
+            'updatedBy': str(row.get('updated_by') or 'system'),
+            'rules': validated_rules,
+        }
+
+    async def update_openedu_runtime_rules(
+        self,
+        rules: dict[str, Any],
+        *,
+        updated_by: str = 'admin',
+    ) -> dict[str, Any]:
+        assert self.pool is not None
+        validated = validate_runtime_rules(rules)
+        clean_actor = str(updated_by or 'admin').strip()[:64] or 'admin'
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO openedu_runtime_rules (id, rules_version, rules_json, updated_at, updated_by)
+                VALUES (1, 1, $1::jsonb, NOW(), $2)
+                ON CONFLICT (id)
+                DO UPDATE SET rules_version = openedu_runtime_rules.rules_version + 1,
+                              rules_json = EXCLUDED.rules_json,
+                              updated_at = NOW(),
+                              updated_by = EXCLUDED.updated_by
+                RETURNING rules_version, rules_json, updated_at, updated_by
+                """,
+                self._safe_json(validated),
+                clean_actor,
+            )
+        updated_at = row.get('updated_at') if row else None
+        updated_at_iso = (
+            updated_at.isoformat().replace('+00:00', 'Z')
+            if hasattr(updated_at, 'isoformat')
+            else (str(updated_at) if updated_at else None)
+        )
+        return {
+            'rulesVersion': int(row.get('rules_version') or 1) if row else 1,
+            'updatedAt': updated_at_iso,
+            'updatedBy': str(row.get('updated_by') or clean_actor) if row else clean_actor,
+            'rules': validated,
+        }
+
+    async def record_openedu_v2_apply_events(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        user_id: int | None = None,
+        client: dict[str, Any] | None = None,
+    ) -> dict[str, int]:
+        assert self.pool is not None
+        if not items:
+            return {'accepted': 0}
+
+        buckets: dict[tuple[str, str, str, str], dict[str, int]] = {}
+        accepted = 0
+        for item in items[:50]:
+            if not isinstance(item, dict):
+                continue
+            course_id = str(item.get('courseId') or '').strip()[:256]
+            question_type = str(item.get('questionType') or 'unknown').strip().lower()[:96] or 'unknown'
+            match_source = str(item.get('matchSource') or 'exact').strip().lower()[:64] or 'exact'
+            apply_mode = str(item.get('applyMode') or 'manual').strip().lower()
+            if apply_mode not in {'manual', 'auto'}:
+                apply_mode = 'manual'
+            status_val = str(item.get('status') or 'failed').strip().lower()
+            if status_val not in {'full', 'partial', 'failed'}:
+                status_val = 'failed'
+
+            key = (course_id, question_type, match_source, apply_mode)
+            bucket = buckets.setdefault(
+                key,
+                {
+                    'attempts_count': 0,
+                    'full_success_count': 0,
+                    'partial_count': 0,
+                    'failed_count': 0,
+                },
+            )
+            bucket['attempts_count'] += 1
+            if status_val == 'full':
+                bucket['full_success_count'] += 1
+            elif status_val == 'partial':
+                bucket['partial_count'] += 1
+            else:
+                bucket['failed_count'] += 1
+            accepted += 1
+
+        if not buckets:
+            return {'accepted': 0}
+
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                if client:
+                    await self._touch_user_client_meta(conn, user_id, client)
+                for (course_id, question_type, match_source, apply_mode), counts in buckets.items():
+                    await conn.execute(
+                        """
+                        INSERT INTO openedu_v2_apply_metrics_daily (
+                            metric_date, course_id, question_type, match_source, apply_mode,
+                            attempts_count, full_success_count, partial_count, failed_count
+                        )
+                        VALUES (CURRENT_DATE, $1, $2, $3, $4, $5, $6, $7, $8)
+                        ON CONFLICT (metric_date, course_id, question_type, match_source, apply_mode)
+                        DO UPDATE SET
+                            attempts_count = openedu_v2_apply_metrics_daily.attempts_count + EXCLUDED.attempts_count,
+                            full_success_count = openedu_v2_apply_metrics_daily.full_success_count + EXCLUDED.full_success_count,
+                            partial_count = openedu_v2_apply_metrics_daily.partial_count + EXCLUDED.partial_count,
+                            failed_count = openedu_v2_apply_metrics_daily.failed_count + EXCLUDED.failed_count
+                        """,
+                        course_id,
+                        question_type,
+                        match_source,
+                        apply_mode,
+                        counts['attempts_count'],
+                        counts['full_success_count'],
+                        counts['partial_count'],
+                        counts['failed_count'],
+                    )
+        return {'accepted': accepted}
+
     async def get_user_public_stats(self, user_id: int | None) -> dict[str, Any]:
         assert self.pool is not None
         if user_id is None:
@@ -3371,7 +3793,9 @@ class Database:
                     (SELECT COALESCE(SUM(count), 0) FROM extension_event_counters WHERE event_name = 'extension_installed') AS extension_installs_count,
                     (SELECT COALESCE(SUM(count), 0) FROM extension_event_counters WHERE event_name = 'extension_installed' AND auth_mode IN ('anonymous', 'moodle-only')) AS anonymous_extension_installs_count,
                     (SELECT COALESCE(SUM(count), 0) FROM extension_event_counters WHERE event_name = 'moodle_only_enabled') AS moodle_only_count,
-                    (SELECT COALESCE(SUM(count), 0) FROM extension_event_counters WHERE event_name = 'popup_opened' AND event_date = CURRENT_DATE) AS popup_opens_today
+                    (SELECT COALESCE(SUM(count), 0) FROM extension_event_counters WHERE event_name = 'popup_opened' AND event_date = CURRENT_DATE) AS popup_opens_today,
+                    (SELECT COUNT(*) FROM openedu_v2_unknown_tasks WHERE status = 'new') AS unknown_tasks_new_count,
+                    (SELECT COUNT(*) FROM openedu_v2_unknown_tasks) AS unknown_tasks_total_count
                 """
             )
             top_v2_courses = await conn.fetch(
@@ -3461,14 +3885,44 @@ class Database:
                 LIMIT 10
                 """
             )
+            unknown_top_reasons = await conn.fetch(
+                """
+                SELECT reason,
+                       COUNT(*) AS tasks_count,
+                       COALESCE(SUM(occurrence_count), 0) AS occurrences_total
+                FROM openedu_v2_unknown_tasks
+                GROUP BY reason
+                ORDER BY tasks_count DESC, occurrences_total DESC
+                LIMIT 10
+                """
+            )
+            unknown_top_block_types = await conn.fetch(
+                """
+                SELECT block_type,
+                       COUNT(*) AS tasks_count,
+                       COALESCE(SUM(occurrence_count), 0) AS occurrences_total
+                FROM openedu_v2_unknown_tasks
+                WHERE block_type != ''
+                GROUP BY block_type
+                ORDER BY tasks_count DESC, occurrences_total DESC
+                LIMIT 10
+                """
+            )
+        counters_dict = dict(counters or {})
         return {
-            'counters': dict(counters or {}),
+            'counters': counters_dict,
             'top_v2_courses': [dict(r) for r in top_v2_courses],
             'top_v2_tests': [dict(r) for r in top_v2_tests],
             'latest_v2_attempts': [dict(r) for r in latest_v2_attempts],
             'top_tests': [dict(r) for r in top_tests],
             'latest_users': [dict(r) for r in latest_users],
             'latest_attempts': [dict(r) for r in latest_attempts],
+            'unknown_tasks_summary': {
+                'new_count': int(counters_dict.get('unknown_tasks_new_count') or 0),
+                'total_count': int(counters_dict.get('unknown_tasks_total_count') or 0),
+                'top_reasons': [dict(r) for r in unknown_top_reasons],
+                'top_block_types': [dict(r) for r in unknown_top_block_types],
+            },
         }
 
     async def get_admin_metrics(self) -> dict[str, Any]:
@@ -3608,6 +4062,80 @@ class Database:
                 LIMIT 25
                 """
             )
+            unknown_status_rows = await conn.fetch(
+                """
+                SELECT status, COUNT(*) AS tasks_count
+                FROM openedu_v2_unknown_tasks
+                GROUP BY status
+                """
+            )
+            unknown_reason_rows = await conn.fetch(
+                """
+                SELECT reason,
+                       COUNT(*) AS tasks_count,
+                       COALESCE(SUM(occurrence_count), 0) AS occurrences_total
+                FROM openedu_v2_unknown_tasks
+                GROUP BY reason
+                ORDER BY tasks_count DESC, occurrences_total DESC
+                LIMIT 15
+                """
+            )
+            unknown_block_type_rows = await conn.fetch(
+                """
+                SELECT block_type,
+                       COUNT(*) AS tasks_count,
+                       COALESCE(SUM(occurrence_count), 0) AS occurrences_total
+                FROM openedu_v2_unknown_tasks
+                WHERE block_type != ''
+                GROUP BY block_type
+                ORDER BY tasks_count DESC, occurrences_total DESC
+                LIMIT 15
+                """
+            )
+            apply_by_type_rows = await conn.fetch(
+                """
+                SELECT question_type,
+                       COALESCE(SUM(attempts_count), 0) AS attempts_count,
+                       COALESCE(SUM(full_success_count), 0) AS full_success_count,
+                       COALESCE(SUM(partial_count), 0) AS partial_count,
+                       COALESCE(SUM(failed_count), 0) AS failed_count
+                FROM openedu_v2_apply_metrics_daily
+                WHERE metric_date >= CURRENT_DATE - INTERVAL '30 days'
+                GROUP BY question_type
+                ORDER BY attempts_count DESC
+                LIMIT 30
+                """
+            )
+            apply_by_source_rows = await conn.fetch(
+                """
+                SELECT match_source,
+                       COALESCE(SUM(attempts_count), 0) AS attempts_count,
+                       COALESCE(SUM(full_success_count), 0) AS full_success_count,
+                       COALESCE(SUM(partial_count), 0) AS partial_count,
+                       COALESCE(SUM(failed_count), 0) AS failed_count
+                FROM openedu_v2_apply_metrics_daily
+                WHERE metric_date >= CURRENT_DATE - INTERVAL '30 days'
+                GROUP BY match_source
+                ORDER BY attempts_count DESC
+                LIMIT 20
+                """
+            )
+            apply_by_type_source_rows = await conn.fetch(
+                """
+                SELECT question_type,
+                       match_source,
+                       apply_mode,
+                       COALESCE(SUM(attempts_count), 0) AS attempts_count,
+                       COALESCE(SUM(full_success_count), 0) AS full_success_count,
+                       COALESCE(SUM(partial_count), 0) AS partial_count,
+                       COALESCE(SUM(failed_count), 0) AS failed_count
+                FROM openedu_v2_apply_metrics_daily
+                WHERE metric_date >= CURRENT_DATE - INTERVAL '30 days'
+                GROUP BY question_type, match_source, apply_mode
+                ORDER BY attempts_count DESC
+                LIMIT 50
+                """
+            )
 
         def _enrich_hit_rates(row: Any) -> dict[str, Any]:
             item = dict(row)
@@ -3620,6 +4148,20 @@ class Database:
             item['coverage_rate'] = round((verified + fallback) / total, 4) if total > 0 else 0.0
             return item
 
+        def _enrich_apply_rates(row: Any) -> dict[str, Any]:
+            item = dict(row)
+            attempts = int(item.get('attempts_count') or 0)
+            full_cnt = int(item.get('full_success_count') or 0)
+            partial_cnt = int(item.get('partial_count') or 0)
+            failed_cnt = int(item.get('failed_count') or 0)
+            item['attempts_count'] = attempts
+            item['full_success_count'] = full_cnt
+            item['partial_count'] = partial_cnt
+            item['failed_count'] = failed_cnt
+            item['full_success_rate'] = round(full_cnt / attempts, 4) if attempts > 0 else 0.0
+            item['usable_success_rate'] = round((full_cnt + partial_cnt) / attempts, 4) if attempts > 0 else 0.0
+            return item
+
         def _serialize_dates(row: Any) -> dict[str, Any]:
             item = dict(row)
             for key, val in list(item.items()):
@@ -3628,6 +4170,20 @@ class Database:
                 elif key == 'avg_confidence' and val is not None:
                     item[key] = float(val)
             return item
+
+        unknown_by_status = {str(r['status']): int(r['tasks_count'] or 0) for r in unknown_status_rows}
+        unknown_total = sum(unknown_by_status.values())
+        apply_by_type = [_enrich_apply_rates(r) for r in apply_by_type_rows]
+        apply_by_source = [_enrich_apply_rates(r) for r in apply_by_source_rows]
+        apply_by_type_source = [_enrich_apply_rates(r) for r in apply_by_type_source_rows]
+        apply_totals = _enrich_apply_rates(
+            {
+                'attempts_count': sum(x['attempts_count'] for x in apply_by_type),
+                'full_success_count': sum(x['full_success_count'] for x in apply_by_type),
+                'partial_count': sum(x['partial_count'] for x in apply_by_type),
+                'failed_count': sum(x['failed_count'] for x in apply_by_type),
+            }
+        )
 
         return {
             'hit_rate_daily': [_enrich_hit_rates(r) for r in hit_rate_daily_rows],
@@ -3644,7 +4200,188 @@ class Database:
                 'contradictory_questions': int(contradiction_summary['contradictory_questions'] or 0) if contradiction_summary else 0,
                 'top_items': [dict(r) for r in contradiction_rows],
             },
+            'unknown_tasks': {
+                'new_count': int(unknown_by_status.get('new', 0)),
+                'total_count': unknown_total,
+                'by_status': unknown_by_status,
+                'top_reasons': [dict(r) for r in unknown_reason_rows],
+                'top_block_types': [dict(r) for r in unknown_block_type_rows],
+            },
+            'apply_metrics': {
+                'totals': apply_totals,
+                'by_question_type': apply_by_type,
+                'by_match_source': apply_by_source,
+                'by_type_and_source': apply_by_type_source,
+            },
         }
+
+    async def get_admin_unknown_tasks_page(
+        self,
+        *,
+        status_filter: str = '',
+        reason: str = '',
+        course_id: str = '',
+        block_type: str = '',
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        assert self.pool is not None
+        clean_status = str(status_filter or '').strip().lower()
+        if clean_status and clean_status not in UNKNOWN_TASK_STATUSES:
+            clean_status = ''
+        clean_reason = str(reason or '').strip().lower()
+        clean_course_id = str(course_id or '').strip()
+        clean_block_type = str(block_type or '').strip()
+
+        async with self.pool.acquire() as conn:
+            total = int(
+                await conn.fetchval(
+                    """
+                    SELECT COUNT(*)
+                    FROM openedu_v2_unknown_tasks
+                    WHERE ($1 = '' OR status = $1)
+                      AND ($2 = '' OR reason = $2)
+                      AND ($3 = '' OR course_id = $3)
+                      AND ($4 = '' OR block_type = $4)
+                    """,
+                    clean_status,
+                    clean_reason,
+                    clean_course_id,
+                    clean_block_type,
+                )
+                or 0
+            )
+            rows = await conn.fetch(
+                """
+                SELECT structure_hash, platform, course_id, vertical_id, test_key,
+                       block_type, reason, parser_version, extension_version,
+                       sample_url, prompt_preview, sanitized_dom, structure_summary,
+                       occurrence_count, status, last_user_id, first_seen_at, last_seen_at
+                FROM openedu_v2_unknown_tasks
+                WHERE ($1 = '' OR status = $1)
+                  AND ($2 = '' OR reason = $2)
+                  AND ($3 = '' OR course_id = $3)
+                  AND ($4 = '' OR block_type = $4)
+                ORDER BY last_seen_at DESC
+                LIMIT $5 OFFSET $6
+                """,
+                clean_status,
+                clean_reason,
+                clean_course_id,
+                clean_block_type,
+                limit,
+                offset,
+            )
+            status_rows = await conn.fetch(
+                "SELECT status, COUNT(*) AS cnt FROM openedu_v2_unknown_tasks GROUP BY status"
+            )
+            reason_rows = await conn.fetch(
+                "SELECT DISTINCT reason FROM openedu_v2_unknown_tasks WHERE reason != '' ORDER BY reason ASC LIMIT 100"
+            )
+            course_rows = await conn.fetch(
+                "SELECT DISTINCT course_id FROM openedu_v2_unknown_tasks WHERE course_id != '' ORDER BY course_id ASC LIMIT 100"
+            )
+            block_type_rows = await conn.fetch(
+                "SELECT DISTINCT block_type FROM openedu_v2_unknown_tasks WHERE block_type != '' ORDER BY block_type ASC LIMIT 100"
+            )
+
+        status_counts = {'new': 0, 'triaged': 0, 'supported': 0, 'ignored': 0}
+        for r in status_rows:
+            st = str(r['status'] or '')
+            if st in status_counts:
+                status_counts[st] = int(r['cnt'] or 0)
+
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            summary_obj = self._parse_json_obj(item.get('structure_summary'))
+            item['structure_summary'] = summary_obj
+            item['structure_summary_pretty'] = (
+                json.dumps(summary_obj, ensure_ascii=False, indent=2) if summary_obj else '{}'
+            )
+            items.append(item)
+
+        return {
+            'status_filter': clean_status,
+            'reason': clean_reason,
+            'course_id': clean_course_id,
+            'block_type': clean_block_type,
+            'total': total,
+            'status_counts': status_counts,
+            'items': items,
+            'available_reasons': [str(r['reason']) for r in reason_rows if r['reason']],
+            'available_courses': [str(r['course_id']) for r in course_rows if r['course_id']],
+            'available_block_types': [str(r['block_type']) for r in block_type_rows if r['block_type']],
+        }
+
+    async def export_unknown_tasks(
+        self,
+        *,
+        status_filter: str = '',
+        reason: str = '',
+        course_id: str = '',
+        block_type: str = '',
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        clean_status = str(status_filter or '').strip().lower()
+        if clean_status and clean_status not in UNKNOWN_TASK_STATUSES:
+            clean_status = ''
+        clean_reason = str(reason or '').strip().lower()
+        clean_course_id = str(course_id or '').strip()
+        clean_block_type = str(block_type or '').strip()
+        safe_limit = max(1, min(int(limit or 500), 2000))
+
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT structure_hash, platform, course_id, vertical_id, test_key,
+                       block_type, reason, parser_version, extension_version,
+                       sample_url, prompt_preview, sanitized_dom, structure_summary,
+                       occurrence_count, status, last_user_id, first_seen_at, last_seen_at
+                FROM openedu_v2_unknown_tasks
+                WHERE ($1 = '' OR status = $1)
+                  AND ($2 = '' OR reason = $2)
+                  AND ($3 = '' OR course_id = $3)
+                  AND ($4 = '' OR block_type = $4)
+                ORDER BY last_seen_at DESC
+                LIMIT $5
+                """,
+                clean_status,
+                clean_reason,
+                clean_course_id,
+                clean_block_type,
+                safe_limit,
+            )
+
+        exported: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item['structure_summary'] = self._parse_json_obj(item.get('structure_summary'))
+            for key in ('first_seen_at', 'last_seen_at'):
+                val = item.get(key)
+                if hasattr(val, 'isoformat'):
+                    item[key] = val.isoformat()
+            exported.append(item)
+        return exported
+
+    async def update_unknown_task_status(self, structure_hash: str, new_status: str) -> bool:
+        assert self.pool is not None
+        clean_hash = str(structure_hash or '').strip()
+        clean_status = str(new_status or '').strip().lower()
+        if not clean_hash or clean_status not in UNKNOWN_TASK_STATUSES:
+            return False
+        async with self.pool.acquire() as conn:
+            res = await conn.execute(
+                """
+                UPDATE openedu_v2_unknown_tasks
+                SET status = $2
+                WHERE structure_hash = $1
+                """,
+                clean_hash,
+                clean_status,
+            )
+        return self._command_count(res) > 0
 
     async def get_admin_logs_page(
         self,

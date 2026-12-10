@@ -3,10 +3,25 @@ from __future__ import annotations
 import re
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, PrivateAttr, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 _EVENT_VERSION_RE = re.compile(r'^(?:unknown|[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:-[0-9A-Za-z.]{1,12})?)$')
 _EVENT_BUILD_ID_RE = re.compile(r'^[0-9A-Za-z._-]{0,64}$')
+_SAFE_TOKEN_RE = re.compile(r'^[0-9A-Za-z._:-]{0,128}$')
+
+UNKNOWN_TASK_REASONS = frozenset(
+    {
+        'unsupported_xblock',
+        'parse_failed',
+        'apply_failed',
+        'low_confidence',
+        'complex_table',
+        'isolated_oversized',
+        'custom_widget',
+        'unknown',
+    }
+)
+UNKNOWN_TASK_STATUSES = frozenset({'new', 'triaged', 'supported', 'ignored'})
 
 
 class ContextModel(BaseModel):
@@ -211,3 +226,102 @@ class ExtensionEventIn(BaseModel):
         if text in {'stable', 'dev', 'beta', 'local', 'unknown'}:
             return text
         return 'unknown'
+
+
+class UnknownTaskIn(BaseModel):
+    structureHash: str = Field(default='', max_length=128)
+    platform: Literal['openedu', 'moodle', 'unknown'] = 'openedu'
+    courseId: str = Field(default='', max_length=256)
+    verticalId: str = Field(default='', max_length=256)
+    testKey: str = Field(default='', max_length=256)
+    blockType: str = Field(default='', max_length=128)
+    reason: str = Field(default='unknown', max_length=64)
+    parserVersion: str = Field(default='', max_length=64)
+    extensionVersion: str = Field(default='', max_length=32)
+    sampleUrl: str = Field(default='', max_length=2048)
+    promptPreview: str = Field(default='', max_length=2000)
+    sanitizedDom: str = Field(default='', max_length=120000)
+    structureSummary: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator('platform', mode='before')
+    @classmethod
+    def normalize_platform(cls, value: Any) -> str:
+        text = str(value or 'openedu').strip().lower()
+        if text in {'openedu', 'moodle', 'unknown'}:
+            return text
+        return 'openedu'
+
+    @field_validator('reason', mode='before')
+    @classmethod
+    def normalize_reason(cls, value: Any) -> str:
+        text = str(value or 'unknown').strip().lower()
+        if text in UNKNOWN_TASK_REASONS:
+            return text
+        return 'unknown'
+
+    @field_validator('structureHash', mode='before')
+    @classmethod
+    def normalize_structure_hash(cls, value: Any) -> str:
+        text = str(value or '').strip()
+        if not text:
+            return ''
+        if not _SAFE_TOKEN_RE.match(text):
+            return ''
+        return text[:128]
+
+
+class UnknownTasksBatchIn(BaseModel):
+    client: Optional[ClientMeta] = None
+    items: list[UnknownTaskIn] = Field(default_factory=list, min_length=1, max_length=20)
+
+
+class ApplyEventIn(BaseModel):
+    courseId: str = Field(default='', max_length=256)
+    questionType: str = Field(default='unknown', max_length=96)
+    matchSource: str = Field(default='exact', max_length=64)
+    applyMode: Literal['manual', 'auto'] = 'manual'
+    status: Literal['full', 'partial', 'failed'] = 'failed'
+    appliedCount: int = Field(default=0, ge=0, le=5000)
+    totalCount: int = Field(default=0, ge=0, le=5000)
+
+    @field_validator('questionType', mode='before')
+    @classmethod
+    def normalize_question_type(cls, value: Any) -> str:
+        text = str(value or 'unknown').strip().lower()[:96]
+        return text or 'unknown'
+
+    @field_validator('matchSource', mode='before')
+    @classmethod
+    def normalize_match_source(cls, value: Any) -> str:
+        text = str(value or 'exact').strip().lower()[:64]
+        return text or 'exact'
+
+    @field_validator('applyMode', mode='before')
+    @classmethod
+    def normalize_apply_mode(cls, value: Any) -> str:
+        text = str(value or 'manual').strip().lower()
+        if text in {'manual', 'auto'}:
+            return text
+        raise ValueError('applyMode must be manual or auto')
+
+    @field_validator('status', mode='before')
+    @classmethod
+    def normalize_status(cls, value: Any) -> str:
+        text = str(value or 'failed').strip().lower()
+        if text in {'full', 'partial', 'failed'}:
+            return text
+        raise ValueError('status must be full, partial, or failed')
+
+
+class ApplyEventsBatchIn(BaseModel):
+    client: Optional[ClientMeta] = None
+    items: list[ApplyEventIn] = Field(default_factory=list, min_length=1, max_length=50)
+
+    @model_validator(mode='before')
+    @classmethod
+    def accept_events_alias(cls, data: Any) -> Any:
+        if isinstance(data, dict) and 'items' not in data and 'events' in data:
+            copied = dict(data)
+            copied['items'] = copied.pop('events')
+            return copied
+        return data

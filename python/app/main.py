@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,7 +18,9 @@ from .admin import admin_router
 from .bot import start_bot, stop_bot
 from .config import settings
 from .database import database
+from .runtime_rules import compute_rules_etag, etag_matches
 from .schemas import (
+    ApplyEventsBatchIn,
     ExtensionEventIn,
     LogPayloadIn,
     LogPayloadV2In,
@@ -26,8 +28,9 @@ from .schemas import (
     OpenEduSolutionsQueryIn,
     OpenEduV2AttemptIn,
     OpenEduV2SolutionsQueryIn,
+    UnknownTasksBatchIn,
 )
-from .security import enforce_ip_rate_limit, require_api_token, set_database_ref
+from .security import enforce_actor_rate_limit, enforce_ip_rate_limit, require_api_token, set_database_ref
 from .telegram import close_telegram_http_client, spawn_forward, spawn_forward_v2
 
 logger = logging.getLogger('moodush.api')
@@ -255,7 +258,7 @@ def _register_routes(application: FastAPI) -> None:
     @application.get('/v2/update')
     @application.get('/api/v2/update')
     async def legacy_update(version: str = '', build_id: str = '') -> dict:
-        latest = settings.extension_project_version or settings.extension_latest_version or '3.1.1'
+        latest = settings.extension_project_version or settings.extension_latest_version or '3.2.0'
         required = settings.extension_required_version or ''
         update_required = bool(
             version and (
@@ -276,7 +279,7 @@ def _register_routes(application: FastAPI) -> None:
     @application.get('/v2/version')
     @application.get('/api/v2/version')
     async def extension_project_version() -> dict:
-        version = settings.extension_project_version or settings.extension_latest_version or '3.1.1'
+        version = settings.extension_project_version or settings.extension_latest_version or '3.2.0'
         return {
             'projectVersion': version,
             'latestVersion': version,
@@ -403,6 +406,68 @@ def _register_routes(application: FastAPI) -> None:
             'buildKnown': _is_known_build_id(payload.client.buildId),
             'parserKnown': _is_known_parser_version(payload.client.parserVersion),
         }
+
+    @application.post('/v2/openedu/unknown-tasks')
+    @application.post('/api/v2/openedu/unknown-tasks')
+    async def post_openedu_unknown_tasks(
+        request: Request,
+        payload: UnknownTasksBatchIn,
+        user_id: Optional[int] = Depends(require_api_token),
+    ) -> dict:
+        enforce_actor_rate_limit(
+            request,
+            user_id,
+            'unknown_tasks',
+            settings.unknown_tasks_rate_limit_per_minute,
+        )
+        result = await database.upsert_openedu_v2_unknown_tasks(
+            [item.model_dump() for item in payload.items],
+            user_id=user_id,
+            client=payload.client.model_dump() if payload.client else None,
+        )
+        return {'ok': True, 'accepted': result.get('accepted', 0)}
+
+    @application.get('/v2/openedu/rules')
+    @application.get('/api/v2/openedu/rules')
+    async def get_openedu_rules(request: Request) -> Response:
+        data = await database.get_openedu_runtime_rules()
+        rules_version = int(data.get('rulesVersion') or 1)
+        rules = data.get('rules') or {}
+        etag = compute_rules_etag(rules_version, rules)
+        headers = {
+            'ETag': etag,
+            'Cache-Control': 'public, max-age=300',
+        }
+        if etag_matches(request.headers.get('if-none-match'), etag):
+            return Response(status_code=304, headers=headers)
+        return JSONResponse(
+            content={
+                'rulesVersion': rules_version,
+                'updatedAt': data.get('updatedAt'),
+                'rules': rules,
+            },
+            headers=headers,
+        )
+
+    @application.post('/v2/openedu/apply-events')
+    @application.post('/api/v2/openedu/apply-events')
+    async def post_openedu_apply_events(
+        request: Request,
+        payload: ApplyEventsBatchIn,
+        user_id: Optional[int] = Depends(require_api_token),
+    ) -> dict:
+        enforce_actor_rate_limit(
+            request,
+            user_id,
+            'apply_events',
+            settings.apply_events_rate_limit_per_minute,
+        )
+        result = await database.record_openedu_v2_apply_events(
+            [item.model_dump() for item in payload.items],
+            user_id=user_id,
+            client=payload.client.model_dump() if payload.client else None,
+        )
+        return {'ok': True, 'accepted': result.get('accepted', 0)}
 
     @application.get('/v2/users/me/stats')
     @application.get('/api/v2/users/me/stats')
