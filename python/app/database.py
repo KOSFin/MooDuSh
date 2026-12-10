@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import html
 import json
+import logging
 import re
 import uuid
 from typing import Any
@@ -12,11 +13,12 @@ import asyncpg
 
 from .config import settings
 
+logger = logging.getLogger(__name__)
+
 _NORM_PUNCT_RE = re.compile(r'[^\w\s]', re.UNICODE)
 _NORM_WS_RE = re.compile(r'\s+')
 _ZERO_WIDTH_RE = re.compile(r'[\u200b-\u200f\ufeff]')
 _QUESTION_UI_RE = re.compile(r'(\|\*\~?\??|\?+\s*(?=MooDuSh|Вставить)|похож\.)', re.IGNORECASE)
-_TRAILING_COUNT_RE = re.compile(r'(^|\s)\d+(?=\s|$)')
 _CSS_DECLARATION_RE = re.compile(
     r'\b(?:align-items|animation|background(?:-color)?|border(?:-(?:color|radius|top-color))?|box-sizing|color|display|font(?:-size|-weight)?|height|justify-content|line-height|margin(?:-(?:bottom|left|right|top))?|max-width|min-height|opacity|overflow|padding(?:-(?:bottom|left|right|top))?|pointer-events|position|text-align|transform|transition|width|z-index)\s*:',
     re.IGNORECASE,
@@ -104,6 +106,10 @@ _QUESTION_UI_PHRASES = sorted(
         'Показаны данные похожего вопроса.',
         'Похожий вопрос',
         'Этот вопрос',
+        'Набрано баллов',
+        'Использовано попыток',
+        'Вы использовали',
+        'Разместите ответ здесь',
         'MooDuSh OpenEdu',
         'MooDuSh',
         'Пока нет ответов.',
@@ -164,21 +170,56 @@ def _has_question_ui_artifact(value: str) -> bool:
     return any(phrase.lower() in lowered for phrase in _QUESTION_UI_PHRASES)
 
 
-def _strip_answer_text_artifacts(text: str, answer_texts: list[str] | None) -> str:
+_MAX_PROMPT_STRIP_ANSWERS = 40
+_MATRIX_QUESTION_TYPE_TOKENS = (
+    'match',
+    'drag',
+    'select',
+    'dropdown',
+    'table',
+    'matrix',
+    'grid',
+    'order',
+    'sort',
+)
+
+
+def _is_numeric_only_answer(text: str) -> bool:
+    stripped = re.sub(r'[\s.,+-]+', '', str(text or ''))
+    return bool(stripped) and stripped.isdigit()
+
+
+def _strip_answer_text_artifacts(
+    text: str,
+    answer_texts: list[str] | None,
+    *,
+    allow_pair_strings: bool = False,
+) -> str:
     result = str(text or '')
+    raw_list = answer_texts or []
+    if len(raw_list) > _MAX_PROMPT_STRIP_ANSWERS:
+        return result
+
     seen: set[str] = set()
     answers: list[str] = []
-    for answer_text in answer_texts or []:
+    min_len = 4 if allow_pair_strings else 8
+    for answer_text in raw_list:
         answer = collapse_whitespace(answer_text)
         answer_norm = answer.lower()
-        if not answer or len(answer_norm) < 4 or answer_norm in seen:
+        if not answer or len(answer_norm) < min_len or answer_norm in seen:
+            continue
+        if not allow_pair_strings and _is_numeric_only_answer(answer):
+            continue
+        if not allow_pair_strings and (': ' in answer or ' -> ' in answer or ' → ' in answer):
             continue
         seen.add(answer_norm)
         answers.append(answer)
+        if len(answers) >= _MAX_PROMPT_STRIP_ANSWERS:
+            break
 
     for answer in sorted(answers, key=len, reverse=True):
         result = re.sub(
-            re.escape(answer) + r'\s*\d*(?=\s|$|\D)',
+            re.escape(answer) + r'(?=\s|$|\D)',
             ' ',
             result,
             flags=re.IGNORECASE,
@@ -196,14 +237,17 @@ def sanitize_question_prompt(prompt: str, answer_texts: list[str] | None = None)
 
     answers = answer_texts or []
     answer_hits = 0
-    for answer_text in answers:
-        answer = collapse_whitespace(answer_text)
-        if len(answer) >= 4 and answer in text:
-            answer_hits += 1
+    if len(answers) <= _MAX_PROMPT_STRIP_ANSWERS:
+        for answer_text in answers:
+            answer = collapse_whitespace(answer_text)
+            if len(answer) >= 8 and not _is_numeric_only_answer(answer) and answer in text:
+                answer_hits += 1
+                if answer_hits >= 2:
+                    break
 
-    should_strip_answers = had_ui_artifact or answer_hits >= 2 or (answer_hits >= 1 and len(raw) > 240)
-    if should_strip_answers:
-        text = _strip_answer_text_artifacts(text, answers)
+    should_strip_answers = had_ui_artifact or answer_hits >= 2
+    if should_strip_answers and len(answers) <= _MAX_PROMPT_STRIP_ANSWERS:
+        text = _strip_answer_text_artifacts(text, answers, allow_pair_strings=had_ui_artifact)
 
     text = re.sub(
         r'\b(верно|неверно|правильно|неправильно|correct|incorrect|true|false)\s*:\s*',
@@ -218,8 +262,6 @@ def sanitize_question_prompt(prompt: str, answer_texts: list[str] | None = None)
         flags=re.IGNORECASE,
     )
     text = re.sub(r'\s+([?.!,;:])', r'\1', text)
-    if should_strip_answers:
-        text = _TRAILING_COUNT_RE.sub(' ', text)
 
     cleaned = collapse_whitespace(text)
     return cleaned or raw
@@ -389,6 +431,17 @@ class Database:
     async def disconnect(self) -> None:
         if self.pool:
             await self.pool.close()
+
+    async def check_health(self, timeout: float = 2.0) -> bool:
+        if self.pool is None:
+            return False
+        try:
+            async with self.pool.acquire() as conn:
+                result = await asyncio.wait_for(conn.fetchval('SELECT 1'), timeout=timeout)
+                return result == 1
+        except Exception as exc:
+            logger.warning('Database healthcheck failed: %s', exc)
+            return False
 
     async def _init_schema(self) -> None:
         assert self.pool is not None
@@ -706,18 +759,65 @@ class Database:
                     PRIMARY KEY (event_date, event_name, extension_version, build_id, channel, platform, auth_mode)
                 );
 
+                CREATE TABLE IF NOT EXISTS openedu_v2_query_metrics_daily (
+                    metric_date DATE NOT NULL DEFAULT CURRENT_DATE,
+                    course_id TEXT NOT NULL DEFAULT '',
+                    question_type TEXT NOT NULL DEFAULT 'unknown',
+                    queries_total BIGINT NOT NULL DEFAULT 0,
+                    verified_hits BIGINT NOT NULL DEFAULT 0,
+                    fallback_hits BIGINT NOT NULL DEFAULT 0,
+                    incorrect_only_hits BIGINT NOT NULL DEFAULT 0,
+                    misses BIGINT NOT NULL DEFAULT 0,
+                    max_answers_len INTEGER NOT NULL DEFAULT 0,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (metric_date, course_id, question_type)
+                );
+
+                CREATE TABLE IF NOT EXISTS user_daily_activity (
+                    activity_date DATE NOT NULL DEFAULT CURRENT_DATE,
+                    user_id BIGINT NOT NULL,
+                    queries_count BIGINT NOT NULL DEFAULT 0,
+                    attempts_count BIGINT NOT NULL DEFAULT 0,
+                    verified_contributions BIGINT NOT NULL DEFAULT 0,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (activity_date, user_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS api_error_metrics_daily (
+                    metric_date DATE NOT NULL DEFAULT CURRENT_DATE,
+                    endpoint TEXT NOT NULL DEFAULT '',
+                    status_code INTEGER NOT NULL,
+                    error_type TEXT NOT NULL DEFAULT '',
+                    count BIGINT NOT NULL DEFAULT 0,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (metric_date, endpoint, status_code, error_type)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_tests_course ON openedu_v2_tests (course_id, chapter_id, sequential_id, vertical_id);
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_course ON openedu_v2_questions (course_id, chapter_id, sequential_id, vertical_id);
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_fingerprint ON openedu_v2_questions (test_key, question_fingerprint) WHERE question_fingerprint != '';
+                CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_course_fingerprint ON openedu_v2_questions (course_id, question_fingerprint) WHERE course_id != '' AND question_fingerprint != '';
+                CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_test_prompt_norm ON openedu_v2_questions (test_key, prompt_norm) WHERE prompt_norm != '';
+                CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_course_prompt_norm ON openedu_v2_questions (course_id, prompt_norm) WHERE course_id != '' AND prompt_norm != '';
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_answers_norm ON openedu_v2_answers (test_key, question_key, answer_norm) WHERE answer_norm != '';
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_attempts_test ON openedu_v2_attempts (test_key, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_attempts_user_created ON openedu_v2_attempts (user_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_openedu_v2_attempts_created_at ON openedu_v2_attempts (created_at DESC);
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_openedu_v2_attempts_fingerprint ON openedu_v2_attempts (fingerprint) WHERE fingerprint != '';
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_participant_user_updated ON openedu_v2_participant_question_state (user_id, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_openedu_v2_participant_test_question_updated ON openedu_v2_participant_question_state (test_key, question_key, updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_courses_updated ON openedu_v2_courses (updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_openedu_v2_parse_reports_course_created ON openedu_v2_parse_reports (course_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_openedu_v2_parse_reports_created ON openedu_v2_parse_reports (created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_openedu_v2_parse_reports_reason ON openedu_v2_parse_reports (reason);
+                CREATE INDEX IF NOT EXISTS idx_openedu_participant_state_user_id ON openedu_participant_question_state (user_id);
+                CREATE INDEX IF NOT EXISTS idx_users_last_active_at ON users (last_active_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_client_logs_user_created ON client_logs (user_id, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_client_logs_kind_created ON client_logs (kind, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_client_logs_created_at ON client_logs (created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_extension_event_counters_event_date ON extension_event_counters (event_name, event_date DESC);
+                CREATE INDEX IF NOT EXISTS idx_user_daily_activity_date ON user_daily_activity (activity_date DESC);
+                CREATE INDEX IF NOT EXISTS idx_api_error_metrics_date ON api_error_metrics_daily (metric_date DESC);
                 """
             )
 
@@ -730,8 +830,6 @@ class Database:
                 "ALTER TABLE openedu_v2_answers ADD COLUMN IF NOT EXISTS parser_version TEXT NOT NULL DEFAULT ''",
             ]:
                 await conn.execute(stmt)
-
-        await self.repair_openedu_data()
 
     async def _backfill_prompt_norms(self) -> None:
         assert self.pool is not None
@@ -1122,13 +1220,51 @@ class Database:
                 """
             )
 
+    async def cleanup_old_records(self) -> dict[str, int]:
+        assert self.pool is not None
+        client_logs_days = max(1, int(settings.client_logs_retention_days or 30))
+        parse_reports_days = max(1, int(settings.parse_reports_retention_days or 30))
+        async with self.pool.acquire() as conn:
+            deleted_logs = self._command_count(
+                await conn.execute(
+                    """
+                    DELETE FROM client_logs
+                    WHERE created_at < NOW() - ($1::int * INTERVAL '1 day')
+                    """,
+                    client_logs_days,
+                )
+            )
+            deleted_reports = self._command_count(
+                await conn.execute(
+                    """
+                    DELETE FROM openedu_v2_parse_reports
+                    WHERE created_at < NOW() - ($1::int * INTERVAL '1 day')
+                    """,
+                    parse_reports_days,
+                )
+            )
+        return {
+            'client_logs': deleted_logs,
+            'parse_reports': deleted_reports,
+        }
+
     async def run_repair_worker(self) -> None:
         interval = max(30, int(settings.database_repair_interval_seconds or 300))
         while True:
             try:
                 await self.repair_openedu_data()
-            except Exception as exc:
-                print(f'OpenEdu repair worker failed: {exc}')
+            except Exception:
+                logger.exception('OpenEdu repair worker failed')
+            try:
+                removed = await self.cleanup_old_records()
+                if removed['client_logs'] or removed['parse_reports']:
+                    logger.info(
+                        'Retention cleanup removed client_logs=%s parse_reports=%s',
+                        removed['client_logs'],
+                        removed['parse_reports'],
+                    )
+            except Exception:
+                logger.exception('Retention cleanup failed')
             await asyncio.sleep(interval)
 
     async def _merge_duplicate_openedu_questions(self) -> None:
@@ -1304,6 +1440,11 @@ class Database:
                 """
                 INSERT INTO users (telegram_id, telegram_username, telegram_first_name, api_token)
                 VALUES ($1, $2, $3, $4)
+                ON CONFLICT (telegram_id)
+                DO UPDATE SET
+                    telegram_username = COALESCE(NULLIF(EXCLUDED.telegram_username, ''), users.telegram_username),
+                    telegram_first_name = COALESCE(NULLIF(EXCLUDED.telegram_first_name, ''), users.telegram_first_name),
+                    last_active_at = NOW()
                 RETURNING *
                 """,
                 telegram_id,
@@ -1340,33 +1481,73 @@ class Database:
         assert self.pool is not None
         async with self.pool.acquire() as conn:
             user = await conn.fetchrow(
-                "SELECT id, participant_key FROM (SELECT id, 'p_' || id::text AS participant_key FROM users WHERE telegram_id = $1) u",
+                "SELECT id FROM users WHERE telegram_id = $1",
                 telegram_id,
             )
             if not user:
-                return {'tests': 0, 'questions': 0, 'completions': 0}
+                return {'courses': 0, 'tests': 0, 'questions': 0, 'completions': 0, 'attempts': 0, 'source': 'v2'}
 
-            row = await conn.fetchrow(
+            v2_row = await conn.fetchrow(
+                """
+                SELECT
+                    COUNT(DISTINCT ps.test_key) AS tests,
+                    COUNT(DISTINCT q.course_id) FILTER (WHERE q.course_id != '') AS courses,
+                    COUNT(*) AS questions,
+                    COUNT(*) FILTER (WHERE ps.is_correct) AS completions,
+                    (SELECT COUNT(*) FROM openedu_v2_attempts WHERE user_id = $1) AS attempts
+                FROM openedu_v2_participant_question_state ps
+                LEFT JOIN openedu_v2_questions q
+                    ON q.test_key = ps.test_key
+                    AND q.question_key = ps.question_key
+                WHERE ps.user_id = $1
+                """,
+                user['id'],
+            )
+            v2_stats = {
+                'courses': int(v2_row['courses'] or 0) if v2_row else 0,
+                'tests': int(v2_row['tests'] or 0) if v2_row else 0,
+                'questions': int(v2_row['questions'] or 0) if v2_row else 0,
+                'completions': int(v2_row['completions'] or 0) if v2_row else 0,
+                'attempts': int(v2_row['attempts'] or 0) if v2_row else 0,
+                'source': 'v2',
+            }
+            if v2_stats['questions'] > 0 or v2_stats['attempts'] > 0:
+                return v2_stats
+
+            v1_row = await conn.fetchrow(
                 """
                 SELECT
                     COUNT(DISTINCT test_key) AS tests,
                     COUNT(*) AS questions,
-                    COUNT(*) FILTER (WHERE is_correct) AS completions
+                    COUNT(*) FILTER (WHERE is_correct) AS completions,
+                    (SELECT COUNT(*) FROM openedu_attempts WHERE user_id = $1) AS attempts
                 FROM openedu_participant_question_state
                 WHERE user_id = $1
                 """,
                 user['id'],
             )
-            return {
-                'tests': int(row['tests']) if row else 0,
-                'questions': int(row['questions']) if row else 0,
-                'completions': int(row['completions']) if row else 0,
-            }
+            if v1_row and (int(v1_row['questions'] or 0) > 0 or int(v1_row['attempts'] or 0) > 0):
+                return {
+                    'courses': 0,
+                    'tests': int(v1_row['tests'] or 0),
+                    'questions': int(v1_row['questions'] or 0),
+                    'completions': int(v1_row['completions'] or 0),
+                    'attempts': int(v1_row['attempts'] or 0),
+                    'source': 'v1_fallback',
+                }
+            return v2_stats
 
     # ── OpenEdu attempts ───────────────────────────────────────────
 
     @staticmethod
-    def _compute_attempt_fingerprint(context: dict, questions: list, actor_key: str) -> str:
+    def _compute_attempt_fingerprint(
+        context: dict,
+        questions: list,
+        actor_key: str,
+        *,
+        completed: bool = False,
+        include_v2_meta: bool = False,
+    ) -> str:
         normalized_questions = []
         for q in questions:
             raw_answers = q.get('answers', []) if isinstance(q, dict) else []
@@ -1379,31 +1560,36 @@ class Database:
                 str(q.get('prompt') or '') if isinstance(q, dict) else '',
                 answer_texts,
             ) or (str(q.get('questionKey') or '') if isinstance(q, dict) else '')
-            normalized_questions.append(
-                {
-                    'questionIdentity': question_identity,
-                    'isCorrect': bool(q.get('isCorrect')) if isinstance(q, dict) else False,
-                    'answers': sorted(
-                        [
-                            {
-                                'answerIdentity': normalize_answer_text(str(a.get('answerText') or '')) or str(a.get('answerKey') or ''),
-                                'selected': bool(a.get('selected')),
-                                'correct': bool(a.get('correct')),
-                                'incorrect': bool(a.get('incorrect')),
-                                'inputType': str(a.get('inputType') or ''),
-                            }
-                            for a in raw_answers
-                            if isinstance(a, dict)
-                        ],
-                        key=lambda a: a['answerIdentity'],
-                    ),
-                }
-            )
+            q_entry: dict[str, Any] = {
+                'questionIdentity': question_identity,
+                'isCorrect': bool(q.get('isCorrect')) if isinstance(q, dict) else False,
+                'answers': sorted(
+                    [
+                        {
+                            'answerIdentity': normalize_answer_text(str(a.get('answerText') or '')) or str(a.get('answerKey') or ''),
+                            'selected': bool(a.get('selected')),
+                            'correct': bool(a.get('correct')),
+                            'incorrect': bool(a.get('incorrect')),
+                            'inputType': str(a.get('inputType') or ''),
+                        }
+                        for a in raw_answers
+                        if isinstance(a, dict)
+                    ],
+                    key=lambda a: a['answerIdentity'],
+                ),
+            }
+            if include_v2_meta and isinstance(q, dict):
+                q_entry['questionType'] = str(q.get('questionType') or 'unknown').strip().lower()
+                q_entry['parseConfidence'] = round(float(q.get('parseConfidence') or 0.0), 2)
+                course = q.get('course') or {}
+                q_entry['courseId'] = str(course.get('courseId') or '') if isinstance(course, dict) else ''
+            normalized_questions.append(q_entry)
 
         blob = json.dumps({
             'actorKey': actor_key,
             'testKey': context.get('testKey', ''),
             'path': context.get('path', ''),
+            'completed': bool(completed),
             'questions': sorted(normalized_questions, key=lambda q: q['questionIdentity']),
         }, sort_keys=True)
         return hashlib.sha256(blob.encode()).hexdigest()[:32]
@@ -1519,7 +1705,12 @@ class Database:
         completed = bool(payload.get('completed', False))
         participant_key = str(context.get('participantKey') or '').strip() or 'anonymous'
         actor_key = f'user:{user_id}' if user_id is not None else f'participant:{participant_key}'
-        fingerprint = self._compute_attempt_fingerprint(context, questions, actor_key)
+        fingerprint = self._compute_attempt_fingerprint(
+            context,
+            questions,
+            actor_key,
+            completed=completed,
+        )
 
         async with self.pool.acquire() as conn:
             async with conn.transaction():
@@ -1769,83 +1960,170 @@ class Database:
             return 'unknown_question_type'
         if confidence < 0.45:
             return 'low_confidence'
-        if len(answer_texts) > 80:
+        if len(answer_texts) > 500:
             return 'too_many_answers'
+        raw_answers = question.get('answers') or []
+        selected_count = sum(
+            1
+            for item in raw_answers
+            if isinstance(item, dict) and bool(item.get('selected'))
+        )
+        is_matrix_type = any(token in question_type for token in _MATRIX_QUESTION_TYPE_TOKENS)
+        max_selected = 120 if is_matrix_type else 80
+        if selected_count > max_selected:
+            return 'too_many_selected_answers'
         return ''
 
     @staticmethod
     def _safe_json(value: Any) -> str:
         return json.dumps(value or {}, ensure_ascii=False, sort_keys=True, default=str)
 
-    async def _upsert_openedu_v2_hierarchy(self, conn, context: dict[str, Any], course: dict[str, Any]) -> None:
+    @staticmethod
+    def _dedupe_v2_answer_entries(
+        answers: list[dict[str, Any]],
+        pick_answer_text,
+    ) -> list[dict[str, Any]]:
+        deduped_by_key: dict[str, dict[str, Any]] = {}
+        ordered_keys: list[str] = []
+        for answer_index, answer in enumerate(answers or []):
+            if not isinstance(answer, dict):
+                continue
+            answer_key = str(answer.get('answerKey') or answer.get('answerFingerprint') or '').strip()
+            if not answer_key:
+                continue
+            answer_text = sanitize_answer_text(str(answer.get('answerText') or ''))
+            answer_norm = normalize_answer_text(answer_text)
+            answer_fingerprint = str(answer.get('answerFingerprint') or '')
+            input_type = str(answer.get('inputType') or '')
+            selected = bool(answer.get('selected'))
+            correct = bool(answer.get('correct'))
+            incorrect = bool(answer.get('incorrect'))
+
+            existing = deduped_by_key.get(answer_key)
+            if existing is None:
+                deduped_by_key[answer_key] = {
+                    'answer_key': answer_key,
+                    'answer_text': answer_text,
+                    'answer_norm': answer_norm,
+                    'answer_fingerprint': answer_fingerprint,
+                    'selected': selected,
+                    'correct': correct,
+                    'incorrect': incorrect,
+                    'input_type': input_type,
+                    'order_index': answer_index,
+                }
+                ordered_keys.append(answer_key)
+                continue
+
+            merged_text = pick_answer_text(existing['answer_text'], answer_text)
+            existing['answer_text'] = merged_text
+            existing['answer_norm'] = normalize_answer_text(merged_text) or existing['answer_norm'] or answer_norm
+            if not existing['answer_fingerprint'] and answer_fingerprint:
+                existing['answer_fingerprint'] = answer_fingerprint
+            if not existing['input_type'] and input_type:
+                existing['input_type'] = input_type
+            existing['selected'] = existing['selected'] or selected
+            existing['correct'] = existing['correct'] or correct
+            existing['incorrect'] = existing['incorrect'] or incorrect
+
+        return [deduped_by_key[key] for key in ordered_keys]
+
+    async def _upsert_openedu_v2_hierarchy(
+        self,
+        conn,
+        context: dict[str, Any],
+        course: dict[str, Any],
+        cache: dict[str, set[tuple[str, ...]]] | None = None,
+    ) -> None:
         course_id = str(course.get('courseId') or context.get('courseId') or '').strip()
         if not course_id:
             return
 
-        await conn.execute(
-            """
-            INSERT INTO openedu_v2_courses (course_id, host, title, updated_at)
-            VALUES ($1, $2, $3, NOW())
-            ON CONFLICT (course_id)
-            DO UPDATE SET host = COALESCE(NULLIF(EXCLUDED.host, ''), openedu_v2_courses.host),
-                          title = COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_courses.title),
-                          updated_at = NOW()
-            """,
-            course_id,
-            str(context.get('host') or ''),
-            str(course.get('courseTitle') or context.get('title') or ''),
-        )
+        host = str(context.get('host') or '')
+        course_title = str(course.get('courseTitle') or context.get('title') or '')
+        course_cache_key = (course_id, host, course_title)
+        if cache is None or course_cache_key not in cache['courses']:
+            await conn.execute(
+                """
+                INSERT INTO openedu_v2_courses (course_id, host, title, updated_at)
+                VALUES ($1, $2, $3, NOW())
+                ON CONFLICT (course_id)
+                DO UPDATE SET host = COALESCE(NULLIF(EXCLUDED.host, ''), openedu_v2_courses.host),
+                              title = COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_courses.title),
+                              updated_at = NOW()
+                """,
+                course_id,
+                host,
+                course_title,
+            )
+            if cache is not None:
+                cache['courses'].add(course_cache_key)
 
         chapter_id = str(course.get('chapterId') or '').strip()
         if chapter_id:
-            await conn.execute(
-                """
-                INSERT INTO openedu_v2_chapters (course_id, chapter_id, title, updated_at)
-                VALUES ($1, $2, $3, NOW())
-                ON CONFLICT (course_id, chapter_id)
-                DO UPDATE SET title = COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_chapters.title),
-                              updated_at = NOW()
-                """,
-                course_id,
-                chapter_id,
-                str(course.get('chapterTitle') or ''),
-            )
+            chapter_title = str(course.get('chapterTitle') or '')
+            chapter_cache_key = (course_id, chapter_id, chapter_title)
+            if cache is None or chapter_cache_key not in cache['chapters']:
+                await conn.execute(
+                    """
+                    INSERT INTO openedu_v2_chapters (course_id, chapter_id, title, updated_at)
+                    VALUES ($1, $2, $3, NOW())
+                    ON CONFLICT (course_id, chapter_id)
+                    DO UPDATE SET title = COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_chapters.title),
+                                  updated_at = NOW()
+                    """,
+                    course_id,
+                    chapter_id,
+                    chapter_title,
+                )
+                if cache is not None:
+                    cache['chapters'].add(chapter_cache_key)
 
         sequential_id = str(course.get('sequentialId') or '').strip()
         if sequential_id:
-            await conn.execute(
-                """
-                INSERT INTO openedu_v2_sequentials (course_id, chapter_id, sequential_id, title, updated_at)
-                VALUES ($1, $2, $3, $4, NOW())
-                ON CONFLICT (course_id, sequential_id)
-                DO UPDATE SET chapter_id = COALESCE(NULLIF(EXCLUDED.chapter_id, ''), openedu_v2_sequentials.chapter_id),
-                              title = COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_sequentials.title),
-                              updated_at = NOW()
-                """,
-                course_id,
-                chapter_id,
-                sequential_id,
-                str(course.get('sequentialTitle') or ''),
-            )
+            sequential_title = str(course.get('sequentialTitle') or '')
+            sequential_cache_key = (course_id, chapter_id, sequential_id, sequential_title)
+            if cache is None or sequential_cache_key not in cache['sequentials']:
+                await conn.execute(
+                    """
+                    INSERT INTO openedu_v2_sequentials (course_id, chapter_id, sequential_id, title, updated_at)
+                    VALUES ($1, $2, $3, $4, NOW())
+                    ON CONFLICT (course_id, sequential_id)
+                    DO UPDATE SET chapter_id = COALESCE(NULLIF(EXCLUDED.chapter_id, ''), openedu_v2_sequentials.chapter_id),
+                                  title = COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_sequentials.title),
+                                  updated_at = NOW()
+                    """,
+                    course_id,
+                    chapter_id,
+                    sequential_id,
+                    sequential_title,
+                )
+                if cache is not None:
+                    cache['sequentials'].add(sequential_cache_key)
 
         vertical_id = str(course.get('verticalId') or '').strip()
         if vertical_id:
-            await conn.execute(
-                """
-                INSERT INTO openedu_v2_verticals (course_id, chapter_id, sequential_id, vertical_id, title, updated_at)
-                VALUES ($1, $2, $3, $4, $5, NOW())
-                ON CONFLICT (course_id, vertical_id)
-                DO UPDATE SET chapter_id = COALESCE(NULLIF(EXCLUDED.chapter_id, ''), openedu_v2_verticals.chapter_id),
-                              sequential_id = COALESCE(NULLIF(EXCLUDED.sequential_id, ''), openedu_v2_verticals.sequential_id),
-                              title = COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_verticals.title),
-                              updated_at = NOW()
-                """,
-                course_id,
-                chapter_id,
-                sequential_id,
-                vertical_id,
-                str(course.get('verticalTitle') or ''),
-            )
+            vertical_title = str(course.get('verticalTitle') or '')
+            vertical_cache_key = (course_id, chapter_id, sequential_id, vertical_id, vertical_title)
+            if cache is None or vertical_cache_key not in cache['verticals']:
+                await conn.execute(
+                    """
+                    INSERT INTO openedu_v2_verticals (course_id, chapter_id, sequential_id, vertical_id, title, updated_at)
+                    VALUES ($1, $2, $3, $4, $5, NOW())
+                    ON CONFLICT (course_id, vertical_id)
+                    DO UPDATE SET chapter_id = COALESCE(NULLIF(EXCLUDED.chapter_id, ''), openedu_v2_verticals.chapter_id),
+                                  sequential_id = COALESCE(NULLIF(EXCLUDED.sequential_id, ''), openedu_v2_verticals.sequential_id),
+                                  title = COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_verticals.title),
+                                  updated_at = NOW()
+                    """,
+                    course_id,
+                    chapter_id,
+                    sequential_id,
+                    vertical_id,
+                    vertical_title,
+                )
+                if cache is not None:
+                    cache['verticals'].add(vertical_cache_key)
 
     async def upsert_openedu_v2_attempt(self, payload: dict[str, Any], user_id: int | None = None) -> dict[str, int]:
         assert self.pool is not None
@@ -1855,15 +2133,34 @@ class Database:
         completed = bool(payload.get('completed', False))
         participant_key = str(context.get('participantKey') or '').strip() or 'anonymous'
         actor_key = f'user:{user_id}' if user_id is not None else f'participant:{participant_key}'
-        fingerprint = self._compute_attempt_fingerprint(context, questions, actor_key)
+        fingerprint = self._compute_attempt_fingerprint(
+            context,
+            questions,
+            actor_key,
+            completed=completed,
+            include_v2_meta=True,
+        )
         accepted = 0
         quarantined = 0
+        verified_contributions = 0
+
+        # Sort questions deterministically by question_key to avoid pg_advisory_xact_lock deadlocks.
+        ordered_questions = sorted(
+            [q for q in questions if isinstance(q, dict) and str(q.get('questionKey') or '').strip()],
+            key=lambda q: str(q.get('questionKey') or '').strip(),
+        )
 
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 await self._touch_user_client_meta(conn, user_id, client)
-                first_course = (questions[0].get('course') if questions else {}) or {}
-                await self._upsert_openedu_v2_hierarchy(conn, context, first_course)
+                hierarchy_cache: dict[str, set[tuple[str, ...]]] = {
+                    'courses': set(),
+                    'chapters': set(),
+                    'sequentials': set(),
+                    'verticals': set(),
+                }
+                first_course = (ordered_questions[0].get('course') if ordered_questions else {}) or {}
+                await self._upsert_openedu_v2_hierarchy(conn, context, first_course, cache=hierarchy_cache)
                 await conn.execute(
                     """
                     INSERT INTO openedu_v2_tests
@@ -1912,31 +2209,15 @@ class Database:
                 if not inserted_attempt:
                     return {'accepted': 0, 'quarantined': 0, 'duplicate': 1}
 
-                for question in questions:
+                for question in ordered_questions:
                     question_key = str(question.get('questionKey') or '').strip()
                     if not question_key:
                         continue
 
                     course = question.get('course') or {}
-                    await self._upsert_openedu_v2_hierarchy(conn, context, course)
+                    await self._upsert_openedu_v2_hierarchy(conn, context, course, cache=hierarchy_cache)
                     answers = question.get('answers', [])
-                    raw_answer_entries = []
-                    for answer_index, answer in enumerate(answers):
-                        answer_key = str(answer.get('answerKey') or answer.get('answerFingerprint') or '').strip()
-                        if not answer_key:
-                            continue
-                        answer_text = sanitize_answer_text(str(answer.get('answerText') or ''))
-                        raw_answer_entries.append({
-                            'answer_key': answer_key,
-                            'answer_text': answer_text,
-                            'answer_norm': normalize_answer_text(answer_text),
-                            'answer_fingerprint': str(answer.get('answerFingerprint') or ''),
-                            'selected': bool(answer.get('selected')),
-                            'correct': bool(answer.get('correct')),
-                            'incorrect': bool(answer.get('incorrect')),
-                            'input_type': str(answer.get('inputType') or ''),
-                            'order_index': answer_index,
-                        })
+                    raw_answer_entries = self._dedupe_v2_answer_entries(answers, self._pick_answer_text)
 
                     answer_texts = [
                         entry['answer_text']
@@ -2007,8 +2288,6 @@ class Database:
                     prev_correct = bool(previous_state['is_correct']) if previous_state else False
                     verified_key_list = merge_key_order(current_verified_list, list(previous_state['verified_answer_keys'] or []) if previous_state else [])
                     incorrect_key_list = merge_key_order(current_incorrect_list, list(previous_state['incorrect_answer_keys'] or []) if previous_state else [])
-                    verified_keys = set(verified_key_list)
-                    incorrect_keys = set(incorrect_key_list)
                     if prev_correct:
                         question_correct = True
                     completed_delta = 1 if question_correct and not prev_correct else 0
@@ -2033,6 +2312,7 @@ class Database:
                                       build_id = COALESCE(NULLIF(EXCLUDED.build_id, ''), openedu_v2_questions.build_id),
                                       parser_version = COALESCE(NULLIF(EXCLUDED.parser_version, ''), openedu_v2_questions.parser_version),
                                       parser_source = COALESCE(NULLIF(EXCLUDED.parser_source, ''), openedu_v2_questions.parser_source),
+                                      raw_type = COALESCE(NULLIF(EXCLUDED.raw_type, ''), openedu_v2_questions.raw_type),
                                       parse_confidence = GREATEST(openedu_v2_questions.parse_confidence, EXCLUDED.parse_confidence),
                                       completed_count = openedu_v2_questions.completed_count + $18,
                                       updated_at = NOW()
@@ -2060,6 +2340,7 @@ class Database:
                     selected_increment_keys = selected_keys - prev_selected
                     verified_increment_keys = current_verified - prev_verified
                     incorrect_increment_keys = current_incorrect - prev_incorrect
+                    verified_contributions += len(verified_increment_keys)
                     stored_selected_key_list = merge_key_order(selected_key_list, list(previous_state['selected_answer_keys'] or []) if previous_state else [])
 
                     for entry in raw_answer_entries:
@@ -2130,9 +2411,137 @@ class Database:
                         str(client.get('parserVersion') or ''),
                     )
 
+                if user_id is not None:
+                    await conn.execute(
+                        """
+                        INSERT INTO user_daily_activity
+                            (activity_date, user_id, queries_count, attempts_count, verified_contributions, updated_at)
+                        VALUES (CURRENT_DATE, $1, 0, 1, $2, NOW())
+                        ON CONFLICT (activity_date, user_id)
+                        DO UPDATE SET attempts_count = user_daily_activity.attempts_count + 1,
+                                      verified_contributions = user_daily_activity.verified_contributions + EXCLUDED.verified_contributions,
+                                      updated_at = NOW()
+                        """,
+                        user_id,
+                        verified_contributions,
+                    )
+
         return {'accepted': accepted, 'quarantined': quarantined, 'duplicate': 0}
 
-    async def query_openedu_v2_stats(self, test_key: str, question_keys: list[str]) -> dict[str, Any]:
+    @staticmethod
+    def _sort_v2_answer_list(items: list[dict[str, Any]]) -> None:
+        items.sort(
+            key=lambda item: (
+                -int(item.get('count') or 0),
+                item.get('orderIndex') is None,
+                int(item.get('orderIndex') if item.get('orderIndex') is not None else 0),
+                str(item.get('answerKey') or ''),
+            )
+        )
+
+    @classmethod
+    def _build_v2_stats_entry(
+        cls,
+        completed_count: int,
+        stat_rows: list[Any],
+        order_lookup: dict[str, int] | None = None,
+        *,
+        match_source: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            'completedCount': int(completed_count or 0),
+            'verifiedAnswers': [],
+            'incorrectAnswers': [],
+            'fallbackAnswers': [],
+        }
+        orders = order_lookup or {}
+        for row in stat_rows:
+            v = int(row['verified_count'] or 0)
+            i = int(row['incorrect_count'] or 0)
+            f = int(row['fallback_count'] or 0)
+            order_index = orders.get(row['answer_key'])
+            order_payload = {'orderIndex': order_index} if order_index is not None else {}
+            if v > 0:
+                entry['verifiedAnswers'].append(
+                    {'answerKey': row['answer_key'], 'answerText': row['answer_text'], 'count': v, **order_payload}
+                )
+            if i > 0:
+                entry['incorrectAnswers'].append(
+                    {'answerKey': row['answer_key'], 'answerText': row['answer_text'], 'count': i, **order_payload}
+                )
+            if f > 0:
+                entry['fallbackAnswers'].append(
+                    {'answerKey': row['answer_key'], 'answerText': row['answer_text'], 'count': f, **order_payload}
+                )
+        for key in ('verifiedAnswers', 'incorrectAnswers', 'fallbackAnswers'):
+            cls._sort_v2_answer_list(entry[key])
+        has_any = bool(entry['verifiedAnswers'] or entry['incorrectAnswers'] or entry['fallbackAnswers'])
+        if has_any and match_source:
+            entry['matchSource'] = match_source
+        if extra:
+            entry.update(extra)
+        return entry
+
+    async def _fetch_v2_stats_for_pairs(
+        self,
+        conn,
+        pairs: list[tuple[str, str]],
+    ) -> tuple[dict[tuple[str, str], list[Any]], dict[tuple[str, str], dict[str, int]]]:
+        if not pairs:
+            return {}, {}
+        unique_pairs = list(dict.fromkeys(pairs))
+        test_keys = [p[0] for p in unique_pairs]
+        question_keys = [p[1] for p in unique_pairs]
+
+        stat_rows = await conn.fetch(
+            """
+            SELECT a.test_key, a.question_key, a.answer_key, a.answer_text,
+                   a.verified_count, a.incorrect_count, a.fallback_count
+            FROM openedu_v2_answers a
+            JOIN unnest($1::text[], $2::text[]) AS p(test_key, question_key)
+                ON a.test_key = p.test_key AND a.question_key = p.question_key
+            ORDER BY a.test_key, a.question_key, a.verified_count DESC, a.incorrect_count DESC, a.fallback_count DESC
+            """,
+            test_keys,
+            question_keys,
+        )
+        order_rows = await conn.fetch(
+            """
+            SELECT test_key, question_key, verified_answer_keys
+            FROM (
+                SELECT ps.test_key,
+                       ps.question_key,
+                       ps.verified_answer_keys,
+                       ROW_NUMBER() OVER (PARTITION BY ps.test_key, ps.question_key ORDER BY ps.updated_at DESC) AS rn
+                FROM openedu_v2_participant_question_state ps
+                JOIN unnest($1::text[], $2::text[]) AS p(test_key, question_key)
+                    ON ps.test_key = p.test_key AND ps.question_key = p.question_key
+                WHERE ps.is_correct
+                  AND array_length(ps.verified_answer_keys, 1) > 0
+            ) ranked
+            WHERE rn = 1
+            """,
+            test_keys,
+            question_keys,
+        )
+        stats_by_pair: dict[tuple[str, str], list[Any]] = {}
+        for row in stat_rows:
+            stats_by_pair.setdefault((row['test_key'], row['question_key']), []).append(row)
+        order_by_pair: dict[tuple[str, str], dict[str, int]] = {}
+        for row in order_rows:
+            order_by_pair[(row['test_key'], row['question_key'])] = {
+                str(answer_key): index
+                for index, answer_key in enumerate(row['verified_answer_keys'] or [])
+            }
+        return stats_by_pair, order_by_pair
+
+    async def query_openedu_v2_stats(
+        self,
+        test_key: str,
+        question_keys: list[str],
+        questions: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         assert self.pool is not None
         if not question_keys:
             return {}
@@ -2171,41 +2580,357 @@ class Database:
                 question_keys,
             )
 
-        completed_map = {row['question_key']: int(row['completed_count']) for row in question_rows}
-        order_map = {
-            row['question_key']: {
-                str(answer_key): index
-                for index, answer_key in enumerate(row['verified_answer_keys'] or [])
+            completed_map = {row['question_key']: int(row['completed_count']) for row in question_rows}
+            order_map = {
+                row['question_key']: {
+                    str(answer_key): index
+                    for index, answer_key in enumerate(row['verified_answer_keys'] or [])
+                }
+                for row in order_rows
             }
-            for row in order_rows
-        }
-        result = {
-            qk: {'completedCount': completed_map.get(qk, 0), 'verifiedAnswers': [], 'incorrectAnswers': [], 'fallbackAnswers': []}
-            for qk in question_keys
-        }
-        for row in stat_rows:
-            entry = result.get(row['question_key'])
-            if not entry:
-                continue
-            v = int(row['verified_count'])
-            i = int(row['incorrect_count'])
-            f = int(row['fallback_count'])
-            order_index = order_map.get(row['question_key'], {}).get(row['answer_key'])
-            order_payload = {'orderIndex': order_index} if order_index is not None else {}
-            if v > 0:
-                entry['verifiedAnswers'].append({'answerKey': row['answer_key'], 'answerText': row['answer_text'], 'count': v, **order_payload})
-            if i > 0:
-                entry['incorrectAnswers'].append({'answerKey': row['answer_key'], 'answerText': row['answer_text'], 'count': i, **order_payload})
-            if f > 0:
-                entry['fallbackAnswers'].append({'answerKey': row['answer_key'], 'answerText': row['answer_text'], 'count': f, **order_payload})
-        for entry in result.values():
-            for key in ('verifiedAnswers', 'incorrectAnswers', 'fallbackAnswers'):
-                entry[key].sort(key=lambda item: (
-                    item.get('orderIndex') is None,
-                    int(item.get('orderIndex') if item.get('orderIndex') is not None else 0),
-                    -int(item.get('count') or 0),
-                ))
+            stats_by_qk: dict[str, list[Any]] = {}
+            for row in stat_rows:
+                stats_by_qk.setdefault(row['question_key'], []).append(row)
+
+            result: dict[str, Any] = {}
+            for qk in question_keys:
+                result[qk] = self._build_v2_stats_entry(
+                    completed_map.get(qk, 0),
+                    stats_by_qk.get(qk, []),
+                    order_map.get(qk),
+                    match_source='exact',
+                )
+
+            if not questions:
+                return result
+
+            # Identify missing questions that have lookup metadata for fallback matching.
+            missing_items: list[dict[str, Any]] = []
+            for q in questions:
+                if not isinstance(q, dict):
+                    continue
+                qk = str(q.get('questionKey') or '').strip()
+                if not qk or qk not in result:
+                    continue
+                entry = result[qk]
+                if entry['verifiedAnswers'] or entry['incorrectAnswers'] or entry['fallbackAnswers']:
+                    continue
+                prompt_raw = str(q.get('prompt') or '')
+                answers_raw = [str(a) for a in (q.get('answers') or []) if a is not None]
+                client_fp = str(q.get('questionFingerprint') or '').strip()
+                server_fp = compute_question_fingerprint(prompt_raw, answers_raw) if (prompt_raw or answers_raw) else ''
+                fingerprints = [fp for fp in dict.fromkeys([client_fp, server_fp]) if fp]
+                prompt_norm = normalize_prompt(sanitize_question_prompt(prompt_raw, answers_raw)) if prompt_raw else ''
+                prompt_norm_lookup = prompt_norm if len(prompt_norm) >= 12 else ''
+                if not fingerprints and not prompt_norm_lookup:
+                    continue
+                course = q.get('course') or {}
+                course_id = str(course.get('courseId') or '').strip() if isinstance(course, dict) else ''
+                missing_items.append({
+                    'questionKey': qk,
+                    'fingerprints': fingerprints,
+                    'promptNorm': prompt_norm_lookup,
+                    'courseId': course_id,
+                })
+
+            if not missing_items:
+                return result
+
+            all_fps = list(dict.fromkeys(fp for item in missing_items for fp in item['fingerprints']))
+            all_prompts = list(dict.fromkeys(item['promptNorm'] for item in missing_items if item['promptNorm']))
+
+            same_test_candidates = await conn.fetch(
+                """
+                SELECT q.test_key,
+                       q.question_key,
+                       q.question_fingerprint,
+                       q.prompt_norm,
+                       q.completed_count,
+                       COALESCE(SUM(a.verified_count), 0) AS verified_sum,
+                       COALESCE(SUM(a.incorrect_count), 0) AS incorrect_sum,
+                       COALESCE(SUM(a.fallback_count), 0) AS fallback_sum,
+                       q.updated_at
+                FROM openedu_v2_questions q
+                JOIN openedu_v2_answers a
+                    ON a.test_key = q.test_key AND a.question_key = q.question_key
+                WHERE q.test_key = $1
+                  AND (
+                      ($2::text[] != '{}' AND q.question_fingerprint != '' AND q.question_fingerprint = ANY($2::text[]))
+                      OR ($3::text[] != '{}' AND q.prompt_norm != '' AND q.prompt_norm = ANY($3::text[]))
+                  )
+                GROUP BY q.test_key, q.question_key, q.question_fingerprint, q.prompt_norm, q.completed_count, q.updated_at
+                HAVING COALESCE(SUM(a.verified_count + a.incorrect_count + a.fallback_count), 0) > 0
+                """,
+                test_key,
+                all_fps,
+                all_prompts,
+            )
+
+            def _pick_best_candidate(
+                item: dict[str, Any],
+                candidates: list[Any],
+                *,
+                exclude_same_pair: bool,
+            ) -> Any | None:
+                fp_set = set(item['fingerprints'])
+                pnorm = item['promptNorm']
+                best = None
+                best_rank = None
+                for cand in candidates:
+                    if exclude_same_pair and cand['test_key'] == test_key and cand['question_key'] == item['questionKey']:
+                        continue
+                    fp_hit = bool(fp_set and cand['question_fingerprint'] in fp_set)
+                    prompt_hit = bool(pnorm and cand['prompt_norm'] == pnorm)
+                    if not fp_hit and not prompt_hit:
+                        continue
+                    rank = (
+                        1 if fp_hit else 0,
+                        1 if int(cand['verified_sum'] or 0) > 0 else 0,
+                        int(cand['verified_sum'] or 0),
+                        int(cand['completed_count'] or 0),
+                        int(cand['fallback_sum'] or 0),
+                    )
+                    if best_rank is None or rank > best_rank:
+                        best_rank = rank
+                        best = cand
+                return best
+
+            fingerprint_matches: dict[str, Any] = {}
+            still_missing: list[dict[str, Any]] = []
+            for item in missing_items:
+                best = _pick_best_candidate(item, same_test_candidates, exclude_same_pair=True)
+                if best is not None:
+                    fingerprint_matches[item['questionKey']] = best
+                else:
+                    still_missing.append(item)
+
+            if fingerprint_matches:
+                pairs = [(m['test_key'], m['question_key']) for m in fingerprint_matches.values()]
+                stats_by_pair, order_by_pair = await self._fetch_v2_stats_for_pairs(conn, pairs)
+                for qk, matched in fingerprint_matches.items():
+                    pair = (matched['test_key'], matched['question_key'])
+                    result[qk] = self._build_v2_stats_entry(
+                        int(matched['completed_count'] or 0),
+                        stats_by_pair.get(pair, []),
+                        order_by_pair.get(pair),
+                        match_source='fingerprint',
+                        extra={'matchedQuestionKey': matched['question_key']},
+                    )
+
+            if still_missing:
+                default_course_id = ''
+                if any(not item['courseId'] for item in still_missing):
+                    default_course_id = str(
+                        await conn.fetchval(
+                            "SELECT course_id FROM openedu_v2_tests WHERE test_key = $1",
+                            test_key,
+                        )
+                        or ''
+                    ).strip()
+                course_missing = []
+                for item in still_missing:
+                    cid = item['courseId'] or default_course_id
+                    if cid:
+                        course_missing.append({**item, 'courseId': cid})
+
+                if course_missing:
+                    course_ids = list(dict.fromkeys(item['courseId'] for item in course_missing))
+                    rem_fps = list(dict.fromkeys(fp for item in course_missing for fp in item['fingerprints']))
+                    rem_prompts = list(dict.fromkeys(item['promptNorm'] for item in course_missing if item['promptNorm']))
+                    course_candidates = await conn.fetch(
+                        """
+                        SELECT q.course_id,
+                               q.test_key,
+                               q.question_key,
+                               q.question_fingerprint,
+                               q.prompt_norm,
+                               q.completed_count,
+                               COALESCE(SUM(a.verified_count), 0) AS verified_sum,
+                               COALESCE(SUM(a.incorrect_count), 0) AS incorrect_sum,
+                               COALESCE(SUM(a.fallback_count), 0) AS fallback_sum,
+                               q.updated_at
+                        FROM openedu_v2_questions q
+                        JOIN openedu_v2_answers a
+                            ON a.test_key = q.test_key AND a.question_key = q.question_key
+                        WHERE q.course_id = ANY($1::text[])
+                          AND (
+                              ($2::text[] != '{}' AND q.question_fingerprint != '' AND q.question_fingerprint = ANY($2::text[]))
+                              OR ($3::text[] != '{}' AND q.prompt_norm != '' AND q.prompt_norm = ANY($3::text[]))
+                          )
+                        GROUP BY q.course_id, q.test_key, q.question_key, q.question_fingerprint, q.prompt_norm, q.completed_count, q.updated_at
+                        HAVING COALESCE(SUM(a.verified_count + a.incorrect_count + a.fallback_count), 0) > 0
+                        """,
+                        course_ids,
+                        rem_fps,
+                        rem_prompts,
+                    )
+                    candidates_by_course: dict[str, list[Any]] = {}
+                    for cand in course_candidates:
+                        candidates_by_course.setdefault(cand['course_id'], []).append(cand)
+
+                    course_matches: dict[str, Any] = {}
+                    for item in course_missing:
+                        best = _pick_best_candidate(
+                            item,
+                            candidates_by_course.get(item['courseId'], []),
+                            exclude_same_pair=True,
+                        )
+                        if best is not None:
+                            course_matches[item['questionKey']] = best
+
+                    if course_matches:
+                        pairs = [(m['test_key'], m['question_key']) for m in course_matches.values()]
+                        stats_by_pair, order_by_pair = await self._fetch_v2_stats_for_pairs(conn, pairs)
+                        for qk, matched in course_matches.items():
+                            pair = (matched['test_key'], matched['question_key'])
+                            result[qk] = self._build_v2_stats_entry(
+                                int(matched['completed_count'] or 0),
+                                stats_by_pair.get(pair, []),
+                                order_by_pair.get(pair),
+                                match_source='course_fallback',
+                                extra={
+                                    'matchedQuestionKey': matched['question_key'],
+                                    'matchedTestKey': matched['test_key'],
+                                },
+                            )
+
         return result
+
+    async def record_v2_query_metrics(
+        self,
+        test_key: str,
+        questions: list[dict[str, Any]],
+        stats: dict[str, Any],
+        user_id: int | None = None,
+    ) -> None:
+        if self.pool is None:
+            return
+        buckets: dict[tuple[str, str], dict[str, int]] = {}
+        fallback_course_id = ''
+
+        items_to_measure: list[tuple[str, str, str, int]] = []
+        if questions:
+            for q in questions:
+                if not isinstance(q, dict):
+                    continue
+                qk = str(q.get('questionKey') or '').strip()
+                if not qk:
+                    continue
+                course = q.get('course') or {}
+                cid = str(course.get('courseId') or '').strip() if isinstance(course, dict) else ''
+                qtype = str(q.get('questionType') or 'unknown').strip().lower() or 'unknown'
+                answers_len = int(q.get('rawAnswersLen') or len(q.get('answers') or []))
+                items_to_measure.append((qk, cid, qtype, answers_len))
+        else:
+            for qk in stats.keys():
+                items_to_measure.append((str(qk), '', 'unknown', 0))
+
+        async with self.pool.acquire() as conn:
+            if any(not cid for _, cid, _, _ in items_to_measure):
+                fallback_course_id = str(
+                    await conn.fetchval(
+                        "SELECT course_id FROM openedu_v2_tests WHERE test_key = $1",
+                        test_key,
+                    )
+                    or ''
+                ).strip()
+
+            for qk, cid, qtype, answers_len in items_to_measure:
+                resolved_cid = cid or fallback_course_id
+                entry = stats.get(qk) or {}
+                has_verified = bool(entry.get('verifiedAnswers'))
+                has_fallback = bool(entry.get('fallbackAnswers'))
+                has_incorrect = bool(entry.get('incorrectAnswers'))
+                key = (resolved_cid, qtype)
+                bucket = buckets.setdefault(
+                    key,
+                    {
+                        'queries_total': 0,
+                        'verified_hits': 0,
+                        'fallback_hits': 0,
+                        'incorrect_only_hits': 0,
+                        'misses': 0,
+                        'max_answers_len': 0,
+                    },
+                )
+                bucket['queries_total'] += 1
+                if has_verified:
+                    bucket['verified_hits'] += 1
+                elif has_fallback:
+                    bucket['fallback_hits'] += 1
+                elif has_incorrect:
+                    bucket['incorrect_only_hits'] += 1
+                else:
+                    bucket['misses'] += 1
+                if answers_len > bucket['max_answers_len']:
+                    bucket['max_answers_len'] = answers_len
+
+            for (cid, qtype), counts in buckets.items():
+                await conn.execute(
+                    """
+                    INSERT INTO openedu_v2_query_metrics_daily
+                        (metric_date, course_id, question_type, queries_total, verified_hits,
+                         fallback_hits, incorrect_only_hits, misses, max_answers_len, updated_at)
+                    VALUES (CURRENT_DATE, $1, $2, $3, $4, $5, $6, $7, $8, NOW())
+                    ON CONFLICT (metric_date, course_id, question_type)
+                    DO UPDATE SET queries_total = openedu_v2_query_metrics_daily.queries_total + EXCLUDED.queries_total,
+                                  verified_hits = openedu_v2_query_metrics_daily.verified_hits + EXCLUDED.verified_hits,
+                                  fallback_hits = openedu_v2_query_metrics_daily.fallback_hits + EXCLUDED.fallback_hits,
+                                  incorrect_only_hits = openedu_v2_query_metrics_daily.incorrect_only_hits + EXCLUDED.incorrect_only_hits,
+                                  misses = openedu_v2_query_metrics_daily.misses + EXCLUDED.misses,
+                                  max_answers_len = GREATEST(openedu_v2_query_metrics_daily.max_answers_len, EXCLUDED.max_answers_len),
+                                  updated_at = NOW()
+                    """,
+                    cid,
+                    qtype,
+                    counts['queries_total'],
+                    counts['verified_hits'],
+                    counts['fallback_hits'],
+                    counts['incorrect_only_hits'],
+                    counts['misses'],
+                    counts['max_answers_len'],
+                )
+
+            if user_id is not None:
+                await conn.execute(
+                    """
+                    INSERT INTO user_daily_activity
+                        (activity_date, user_id, queries_count, attempts_count, verified_contributions, updated_at)
+                    VALUES (CURRENT_DATE, $1, 1, 0, 0, NOW())
+                    ON CONFLICT (activity_date, user_id)
+                    DO UPDATE SET queries_count = user_daily_activity.queries_count + 1,
+                                  updated_at = NOW()
+                    """,
+                    user_id,
+                )
+
+    async def record_api_error_metric(
+        self,
+        endpoint: str,
+        status_code: int,
+        error_type: str = '',
+    ) -> None:
+        if self.pool is None:
+            return
+        clean_endpoint = str(endpoint or '')[:160]
+        clean_error_type = str(error_type or '')[:96]
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO api_error_metrics_daily
+                        (metric_date, endpoint, status_code, error_type, count, updated_at)
+                    VALUES (CURRENT_DATE, $1, $2, $3, 1, NOW())
+                    ON CONFLICT (metric_date, endpoint, status_code, error_type)
+                    DO UPDATE SET count = api_error_metrics_daily.count + 1,
+                                  updated_at = NOW()
+                    """,
+                    clean_endpoint,
+                    int(status_code),
+                    clean_error_type,
+                )
+        except Exception as exc:
+            logger.debug('Failed to record api error metric: %s', exc)
 
     async def write_client_log_v2(self, payload: dict[str, Any], user_id: int | None = None) -> None:
         assert self.pool is not None
@@ -2632,11 +3357,71 @@ class Database:
                     (SELECT COUNT(*) FROM openedu_v2_tests) AS v2_tests_count,
                     (SELECT COUNT(*) FROM openedu_v2_questions) AS v2_questions_count,
                     (SELECT COUNT(*) FROM openedu_v2_attempts) AS v2_attempts_count,
+                    (SELECT COUNT(*) FROM openedu_v2_attempts WHERE created_at > NOW() - INTERVAL '24 hours') AS v2_attempts_24h,
+                    (SELECT COUNT(*) FROM openedu_v2_attempts WHERE created_at > NOW() - INTERVAL '7 days') AS v2_attempts_7d,
+                    (SELECT COALESCE(SUM(verified_count), 0) FROM openedu_v2_answers) AS v2_verified_answers_count,
+                    (SELECT COALESCE(SUM(incorrect_count), 0) FROM openedu_v2_answers) AS v2_incorrect_answers_count,
+                    (SELECT COALESCE(SUM(fallback_count), 0) FROM openedu_v2_answers) AS v2_fallback_answers_count,
                     (SELECT COUNT(*) FROM openedu_v2_parse_reports) AS v2_parse_reports_count,
                     (SELECT COALESCE(SUM(count), 0) FROM extension_event_counters WHERE event_name = 'extension_installed') AS extension_installs_count,
                     (SELECT COALESCE(SUM(count), 0) FROM extension_event_counters WHERE event_name = 'extension_installed' AND auth_mode IN ('anonymous', 'moodle-only')) AS anonymous_extension_installs_count,
                     (SELECT COALESCE(SUM(count), 0) FROM extension_event_counters WHERE event_name = 'moodle_only_enabled') AS moodle_only_count,
                     (SELECT COALESCE(SUM(count), 0) FROM extension_event_counters WHERE event_name = 'popup_opened' AND event_date = CURRENT_DATE) AS popup_opens_today
+                """
+            )
+            top_v2_courses = await conn.fetch(
+                """
+                WITH attempt_counts AS (
+                    SELECT t.course_id, COUNT(a.id) AS attempts_count
+                    FROM openedu_v2_tests t
+                    JOIN openedu_v2_attempts a ON a.test_key = t.test_key
+                    WHERE t.course_id != ''
+                    GROUP BY t.course_id
+                ),
+                question_counts AS (
+                    SELECT course_id,
+                           COUNT(*) AS question_count,
+                           COALESCE(SUM(completed_count), 0) AS completed_count
+                    FROM openedu_v2_questions
+                    WHERE course_id != ''
+                    GROUP BY course_id
+                )
+                SELECT c.course_id,
+                       c.host,
+                       c.title,
+                       COALESCE(q.question_count, 0) AS question_count,
+                       COALESCE(q.completed_count, 0) AS completed_count,
+                       COALESCE(a.attempts_count, 0) AS attempts_count,
+                       c.updated_at
+                FROM openedu_v2_courses c
+                LEFT JOIN question_counts q ON q.course_id = c.course_id
+                LEFT JOIN attempt_counts a ON a.course_id = c.course_id
+                ORDER BY attempts_count DESC, question_count DESC, c.updated_at DESC
+                LIMIT 15
+                """
+            )
+            top_v2_tests = await conn.fetch(
+                """
+                SELECT t.test_key, t.host, t.path, t.title, t.course_id,
+                       COALESCE(SUM(q.completed_count), 0) AS completed_count,
+                       COUNT(DISTINCT q.question_key) AS question_count
+                FROM openedu_v2_tests t
+                LEFT JOIN openedu_v2_questions q ON q.test_key = t.test_key
+                GROUP BY t.test_key, t.host, t.path, t.title, t.course_id
+                ORDER BY completed_count DESC, question_count DESC, t.updated_at DESC
+                LIMIT 15
+                """
+            )
+            latest_v2_attempts = await conn.fetch(
+                """
+                SELECT a.id, a.test_key, a.completed, a.extension_version, a.parser_version, a.created_at,
+                       t.host, t.path, t.title, t.course_id,
+                       u.id AS user_id, u.telegram_username, u.telegram_first_name, u.telegram_id
+                FROM openedu_v2_attempts a
+                LEFT JOIN openedu_v2_tests t ON t.test_key = a.test_key
+                LEFT JOIN users u ON u.id = a.user_id
+                ORDER BY a.created_at DESC
+                LIMIT 15
                 """
             )
             top_tests = await conn.fetch(
@@ -2653,7 +3438,8 @@ class Database:
             )
             latest_users = await conn.fetch(
                 """
-                SELECT id, telegram_id, telegram_username, telegram_first_name, is_active, last_active_at
+                SELECT id, telegram_id, telegram_username, telegram_first_name, is_active,
+                       latest_extension_version, last_active_at
                 FROM users
                 ORDER BY last_active_at DESC
                 LIMIT 8
@@ -2672,9 +3458,295 @@ class Database:
             )
         return {
             'counters': dict(counters or {}),
+            'top_v2_courses': [dict(r) for r in top_v2_courses],
+            'top_v2_tests': [dict(r) for r in top_v2_tests],
+            'latest_v2_attempts': [dict(r) for r in latest_v2_attempts],
             'top_tests': [dict(r) for r in top_tests],
             'latest_users': [dict(r) for r in latest_users],
             'latest_attempts': [dict(r) for r in latest_attempts],
+        }
+
+    async def get_admin_metrics(self) -> dict[str, Any]:
+        assert self.pool is not None
+        async with self.pool.acquire() as conn:
+            hit_rate_daily_rows = await conn.fetch(
+                """
+                SELECT metric_date,
+                       COALESCE(SUM(queries_total), 0) AS queries_total,
+                       COALESCE(SUM(verified_hits), 0) AS verified_hits,
+                       COALESCE(SUM(fallback_hits), 0) AS fallback_hits,
+                       COALESCE(SUM(incorrect_only_hits), 0) AS incorrect_only_hits,
+                       COALESCE(SUM(misses), 0) AS misses,
+                       COALESCE(MAX(max_answers_len), 0) AS max_answers_len
+                FROM openedu_v2_query_metrics_daily
+                WHERE metric_date >= CURRENT_DATE - INTERVAL '30 days'
+                GROUP BY metric_date
+                ORDER BY metric_date DESC
+                """
+            )
+            hit_rate_by_course_rows = await conn.fetch(
+                """
+                SELECT m.course_id,
+                       COALESCE(c.title, '') AS course_title,
+                       COALESCE(SUM(m.queries_total), 0) AS queries_total,
+                       COALESCE(SUM(m.verified_hits), 0) AS verified_hits,
+                       COALESCE(SUM(m.fallback_hits), 0) AS fallback_hits,
+                       COALESCE(SUM(m.incorrect_only_hits), 0) AS incorrect_only_hits,
+                       COALESCE(SUM(m.misses), 0) AS misses,
+                       COALESCE(MAX(m.max_answers_len), 0) AS max_answers_len
+                FROM openedu_v2_query_metrics_daily m
+                LEFT JOIN openedu_v2_courses c ON c.course_id = m.course_id
+                WHERE m.metric_date >= CURRENT_DATE - INTERVAL '30 days'
+                GROUP BY m.course_id, c.title
+                ORDER BY queries_total DESC
+                LIMIT 30
+                """
+            )
+            hit_rate_by_type_rows = await conn.fetch(
+                """
+                SELECT question_type,
+                       COALESCE(SUM(queries_total), 0) AS queries_total,
+                       COALESCE(SUM(verified_hits), 0) AS verified_hits,
+                       COALESCE(SUM(fallback_hits), 0) AS fallback_hits,
+                       COALESCE(SUM(incorrect_only_hits), 0) AS incorrect_only_hits,
+                       COALESCE(SUM(misses), 0) AS misses,
+                       COALESCE(MAX(max_answers_len), 0) AS max_answers_len
+                FROM openedu_v2_query_metrics_daily
+                WHERE metric_date >= CURRENT_DATE - INTERVAL '30 days'
+                GROUP BY question_type
+                ORDER BY queries_total DESC
+                LIMIT 30
+                """
+            )
+            api_error_rows = await conn.fetch(
+                """
+                SELECT metric_date, endpoint, status_code, error_type, count
+                FROM api_error_metrics_daily
+                WHERE metric_date >= CURRENT_DATE - INTERVAL '14 days'
+                ORDER BY metric_date DESC, count DESC
+                LIMIT 200
+                """
+            )
+            api_error_totals = await conn.fetch(
+                """
+                SELECT status_code, COALESCE(SUM(count), 0) AS total_count
+                FROM api_error_metrics_daily
+                WHERE metric_date >= CURRENT_DATE - INTERVAL '14 days'
+                GROUP BY status_code
+                ORDER BY status_code ASC
+                """
+            )
+            quarantine_rows = await conn.fetch(
+                """
+                SELECT reason,
+                       question_type,
+                       COUNT(*) AS reports_count,
+                       ROUND(AVG(parse_confidence)::numeric, 3) AS avg_confidence,
+                       MAX(created_at) AS last_seen
+                FROM openedu_v2_parse_reports
+                GROUP BY reason, question_type
+                ORDER BY reports_count DESC
+                LIMIT 30
+                """
+            )
+            dau_wau_rows = await conn.fetch(
+                """
+                WITH daily AS (
+                    SELECT activity_date,
+                           COUNT(DISTINCT user_id) AS dau,
+                           COALESCE(SUM(queries_count), 0) AS queries_count,
+                           COALESCE(SUM(attempts_count), 0) AS attempts_count,
+                           COALESCE(SUM(verified_contributions), 0) AS verified_contributions
+                    FROM user_daily_activity
+                    WHERE activity_date >= CURRENT_DATE - INTERVAL '30 days'
+                    GROUP BY activity_date
+                )
+                SELECT d.activity_date,
+                       d.dau,
+                       (
+                           SELECT COUNT(DISTINCT u.user_id)
+                           FROM user_daily_activity u
+                           WHERE u.activity_date > d.activity_date - INTERVAL '7 days'
+                             AND u.activity_date <= d.activity_date
+                       ) AS wau,
+                       d.queries_count,
+                       d.attempts_count,
+                       d.verified_contributions
+                FROM daily d
+                ORDER BY d.activity_date DESC
+                """
+            )
+            contradiction_summary = await conn.fetchrow(
+                """
+                SELECT COUNT(*) AS contradictory_answers,
+                       COUNT(DISTINCT (test_key, question_key)) AS contradictory_questions
+                FROM openedu_v2_answers
+                WHERE verified_count > 0 AND incorrect_count > 0
+                """
+            )
+            contradiction_rows = await conn.fetch(
+                """
+                SELECT a.test_key,
+                       a.question_key,
+                       COALESCE(q.course_id, '') AS course_id,
+                       COALESCE(q.question_type, 'unknown') AS question_type,
+                       LEFT(COALESCE(q.prompt, ''), 160) AS prompt_preview,
+                       a.answer_text,
+                       a.verified_count,
+                       a.incorrect_count,
+                       a.fallback_count
+                FROM openedu_v2_answers a
+                LEFT JOIN openedu_v2_questions q
+                    ON q.test_key = a.test_key AND q.question_key = a.question_key
+                WHERE a.verified_count > 0 AND a.incorrect_count > 0
+                ORDER BY (a.verified_count + a.incorrect_count) DESC
+                LIMIT 25
+                """
+            )
+
+        def _enrich_hit_rates(row: Any) -> dict[str, Any]:
+            item = dict(row)
+            if item.get('metric_date') is not None:
+                item['metric_date'] = str(item['metric_date'])
+            total = int(item.get('queries_total') or 0)
+            verified = int(item.get('verified_hits') or 0)
+            fallback = int(item.get('fallback_hits') or 0)
+            item['verified_hit_rate'] = round(verified / total, 4) if total > 0 else 0.0
+            item['coverage_rate'] = round((verified + fallback) / total, 4) if total > 0 else 0.0
+            return item
+
+        def _serialize_dates(row: Any) -> dict[str, Any]:
+            item = dict(row)
+            for key, val in list(item.items()):
+                if hasattr(val, 'isoformat'):
+                    item[key] = val.isoformat()
+                elif key == 'avg_confidence' and val is not None:
+                    item[key] = float(val)
+            return item
+
+        return {
+            'hit_rate_daily': [_enrich_hit_rates(r) for r in hit_rate_daily_rows],
+            'hit_rate_by_course': [_enrich_hit_rates(r) for r in hit_rate_by_course_rows],
+            'hit_rate_by_question_type': [_enrich_hit_rates(r) for r in hit_rate_by_type_rows],
+            'api_errors': {
+                'totals_by_status': {str(r['status_code']): int(r['total_count'] or 0) for r in api_error_totals},
+                'items': [_serialize_dates(r) for r in api_error_rows],
+            },
+            'quarantine_reasons': [_serialize_dates(r) for r in quarantine_rows],
+            'dau_wau_daily': [_serialize_dates(r) for r in dau_wau_rows],
+            'contradictions': {
+                'contradictory_answers': int(contradiction_summary['contradictory_answers'] or 0) if contradiction_summary else 0,
+                'contradictory_questions': int(contradiction_summary['contradictory_questions'] or 0) if contradiction_summary else 0,
+                'top_items': [dict(r) for r in contradiction_rows],
+            },
+        }
+
+    async def get_admin_logs_page(
+        self,
+        *,
+        tab: str = 'all',
+        kind: str = '',
+        status_filter: str = '',
+        reason: str = '',
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        assert self.pool is not None
+        clean_tab = tab if tab in {'all', 'client_logs', 'parse_reports'} else 'all'
+        clean_kind = str(kind or '').strip()
+        clean_status = str(status_filter or '').strip()
+        clean_reason = str(reason or '').strip()
+
+        client_logs: list[dict[str, Any]] = []
+        client_logs_total = 0
+        parse_reports: list[dict[str, Any]] = []
+        parse_reports_total = 0
+
+        async with self.pool.acquire() as conn:
+            if clean_tab in {'all', 'client_logs'}:
+                client_logs_total = int(
+                    await conn.fetchval(
+                        """
+                        SELECT COUNT(*)
+                        FROM client_logs
+                        WHERE ($1 = '' OR kind = $1)
+                          AND ($2 = '' OR severity = $2 OR payload->>'status' = $2)
+                        """,
+                        clean_kind,
+                        clean_status,
+                    )
+                    or 0
+                )
+                log_rows = await conn.fetch(
+                    """
+                    SELECT l.id, l.user_id, l.kind, l.severity, l.platform,
+                           l.extension_version, l.build_id, l.parser_version,
+                           l.scope, l.url,
+                           COALESCE(l.payload->>'status', '') AS http_status,
+                           COALESCE(l.payload->>'path', '') AS api_path,
+                           LEFT(COALESCE(l.payload->>'error', l.payload->>'message', l.payload::text), 300) AS summary,
+                           l.created_at,
+                           u.telegram_username, u.telegram_id
+                    FROM client_logs l
+                    LEFT JOIN users u ON u.id = l.user_id
+                    WHERE ($1 = '' OR l.kind = $1)
+                      AND ($2 = '' OR l.severity = $2 OR l.payload->>'status' = $2)
+                    ORDER BY l.created_at DESC
+                    LIMIT $3 OFFSET $4
+                    """,
+                    clean_kind,
+                    clean_status,
+                    limit,
+                    offset if clean_tab == 'client_logs' else 0,
+                )
+                client_logs = [dict(r) for r in log_rows]
+
+            if clean_tab in {'all', 'parse_reports'}:
+                parse_reports_total = int(
+                    await conn.fetchval(
+                        """
+                        SELECT COUNT(*)
+                        FROM openedu_v2_parse_reports
+                        WHERE ($1 = '' OR reason = $1)
+                        """,
+                        clean_reason,
+                    )
+                    or 0
+                )
+                report_rows = await conn.fetch(
+                    """
+                    SELECT id, test_key, question_key, course_id, vertical_id,
+                           reason, prompt_preview, question_type,
+                           parser_version, parser_source, parse_confidence, created_at
+                    FROM openedu_v2_parse_reports
+                    WHERE ($1 = '' OR reason = $1)
+                    ORDER BY created_at DESC
+                    LIMIT $2 OFFSET $3
+                    """,
+                    clean_reason,
+                    limit,
+                    offset if clean_tab == 'parse_reports' else 0,
+                )
+                parse_reports = [dict(r) for r in report_rows]
+
+            kinds_rows = await conn.fetch(
+                "SELECT DISTINCT kind FROM client_logs ORDER BY kind ASC LIMIT 100"
+            )
+            reasons_rows = await conn.fetch(
+                "SELECT DISTINCT reason FROM openedu_v2_parse_reports WHERE reason != '' ORDER BY reason ASC LIMIT 100"
+            )
+
+        return {
+            'tab': clean_tab,
+            'kind': clean_kind,
+            'status_filter': clean_status,
+            'reason': clean_reason,
+            'client_logs': client_logs,
+            'client_logs_total': client_logs_total,
+            'parse_reports': parse_reports,
+            'parse_reports_total': parse_reports_total,
+            'available_kinds': [str(r['kind']) for r in kinds_rows if r['kind']],
+            'available_reasons': [str(r['reason']) for r in reasons_rows if r['reason']],
         }
 
     async def get_admin_v2_courses_page(self, search: str = '', limit: int = 50, offset: int = 0) -> dict[str, Any]:
@@ -3409,47 +4481,47 @@ class Database:
 
     async def get_admin_users_page(self, search: str = '', limit: int = 50, offset: int = 0) -> dict[str, Any]:
         assert self.pool is not None
-        needle = '%' + search.strip() + '%' if search.strip() else ''
-        latest_client_join = """
-            LEFT JOIN LATERAL (
-                SELECT extension_version, build_id, parser_version, platform, client_id, seen_at
-                FROM (
-                    SELECT extension_version, build_id, parser_version, platform, client_id, created_at AS seen_at
-                    FROM openedu_v2_attempts
-                    WHERE user_id = u.id AND extension_version != ''
-                    UNION ALL
-                    SELECT extension_version, build_id, parser_version, platform, '' AS client_id, created_at AS seen_at
-                    FROM client_logs
-                    WHERE user_id = u.id AND extension_version != ''
-                    UNION ALL
-                    SELECT extension_version, build_id, parser_version, 'openedu' AS platform, '' AS client_id, updated_at AS seen_at
-                    FROM openedu_v2_participant_question_state
-                    WHERE user_id = u.id AND extension_version != ''
-                ) meta
-                ORDER BY seen_at DESC
-                LIMIT 1
-            ) latest_client ON TRUE
-        """
-        users_select = f"""
-            SELECT u.id, u.telegram_id, u.telegram_username, u.telegram_first_name,
-                   u.is_active, u.created_at, u.last_active_at,
-                   COALESCE(NULLIF(u.latest_extension_version, ''), latest_client.extension_version, '') AS latest_extension_version,
-                   COALESCE(NULLIF(u.latest_build_id, ''), latest_client.build_id, '') AS latest_build_id,
-                   COALESCE(NULLIF(u.latest_parser_version, ''), latest_client.parser_version, '') AS latest_parser_version,
-                   COALESCE(NULLIF(u.latest_client_platform, ''), latest_client.platform, '') AS latest_client_platform,
-                   COALESCE(NULLIF(u.latest_client_id, ''), latest_client.client_id, '') AS latest_client_id,
-                   COALESCE(u.latest_client_seen_at, latest_client.seen_at) AS latest_client_seen_at,
-                   COUNT(DISTINCT ps.test_key) AS tests_count,
-                   COUNT(ps.question_key) AS questions_count,
-                   COUNT(*) FILTER (WHERE ps.is_correct) AS completions_count
-            FROM users u
-            LEFT JOIN openedu_participant_question_state ps ON ps.user_id = u.id
-            {latest_client_join}
-            {{where_clause}}
-            GROUP BY u.id, latest_client.extension_version, latest_client.build_id,
-                     latest_client.parser_version, latest_client.platform, latest_client.client_id, latest_client.seen_at
-            ORDER BY u.last_active_at DESC
-            LIMIT $1 OFFSET $2
+        search_clean = search.strip()
+        needle = '%' + search_clean + '%' if search_clean else ''
+        users_query = """
+            WITH page_users AS (
+                SELECT u.id, u.telegram_id, u.telegram_username, u.telegram_first_name,
+                       u.is_active, u.created_at, u.last_active_at,
+                       u.latest_extension_version, u.latest_build_id, u.latest_parser_version,
+                       u.latest_client_platform, u.latest_client_id, u.latest_client_seen_at
+                FROM users u
+                {where_clause}
+                ORDER BY u.last_active_at DESC
+                LIMIT $1 OFFSET $2
+            ),
+            v2_state_stats AS (
+                SELECT ps.user_id,
+                       COUNT(DISTINCT ps.test_key) AS tests_count,
+                       COUNT(*) AS questions_count,
+                       COUNT(*) FILTER (WHERE ps.is_correct) AS completions_count
+                FROM openedu_v2_participant_question_state ps
+                JOIN page_users pu ON pu.id = ps.user_id
+                GROUP BY ps.user_id
+            ),
+            v2_attempt_stats AS (
+                SELECT a.user_id,
+                       COUNT(*) AS attempts_count
+                FROM openedu_v2_attempts a
+                JOIN page_users pu ON pu.id = a.user_id
+                GROUP BY a.user_id
+            )
+            SELECT pu.id, pu.telegram_id, pu.telegram_username, pu.telegram_first_name,
+                   pu.is_active, pu.created_at, pu.last_active_at,
+                   pu.latest_extension_version, pu.latest_build_id, pu.latest_parser_version,
+                   pu.latest_client_platform, pu.latest_client_id, pu.latest_client_seen_at,
+                   COALESCE(s.tests_count, 0) AS tests_count,
+                   COALESCE(s.questions_count, 0) AS questions_count,
+                   COALESCE(s.completions_count, 0) AS completions_count,
+                   COALESCE(a.attempts_count, 0) AS attempts_count
+            FROM page_users pu
+            LEFT JOIN v2_state_stats s ON s.user_id = pu.id
+            LEFT JOIN v2_attempt_stats a ON a.user_id = pu.id
+            ORDER BY pu.last_active_at DESC
         """
         async with self.pool.acquire() as conn:
             if needle:
@@ -3473,51 +4545,29 @@ class Database:
                        OR u.latest_extension_version ILIKE $3
                 """
                 rows = await conn.fetch(
-                    users_select.format(where_clause=where_clause),
+                    users_query.format(where_clause=where_clause),
                     limit, offset, needle,
                 )
-                return {'total': total, 'users': [dict(r) for r in rows], 'search': search.strip()}
+                return {'total': int(total or 0), 'users': [dict(r) for r in rows], 'search': search_clean}
 
             total = await conn.fetchval("SELECT COUNT(*) FROM users")
             rows = await conn.fetch(
-                users_select.format(where_clause=''),
+                users_query.format(where_clause=''),
                 limit, offset,
             )
-        return {'total': total, 'users': [dict(r) for r in rows], 'search': search.strip()}
+        return {'total': int(total or 0), 'users': [dict(r) for r in rows], 'search': search_clean}
 
     async def get_admin_user_detail(self, user_id: int) -> dict[str, Any]:
         assert self.pool is not None
         async with self.pool.acquire() as conn:
             user = await conn.fetchrow(
                 """
-                SELECT u.id, u.telegram_id, u.telegram_username, u.telegram_first_name,
-                       u.is_active, u.created_at, u.last_active_at,
-                       COALESCE(NULLIF(u.latest_extension_version, ''), latest_client.extension_version, '') AS latest_extension_version,
-                       COALESCE(NULLIF(u.latest_build_id, ''), latest_client.build_id, '') AS latest_build_id,
-                       COALESCE(NULLIF(u.latest_parser_version, ''), latest_client.parser_version, '') AS latest_parser_version,
-                       COALESCE(NULLIF(u.latest_client_platform, ''), latest_client.platform, '') AS latest_client_platform,
-                       COALESCE(NULLIF(u.latest_client_id, ''), latest_client.client_id, '') AS latest_client_id,
-                       COALESCE(u.latest_client_seen_at, latest_client.seen_at) AS latest_client_seen_at
-                FROM users u
-                LEFT JOIN LATERAL (
-                    SELECT extension_version, build_id, parser_version, platform, client_id, seen_at
-                    FROM (
-                        SELECT extension_version, build_id, parser_version, platform, client_id, created_at AS seen_at
-                        FROM openedu_v2_attempts
-                        WHERE user_id = u.id AND extension_version != ''
-                        UNION ALL
-                        SELECT extension_version, build_id, parser_version, platform, '' AS client_id, created_at AS seen_at
-                        FROM client_logs
-                        WHERE user_id = u.id AND extension_version != ''
-                        UNION ALL
-                        SELECT extension_version, build_id, parser_version, 'openedu' AS platform, '' AS client_id, updated_at AS seen_at
-                        FROM openedu_v2_participant_question_state
-                        WHERE user_id = u.id AND extension_version != ''
-                    ) meta
-                    ORDER BY seen_at DESC
-                    LIMIT 1
-                ) latest_client ON TRUE
-                WHERE u.id = $1
+                SELECT id, telegram_id, telegram_username, telegram_first_name,
+                       is_active, created_at, last_active_at,
+                       latest_extension_version, latest_build_id, latest_parser_version,
+                       latest_client_platform, latest_client_id, latest_client_seen_at
+                FROM users
+                WHERE id = $1
                 """,
                 user_id,
             )
@@ -3527,24 +4577,25 @@ class Database:
             counters = await conn.fetchrow(
                 """
                 SELECT
-                    (SELECT COUNT(DISTINCT test_key) FROM openedu_participant_question_state WHERE user_id = $1) AS tests_count,
-                    (SELECT COUNT(*) FROM openedu_participant_question_state WHERE user_id = $1) AS questions_count,
-                    (SELECT COUNT(*) FROM openedu_participant_question_state WHERE user_id = $1 AND is_correct) AS completions_count,
-                    (SELECT COUNT(*) FROM openedu_attempts WHERE user_id = $1) AS attempts_count,
-                    (SELECT COUNT(*) FROM openedu_attempts WHERE user_id = $1 AND created_at > NOW() - INTERVAL '24 hours') AS attempts_24h
+                    (SELECT COUNT(DISTINCT test_key) FROM openedu_v2_participant_question_state WHERE user_id = $1) AS tests_count,
+                    (SELECT COUNT(*) FROM openedu_v2_participant_question_state WHERE user_id = $1) AS questions_count,
+                    (SELECT COUNT(*) FROM openedu_v2_participant_question_state WHERE user_id = $1 AND is_correct) AS completions_count,
+                    (SELECT COUNT(*) FROM openedu_v2_attempts WHERE user_id = $1) AS attempts_count,
+                    (SELECT COUNT(*) FROM openedu_v2_attempts WHERE user_id = $1 AND created_at > NOW() - INTERVAL '24 hours') AS attempts_24h,
+                    (SELECT COUNT(*) FROM openedu_participant_question_state WHERE user_id = $1) AS legacy_questions_count
                 """,
                 user_id,
             )
             tests = await conn.fetch(
                 """
-                SELECT t.test_key, t.host, t.path, t.title,
+                SELECT t.test_key, t.host, t.path, t.title, t.course_id,
                        COUNT(ps.question_key) AS questions_count,
                        COUNT(*) FILTER (WHERE ps.is_correct) AS completions_count,
                        MAX(ps.updated_at) AS last_activity_at
-                FROM openedu_participant_question_state ps
-                JOIN openedu_tests t ON t.test_key = ps.test_key
+                FROM openedu_v2_participant_question_state ps
+                JOIN openedu_v2_tests t ON t.test_key = ps.test_key
                 WHERE ps.user_id = $1
-                GROUP BY t.test_key, t.host, t.path, t.title
+                GROUP BY t.test_key, t.host, t.path, t.title, t.course_id
                 ORDER BY last_activity_at DESC
                 LIMIT 30
                 """,
@@ -3552,9 +4603,10 @@ class Database:
             )
             attempts = await conn.fetch(
                 """
-                SELECT a.id, a.test_key, a.completed, a.created_at, t.host, t.path, t.title
-                FROM openedu_attempts a
-                LEFT JOIN openedu_tests t ON t.test_key = a.test_key
+                SELECT a.id, a.test_key, a.completed, a.extension_version, a.created_at,
+                       t.host, t.path, t.title, t.course_id
+                FROM openedu_v2_attempts a
+                LEFT JOIN openedu_v2_tests t ON t.test_key = a.test_key
                 WHERE a.user_id = $1
                 ORDER BY a.created_at DESC
                 LIMIT 30
