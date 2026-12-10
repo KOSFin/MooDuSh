@@ -888,3 +888,17 @@ w.chrome = {runtime:{sendMessage:async () => ({status:200,etag:'"contract"',json
     assert batch.items[0].reason == 'parse_failed'
     assert json.loads(batch.items[0].sanitizedDom)['tag'] == 'body'
     assert batch.items[0].structureSummary['inputTypes'] == {'text': 1}
+
+
+def test_v2_prompt_indexes_and_fallback_use_bounded_hash_with_exact_guard():
+    source = (Path(__file__).resolve().parents[1] / 'app/database.py').read_text()
+    for name, prefix in [('test', 'test_key'), ('course', 'course_id')]:
+        statement = re.search(
+            rf'CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_{name}_prompt_norm[^;]+;', source
+        ).group(0)
+        assert f'({prefix}, md5(prompt_norm))' in statement
+        assert "prompt_norm != ''" in statement
+    # Both same-test and course fallback retain full equality to exclude hash collisions.
+    guarded = 'md5(q.prompt_norm) = ANY(ARRAY(SELECT md5(p) FROM unnest($3::text[]) AS p)) AND q.prompt_norm = ANY($3::text[])'
+    assert source.count(guarded) == 2
+    assert len(('длинный вопрос ' * 1000).encode()) > 2704

@@ -951,8 +951,8 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_course ON openedu_v2_questions (course_id, chapter_id, sequential_id, vertical_id);
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_fingerprint ON openedu_v2_questions (test_key, question_fingerprint) WHERE question_fingerprint != '';
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_course_fingerprint ON openedu_v2_questions (course_id, question_fingerprint) WHERE course_id != '' AND question_fingerprint != '';
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_test_prompt_norm ON openedu_v2_questions (test_key, prompt_norm) WHERE prompt_norm != '';
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_course_prompt_norm ON openedu_v2_questions (course_id, prompt_norm) WHERE course_id != '' AND prompt_norm != '';
+                CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_test_prompt_norm ON openedu_v2_questions (test_key, md5(prompt_norm)) WHERE prompt_norm != '';
+                CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_course_prompt_norm ON openedu_v2_questions (course_id, md5(prompt_norm)) WHERE course_id != '' AND prompt_norm != '';
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_answers_norm ON openedu_v2_answers (test_key, question_key, answer_norm) WHERE answer_norm != '';
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_attempts_test ON openedu_v2_attempts (test_key, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_attempts_user_created ON openedu_v2_attempts (user_id, created_at DESC);
@@ -2839,7 +2839,7 @@ class Database:
                 WHERE q.test_key = $1
                   AND (
                       ($2::text[] != '{}' AND q.question_fingerprint != '' AND q.question_fingerprint = ANY($2::text[]))
-                      OR ($3::text[] != '{}' AND q.prompt_norm != '' AND q.prompt_norm = ANY($3::text[]))
+                      OR ($3::text[] != '{}' AND q.prompt_norm != '' AND md5(q.prompt_norm) = ANY(ARRAY(SELECT md5(p) FROM unnest($3::text[]) AS p)) AND q.prompt_norm = ANY($3::text[]))
                   )
                 GROUP BY q.test_key, q.question_key, q.question_fingerprint, q.prompt_norm, q.completed_count, q.updated_at
                 HAVING COALESCE(SUM(a.verified_count + a.incorrect_count + a.fallback_count), 0) > 0
@@ -2938,7 +2938,7 @@ class Database:
                         WHERE q.course_id = ANY($1::text[])
                           AND (
                               ($2::text[] != '{}' AND q.question_fingerprint != '' AND q.question_fingerprint = ANY($2::text[]))
-                              OR ($3::text[] != '{}' AND q.prompt_norm != '' AND q.prompt_norm = ANY($3::text[]))
+                              OR ($3::text[] != '{}' AND q.prompt_norm != '' AND md5(q.prompt_norm) = ANY(ARRAY(SELECT md5(p) FROM unnest($3::text[]) AS p)) AND q.prompt_norm = ANY($3::text[]))
                           )
                         GROUP BY q.course_id, q.test_key, q.question_key, q.question_fingerprint, q.prompt_norm, q.completed_count, q.updated_at
                         HAVING COALESCE(SUM(a.verified_count + a.incorrect_count + a.fallback_count), 0) > 0
