@@ -371,3 +371,7 @@ body { height: auto; max-height: none; background: #f5f6f7; color: #20252b; }
  input, select { background: #191c20 !important; color: #e6e9ed !important; border-color: #59616c !important; }
  h1,h2,p,label,summary,.field span { color: inherit; }
 }
+.bot-link.btn { display: block; padding: 10px 14px; border: 1px solid #8a9ca9; border-radius: 9px; text-align: center; font-weight: 600; text-decoration: none; background: #f1f6f7; color: #176275; }
+.bot-link.btn:hover { background: #e2edef; }
+#btn-reset-rules { padding: 9px 12px; border-radius: 8px; }
+@media (prefers-color-scheme: dark) { .bot-link.btn { background: #25373e; color: #b6e3ed; border-color: #69818b; } }

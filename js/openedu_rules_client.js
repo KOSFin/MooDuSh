@@ -32,18 +32,22 @@
                 else return;
                 rules = validate(cache.rules);
                 await root.chrome?.storage?.local?.set({ [key]: cache });
-                if (root.document && rules.notice?.enabled) {
-                    let banner = root.document.getElementById('moodush-rules-notice');
-                    if (!banner) { banner = root.document.createElement('aside'); banner.id = 'moodush-rules-notice'; banner.setAttribute('role', 'status'); root.document.body?.prepend(banner); }
-                    banner.textContent = rules.notice.text;
-                }
+                renderNotice();
             } catch (_) { /* Keep last known rules offline. */ }
         })().finally(() => { pending = null; });
         return pending;
     }
+    function renderNotice() {
+        if (!root.document) return;
+        let banner = root.document.getElementById('moodush-rules-notice');
+        if (!rules.notice?.enabled) { banner?.remove(); return; }
+        if (!banner) { banner = root.document.createElement('aside'); banner.id = 'moodush-rules-notice'; banner.setAttribute('role', 'status'); root.document.body?.prepend(banner); }
+        banner.textContent = rules.notice.text;
+    }
     async function start(baseUrl) {
         try { cache = (await root.chrome?.storage?.local?.get(key))?.[key]; if (cache) rules = validate(cache.rules); } catch (_) {}
+        renderNotice();
         if (!cache || Date.now() - cache.fetchedAt >= ttl) void refresh(baseUrl);
     }
-    root.ParamExtOpeneduRules = { get: () => rules, validate, refresh, start, request, status: () => cache, reset: async () => { cache = null; rules = defaults; await root.chrome?.storage?.local?.remove(key); } };
+    root.ParamExtOpeneduRules = { get: () => rules, validate, refresh, start, request, status: () => cache, reset: async () => { cache = null; rules = defaults; renderNotice(); await root.chrome?.storage?.local?.remove(key); } };
 })(globalThis);

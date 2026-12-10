@@ -545,6 +545,8 @@
             }
 
             if (question) {
+                question.applyMode = event.data.applyMode === 'auto' ? 'auto' : 'manual';
+                question.matchSource = event.data.matchSource || 'local';
                 applyAnswersToQuestion(question, answers, mode);
                 return;
             }
@@ -964,6 +966,11 @@
             || getElementUsageId(question?.visualRoot, 'vertical')
             || extractOpeneduBlockId(question?.sourcePath || '');
     }
+
+    window.ParamExtOpeneduTelemetryContext = () => {
+        const ref = getCourseRefForQuestion(null);
+        return { courseId: ref.courseId, verticalId: ref.verticalId, testKey: getCourseContext().testKey };
+    };
 
     function getCourseRefForQuestion(question) {
         const source = String(question?.sourcePath || location.href || '');
@@ -1613,7 +1620,7 @@
         }
 
         if (result.error === 'auth_401' || result.error === 'auth_403') {
-            return result.error === 'auth_401' ? '401 (токен)' : '403 (доступ)';
+            return result.error === 'auth_401' ? 'Нужен токен из @paramext_bot' : 'Нет доступа к серверу';
         }
 
         if (result.error === 'sync_blocked') {
@@ -1625,21 +1632,21 @@
         }
 
         if (result.status === 401) {
-            return '401 (токен)';
+            return 'Нужен токен из @paramext_bot';
         }
 
         if (result.status === 403) {
-            return '403 (доступ)';
+            return 'Нет доступа к серверу';
         }
 
         if (result.status === 404) {
-            return '404 (роут)';
+            return 'Сервис временно недоступен';
         }
 
         if (result.isolated?.length) return result.isolated.map(item => item.error).join('; ');
-        if (result.status === 422) return '422: ' + String(result.error || 'Ошибка валидации');
+        if (result.status === 422) return 'Не удалось проверить часть заданий';
         if (result.status > 0) {
-            return String(result.status);
+            return 'Сервер временно недоступен';
         }
 
         return String(result.error || 'network');
@@ -4283,7 +4290,7 @@
             }
         });
 
-        return deduped.map((item) => {
+        const parsedQuestions = deduped.map((item) => {
             const question = {
                 questionKey: item.questionKey,
                 domId: item.domId,
@@ -4300,8 +4307,13 @@
                 sourcePath: item.sourcePath,
                 orderIndex: item.orderIndex
             };
+            question.courseId = getCourseRefForQuestion(question).courseId;
             return Object.assign(question, enrichQuestionForV2(question));
         });
+        for (const container of document.querySelectorAll('.problems-wrapper, [data-problem-id]')) {
+            globalThis.ParamExtOpeneduUnknownCapture?.inspectParsed(container, parsedQuestions.filter(q => container === q.root || container.contains(q.root)), settings?.backend?.openedu);
+        }
+        return parsedQuestions;
     }
 
     function isWholePageCompleted(questions) {
@@ -4655,7 +4667,10 @@
         return broadcastOpeneduMessageToChildFrames(payload);
     }
 
-    function requestApplyAnswers(question, answers, mode) {
+    function requestApplyAnswers(question, answers, mode, applyMode = 'manual', matchSource) {
+        if (!question) return false;
+        question.applyMode = applyMode;
+        question.matchSource = matchSource || (typeof shadowStats !== 'undefined' ? shadowStats[question.questionKey]?.matchSource : null) || question.matchSource || 'local';
         if (!question) {
             return false;
         }
@@ -4671,6 +4686,7 @@
                         options: Array.isArray(question.options) ? question.options : []
                     },
                     answers: Array.isArray(answers) ? answers : [],
+                    applyMode: question.applyMode, matchSource: question.matchSource,
                     mode: typeof mode === 'string' ? mode : 'add',
                     frameId: question.frameId || ''
                 })
@@ -4687,7 +4703,8 @@
                     options: Array.isArray(question.options) ? question.options : []
                 },
                 answers: Array.isArray(answers) ? answers : [],
-                mode: typeof mode === 'string' ? mode : 'add',
+                applyMode: question.applyMode, matchSource: question.matchSource,
+                    mode: typeof mode === 'string' ? mode : 'add',
                 frameId: question.frameId || ''
             });
         }
@@ -4866,6 +4883,7 @@
     }
 
     function resolveTargetOptions(options, targetAnswers) {
+        const clean = value => normalizeText(String(value || '').replace(/[«»“”"']/g, ''));
         const targets = Array.isArray(targetAnswers) ? targetAnswers : [];
         const resolved = [];
         const seen = new Set();
@@ -4875,30 +4893,31 @@
                 return false;
             }
 
-            if (normalizeText(option?.answerText || '') === expectedText) {
+            if (clean(option?.answerText || '') === expectedText) {
                 return true;
             }
 
             return (Array.isArray(option?.answerAliases) ? option.answerAliases : [])
-                .some((alias) => normalizeText(alias) === expectedText);
+                .some((alias) => clean(alias) === expectedText);
         }
 
         targets.forEach((target) => {
             const expectedKey = String(target?.answerKey || '').trim();
-            const expectedText = normalizeText(target?.answerText || target || '');
+            const expectedText = clean(target?.answerText || target || '');
 
             let matched = null;
             if (expectedKey) {
                 matched = options.find((option) => option.answerKey === expectedKey) || null;
             }
             if (!matched && expectedText) {
-                matched = options.find((option) => optionMatchesText(option, expectedText)) || null;
+                const pairText = target?.cellLabel && target?.answerTitle ? clean(target.cellLabel + ': ' + target.answerTitle) : expectedText;
+                matched = options.find(option => !seen.has(option.answerKey + '|' + clean(option.answerText)) && optionMatchesText(option, pairText)) || null;
             }
             if (!matched) {
                 return;
             }
 
-            const key = matched.answerKey + '|' + normalizeText(matched.answerText);
+            const key = matched.answerKey + '|' + clean(matched.answerText);
             if (seen.has(key)) {
                 return;
             }
@@ -4992,7 +5011,7 @@
         const normalized = typeof openeduShared.normalizeMatchingText === 'function'
             ? openeduShared.normalizeMatchingText(decoded)
             : normalizeText(decoded);
-        return normalizeText(String(normalized || '').replace(/\s*[:/|]\s*/g, ': '));
+        return normalizeText(String(normalized || '').replace(/[«»“”„"']/g, '').replace(/\s*[:/|]\s*/g, ': '));
     }
 
     function matchingTargetMatchesImportedText(target, rawText) {
@@ -5360,7 +5379,9 @@
             item.answerTitle = String(candidate.answerTitle || '').trim();
             item.cellLabel = String(candidate.cellLabel || '').trim();
             byKey.set('match:' + cellId + ':' + answerId, item);
-            byText.set(normalizeMatchingTargetKey(answerText), item);
+            const textKey = normalizeMatchingTargetKey(answerText);
+            if (!byText.has(textKey)) byText.set(textKey, []);
+            byText.get(textKey).push(item);
             const answerTitleKey = normalizeMatchingTargetKey(item.answerTitle);
             if (answerTitleKey) {
                 if (byAnswerTitle.has(answerTitleKey)) {
@@ -5379,9 +5400,10 @@
             const rawText = String(answer?.answerText || answer || '').trim();
             const textKey = normalizeMatchingTargetKey(rawText);
             const keyedMatch = byKey.get(rawKey);
-            const match = keyedMatch && matchingTargetMatchesImportedText(keyedMatch, rawText)
+            const pairText = answer?.cellLabel && answer?.answerTitle ? normalizeMatchingTargetKey(answer.cellLabel + ': ' + answer.answerTitle) : textKey;
+            const match = keyedMatch && (!rawText || matchingTargetMatchesImportedText(keyedMatch, rawText))
                 ? keyedMatch
-                : (byText.get(textKey) || byAnswerTitle.get(textKey));
+                : ((byText.get(pairText) || []).find(item => !seenTargets.has(item.cellId + '|' + item.answerId)) || byAnswerTitle.get(textKey));
             if (!match) {
                 return;
             }
@@ -5451,8 +5473,10 @@
         setNativeInputValue(matchingData.input, JSON.stringify({ answer: nextAnswer }));
         matchingData.input.dispatchEvent(new Event('input', { bubbles: true }));
         matchingData.input.dispatchEvent(new Event('change', { bubbles: true }));
-                input.dispatchEvent(new Event('blur', { bubbles: true }));
+        matchingData.input.dispatchEvent(new Event('blur', { bubbles: true }));
         const visualSynced = syncMatchingTableVisualAnswers(matchingData, targets);
+        const persisted = parseOpenEduDataLiteral(matchingData.input.value || '')?.answer || {};
+        question.applyResult = { applied: targets.filter(t => persisted[t.cellId]?.includes(t.answerId)).length, total: Math.max(targets.length, requestedTargetCount) };
         notifyQuestionAnswerChanged(block, matchingData.input);
         highlightQuestionBlock(block);
         debugSync('apply_answers_success', {
@@ -5464,7 +5488,7 @@
                 answerKey: 'match:' + item.cellId + ':' + item.answerId
             }))
         });
-        return true;
+        return question.applyResult.applied === question.applyResult.total;
     }
 
     function updateDragMatchingTextarea(dragData) {
@@ -5488,6 +5512,7 @@
         setNativeInputValue(dragData.textarea, JSON.stringify({ answer }));
         dragData.textarea.dispatchEvent(new Event('input', { bubbles: true }));
         dragData.textarea.dispatchEvent(new Event('change', { bubbles: true }));
+        dragData.textarea.dispatchEvent(new Event('blur', { bubbles: true }));
         notifyQuestionAnswerChanged(dragData.container, dragData.textarea);
     }
 
@@ -5497,6 +5522,7 @@
         }
         target.dispatchEvent(new Event('input', { bubbles: true }));
         target.dispatchEvent(new Event('change', { bubbles: true }));
+        target.dispatchEvent(new Event('blur', { bubbles: true }));
         target.dispatchEvent(new Event('sortupdate', { bubbles: true }));
         target.dispatchEvent(new Event('sortreceive', { bubbles: true }));
     }
@@ -5559,6 +5585,8 @@
         });
 
         updateDragMatchingTextarea(dragData);
+        const persisted = parseOpenEduDataLiteral(dragData.textarea?.value || '')?.answer || {};
+        question.applyResult = { applied: targets.filter(t => persisted[t.cellId]?.includes(t.answerId) && dragData.container.querySelector('#' + escapeSelector(t.cellId))?.contains(dragData.container.querySelector('#' + escapeSelector(t.answerId)))).length, total: Math.max(targets.length, countImportedAnswerTargets(answers)) };
         highlightQuestionBlock(block);
         debugSync('apply_answers_success', {
             questionKey: question?.questionKey || '',
@@ -5570,7 +5598,7 @@
                 answerKey: item.answerKey
             }))
         });
-        return true;
+        return question.applyResult.applied === question.applyResult.total;
     }
 
     function applySelectAnswers(block, question, answers, mode) {
@@ -5663,14 +5691,15 @@
             if (!changed) {
                 return;
             }
-            appliedCount += 1;
             select.dispatchEvent(new Event('input', { bubbles: true }));
             select.dispatchEvent(new Event('change', { bubbles: true }));
+            select.dispatchEvent(new Event('blur', { bubbles: true }));
+            if (optionNodes.filter(shouldSelectOption).length && optionNodes.every(o => o.selected === (shouldSelectOption(o) || (select.multiple && modeName !== 'set-all' && o.selected)))) appliedCount++;
             notifyQuestionAnswerChanged(block, select);
         });
 
-        question.applyResult = { applied: appliedCount, total: targetsBySelect.size };
-        if (appliedCount !== targetsBySelect.size) {
+        question.applyResult = { applied: appliedCount, total: Math.max(targetsBySelect.size, block.querySelectorAll('select').length) };
+        if (appliedCount !== question.applyResult.total) {
             debugSync('apply_answers_failed', {
                 reason: 'select_option_not_found',
                 questionKey: question?.questionKey || ''
@@ -5691,18 +5720,23 @@
         return true;
     }
 
+    const failedApplyQuestionKeys = new Set();
     function applyAnswersToQuestion(question, answers, mode) {
         let ok = false;
-        delete question.applyResult;
+        question.applyResult = { applied: 0, total: Math.max(1, (Array.isArray(answers) ? answers : [answers]).length) };
         try { ok = applyAnswersToQuestionInternal(question, answers, mode); return ok; }
         finally {
-            const result = question.applyResult || { applied: ok ? 1 : 0, total: 1 };
+            const result = question.applyResult;
             const status = result.applied >= result.total && ok ? 'full' : result.applied ? 'partial' : 'failed';
             globalThis.ParamExtOpeneduUnknownCapture?.enqueue('apply-events', {
                 courseId: question.courseId || '', questionType: question.questionType || question.type || 'unknown',
-                matchSource: question.matchSource || 'unknown', applyMode: mode || 'manual', status,
+                matchSource: ['exact', 'fingerprint', 'course_fallback', 'local'].includes(question.matchSource) ? question.matchSource : 'local', applyMode: question.applyMode === 'auto' ? 'auto' : 'manual', status,
                 appliedCount: result.applied, totalCount: result.total
             }, settings?.backend?.openedu);
+            if (typeof failedApplyQuestionKeys !== 'undefined') {
+                if (status === 'full') failedApplyQuestionKeys.delete(question.questionKey);
+                else failedApplyQuestionKeys.add(question.questionKey);
+            }
             if (status !== 'full') {
                 const block = locateQuestionBlock(question);
                 globalThis.ParamExtOpeneduUnknownCapture?.capture(block, block?.querySelector('table') ? 'complex_table' : 'apply_failed', settings?.backend?.openedu);
@@ -5767,6 +5801,17 @@
         }
 
         const multi = questionAllowsMultipleAnswers(block);
+        const radioGroups = new Set(Array.from(block.querySelectorAll('input[type="radio"]')).map(i => i.name));
+        if (!multi && radioGroups.size > 1) {
+            const inputs = targets.map(t => findInputForOption(block, t)).filter(i => i instanceof HTMLInputElement);
+            for (const input of inputs) {
+                if (!input.disabled && !input.checked) input.click();
+                for (const event of ['input', 'change', 'blur']) input.dispatchEvent(new Event(event, { bubbles: true }));
+            }
+            question.applyResult = { applied: inputs.filter(i => i.checked).length, total: Math.max(radioGroups.size, countImportedAnswerTargets(answers)) };
+            notifyQuestionAnswerChanged(block, inputs[0] || null);
+            return question.applyResult.applied === question.applyResult.total;
+        }
         if (!multi) {
             const input = findInputForOption(block, targets[0]);
             if (!(input instanceof HTMLInputElement)) {
@@ -5781,7 +5826,9 @@
                 return false;
             }
 
-            input.click();
+            if (!input.disabled && !input.checked) input.click();
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            question.applyResult = { applied: Number(input.checked), total: 1 };
             input.dispatchEvent(new Event('change', { bubbles: true }));
                 input.dispatchEvent(new Event('blur', { bubbles: true }));
             notifyQuestionAnswerChanged(block, input);
@@ -5794,7 +5841,7 @@
                     answerText: targets[0]?.answerText || ''
                 }]
             });
-            return true;
+            return question.applyResult.applied === 1;
         }
 
         const selectedInputs = new Set();
@@ -5827,6 +5874,8 @@
             });
         }
 
+        question.applyResult = { applied: [...selectedInputs].filter(i => i.checked).length, total: Math.max(targets.length, countImportedAnswerTargets(answers)) };
+        for (const input of selectedInputs) { input.dispatchEvent(new Event('input', { bubbles: true })); input.dispatchEvent(new Event('change', { bubbles: true })); input.dispatchEvent(new Event('blur', { bubbles: true })); }
         notifyQuestionAnswerChanged(block, selectedInputs.values().next().value || null);
         highlightQuestionBlock(block);
         debugSync('apply_answers_success', {
@@ -5837,7 +5886,7 @@
                 answerText: item.answerText
             }))
         });
-        return true;
+        return question.applyResult.applied === question.applyResult.total;
     }
 
     function applyAnswerToQuestion(question, answer) {
@@ -6455,7 +6504,9 @@
                 answerKey: String(option.answerKey || '').trim()
             };
             byKey.set(target.answerKey, target);
-            byText.set(normalizeMatchingTargetKey(target.answerText), target);
+            const key = normalizeMatchingTargetKey(target.answerText);
+            if (!byText.has(key)) byText.set(key, []);
+            byText.get(key).push(target);
         });
 
         const resolved = [];
@@ -6464,7 +6515,8 @@
         (Array.isArray(answers) ? answers : []).forEach((answer) => {
             const rawKey = String(answer?.answerKey || '').trim();
             const rawText = String(answer?.answerText || answer || '').trim();
-            const target = byKey.get(rawKey) || byText.get(normalizeMatchingTargetKey(rawText));
+            const pairText = answer?.cellLabel && answer?.answerTitle ? answer.cellLabel + ': ' + answer.answerTitle : rawText;
+            const target = byKey.get(rawKey) || (byText.get(normalizeMatchingTargetKey(pairText)) || []).find(t => !seenAnswers.has(t.answerId) && (isDragOrder || !seenCells.has(t.cellId)));
             if (!target || seenAnswers.has(target.answerId) || (!isDragOrder && seenCells.has(target.cellId))) {
                 return;
             }
@@ -6545,6 +6597,8 @@
         }
 
         const multi = questionAllowsMultipleAnswers(block);
+        const radioGroups = new Set(Array.from(block.querySelectorAll('input[type="radio"]')).map(i => i.name));
+        if (!multi && radioGroups.size > 1) return targets.length >= radioGroups.size && targets.every(t => findInputForOption(block, t)?.checked);
         if (!multi) {
             const input = findInputForOption(block, targets[0]);
             return input instanceof HTMLInputElement && input.checked;
@@ -6635,7 +6689,7 @@
                 return;
             }
 
-            const applied = requestApplyAnswers(question, payload, mode);
+            const applied = requestApplyAnswers(question, payload, mode, 'auto', statsByQuestion[question.questionKey]?.matchSource || 'local');
             if (applied) {
                 appliedCount += 1;
                 readyCount += 1;
@@ -8330,7 +8384,7 @@
 
             if (isSyncBlocked()) {
                 const reason = syncBlockedReason === 'auth_401'
-                    ? '401 токен'
+                    ? 'Нужен токен из @paramext_bot'
                     : (syncBlockedReason === 'auth_403'
                         ? '403 доступ'
                         : (syncBlockedReason === 'network_0' ? 'network 0 (пауза)' : syncBlockedReason || 'blocked'));
@@ -8773,6 +8827,7 @@
     }
 
     function maybeClickNextOnSequencePage() {
+        if (lastRenderedQuestions.some(q => !q.correct && failedApplyQuestionKeys.has(q.questionKey))) return;
         if (!isTopFrame) {
             return;
         }

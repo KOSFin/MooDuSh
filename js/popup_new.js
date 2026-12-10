@@ -86,7 +86,15 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     refs.versionPill.textContent = 'v' + (manifest.version || 'unknown');
     refs.buildStatus.textContent = String(buildConfig.buildChannel || 'local') + ' / ' + String(buildConfig.buildId || 'local-dev').slice(0, 8);
-    document.getElementById('resetRulesCache')?.addEventListener('click', () => window.ParamExtOpeneduRules?.reset());
+    async function updateRulesStatus() {
+        try {
+            const cache = (await chrome.storage.local.get('openeduRulesCache')).openeduRulesCache;
+            document.getElementById('rulesVersion').textContent = cache?.rulesVersion ? 'Правила: ' + cache.rulesVersion : 'Встроенные правила';
+        } catch (_) { document.getElementById('rulesVersion').textContent = 'Встроенные правила'; }
+    }
+    document.getElementById('btn-reset-rules')?.addEventListener('click', async () => { await window.ParamExtOpeneduRules?.reset(); await updateRulesStatus(); });
+    chrome.storage.onChanged?.addListener((changes, area) => { if (area === 'local' && changes.openeduRulesCache) void updateRulesStatus(); });
+    void updateRulesStatus();
     const configuredBotLink = String(buildConfig.botLink || 'https://t.me/paramext_bot').trim();
     const configuredTelegramChannelLink = String(buildConfig.telegramChannelLink || buildConfig.telegramLink || '').trim();
     refs.telegramChannelLink.href = configuredTelegramChannelLink || '#';
@@ -252,11 +260,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         document.querySelectorAll('.tab[data-tab="openedu"], .tab[data-tab="stats"]').forEach((tab) => {
             tab.classList.toggle('hidden', moodleOnly);
         });
-        refs.setupDescription.textContent = moodleOnly
-            ? 'Moodle уже доступен без Telegram-ключа. Чтобы вернуть OpenEdu, получите ключ у бота и подключите его здесь.'
-            : 'Откройте бота, получите персональный ключ и вставьте его ниже. Если нужен только Moodle, этот шаг можно пропустить.';
-        refs.setupContinueBtn.textContent = moodleOnly ? 'Проверить и подключить OpenEdu' : 'Проверить и продолжить';
-        refs.setupMoodleOnlyBtn.textContent = moodleOnly ? 'Оставаться только с Moodle' : 'Использовать только Moodle';
+        refs.setupDescription.textContent = '1. Откройте бота @paramext_bot в Telegram. 2. Нажмите /start и скопируйте ваш личный токен. 3. Вставьте токен ниже и нажмите «Подключить».';
+        refs.setupContinueBtn.textContent = 'Подключить';
+        refs.setupMoodleOnlyBtn.textContent = 'Мне нужен только Moodle (без токена)';
         refs.setupMoodleOnlyBtn.classList.toggle('hidden', Boolean(refs.backendApiToken.value.trim()));
         updateModeVisibility();
         setTab(settings.ui?.lastTab || settings.activePlatform || 'openedu', false);
@@ -411,6 +417,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     function setBackendStatus(text, ok) {
+        refs.headerStatus.textContent = isMoodleOnlyMode() ? 'Режим только Moodle активен' : text;
+        refs.headerStatus.classList.toggle('connected', isMoodleOnlyMode() || (ok === true && Boolean(refs.backendApiToken.value.trim())));
         refs.backendPingStatus.textContent = text;
         refs.backendCompactStatus.textContent = text;
         [refs.backendPingStatus, refs.backendCompactStatus].forEach((node) => {
@@ -432,11 +440,11 @@ document.addEventListener('DOMContentLoaded', async () => {
                 headers: token ? { Authorization: 'Bearer ' + token } : {},
                 cache: 'no-store'
             });
-            const ok = response.ok || response.status === 401 || response.status === 403;
+            const ok = response.ok;
             setBackendStatus(response.status === 401 ? 'Токен не подошёл — получите новый в @paramext_bot' : ok ? 'Подключено к OpenEdu' : 'Сервер временно недоступен', ok);
             return ok;
         } catch (_) {
-            setBackendStatus('Оффлайн', false);
+            setBackendStatus('Сервер временно недоступен', false);
             return false;
         }
     }
