@@ -127,7 +127,10 @@
     }
 
     function cleanPromptText(value) {
-        const text = collapseWhitespace(String(value || '')
+        let runtimeText = String(value || '');
+        for (const phrase of root.ParamExtOpeneduRules?.get().uiNoisePhrases || []) if (phrase) runtimeText = runtimeText.split(phrase).join(' ');
+        for (const pattern of root.ParamExtOpeneduRules?.get().genericInstructionPatterns || []) { try { runtimeText = runtimeText.replace(new RegExp(pattern, 'gi'), ' '); } catch (_) {} }
+        const text = collapseWhitespace(runtimeText
             .replace(PROMPT_NOISE_RE, ' ')
             .replace(/\s+([?.!,;:])/g, '$1'));
         return looksLikeCssNoiseText(text) ? '' : text;
@@ -266,6 +269,7 @@
         if (!text && !value) {
             return true;
         }
+        if ((root.ParamExtOpeneduRules?.get().placeholderOptionPatterns || []).some(pattern => { try { return new RegExp(pattern, 'i').test(text); } catch (_) { return false; } })) return true;
         return (value === '' || /dummy|placeholder|default/.test(value)) && /(выберите|choose|select)/.test(text);
     }
 
@@ -553,14 +557,17 @@
         return embedded;
     }
 
+    function runtimeNodes(node, name) {
+        return (root.ParamExtOpeneduRules?.get().selectors[name] || []).flatMap(selector => { try { return Array.from(node.querySelectorAll(selector)); } catch (_) { return []; } });
+    }
     function getQuestionBlocks(doc) {
         const wrappers = Array.from(doc.querySelectorAll('.wrapper-problem-response'));
         const multiengine = Array.from(doc.querySelectorAll('.xblock-student_view-multiengine .problem'))
             .filter((node) => node.querySelector('textarea.answer, textarea[name="answer"]'));
         if (wrappers.length || multiengine.length) {
-            return wrappers.concat(multiengine);
+            return [...new Set([...runtimeNodes(doc, 'extraQuestionRoots'), ...runtimeNodes(doc, 'extraTableRootSelectors'), ...wrappers, ...multiengine])];
         }
-        return Array.from(doc.querySelectorAll(QUESTION_SELECTOR));
+        return [...new Set([...runtimeNodes(doc, 'extraQuestionRoots'), ...runtimeNodes(doc, 'extraTableRootSelectors'), ...doc.querySelectorAll(QUESTION_SELECTOR)])];
     }
 
     function nearbyPrompt(block) {
@@ -581,7 +588,7 @@
     }
 
     function extractPrompt(block, answerTexts) {
-        const directPrompt = Array.from(block.querySelectorAll('.field-group-hd, legend, .problem-group-label, .problem-header, h2.problem-header, h3.problem-header'))
+        const directPrompt = [...runtimeNodes(block, 'extraPromptSelectors'), ...Array.from(block.querySelectorAll('.field-group-hd, legend, .problem-group-label, .problem-header, h2.problem-header, h3.problem-header'))]
             .map((node) => cleanPromptText(textOf(node)))
             .find((text) => text && !SYSTEM_TEXT_RE.test(text) && !/^выберите/i.test(text));
         if (directPrompt) {
