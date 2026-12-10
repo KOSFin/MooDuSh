@@ -1,0 +1,4806 @@
+<!doctype html>
+<html lang="ru" data-demo-theme="light">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MooDuSh Stick UI v2 — Интерактивный демо-стенд (Shadow DOM)</title>
+    <style>
+        :root {
+            --demo-bg: #f1f5f9;
+            --demo-surface: #ffffff;
+            --demo-border: #cbd5e1;
+            --demo-text: #0f172a;
+            --demo-muted: #475569;
+            --demo-accent: #1d4ed8;
+            --demo-code: #e2e8f0;
+        }
+        html[data-demo-theme="dark"] {
+            --demo-bg: #020617;
+            --demo-surface: #0f172a;
+            --demo-border: #334155;
+            --demo-text: #f8fafc;
+            --demo-muted: #94a3b8;
+            --demo-accent: #60a5fa;
+            --demo-code: #1e293b;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: var(--demo-bg);
+            color: var(--demo-text);
+            line-height: 1.5;
+            padding-bottom: 120px;
+        }
+        .topbar {
+            position: sticky;
+            top: 0;
+            z-index: 100;
+            background: var(--demo-surface);
+            border-bottom: 1px solid var(--demo-border);
+            padding: 12px 20px;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+        }
+        .topbar h1 {
+            margin: 0;
+            font-size: 16px;
+            font-weight: 700;
+        }
+        .topbar small {
+            display: block;
+            font-size: 12px;
+            color: var(--demo-muted);
+        }
+        .layout {
+            max-width: 1180px;
+            margin: 20px auto;
+            padding: 0 16px;
+            display: grid;
+            grid-template-columns: 320px 1fr;
+            gap: 18px;
+            align-items: start;
+        }
+        @media (max-width: 900px) {
+            .layout { grid-template-columns: 1fr; }
+        }
+        .box {
+            background: var(--demo-surface);
+            border: 1px solid var(--demo-border);
+            border-radius: 12px;
+            padding: 14px 16px;
+        }
+        .box h2 {
+            margin: 0 0 10px;
+            font-size: 14px;
+            text-transform: uppercase;
+            letter-spacing: 0.03em;
+            color: var(--demo-muted);
+        }
+        .btn-grid {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            margin-bottom: 12px;
+        }
+        .demo-btn {
+            border: 1px solid var(--demo-border);
+            background: var(--demo-bg);
+            color: var(--demo-text);
+            border-radius: 8px;
+            padding: 6px 10px;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .demo-btn:hover { border-color: var(--demo-accent); }
+        .demo-btn.is-active {
+            background: #1d4ed8;
+            border-color: #1d4ed8;
+            color: #fff;
+        }
+        .lms-question {
+            background: var(--demo-surface);
+            border: 1px solid var(--demo-border);
+            border-radius: 12px;
+            padding: 16px;
+            margin-bottom: 16px;
+            transition: box-shadow 0.2s ease, border-color 0.2s ease;
+        }
+        .lms-question.is-highlighted {
+            border-color: #2563eb;
+            box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.25);
+        }
+        .lms-question__head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            margin-bottom: 10px;
+        }
+        .lms-question__title {
+            font-weight: 700;
+            font-size: 15px;
+        }
+        .lms-options {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            margin-top: 8px;
+        }
+        .lms-options label {
+            display: flex;
+            align-items: flex-start;
+            gap: 8px;
+            font-size: 14px;
+            cursor: pointer;
+        }
+        .overflow-trap {
+            overflow: hidden;
+            max-height: 150px;
+            border: 2px dashed #f59e0b;
+            border-radius: 12px;
+            padding: 14px;
+            position: relative;
+            background: var(--demo-surface);
+            margin-bottom: 16px;
+        }
+        .overflow-trap__badge {
+            font-size: 11px;
+            font-weight: 700;
+            color: #b45309;
+            margin-bottom: 6px;
+        }
+        .edge-row {
+            display: flex;
+            justify-content: flex-end;
+            align-items: center;
+            gap: 8px;
+        }
+        .log {
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 11px;
+            background: var(--demo-bg);
+            border: 1px solid var(--demo-border);
+            border-radius: 8px;
+            padding: 8px;
+            max-height: 180px;
+            overflow-y: auto;
+            white-space: pre-wrap;
+        }
+        .viewport-stage {
+            margin-top: 16px;
+            display: none;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .viewport-stage.is-visible { display: flex; }
+        .viewport-frame {
+            border: 2px solid var(--demo-accent);
+            border-radius: 12px;
+            background: var(--demo-surface);
+            max-width: 100%;
+        }
+        .bottom-trap {
+            margin-top: 24px;
+            border: 2px dashed #6366f1;
+            border-radius: 12px;
+            padding: 14px;
+            background: var(--demo-surface);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+        }
+    </style>
+    <style id="hostile-lms-css" media="not all">
+        /* Имитация агрессивного CSS Moodle/OpenEdu с !important */
+        button {
+            background: #ff00aa !important;
+            color: #ffff00 !important;
+            font-size: 24px !important;
+            border-radius: 0 !important;
+            padding: 20px !important;
+            font-family: "Comic Sans MS", cursive !important;
+        }
+        aside, section {
+            border: 4px dotted red !important;
+        }
+        ul {
+            list-style: square inside !important;
+            margin-left: 40px !important;
+        }
+        .hidden {
+            display: block !important;
+            visibility: visible !important;
+        }
+    </style>
+</head>
+<body>
+    <header class="topbar">
+        <div>
+            <h1>MooDuSh Stick UI v2 — Демо-стенд (Shadow DOM)</h1>
+            <small>Автономное превью всех состояний, тем, портального поповера, keyed-рендеринга и изоляции от CSS LMS</small>
+        </div>
+        <div class="btn-grid" style="margin:0;">
+            <button class="demo-btn" id="btn-theme-auto">Тема: Авто</button>
+            <button class="demo-btn is-active" id="btn-theme-light">Светлая</button>
+            <button class="demo-btn" id="btn-theme-dark">Тёмная</button>
+            <button class="demo-btn" id="btn-hostile-css">Враждебный CSS: ВЫКЛ</button>
+            <button class="demo-btn" id="btn-self-heal">Удалить DOM (тест самолечения)</button>
+            <button class="demo-btn" id="btn-bg-sync">Фоновый sync (+1 к статистике)</button>
+        </div>
+    </header>
+
+    <div class="layout">
+        <aside class="box">
+            <h2>1. Состояния State Machine</h2>
+            <div class="btn-grid" id="state-buttons"></div>
+
+            <h2>2. Симулятор экрана</h2>
+            <div class="btn-grid">
+                <button class="demo-btn is-active" data-vp="none">Основная страница</button>
+                <button class="demo-btn" data-vp="mobile">Узкий экран 375×660 (bottom-sheet)</button>
+                <button class="demo-btn" data-vp="short">Низкий экран 900×500</button>
+            </div>
+
+            <h2>3. Действия и управление</h2>
+            <div class="btn-grid">
+                <button class="demo-btn" id="btn-open-panel">Открыть панель</button>
+                <button class="demo-btn" id="btn-hide-wands">Скрыть палочки</button>
+                <button class="demo-btn" id="btn-restore-wands">Восстановить через Registry</button>
+            </div>
+
+            <h2>Журнал событий API</h2>
+            <div class="log" id="event-log">Инициализация стенда…</div>
+        </aside>
+
+        <main>
+            <section class="viewport-stage box" id="viewport-stage">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                    <strong id="viewport-stage-title">Симулятор viewport</strong>
+                    <button class="demo-btn" id="btn-close-stage">Скрыть симулятор</button>
+                </div>
+                <iframe id="viewport-iframe" class="viewport-frame" title="Viewport Simulator"></iframe>
+            </section>
+
+            <article class="lms-question" id="lms-q1">
+                <div class="lms-question__head">
+                    <span class="lms-question__title">Вопрос 1. Критический рационализм К. Поппера (с уже выбранным ответом)</span>
+                    <span id="anchor-q1"></span>
+                </div>
+                <p style="margin:0 0 8px;font-size:13px;color:var(--demo-muted);">
+                    Проверьте бейджи «Проверено», «Неверный», «Выбирали», предупреждение «Заменит текущий ответ» и кнопку «Отменить».
+                </p>
+                <div class="lms-options" id="q1-inputs">
+                    <label><input type="radio" name="q1" value="Принцип фальсифицируемости научных теорий" /> Принцип фальсифицируемости научных теорий</label>
+                    <label><input type="radio" name="q1" value="Принцип верификации эмпирических суждений" checked /> Принцип верификации эмпирических суждений (выбрано ранее)</label>
+                    <label><input type="radio" name="q1" value="Принцип индуктивного обобщения фактов" /> Принцип индуктивного обобщения фактов</label>
+                </div>
+            </article>
+
+            <div class="overflow-trap" id="lms-q2">
+                <div class="overflow-trap__badge">⚠ КОНТЕЙНЕР С overflow: hidden И max-height: 150px + КНОПКА У ПРАВОГО КРАЯ</div>
+                <div class="edge-row">
+                    <span style="font-size:14px;font-weight:700;">Вопрос 2. 9 вариантов + очень длинный текст (портальный поповер не обрезается!)</span>
+                    <span id="anchor-q2"></span>
+                </div>
+                <p style="margin:8px 0 0;font-size:13px;color:var(--demo-muted);">
+                    Нажмите на inline-палочку справа: меню рендерится в Shadow Root overlay, не обрезается рамкой overflow: hidden и сдвигается от правого края экрана. Внутри есть кнопка «Показать все 9 вариантов» и раскрытие длинного текста.
+                </p>
+            </div>
+
+            <article class="lms-question" id="lms-q3">
+                <div class="lms-question__head">
+                    <span class="lms-question__title">Вопрос 3. Таблица соответствия «Физическая культура» (ошибка валидации 422)</span>
+                    <span id="anchor-q3"></span>
+                </div>
+                <p style="margin:0;font-size:13px;color:var(--demo-muted);">
+                    Демонстрирует понятную диагностику 422 на уровне конкретного вопроса вместо сухого HTTP-кода.
+                </p>
+            </article>
+
+            <div class="bottom-trap" id="lms-q4">
+                <div>
+                    <div style="font-size:12px;font-weight:700;color:#4f46e5;">↕ ПРОВЕРКА FLIP/SHIFT У НИЖНЕЙ И ПРАВОЙ ГРАНИЦЫ VIEWPORT</div>
+                    <div style="font-size:14px;font-weight:700;margin-top:4px;">Вопрос 4. Локальный кэш и автоматический переворот меню вверх</div>
+                </div>
+                <span id="anchor-q4"></span>
+            </div>
+        </main>
+    </div>
+
+    <script data-moodush-bundle="inline">
+/**
+ * MooDuSh Stick UI v2 — Autonomous Shadow DOM UI Module
+ *
+ * Zero runtime dependencies, UMD compatible (Chrome Extension content script, browser global,
+ * CommonJS/Node + jsdom). Designed for Wave 2 integration with OpenEdu and Moodle.
+ */
+(function (root, factory) {
+    if (typeof module === 'object' && module.exports) {
+        module.exports = factory();
+    } else {
+        const api = factory();
+        root.MoodushStickUI = api;
+        root.createMoodushStickUI = api.createMoodushStickUI;
+    }
+})(typeof globalThis !== 'undefined' ? globalThis : (typeof self !== 'undefined' ? self : this), function () {
+    'use strict';
+
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+    const ROOT_HOST_ID_PREFIX = 'moodush-stick-root-host';
+    const DEFAULT_INITIAL_VISIBLE_ANSWERS = 6;
+    const DEFAULT_LONG_ANSWER_THRESHOLD = 140;
+    const DEFAULT_LONG_PROMPT_THRESHOLD = 180;
+
+    /**
+     * Synchronous Shadow DOM stylesheet (single source of truth synced with
+     * css/widgets/moodush_stick_shadow.css and verified by tests/stick_ui.test.js).
+     */
+    const DEFAULT_SHADOW_CSS = `/* MooDuSh Stick UI v2 — Shadow DOM Stylesheet (Single Source of Truth)
+ * Fully isolated via :host reset, WCAG AA light/dark tokens, responsive bottom-sheet,
+ * portal overlay popover, and compact inline trigger styles.
+ */
+
+/* @shared-tokens-start */
+:host {
+    all: initial !important;
+    box-sizing: border-box !important;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif !important;
+    font-size: 14px !important;
+    line-height: 1.45 !important;
+    color-scheme: light dark;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+
+    /* Spacing & radii */
+    --ms-radius-xs: 6px;
+    --ms-radius-sm: 8px;
+    --ms-radius-md: 12px;
+    --ms-radius-lg: 16px;
+    --ms-radius-pill: 999px;
+    --ms-edge-gap: 16px;
+    --ms-shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.12), 0 1px 2px rgba(15, 23, 42, 0.08);
+    --ms-shadow-lg: 0 16px 40px rgba(15, 23, 42, 0.2), 0 4px 12px rgba(15, 23, 42, 0.1);
+    --ms-focus-ring: 0 0 0 3px rgba(37, 99, 235, 0.35);
+
+    /* Light theme palette (WCAG AA verified >= 4.5:1) */
+    --ms-bg: #ffffff;
+    --ms-bg-subtle: #f5f7fb;
+    --ms-bg-hover: #eef2f9;
+    --ms-bg-elevated: #ffffff;
+    --ms-border: #d7dfec;
+    --ms-border-strong: #b8c5db;
+    --ms-text: #111827;
+    --ms-text-secondary: #475467;
+    --ms-text-muted: #5a677b;
+
+    --ms-accent: #1d4ed8;
+    --ms-accent-hover: #1e40af;
+    --ms-accent-contrast: #ffffff;
+    --ms-accent-soft: #eff4ff;
+    --ms-accent-border: #bfdbfe;
+    --ms-accent-text: #1e40af;
+
+    --ms-verified-bg: #ecfdf3;
+    --ms-verified-text: #065f46;
+    --ms-verified-border: #a7f3d0;
+    --ms-verified-dot: #10b981;
+
+    --ms-fallback-bg: #eff6ff;
+    --ms-fallback-text: #1e40af;
+    --ms-fallback-border: #bfdbfe;
+    --ms-fallback-dot: #3b82f6;
+
+    --ms-similar-bg: #f5f3ff;
+    --ms-similar-text: #5b21b6;
+    --ms-similar-border: #ddd6fe;
+    --ms-similar-dot: #8b5cf6;
+
+    --ms-incorrect-bg: #fef2f2;
+    --ms-incorrect-text: #991b1b;
+    --ms-incorrect-border: #fecaca;
+    --ms-incorrect-dot: #ef4444;
+
+    --ms-stale-bg: #fffbeb;
+    --ms-stale-text: #92400e;
+    --ms-stale-border: #fde68a;
+    --ms-stale-dot: #d97706;
+
+    --ms-backdrop: rgba(15, 23, 42, 0.36);
+}
+
+:host([data-resolved-theme="dark"]) {
+    --ms-shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.45), 0 1px 2px rgba(0, 0, 0, 0.35);
+    --ms-shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.6), 0 6px 16px rgba(0, 0, 0, 0.45);
+    --ms-focus-ring: 0 0 0 3px rgba(147, 197, 253, 0.45);
+
+    --ms-bg: #0f172a;
+    --ms-bg-subtle: #1e293b;
+    --ms-bg-hover: #273549;
+    --ms-bg-elevated: #172033;
+    --ms-border: #334155;
+    --ms-border-strong: #475569;
+    --ms-text: #f8fafc;
+    --ms-text-secondary: #cbd5e1;
+    --ms-text-muted: #94a3b8;
+
+    --ms-accent: #2563eb;
+    --ms-accent-hover: #1d4ed8;
+    --ms-accent-contrast: #ffffff;
+    --ms-accent-soft: #172554;
+    --ms-accent-border: #1e40af;
+    --ms-accent-text: #93c5fd;
+
+    --ms-verified-bg: #052e16;
+    --ms-verified-text: #86efac;
+    --ms-verified-border: #166534;
+    --ms-verified-dot: #34d399;
+
+    --ms-fallback-bg: #172554;
+    --ms-fallback-text: #93c5fd;
+    --ms-fallback-border: #1e40af;
+    --ms-fallback-dot: #60a5fa;
+
+    --ms-similar-bg: #2e1065;
+    --ms-similar-text: #d8b4fe;
+    --ms-similar-border: #6b21a8;
+    --ms-similar-dot: #c084fc;
+
+    --ms-incorrect-bg: #450a0a;
+    --ms-incorrect-text: #fca5a5;
+    --ms-incorrect-border: #991b1b;
+    --ms-incorrect-dot: #f87171;
+
+    --ms-stale-bg: #451a03;
+    --ms-stale-text: #fcd34d;
+    --ms-stale-border: #92400e;
+    --ms-stale-dot: #fbbf24;
+
+    --ms-backdrop: rgba(2, 6, 23, 0.62);
+}
+
+@media (prefers-color-scheme: dark) {
+    :host([data-theme="auto"]) {
+        --ms-shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.45), 0 1px 2px rgba(0, 0, 0, 0.35);
+        --ms-shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.6), 0 6px 16px rgba(0, 0, 0, 0.45);
+        --ms-focus-ring: 0 0 0 3px rgba(147, 197, 253, 0.45);
+
+        --ms-bg: #0f172a;
+        --ms-bg-subtle: #1e293b;
+        --ms-bg-hover: #273549;
+        --ms-bg-elevated: #172033;
+        --ms-border: #334155;
+        --ms-border-strong: #475569;
+        --ms-text: #f8fafc;
+        --ms-text-secondary: #cbd5e1;
+        --ms-text-muted: #94a3b8;
+
+        --ms-accent: #2563eb;
+        --ms-accent-hover: #1d4ed8;
+        --ms-accent-contrast: #ffffff;
+        --ms-accent-soft: #172554;
+        --ms-accent-border: #1e40af;
+        --ms-accent-text: #93c5fd;
+
+        --ms-verified-bg: #052e16;
+        --ms-verified-text: #86efac;
+        --ms-verified-border: #166534;
+        --ms-verified-dot: #34d399;
+
+        --ms-fallback-bg: #172554;
+        --ms-fallback-text: #93c5fd;
+        --ms-fallback-border: #1e40af;
+        --ms-fallback-dot: #60a5fa;
+
+        --ms-similar-bg: #2e1065;
+        --ms-similar-text: #d8b4fe;
+        --ms-similar-border: #6b21a8;
+        --ms-similar-dot: #c084fc;
+
+        --ms-incorrect-bg: #450a0a;
+        --ms-incorrect-text: #fca5a5;
+        --ms-incorrect-border: #991b1b;
+        --ms-incorrect-dot: #f87171;
+
+        --ms-stale-bg: #451a03;
+        --ms-stale-text: #fcd34d;
+        --ms-stale-border: #92400e;
+        --ms-stale-dot: #fbbf24;
+
+        --ms-backdrop: rgba(2, 6, 23, 0.62);
+    }
+}
+
+*, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+}
+
+button, input {
+    font: inherit;
+    color: inherit;
+}
+
+button {
+    background: none;
+    border: none;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+
+button:focus-visible,
+input:focus-visible {
+    outline: none;
+    box-shadow: var(--ms-focus-ring);
+}
+
+button:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+}
+
+.ms-sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+}
+
+.ms-icon {
+    display: inline-block;
+    width: 18px;
+    height: 18px;
+    flex-shrink: 0;
+    vertical-align: middle;
+}
+
+.ms-icon--sm {
+    width: 15px;
+    height: 15px;
+}
+
+.ms-icon--xs {
+    width: 13px;
+    height: 13px;
+}
+
+@keyframes ms-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+.ms-spin {
+    animation: ms-spin 0.9s linear infinite;
+}
+/* @shared-tokens-end */
+
+/* @inline-trigger-start */
+.ms-inline-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 30px;
+    padding: 4px 9px;
+    border-radius: var(--ms-radius-pill);
+    border: 1px solid var(--ms-border-strong);
+    background: var(--ms-bg);
+    color: var(--ms-text);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.2;
+    box-shadow: var(--ms-shadow-sm);
+    transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.12s ease, box-shadow 0.15s ease;
+    white-space: nowrap;
+    user-select: none;
+}
+
+.ms-inline-trigger:hover {
+    background: var(--ms-accent-soft);
+    border-color: var(--ms-accent);
+    color: var(--ms-accent-text);
+}
+
+.ms-inline-trigger[aria-expanded="true"] {
+    background: var(--ms-accent);
+    border-color: var(--ms-accent);
+    color: var(--ms-accent-contrast);
+}
+
+.ms-inline-trigger[data-tone="verified"] {
+    background: var(--ms-verified-bg);
+    border-color: var(--ms-verified-border);
+    color: var(--ms-verified-text);
+}
+
+.ms-inline-trigger[data-tone="verified"][aria-expanded="true"] {
+    background: var(--ms-verified-dot);
+    border-color: var(--ms-verified-dot);
+    color: #052e16;
+}
+
+.ms-inline-trigger[data-tone="fallback"] {
+    background: var(--ms-fallback-bg);
+    border-color: var(--ms-fallback-border);
+    color: var(--ms-fallback-text);
+}
+
+.ms-inline-trigger[data-tone="similar"] {
+    background: var(--ms-similar-bg);
+    border-color: var(--ms-similar-border);
+    color: var(--ms-similar-text);
+}
+
+.ms-inline-trigger[data-tone="error"],
+.ms-inline-trigger[data-tone="incorrect"] {
+    background: var(--ms-incorrect-bg);
+    border-color: var(--ms-incorrect-border);
+    color: var(--ms-incorrect-text);
+}
+
+.ms-inline-trigger[data-tone="stale"],
+.ms-inline-trigger[data-tone="warning"] {
+    background: var(--ms-stale-bg);
+    border-color: var(--ms-stale-border);
+    color: var(--ms-stale-text);
+}
+
+.ms-inline-trigger__dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+    flex-shrink: 0;
+}
+
+.ms-inline-trigger__count {
+    font-variant-numeric: tabular-nums;
+}
+
+.ms-inline-trigger[data-hidden="true"] {
+    display: none !important;
+}
+/* @inline-trigger-end */
+
+/* Root overlay layer */
+.ms-layer {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 2147483646;
+    color: var(--ms-text);
+}
+
+.ms-backdrop {
+    position: fixed;
+    inset: 0;
+    background: var(--ms-backdrop);
+    pointer-events: auto;
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 0.18s ease, visibility 0.18s ease;
+    z-index: 1;
+}
+
+.ms-backdrop[data-visible="true"] {
+    opacity: 1;
+    visibility: visible;
+}
+
+/* Floating toggle button (dockable) */
+.ms-toggle {
+    position: fixed;
+    right: max(var(--ms-edge-gap), env(safe-area-inset-right, 0px));
+    bottom: max(var(--ms-edge-gap), env(safe-area-inset-bottom, 0px));
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 14px 0 12px;
+    border-radius: var(--ms-radius-pill);
+    border: 1px solid var(--ms-border-strong);
+    background: var(--ms-bg-elevated);
+    color: var(--ms-text);
+    box-shadow: var(--ms-shadow-lg);
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    z-index: 3;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
+}
+
+.ms-layer[data-dock="top-right"] .ms-toggle {
+    bottom: auto;
+    top: max(76px, calc(12px + env(safe-area-inset-top, 0px)));
+}
+
+.ms-toggle:hover {
+    border-color: var(--ms-accent);
+    background: var(--ms-accent-soft);
+    color: var(--ms-accent-text);
+}
+
+.ms-toggle[aria-expanded="true"] {
+    background: var(--ms-accent);
+    border-color: var(--ms-accent);
+    color: var(--ms-accent-contrast);
+}
+
+.ms-toggle[data-tone="warning"] {
+    border-color: var(--ms-stale-border);
+    background: var(--ms-stale-bg);
+    color: var(--ms-stale-text);
+}
+
+.ms-toggle[data-tone="error"] {
+    border-color: var(--ms-incorrect-border);
+    background: var(--ms-incorrect-bg);
+    color: var(--ms-incorrect-text);
+}
+
+.ms-toggle[data-tone="verified"]:not([aria-expanded="true"]) {
+    border-color: var(--ms-verified-border);
+}
+
+.ms-toggle[data-hidden="true"] {
+    display: none !important;
+}
+
+.ms-toggle__status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--ms-text-muted);
+    flex-shrink: 0;
+}
+
+.ms-toggle[data-tone="verified"] .ms-toggle__status-dot {
+    background: var(--ms-verified-dot);
+}
+
+.ms-toggle[data-tone="fallback"] .ms-toggle__status-dot,
+.ms-toggle[data-tone="loading"] .ms-toggle__status-dot {
+    background: var(--ms-fallback-dot);
+}
+
+.ms-toggle[data-tone="warning"] .ms-toggle__status-dot {
+    background: var(--ms-stale-dot);
+}
+
+.ms-toggle[data-tone="error"] .ms-toggle__status-dot {
+    background: var(--ms-incorrect-dot);
+}
+
+.ms-toggle[aria-expanded="true"] .ms-toggle__status-dot {
+    background: #ffffff;
+}
+
+.ms-toggle__badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 22px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: var(--ms-radius-pill);
+    background: var(--ms-bg-subtle);
+    color: var(--ms-text);
+    font-size: 12px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+
+.ms-toggle[aria-expanded="true"] .ms-toggle__badge {
+    background: rgba(255, 255, 255, 0.2);
+    color: #ffffff;
+}
+
+/* Unobtrusive persistent restore pill when wands are hidden */
+.ms-restore-pill {
+    position: fixed;
+    right: max(12px, env(safe-area-inset-right, 0px));
+    bottom: max(12px, env(safe-area-inset-bottom, 0px));
+    min-height: 36px;
+    padding: 0 12px;
+    border-radius: var(--ms-radius-pill);
+    border: 1px solid var(--ms-border);
+    background: var(--ms-bg-elevated);
+    color: var(--ms-text-secondary);
+    box-shadow: var(--ms-shadow-sm);
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    opacity: 0.78;
+    z-index: 3;
+    transition: opacity 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.ms-restore-pill:hover,
+.ms-restore-pill:focus-visible {
+    opacity: 1;
+    border-color: var(--ms-accent);
+    color: var(--ms-accent-text);
+}
+
+.ms-restore-pill[data-visible="false"] {
+    display: none !important;
+}
+
+/* Main Drawer / Card Panel */
+.ms-panel {
+    position: fixed;
+    right: max(var(--ms-edge-gap), env(safe-area-inset-right, 0px));
+    bottom: calc(var(--ms-edge-gap) + 54px + env(safe-area-inset-bottom, 0px));
+    width: min(410px, calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+    max-height: calc(100vh - 86px);
+    max-height: calc(100dvh - 86px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border-radius: var(--ms-radius-lg);
+    border: 1px solid var(--ms-border);
+    background: var(--ms-bg);
+    color: var(--ms-text);
+    box-shadow: var(--ms-shadow-lg);
+    pointer-events: auto;
+    z-index: 4;
+    transform-origin: bottom right;
+    transition: opacity 0.16s ease, transform 0.16s ease;
+}
+
+.ms-layer[data-dock="top-right"] .ms-panel {
+    bottom: auto;
+    top: calc(76px + 52px + env(safe-area-inset-top, 0px));
+    max-height: calc(100vh - 144px);
+    max-height: calc(100dvh - 144px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+    transform-origin: top right;
+}
+
+.ms-panel[data-open="false"],
+.ms-panel[data-hidden="true"] {
+    display: none !important;
+}
+
+.ms-panel__sheet-handle {
+    display: none;
+    width: 36px;
+    height: 4px;
+    border-radius: var(--ms-radius-pill);
+    background: var(--ms-border-strong);
+    margin: 8px auto 2px;
+    flex-shrink: 0;
+}
+
+/* Header */
+.ms-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--ms-border);
+    background: var(--ms-bg-elevated);
+    flex-shrink: 0;
+}
+
+.ms-header__brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+}
+
+.ms-header__logo {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: var(--ms-accent-soft);
+    border: 1px solid var(--ms-accent-border);
+    color: var(--ms-accent-text);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+.ms-header__titles {
+    min-width: 0;
+}
+
+.ms-header__title {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--ms-text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ms-header__subtitle {
+    font-size: 12px;
+    color: var(--ms-text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ms-header__actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.ms-icon-btn {
+    width: 34px;
+    height: 34px;
+    border-radius: var(--ms-radius-sm);
+    color: var(--ms-text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.ms-icon-btn:hover {
+    background: var(--ms-bg-hover);
+    color: var(--ms-text);
+}
+
+/* State Banner */
+.ms-state-banner {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--ms-border);
+    background: var(--ms-bg-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.ms-state-banner[data-tone="verified"] {
+    background: var(--ms-verified-bg);
+    border-bottom-color: var(--ms-verified-border);
+    color: var(--ms-verified-text);
+}
+
+.ms-state-banner[data-tone="fallback"],
+.ms-state-banner[data-tone="loading"] {
+    background: var(--ms-fallback-bg);
+    border-bottom-color: var(--ms-fallback-border);
+    color: var(--ms-fallback-text);
+}
+
+.ms-state-banner[data-tone="warning"],
+.ms-state-banner[data-tone="stale"] {
+    background: var(--ms-stale-bg);
+    border-bottom-color: var(--ms-stale-border);
+    color: var(--ms-stale-text);
+}
+
+.ms-state-banner[data-tone="error"] {
+    background: var(--ms-incorrect-bg);
+    border-bottom-color: var(--ms-incorrect-border);
+    color: var(--ms-incorrect-text);
+}
+
+.ms-state-banner__row {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+}
+
+.ms-state-banner__icon {
+    margin-top: 2px;
+    flex-shrink: 0;
+}
+
+.ms-state-banner__copy {
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+.ms-state-banner__title {
+    font-size: 13px;
+    font-weight: 700;
+    line-height: 1.3;
+}
+
+.ms-state-banner__desc {
+    font-size: 12px;
+    line-height: 1.4;
+    margin-top: 2px;
+    opacity: 0.92;
+}
+
+.ms-state-banner__meta {
+    font-size: 11px;
+    font-weight: 600;
+    margin-top: 4px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.ms-state-banner__errors {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 6px;
+    padding: 7px 9px;
+    border-radius: var(--ms-radius-xs);
+    background: rgba(15, 23, 42, 0.06);
+    font-size: 12px;
+}
+
+:host([data-resolved-theme="dark"]) .ms-state-banner__errors {
+    background: rgba(255, 255, 255, 0.06);
+}
+
+.ms-state-banner__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+/* Toolbar: Search & Filters */
+.ms-toolbar {
+    padding: 10px 14px 8px;
+    border-bottom: 1px solid var(--ms-border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    background: var(--ms-bg);
+    flex-shrink: 0;
+}
+
+.ms-toolbar[data-visible="false"] {
+    display: none;
+}
+
+.ms-toolbar__top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.ms-search {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 34px;
+    padding: 0 10px;
+    border-radius: var(--ms-radius-sm);
+    border: 1px solid var(--ms-border);
+    background: var(--ms-bg-subtle);
+    color: var(--ms-text);
+    font-size: 13px;
+}
+
+.ms-search::placeholder {
+    color: var(--ms-text-muted);
+}
+
+.ms-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.ms-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 28px;
+    padding: 3px 9px;
+    border-radius: var(--ms-radius-pill);
+    border: 1px solid var(--ms-border);
+    background: var(--ms-bg-subtle);
+    color: var(--ms-text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.ms-tab:hover {
+    background: var(--ms-bg-hover);
+    color: var(--ms-text);
+}
+
+.ms-tab[aria-pressed="true"] {
+    background: var(--ms-accent);
+    border-color: var(--ms-accent);
+    color: var(--ms-accent-contrast);
+}
+
+.ms-tab__count {
+    font-variant-numeric: tabular-nums;
+    opacity: 0.85;
+}
+
+/* Scrollable body */
+.ms-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    background: var(--ms-bg-subtle);
+}
+
+.ms-empty-box {
+    padding: 20px 14px;
+    border-radius: var(--ms-radius-md);
+    border: 1px dashed var(--ms-border-strong);
+    background: var(--ms-bg);
+    text-align: center;
+    color: var(--ms-text-secondary);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+}
+
+.ms-empty-box__title {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--ms-text);
+}
+
+.ms-empty-box__desc {
+    font-size: 12px;
+    line-height: 1.45;
+}
+
+/* Question Card */
+.ms-card {
+    border-radius: var(--ms-radius-md);
+    border: 1px solid var(--ms-border);
+    background: var(--ms-bg);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+}
+
+.ms-card[data-filtered-out="true"] {
+    display: none;
+}
+
+.ms-card__header {
+    padding: 10px 12px;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+    border-bottom: 1px solid var(--ms-border);
+    background: var(--ms-bg-elevated);
+}
+
+.ms-card__heading {
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+.ms-card__kicker {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--ms-text-secondary);
+    margin-bottom: 3px;
+}
+
+.ms-card__prompt {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ms-text);
+    line-height: 1.38;
+    word-break: break-word;
+}
+
+.ms-card__prompt[data-clamped="true"] {
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+
+.ms-card__error {
+    margin: 8px 12px 0;
+    padding: 8px 10px;
+    border-radius: var(--ms-radius-sm);
+    border: 1px solid var(--ms-incorrect-border);
+    background: var(--ms-incorrect-bg);
+    color: var(--ms-incorrect-text);
+    font-size: 12px;
+    line-height: 1.4;
+}
+
+.ms-card__stale-note {
+    margin: 8px 12px 0;
+    padding: 6px 10px;
+    border-radius: var(--ms-radius-sm);
+    border: 1px solid var(--ms-stale-border);
+    background: var(--ms-stale-bg);
+    color: var(--ms-stale-text);
+    font-size: 11px;
+    font-weight: 600;
+}
+
+/* Badges */
+.ms-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: var(--ms-radius-pill);
+    border: 1px solid var(--ms-border);
+    background: var(--ms-bg-subtle);
+    color: var(--ms-text-secondary);
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.25;
+    white-space: nowrap;
+}
+
+.ms-badge[data-source="verified"] {
+    background: var(--ms-verified-bg);
+    border-color: var(--ms-verified-border);
+    color: var(--ms-verified-text);
+}
+
+.ms-badge[data-source="fallback"] {
+    background: var(--ms-fallback-bg);
+    border-color: var(--ms-fallback-border);
+    color: var(--ms-fallback-text);
+}
+
+.ms-badge[data-source="similar"] {
+    background: var(--ms-similar-bg);
+    border-color: var(--ms-similar-border);
+    color: var(--ms-similar-text);
+}
+
+.ms-badge[data-source="incorrect"] {
+    background: var(--ms-incorrect-bg);
+    border-color: var(--ms-incorrect-border);
+    color: var(--ms-incorrect-text);
+}
+
+.ms-badge[data-source="stale"] {
+    background: var(--ms-stale-bg);
+    border-color: var(--ms-stale-border);
+    color: var(--ms-stale-text);
+}
+
+/* Answer List */
+.ms-answers {
+    list-style: none;
+    padding: 8px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.ms-answer {
+    padding: 9px 10px;
+    border-radius: var(--ms-radius-sm);
+    border: 1px solid var(--ms-border);
+    background: var(--ms-bg-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.ms-answer[data-source="verified"] {
+    border-color: var(--ms-verified-border);
+}
+
+.ms-answer[data-source="incorrect"] {
+    border-color: var(--ms-incorrect-border);
+    background: var(--ms-incorrect-bg);
+}
+
+.ms-answer__top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+}
+
+.ms-answer__badges {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+}
+
+.ms-answer__count {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ms-text-secondary);
+    font-variant-numeric: tabular-nums;
+}
+
+.ms-answer__text-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+}
+
+.ms-answer__text {
+    font-size: 13px;
+    line-height: 1.42;
+    color: var(--ms-text);
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.ms-answer__text[data-clamped="true"] {
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+
+.ms-link-btn {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ms-accent-text);
+    padding: 2px 0;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+
+.ms-link-btn:hover {
+    opacity: 0.85;
+}
+
+.ms-answer__footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+}
+
+.ms-answer__mode {
+    font-size: 11px;
+    color: var(--ms-text-secondary);
+}
+
+.ms-answer__actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+
+.ms-answer__result {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: var(--ms-radius-xs);
+    background: var(--ms-verified-bg);
+    color: var(--ms-verified-text);
+}
+
+.ms-answer__result[data-status="partial"] {
+    background: var(--ms-stale-bg);
+    color: var(--ms-stale-text);
+}
+
+.ms-answer__result[data-status="error"] {
+    background: var(--ms-incorrect-bg);
+    color: var(--ms-incorrect-text);
+}
+
+.ms-answer__result[data-status="undone"] {
+    background: var(--ms-bg-hover);
+    color: var(--ms-text-secondary);
+}
+
+.ms-show-more-btn {
+    width: 100%;
+    min-height: 34px;
+    padding: 6px 10px;
+    border-radius: var(--ms-radius-sm);
+    border: 1px dashed var(--ms-border-strong);
+    background: var(--ms-bg);
+    color: var(--ms-accent-text);
+    font-size: 12px;
+    font-weight: 600;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.ms-show-more-btn:hover {
+    background: var(--ms-accent-soft);
+    border-color: var(--ms-accent);
+}
+
+.ms-card__footer {
+    padding: 8px 12px 10px;
+    border-top: 1px solid var(--ms-border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+/* Buttons */
+.ms-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 32px;
+    padding: 5px 11px;
+    border-radius: var(--ms-radius-sm);
+    border: 1px solid var(--ms-border-strong);
+    background: var(--ms-bg);
+    color: var(--ms-text);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.2;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.ms-btn:hover:not(:disabled) {
+    background: var(--ms-bg-hover);
+}
+
+.ms-btn--primary {
+    background: var(--ms-accent);
+    border-color: var(--ms-accent);
+    color: var(--ms-accent-contrast);
+}
+
+.ms-btn--primary:hover:not(:disabled) {
+    background: var(--ms-accent-hover);
+    border-color: var(--ms-accent-hover);
+}
+
+.ms-btn--subtle {
+    background: var(--ms-bg-subtle);
+    border-color: var(--ms-border);
+    color: var(--ms-text-secondary);
+}
+
+.ms-btn--danger {
+    background: var(--ms-incorrect-bg);
+    border-color: var(--ms-incorrect-border);
+    color: var(--ms-incorrect-text);
+}
+
+/* Panel Footer */
+.ms-footer {
+    padding: 9px 14px;
+    border-top: 1px solid var(--ms-border);
+    background: var(--ms-bg-elevated);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.ms-footer__group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.ms-footer__hint {
+    font-size: 11px;
+    color: var(--ms-text-muted);
+}
+
+/* Portal Overlay Popover (fixed inside Shadow Root, never clipped by LMS overflow) */
+.ms-popover {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: min(360px, calc(100vw - 24px));
+    max-height: min(380px, calc(100vh - 24px));
+    max-height: min(380px, calc(100dvh - 24px));
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border-radius: var(--ms-radius-md);
+    border: 1px solid var(--ms-border-strong);
+    background: var(--ms-bg);
+    color: var(--ms-text);
+    box-shadow: var(--ms-shadow-lg);
+    pointer-events: auto;
+    z-index: 6;
+}
+
+.ms-popover[data-open="false"],
+.ms-popover[data-hidden="true"] {
+    display: none !important;
+}
+
+.ms-popover__header {
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--ms-border);
+    background: var(--ms-bg-elevated);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.ms-popover__title {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--ms-text);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ms-popover__body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 8px 10px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.ms-popover__meta {
+    font-size: 11px;
+    color: var(--ms-text-secondary);
+    padding: 0 2px;
+}
+
+/* Responsive bottom-sheet for narrow screens (< 640px) */
+@media (max-width: 639px) {
+    .ms-panel {
+        left: 0;
+        right: 0;
+        top: auto;
+        bottom: 0;
+        width: 100%;
+        max-width: 100%;
+        max-height: calc(84vh);
+        max-height: calc(84dvh - env(safe-area-inset-top, 0px));
+        border-radius: var(--ms-radius-lg) var(--ms-radius-lg) 0 0;
+        border-left: none;
+        border-right: none;
+        border-bottom: none;
+        padding-bottom: env(safe-area-inset-bottom, 0px);
+        transform-origin: bottom center;
+    }
+
+    .ms-layer[data-dock="top-right"] .ms-panel {
+        top: auto;
+        bottom: 0;
+        max-height: calc(84vh);
+        max-height: calc(84dvh - env(safe-area-inset-top, 0px));
+    }
+
+    .ms-panel__sheet-handle {
+        display: block;
+    }
+
+    .ms-icon-btn,
+    .ms-btn {
+        min-height: 40px;
+    }
+
+    .ms-popover {
+        width: calc(100vw - 16px);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+    }
+}`;
+
+    function extractInlineTriggerCss(fullCss) {
+        const sharedMatch = fullCss.match(/\/\* @shared-tokens-start \*\/([\s\S]*?)\/\* @shared-tokens-end \*\//);
+        const inlineMatch = fullCss.match(/\/\* @inline-trigger-start \*\/([\s\S]*?)\/\* @inline-trigger-end \*\//);
+        if (sharedMatch && inlineMatch) {
+            return (sharedMatch[1] + '\n' + inlineMatch[1]).trim();
+        }
+        return fullCss;
+    }
+
+    /**
+     * Supported explicit UI states.
+     */
+    const STATES = Object.freeze({
+        INITIALIZING: 'initializing',
+        PARSING: 'parsing',
+        LOADING: 'loading',
+        READY: 'ready',
+        PARTIAL: 'partial',
+        EMPTY: 'empty',
+        UNSUPPORTED: 'unsupported',
+        AUTH_REQUIRED: 'auth-required',
+        VALIDATION_ERROR: 'validation-error',
+        RATE_LIMITED: 'rate-limited',
+        OFFLINE_WITH_CACHE: 'offline-with-cache'
+    });
+
+    const STATE_CATALOG = Object.freeze({
+        [STATES.INITIALIZING]: {
+            title: 'Инициализация помощника…',
+            description: 'Подготавливаем интерфейс палочки и проверяем страницу.',
+            tone: 'loading',
+            icon: 'spinner',
+            badge: '…'
+        },
+        [STATES.PARSING]: {
+            title: 'Анализ заданий на странице…',
+            description: 'Ищем вопросы, варианты ответа и поля ввода.',
+            tone: 'loading',
+            icon: 'spinner',
+            badge: '…'
+        },
+        [STATES.LOADING]: {
+            title: 'Загрузка ответов…',
+            description: 'Запрашиваем проверенную статистику по найденным вопросам.',
+            tone: 'loading',
+            icon: 'spinner',
+            badge: '…'
+        },
+        [STATES.READY]: {
+            title: 'Ответы готовы',
+            description: 'Найдена статистика для вопросов на этой странице.',
+            tone: 'verified',
+            icon: 'check',
+            badge: null
+        },
+        [STATES.PARTIAL]: {
+            title: 'Частично найдены ответы',
+            description: 'Для части вопросов ответы есть, для остальных статистика пока отсутствует.',
+            tone: 'fallback',
+            icon: 'info',
+            badge: null
+        },
+        [STATES.EMPTY]: {
+            title: 'Ответов пока нет',
+            description: 'Вопросы распознаны, но в базе ещё нет сохранённой статистики по ним.',
+            tone: 'neutral',
+            icon: 'info',
+            badge: '0'
+        },
+        [STATES.UNSUPPORTED]: {
+            title: 'Страница не поддерживается',
+            description: 'На этой странице не найдено распознаваемых тестовых вопросов или формат пока не поддержан.',
+            tone: 'neutral',
+            icon: 'info',
+            badge: '—'
+        },
+        [STATES.AUTH_REQUIRED]: {
+            title: 'Нужен токен доступа',
+            description: 'Укажите API-токен в настройках расширения MooDuSh, чтобы получать и сохранять ответы.',
+            tone: 'warning',
+            icon: 'lock',
+            badge: '!'
+        },
+        [STATES.VALIDATION_ERROR]: {
+            title: 'Ошибка проверки вопроса (422)',
+            description: 'Сервер отклонил часть данных из-за превышения лимитов или некорректного формата вопроса.',
+            tone: 'error',
+            icon: 'alert',
+            badge: '!'
+        },
+        [STATES.RATE_LIMITED]: {
+            title: 'Слишком много запросов (429)',
+            description: 'Сервер временно ограничил частоту запросов. Дождитесь окончания таймера.',
+            tone: 'warning',
+            icon: 'clock',
+            badge: '429'
+        },
+        [STATES.OFFLINE_WITH_CACHE]: {
+            title: 'Офлайн · локальный кэш',
+            description: 'Нет связи с сервером — показаны ранее сохранённые локальные данные. Они могут быть устаревшими.',
+            tone: 'stale',
+            icon: 'wifi-off',
+            badge: 'кэш'
+        }
+    });
+
+    /**
+     * Normalized answer source types and Russian labels.
+     */
+    const ANSWER_SOURCES = Object.freeze({
+        VERIFIED: 'verified',
+        FALLBACK: 'fallback',
+        SIMILAR: 'similar',
+        INCORRECT: 'incorrect',
+        STALE: 'stale'
+    });
+
+    const SOURCE_LABELS = Object.freeze({
+        [ANSWER_SOURCES.VERIFIED]: 'Проверено',
+        [ANSWER_SOURCES.FALLBACK]: 'Выбирали',
+        [ANSWER_SOURCES.SIMILAR]: 'Похожий вопрос',
+        [ANSWER_SOURCES.INCORRECT]: 'Неверный',
+        [ANSWER_SOURCES.STALE]: 'Локальный кэш'
+    });
+
+    const THEME_MODES = Object.freeze(['auto', 'light', 'dark']);
+
+    /**
+     * Global public registry tracking mounted instances and inline triggers
+     * (replaces fragile closed-Shadow-DOM tree crawling).
+     */
+    const globalInstances = new Set();
+
+    function createPublicRegistry(scopedInstance) {
+        return {
+            getInstances() {
+                return Array.from(globalInstances);
+            },
+            getInlineTriggers() {
+                if (scopedInstance) {
+                    return scopedInstance._getInlineTriggerRecords();
+                }
+                const all = [];
+                globalInstances.forEach((inst) => {
+                    all.push(...inst._getInlineTriggerRecords());
+                });
+                return all;
+            },
+            setAllHidden(hidden) {
+                const targets = scopedInstance ? [scopedInstance] : Array.from(globalInstances);
+                targets.forEach((inst) => inst.setHidden(Boolean(hidden)));
+            },
+            toggleAllHidden() {
+                const targets = scopedInstance ? [scopedInstance] : Array.from(globalInstances);
+                const anyVisible = targets.some((inst) => !inst.isHidden());
+                targets.forEach((inst) => inst.setHidden(anyVisible));
+                return anyVisible;
+            },
+            restoreAll() {
+                const targets = scopedInstance ? [scopedInstance] : Array.from(globalInstances);
+                targets.forEach((inst) => {
+                    inst.ensureMounted();
+                    inst.setHidden(false);
+                });
+            },
+            ensureAllMounted() {
+                const targets = scopedInstance ? [scopedInstance] : Array.from(globalInstances);
+                targets.forEach((inst) => inst.ensureMounted());
+            },
+            closeAllPopovers() {
+                const targets = scopedInstance ? [scopedInstance] : Array.from(globalInstances);
+                targets.forEach((inst) => inst.closePopover({ restoreFocus: false }));
+            }
+        };
+    }
+
+    function getRegistry() {
+        return createPublicRegistry(null);
+    }
+
+    /**
+     * Pure flip/shift positioning calculation for fixed overlay popover.
+     *
+     * @param {{top:number,left:number,right?:number,bottom?:number,width?:number,height?:number}} anchorRect
+     * @param {{width:number,height:number}} popoverSize
+     * @param {{width:number,height:number}} viewport
+     * @param {{margin?:number,gap?:number,minHeight?:number,maxHeight?:number}} [options]
+     */
+    function computePopoverPosition(anchorRect, popoverSize, viewport, options) {
+        const opts = options || {};
+        const margin = Number.isFinite(opts.margin) ? opts.margin : 12;
+        const gap = Number.isFinite(opts.gap) ? opts.gap : 8;
+        const minHeight = Number.isFinite(opts.minHeight) ? opts.minHeight : 140;
+        const maxHeightCap = Number.isFinite(opts.maxHeight) ? opts.maxHeight : 380;
+
+        const vw = Math.max(240, Number(viewport?.width) || 1024);
+        const vh = Math.max(240, Number(viewport?.height) || 768);
+
+        const aTop = Number(anchorRect?.top) || 0;
+        const aLeft = Number(anchorRect?.left) || 0;
+        const aBottom = Number.isFinite(anchorRect?.bottom) ? anchorRect.bottom : aTop + (Number(anchorRect?.height) || 32);
+
+        const maxAllowedWidth = Math.max(180, vw - margin * 2);
+        const width = Math.min(Math.max(220, Number(popoverSize?.width) || 340), maxAllowedWidth);
+        const desiredHeight = Math.min(Math.max(100, Number(popoverSize?.height) || 260), Math.max(minHeight, vh - margin * 2));
+
+        const spaceBelow = vh - aBottom - gap - margin;
+        const spaceAbove = aTop - gap - margin;
+
+        let placement = 'bottom';
+        let availableHeight = Math.min(maxHeightCap, Math.max(minHeight, spaceBelow));
+        let top = aBottom + gap;
+
+        if (spaceBelow < desiredHeight && spaceAbove > spaceBelow) {
+            placement = 'top';
+            availableHeight = Math.min(maxHeightCap, Math.max(minHeight, spaceAbove));
+            const effectiveHeight = Math.min(desiredHeight, availableHeight);
+            top = Math.max(margin, aTop - gap - effectiveHeight);
+        } else {
+            placement = 'bottom';
+            availableHeight = Math.min(maxHeightCap, Math.max(minHeight, spaceBelow));
+            const effectiveHeight = Math.min(desiredHeight, availableHeight);
+            top = Math.min(Math.max(margin, aBottom + gap), Math.max(margin, vh - margin - effectiveHeight));
+        }
+
+        const maxLeft = Math.max(margin, vw - margin - width);
+        const clampedLeft = Math.min(Math.max(margin, aLeft), maxLeft);
+
+        return {
+            top: Math.round(top),
+            left: Math.round(clampedLeft),
+            width: Math.round(width),
+            maxHeight: Math.round(Math.min(availableHeight, vh - margin * 2)),
+            placement,
+            flippedVertical: placement === 'top',
+            shiftedHorizontal: Math.round(clampedLeft) !== Math.round(aLeft)
+        };
+    }
+
+    /**
+     * Safe SVG icon factory (no innerHTML, no external font dependency).
+     */
+    function createSvgIcon(doc, name, extraClass) {
+        const svg = doc.createElementNS(SVG_NS, 'svg');
+        svg.setAttribute('viewBox', '0 0 24 24');
+        svg.setAttribute('fill', 'none');
+        svg.setAttribute('stroke', 'currentColor');
+        svg.setAttribute('stroke-width', '2');
+        svg.setAttribute('stroke-linecap', 'round');
+        svg.setAttribute('stroke-linejoin', 'round');
+        svg.setAttribute('aria-hidden', 'true');
+        svg.setAttribute('focusable', 'false');
+        svg.setAttribute('class', extraClass ? ('ms-icon ' + extraClass) : 'ms-icon');
+
+        function add(tag, attrs) {
+            const el = doc.createElementNS(SVG_NS, tag);
+            Object.keys(attrs).forEach((key) => {
+                el.setAttribute(key, attrs[key]);
+            });
+            svg.appendChild(el);
+        }
+
+        switch (name) {
+            case 'wand':
+                add('path', { d: 'M15 4V2' });
+                add('path', { d: 'M15 16v-2' });
+                add('path', { d: 'M8 9h2' });
+                add('path', { d: 'M20 9h2' });
+                add('path', { d: 'M17.8 11.8 19 13' });
+                add('path', { d: 'M15 9h.01' });
+                add('path', { d: 'M17.8 6.2 19 5' });
+                add('path', { d: 'M3 21l9-9' });
+                add('path', { d: 'M12.2 6.2 11 5' });
+                break;
+            case 'close':
+                add('path', { d: 'M18 6 6 18' });
+                add('path', { d: 'm6 6 12 12' });
+                break;
+            case 'refresh':
+                add('path', { d: 'M21 12a9 9 0 1 1-2.64-6.36' });
+                add('path', { d: 'M21 3v6h-6' });
+                break;
+            case 'settings':
+                add('circle', { cx: '12', cy: '12', r: '3' });
+                add('path', { d: 'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z' });
+                break;
+            case 'sun':
+                add('circle', { cx: '12', cy: '12', r: '4' });
+                add('path', { d: 'M12 2v2' });
+                add('path', { d: 'M12 20v2' });
+                add('path', { d: 'm4.93 4.93 1.41 1.41' });
+                add('path', { d: 'm17.66 17.66 1.41 1.41' });
+                add('path', { d: 'M2 12h2' });
+                add('path', { d: 'M20 12h2' });
+                add('path', { d: 'm6.34 17.66-1.41 1.41' });
+                add('path', { d: 'm19.07 4.93-1.41 1.41' });
+                break;
+            case 'moon':
+                add('path', { d: 'M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z' });
+                break;
+            case 'theme-auto':
+                add('circle', { cx: '12', cy: '12', r: '9' });
+                add('path', { d: 'M12 3v18' });
+                add('path', { d: 'M12 8l5-3' });
+                add('path', { d: 'M12 13l6-3.5' });
+                add('path', { d: 'M12 18l5-3' });
+                break;
+            case 'eye-off':
+                add('path', { d: 'M9.88 9.88a3 3 0 1 0 4.24 4.24' });
+                add('path', { d: 'M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68' });
+                add('path', { d: 'M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61' });
+                add('line', { x1: '2', y1: '2', x2: '22', y2: '22' });
+                break;
+            case 'check':
+                add('path', { d: 'M20 6 9 17l-5-5' });
+                break;
+            case 'alert':
+                add('path', { d: 'm21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z' });
+                add('path', { d: 'M12 9v4' });
+                add('path', { d: 'M12 17h.01' });
+                break;
+            case 'clock':
+                add('circle', { cx: '12', cy: '12', r: '9' });
+                add('path', { d: 'M12 7v5l3 2' });
+                break;
+            case 'wifi-off':
+                add('line', { x1: '2', y1: '2', x2: '22', y2: '22' });
+                add('path', { d: 'M8.5 16.5a5 5 0 0 1 7 0' });
+                add('path', { d: 'M2 8.82a15 15 0 0 1 4.17-2.65' });
+                add('path', { d: 'M10.66 5c4.01-.36 8.14.9 11.34 3.76' });
+                add('path', { d: 'M16.85 11.25a10 10 0 0 1 2.22 1.68' });
+                add('path', { d: 'M5 13a10 10 0 0 1 5.24-2.76' });
+                add('line', { x1: '12', y1: '20', x2: '12.01', y2: '20' });
+                break;
+            case 'lock':
+                add('rect', { x: '5', y: '11', width: '14', height: '10', rx: '2' });
+                add('path', { d: 'M8 11V7a4 4 0 0 1 8 0v4' });
+                break;
+            case 'spinner':
+                svg.setAttribute('class', (extraClass ? ('ms-icon ' + extraClass + ' ms-spin') : 'ms-icon ms-spin'));
+                add('path', { d: 'M21 12a9 9 0 1 1-6.219-8.56' });
+                break;
+            case 'info':
+            default:
+                add('circle', { cx: '12', cy: '12', r: '9' });
+                add('path', { d: 'M12 16v-4' });
+                add('path', { d: 'M12 8h.01' });
+                break;
+        }
+
+        return svg;
+    }
+
+    function formatTimestamp(input) {
+        if (!input) {
+            return '';
+        }
+        const date = input instanceof Date ? input : new Date(input);
+        if (Number.isNaN(date.getTime())) {
+            return String(input);
+        }
+        const pad = (n) => String(n).padStart(2, '0');
+        return `${pad(date.getDate())}.${pad(date.getMonth() + 1)}.${date.getFullYear()}, ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+    }
+
+    function setImportantStyles(el, styles) {
+        if (!el || !el.style) {
+            return;
+        }
+        Object.keys(styles).forEach((prop) => {
+            el.style.setProperty(prop, styles[prop], 'important');
+        });
+    }
+
+    function normalizeAnswerSource(raw) {
+        const explicit = String(raw?.source || raw?.kind || '').toLowerCase().trim();
+        if (explicit === 'verified' || explicit === 'correct') {
+            return ANSWER_SOURCES.VERIFIED;
+        }
+        if (explicit === 'similar' || explicit === 'course_fallback' || explicit === 'similar_question') {
+            return ANSWER_SOURCES.SIMILAR;
+        }
+        if (explicit === 'incorrect' || explicit === 'wrong') {
+            return ANSWER_SOURCES.INCORRECT;
+        }
+        if (explicit === 'stale' || explicit === 'local' || explicit === 'cache' || explicit === 'cached') {
+            return ANSWER_SOURCES.STALE;
+        }
+        if (explicit === 'fallback' || explicit === 'selected' || explicit === 'popular') {
+            return ANSWER_SOURCES.FALLBACK;
+        }
+        if (raw?.isVerified || Number(raw?.verifiedCount) > 0) {
+            return ANSWER_SOURCES.VERIFIED;
+        }
+        if (raw?.isIncorrect || (Number(raw?.incorrectCount) > 0 && !raw?.isVerified)) {
+            return ANSWER_SOURCES.INCORRECT;
+        }
+        if (raw?.isSimilar || raw?.matchKind === 'similar' || raw?.matchKind === 'course_fallback') {
+            return ANSWER_SOURCES.SIMILAR;
+        }
+        if (raw?.isStale || raw?.fromCache) {
+            return ANSWER_SOURCES.STALE;
+        }
+        return ANSWER_SOURCES.FALLBACK;
+    }
+
+    function normalizeAnswer(raw, index, question) {
+        const text = String(raw?.text ?? raw?.answerText ?? raw?.label ?? '').trim();
+        const id = String(raw?.id ?? raw?.answerKey ?? (text ? ('ans:' + text) : ('ans#' + index)));
+        const source = normalizeAnswerSource(raw);
+        const isStale = Boolean(raw?.isStale || raw?.fromCache || source === ANSWER_SOURCES.STALE || question?.isStale);
+        const count = Number.isFinite(Number(raw?.count))
+            ? Number(raw.count)
+            : (source === ANSWER_SOURCES.VERIFIED
+                ? Number(raw?.verifiedCount || raw?.fallbackCount || 0)
+                : (source === ANSWER_SOURCES.INCORRECT
+                    ? Number(raw?.incorrectCount || 0)
+                    : Number(raw?.fallbackCount || raw?.selectedCount || 0)));
+        const applyMode = raw?.applyMode
+            || (question?.allowsMultipleAnswers ? 'add' : 'replace');
+        const willReplaceExisting = typeof raw?.willReplaceExisting === 'boolean'
+            ? raw.willReplaceExisting
+            : (applyMode === 'replace' || applyMode === 'set-all') && Boolean(question?.hasExistingValue);
+
+        return {
+            id,
+            text,
+            source,
+            isStale,
+            count,
+            verifiedCount: Number(raw?.verifiedCount || 0),
+            incorrectCount: Number(raw?.incorrectCount || 0),
+            fallbackCount: Number(raw?.fallbackCount || 0),
+            similarity: Number.isFinite(Number(raw?.similarity)) ? Number(raw.similarity) : null,
+            applyMode,
+            willReplaceExisting,
+            cachedAt: raw?.cachedAt || question?.cachedAt || null,
+            note: raw?.note ? String(raw.note) : '',
+            raw
+        };
+    }
+
+    function normalizeQuestion(raw, index) {
+        const id = String(raw?.id ?? raw?.questionId ?? raw?.questionKey ?? ('q-' + (index + 1)));
+        const prompt = String(raw?.prompt ?? raw?.title ?? raw?.text ?? ('Вопрос ' + (index + 1))).trim();
+        const rawAnswers = Array.isArray(raw?.answers) ? raw.answers : [];
+        const answers = rawAnswers.map((ans, ansIdx) => normalizeAnswer(ans, ansIdx, raw));
+        const hasVerified = answers.some((a) => a.source === ANSWER_SOURCES.VERIFIED);
+        const hasSimilar = answers.some((a) => a.source === ANSWER_SOURCES.SIMILAR) || raw?.matchKind === 'similar';
+        const hasIncorrectOnly = answers.length > 0 && answers.every((a) => a.source === ANSWER_SOURCES.INCORRECT);
+        const validationError = raw?.validationError || raw?.error || null;
+
+        let kind = 'missing';
+        if (validationError) {
+            kind = 'error';
+        } else if (hasVerified) {
+            kind = 'verified';
+        } else if (hasSimilar) {
+            kind = 'similar';
+        } else if (hasIncorrectOnly) {
+            kind = 'incorrect';
+        } else if (answers.length > 0) {
+            kind = 'fallback';
+        }
+
+        return {
+            id,
+            index,
+            number: Number.isFinite(Number(raw?.number)) ? Number(raw.number) : (index + 1),
+            prompt,
+            answers,
+            kind,
+            allowsMultipleAnswers: Boolean(raw?.allowsMultipleAnswers),
+            hasExistingValue: Boolean(raw?.hasExistingValue),
+            isStale: Boolean(raw?.isStale || raw?.fromCache),
+            cachedAt: raw?.cachedAt || raw?.updatedAt || null,
+            validationError: validationError
+                ? (typeof validationError === 'string'
+                    ? { reason: validationError }
+                    : {
+                        reason: String(validationError.reason || validationError.message || 'Ошибка валидации вопроса'),
+                        code: validationError.code ? String(validationError.code) : ''
+                    })
+                : null,
+            raw
+        };
+    }
+
+    function pluralVariants(count) {
+        const mod100 = count % 100;
+        const mod10 = count % 10;
+        if (mod100 >= 11 && mod100 <= 19) {
+            return 'вариантов';
+        }
+        if (mod10 === 1) {
+            return 'вариант';
+        }
+        if (mod10 >= 2 && mod10 <= 4) {
+            return 'варианта';
+        }
+        return 'вариантов';
+    }
+
+    function formatApplyModeHint(answer) {
+        if (answer.applyMode === 'set-all') {
+            return answer.willReplaceExisting ? 'Заменит все текущие ответы' : 'Установит набор ответов';
+        }
+        if (answer.applyMode === 'add') {
+            return 'Добавит к текущему выбору';
+        }
+        return answer.willReplaceExisting ? 'Заменит текущий ответ' : 'Заполнит ответ';
+    }
+
+    function formatApplyButtonLabel(answer) {
+        if (answer.applyMode === 'set-all' || answer.willReplaceExisting) {
+            return 'Заменить';
+        }
+        if (answer.applyMode === 'add') {
+            return 'Добавить';
+        }
+        return 'Применить';
+    }
+
+    function setTextIfChanged(el, nextText) {
+        const value = String(nextText ?? '');
+        if (el.textContent !== value) {
+            el.textContent = value;
+        }
+    }
+
+    function setAttrIfChanged(el, name, value) {
+        const str = String(value);
+        if (el.getAttribute(name) !== str) {
+            el.setAttribute(name, str);
+        }
+    }
+
+    let instanceCounter = 0;
+
+    /**
+     * Create an autonomous MooDuSh Stick UI instance.
+     *
+     * @param {Object} [options]
+     * @param {Element} [options.container] Target container element for root Shadow DOM host
+     * @param {Document} [options.document] Document reference (defaults to container.ownerDocument or global document)
+     * @param {'auto'|'light'|'dark'} [options.theme='auto'] Theme preference
+     * @param {string} [options.title='MooDuSh'] Panel header title
+     * @param {string} [options.subtitle='Помощник по тестам'] Panel header subtitle
+     * @param {'bottom-right'|'top-right'} [options.dockPosition='bottom-right'] Floating toggle anchor corner
+     * @param {string} [options.hotkeyHint=''] Optional hotkey hint displayed in UI
+     * @param {boolean} [options.initialOpen=false] Whether panel starts open
+     * @param {boolean} [options.initialHidden=false] Whether wands start hidden
+     * @param {boolean} [options.showRestorePill=true] Show unobtrusive restore pill when hidden
+     * @param {boolean} [options.autoHeal=true] Observe DOM removal and self-heal host attachment
+     * @param {number} [options.initialVisibleAnswers=6] Max answers shown before "Показать все N"
+     * @param {number} [options.longAnswerThreshold=140] Character length threshold for expandable answer clamp
+     * @param {string} [options.shadowCss] Optional custom Shadow DOM stylesheet
+     * @param {Function} [options.onApplyAnswer] Callback when user clicks Apply on an answer
+     * @param {Function} [options.onUndo] Optional callback when user clicks Undo after Apply
+     * @param {Function} [options.onApplyAll] Callback when user clicks Apply All Verified
+     * @param {Function} [options.onRefresh] Callback when user clicks Refresh
+     * @param {Function} [options.onOpenSettings] Callback when user clicks Settings / Token setup
+     * @param {Function} [options.onToggleWandsVisibility] Callback when visibility toggles (hidden: boolean)
+     * @param {Function} [options.onRetry] Callback when user clicks Retry in error/rate-limited state
+     * @param {Function} [options.onScrollToQuestion] Callback when user clicks "К вопросу"
+     * @param {Function} [options.onThemeChange] Callback when theme preference changes
+     * @param {Function} [options.onPanelToggle] Callback when panel opens or closes
+     */
+    function createMoodushStickUI(options) {
+        const opts = options || {};
+        const doc = opts.document || opts.container?.ownerDocument || (typeof document !== 'undefined' ? document : null);
+        if (!doc) {
+            throw new Error('MoodushStickUI requires a DOM document or container.');
+        }
+        const win = doc.defaultView || (typeof window !== 'undefined' ? window : null);
+
+        instanceCounter += 1;
+        const instanceId = 'ms-' + instanceCounter;
+        const fullCss = typeof opts.shadowCss === 'string' && opts.shadowCss.trim()
+            ? opts.shadowCss
+            : DEFAULT_SHADOW_CSS;
+        const inlineCss = extractInlineTriggerCss(fullCss);
+
+        const initialVisibleAnswers = Math.max(1, Number(opts.initialVisibleAnswers) || DEFAULT_INITIAL_VISIBLE_ANSWERS);
+        const longAnswerThreshold = Math.max(40, Number(opts.longAnswerThreshold) || DEFAULT_LONG_ANSWER_THRESHOLD);
+        const showRestorePill = opts.showRestorePill !== false;
+        const dockPosition = opts.dockPosition === 'top-right' ? 'top-right' : 'bottom-right';
+
+        let destroyed = false;
+        let isOpen = Boolean(opts.initialOpen);
+        let isHidden = Boolean(opts.initialHidden);
+        let themePreference = THEME_MODES.includes(opts.theme) ? opts.theme : 'auto';
+        let activeFilter = 'all';
+        let searchQuery = '';
+
+        let currentState = {
+            status: STATES.INITIALIZING,
+            message: '',
+            detail: '',
+            retryAfterSeconds: 0,
+            cachedAt: null,
+            updatedAt: null,
+            errors: [],
+            matchedCount: null,
+            totalCount: null,
+            canRetry: true
+        };
+
+        let rateLimitRemaining = 0;
+        let rateLimitTimer = null;
+
+        /** @type {Array<ReturnType<typeof normalizeQuestion>>} */
+        let questions = [];
+        /** @type {Map<string, ReturnType<typeof normalizeQuestion>>} */
+        let questionsById = new Map();
+
+        // Preserved UI interaction states across keyed re-renders
+        const expandedAnswerLists = new Set();
+        const expandedAnswerTexts = new Set();
+        const expandedPrompts = new Set();
+        const applyFeedbackByKey = new Map();
+
+        // Keyed DOM registries
+        const cardMap = new Map();
+        const popoverRowMap = new Map();
+        const inlineTriggers = new Map();
+
+        // Active popover state
+        let openPopoverQuestionId = null;
+        let activePopoverAnchor = null;
+        let activePopoverTriggerButton = null;
+        let popoverRenderQuestionId = null;
+
+        // DOM references
+        let rootHost = null;
+        let shadowRoot = null;
+        let layerEl = null;
+        let backdropEl = null;
+        let toggleBtn = null;
+        let toggleIconWrap = null;
+        let toggleStatusDot = null;
+        let toggleBadge = null;
+        let restorePillBtn = null;
+        let panelEl = null;
+        let themeBtn = null;
+        let refreshBtn = null;
+        let settingsBtn = null;
+        let closeBtn = null;
+        let stateBannerEl = null;
+        let stateBannerIcon = null;
+        let stateBannerTitle = null;
+        let stateBannerDesc = null;
+        let stateBannerMeta = null;
+        let stateBannerErrors = null;
+        let stateBannerActions = null;
+        let toolbarEl = null;
+        let searchInput = null;
+        let tabsEl = null;
+        const filterButtons = new Map();
+        let bodyEl = null;
+        let emptyBoxEl = null;
+        let emptyBoxTitle = null;
+        let emptyBoxDesc = null;
+        let cardsContainerEl = null;
+        let footerEl = null;
+        let applyAllBtn = null;
+        let hideWandsBtn = null;
+        let popoverEl = null;
+        let popoverTitleEl = null;
+        let popoverCloseBtn = null;
+        let popoverMetaEl = null;
+        let popoverBodyEl = null;
+        let popoverListEl = null;
+        let popoverShowMoreBtn = null;
+        let popoverErrorEl = null;
+        let liveRegionEl = null;
+
+        let healObserver = null;
+        let mediaQueryList = null;
+
+        function getTargetContainer() {
+            if (opts.container && opts.container.isConnected !== false) {
+                return opts.container;
+            }
+            return doc.documentElement || doc.body;
+        }
+
+        function resolveTheme() {
+            if (themePreference === 'light' || themePreference === 'dark') {
+                return themePreference;
+            }
+            if (win && typeof win.matchMedia === 'function') {
+                try {
+                    return win.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+                } catch (_) {
+                    return 'light';
+                }
+            }
+            return 'light';
+        }
+
+        function syncThemeAttributes() {
+            const resolved = resolveTheme();
+            if (rootHost) {
+                setAttrIfChanged(rootHost, 'data-theme', themePreference);
+                setAttrIfChanged(rootHost, 'data-resolved-theme', resolved);
+            }
+            inlineTriggers.forEach((rec) => {
+                if (rec.host) {
+                    setAttrIfChanged(rec.host, 'data-theme', themePreference);
+                    setAttrIfChanged(rec.host, 'data-resolved-theme', resolved);
+                }
+            });
+            if (themeBtn) {
+                const iconName = themePreference === 'dark' ? 'moon' : (themePreference === 'light' ? 'sun' : 'theme-auto');
+                const label = themePreference === 'dark'
+                    ? 'Тема: тёмная (переключить)'
+                    : (themePreference === 'light' ? 'Тема: светлая (переключить)' : 'Тема: системная (переключить)');
+                if (themeBtn.dataset.iconName !== iconName) {
+                    themeBtn.dataset.iconName = iconName;
+                    themeBtn.replaceChildren(createSvgIcon(doc, iconName, 'ms-icon--sm'));
+                }
+                setAttrIfChanged(themeBtn, 'title', label);
+                setAttrIfChanged(themeBtn, 'aria-label', label);
+            }
+        }
+
+        function announce(message) {
+            if (!liveRegionEl || !message) {
+                return;
+            }
+            liveRegionEl.textContent = '';
+            liveRegionEl.textContent = String(message);
+        }
+
+        function stopRateLimitTimer() {
+            if (rateLimitTimer) {
+                clearInterval(rateLimitTimer);
+                rateLimitTimer = null;
+            }
+        }
+
+        function startRateLimitTimer(seconds) {
+            stopRateLimitTimer();
+            rateLimitRemaining = Math.max(0, Math.ceil(Number(seconds) || 0));
+            if (rateLimitRemaining <= 0) {
+                return;
+            }
+            rateLimitTimer = setInterval(() => {
+                if (destroyed) {
+                    stopRateLimitTimer();
+                    return;
+                }
+                rateLimitRemaining = Math.max(0, rateLimitRemaining - 1);
+                renderStateBanner();
+                renderToggleState();
+                if (rateLimitRemaining <= 0) {
+                    stopRateLimitTimer();
+                }
+            }, 1000);
+        }
+
+        function applyHostIsolationStyles(hostEl) {
+            setImportantStyles(hostEl, {
+                position: 'fixed',
+                inset: '0',
+                width: '0',
+                height: '0',
+                overflow: 'visible',
+                'pointer-events': 'none',
+                'z-index': '2147483646',
+                display: 'block',
+                margin: '0',
+                padding: '0',
+                border: '0',
+                transform: 'none',
+                contain: 'none',
+                visibility: 'visible',
+                opacity: '1'
+            });
+        }
+
+        function applyInlineHostIsolationStyles(hostEl) {
+            setImportantStyles(hostEl, {
+                display: 'inline-flex',
+                'vertical-align': 'middle',
+                position: 'relative',
+                margin: '0 0 0 6px',
+                padding: '0',
+                border: '0',
+                background: 'transparent',
+                'line-height': '1',
+                'pointer-events': 'auto'
+            });
+        }
+
+        function buildRootShadowDom() {
+            rootHost = doc.createElement('div');
+            rootHost.id = ROOT_HOST_ID_PREFIX + '-' + instanceId;
+            rootHost.setAttribute('data-moodush-host', 'root');
+            rootHost.setAttribute('data-moodush-instance', instanceId);
+            applyHostIsolationStyles(rootHost);
+
+            shadowRoot = rootHost.attachShadow({ mode: 'open' });
+
+            const styleEl = doc.createElement('style');
+            styleEl.setAttribute('data-moodush-style', 'root');
+            styleEl.textContent = fullCss;
+            shadowRoot.appendChild(styleEl);
+
+            layerEl = doc.createElement('div');
+            layerEl.className = 'ms-layer';
+            layerEl.setAttribute('data-dock', dockPosition);
+
+            // Live region for accessibility
+            liveRegionEl = doc.createElement('div');
+            liveRegionEl.className = 'ms-sr-only';
+            liveRegionEl.setAttribute('role', 'status');
+            liveRegionEl.setAttribute('aria-live', 'polite');
+            liveRegionEl.setAttribute('aria-atomic', 'true');
+            layerEl.appendChild(liveRegionEl);
+
+            // Backdrop (used for narrow bottom-sheet dismissal)
+            backdropEl = doc.createElement('div');
+            backdropEl.className = 'ms-backdrop';
+            backdropEl.setAttribute('data-visible', 'false');
+            backdropEl.addEventListener('click', () => {
+                if (openPopoverQuestionId) {
+                    closePopover({ restoreFocus: false });
+                } else if (isOpen) {
+                    closePanel({ restoreFocus: true });
+                }
+            });
+            layerEl.appendChild(backdropEl);
+
+            // Floating toggle button
+            toggleBtn = doc.createElement('button');
+            toggleBtn.type = 'button';
+            toggleBtn.className = 'ms-toggle';
+            toggleBtn.setAttribute('data-testid', 'stick-toggle');
+            toggleBtn.setAttribute('aria-controls', instanceId + '-panel');
+            toggleBtn.setAttribute('aria-expanded', String(isOpen));
+            toggleBtn.setAttribute('aria-label', 'Открыть панель MooDuSh');
+
+            toggleIconWrap = doc.createElement('span');
+            toggleIconWrap.className = 'ms-toggle__icon';
+            toggleIconWrap.appendChild(createSvgIcon(doc, 'wand'));
+
+            toggleStatusDot = doc.createElement('span');
+            toggleStatusDot.className = 'ms-toggle__status-dot';
+            toggleStatusDot.setAttribute('aria-hidden', 'true');
+
+            toggleBadge = doc.createElement('span');
+            toggleBadge.className = 'ms-toggle__badge';
+            toggleBadge.setAttribute('data-testid', 'stick-toggle-badge');
+            toggleBadge.textContent = '…';
+
+            toggleBtn.appendChild(toggleIconWrap);
+            toggleBtn.appendChild(toggleStatusDot);
+            toggleBtn.appendChild(toggleBadge);
+            toggleBtn.addEventListener('click', () => {
+                togglePanel();
+            });
+            layerEl.appendChild(toggleBtn);
+
+            // Unobtrusive persistent restore pill (visible only when hidden)
+            restorePillBtn = doc.createElement('button');
+            restorePillBtn.type = 'button';
+            restorePillBtn.className = 'ms-restore-pill';
+            restorePillBtn.setAttribute('data-testid', 'restore-wands-pill');
+            restorePillBtn.setAttribute('data-visible', 'false');
+            const restoreTitle = opts.hotkeyHint
+                ? ('Показать палочки MooDuSh (' + opts.hotkeyHint + ')')
+                : 'Показать палочки MooDuSh';
+            restorePillBtn.setAttribute('title', restoreTitle);
+            restorePillBtn.setAttribute('aria-label', restoreTitle);
+            restorePillBtn.appendChild(createSvgIcon(doc, 'wand', 'ms-icon--xs'));
+            const restoreLabel = doc.createElement('span');
+            restoreLabel.textContent = 'Показать MooDuSh';
+            restorePillBtn.appendChild(restoreLabel);
+            restorePillBtn.addEventListener('click', () => {
+                setHidden(false);
+                if (typeof opts.onToggleWandsVisibility === 'function') {
+                    opts.onToggleWandsVisibility(false, { source: 'restore-pill', ui: api });
+                }
+                if (toggleBtn && typeof toggleBtn.focus === 'function') {
+                    toggleBtn.focus();
+                }
+            });
+            layerEl.appendChild(restorePillBtn);
+
+            // Main Panel
+            panelEl = doc.createElement('section');
+            panelEl.id = instanceId + '-panel';
+            panelEl.className = 'ms-panel';
+            panelEl.setAttribute('role', 'dialog');
+            panelEl.setAttribute('aria-modal', 'false');
+            panelEl.setAttribute('aria-label', opts.title || 'MooDuSh');
+            panelEl.setAttribute('data-testid', 'stick-panel');
+            panelEl.setAttribute('data-open', String(isOpen));
+            panelEl.setAttribute('data-hidden', String(isHidden));
+
+            const sheetHandle = doc.createElement('div');
+            sheetHandle.className = 'ms-panel__sheet-handle';
+            sheetHandle.setAttribute('aria-hidden', 'true');
+            panelEl.appendChild(sheetHandle);
+
+            // Header
+            const headerEl = doc.createElement('header');
+            headerEl.className = 'ms-header';
+
+            const brandEl = doc.createElement('div');
+            brandEl.className = 'ms-header__brand';
+
+            const logoEl = doc.createElement('div');
+            logoEl.className = 'ms-header__logo';
+            logoEl.appendChild(createSvgIcon(doc, 'wand'));
+
+            const titlesEl = doc.createElement('div');
+            titlesEl.className = 'ms-header__titles';
+            const titleEl = doc.createElement('div');
+            titleEl.className = 'ms-header__title';
+            titleEl.textContent = opts.title || 'MooDuSh';
+            const subtitleEl = doc.createElement('div');
+            subtitleEl.className = 'ms-header__subtitle';
+            subtitleEl.textContent = opts.subtitle || 'Помощник по тестам';
+            titlesEl.appendChild(titleEl);
+            titlesEl.appendChild(subtitleEl);
+
+            brandEl.appendChild(logoEl);
+            brandEl.appendChild(titlesEl);
+
+            const headerActions = doc.createElement('div');
+            headerActions.className = 'ms-header__actions';
+
+            themeBtn = doc.createElement('button');
+            themeBtn.type = 'button';
+            themeBtn.className = 'ms-icon-btn';
+            themeBtn.setAttribute('data-testid', 'theme-toggle-btn');
+            themeBtn.addEventListener('click', () => {
+                const idx = THEME_MODES.indexOf(themePreference);
+                const next = THEME_MODES[(idx + 1) % THEME_MODES.length];
+                setTheme(next);
+            });
+
+            refreshBtn = doc.createElement('button');
+            refreshBtn.type = 'button';
+            refreshBtn.className = 'ms-icon-btn';
+            refreshBtn.setAttribute('data-testid', 'refresh-btn');
+            refreshBtn.setAttribute('title', 'Обновить статистику');
+            refreshBtn.setAttribute('aria-label', 'Обновить статистику');
+            refreshBtn.appendChild(createSvgIcon(doc, 'refresh', 'ms-icon--sm'));
+            refreshBtn.addEventListener('click', () => {
+                if (typeof opts.onRefresh === 'function') {
+                    opts.onRefresh({ ui: api, state: getState() });
+                }
+            });
+
+            settingsBtn = doc.createElement('button');
+            settingsBtn.type = 'button';
+            settingsBtn.className = 'ms-icon-btn';
+            settingsBtn.setAttribute('data-testid', 'settings-btn');
+            settingsBtn.setAttribute('title', 'Настройки');
+            settingsBtn.setAttribute('aria-label', 'Настройки');
+            settingsBtn.appendChild(createSvgIcon(doc, 'settings', 'ms-icon--sm'));
+            settingsBtn.addEventListener('click', () => {
+                if (typeof opts.onOpenSettings === 'function') {
+                    opts.onOpenSettings({ ui: api, state: getState() });
+                }
+            });
+
+            closeBtn = doc.createElement('button');
+            closeBtn.type = 'button';
+            closeBtn.className = 'ms-icon-btn';
+            closeBtn.setAttribute('data-testid', 'collapse-panel-btn');
+            closeBtn.setAttribute('title', 'Свернуть панель');
+            closeBtn.setAttribute('aria-label', 'Свернуть панель');
+            closeBtn.appendChild(createSvgIcon(doc, 'close', 'ms-icon--sm'));
+            closeBtn.addEventListener('click', () => {
+                closePanel({ restoreFocus: true });
+            });
+
+            headerActions.appendChild(themeBtn);
+            headerActions.appendChild(refreshBtn);
+            if (typeof opts.onOpenSettings === 'function') {
+                headerActions.appendChild(settingsBtn);
+            }
+            headerActions.appendChild(closeBtn);
+
+            headerEl.appendChild(brandEl);
+            headerEl.appendChild(headerActions);
+            panelEl.appendChild(headerEl);
+
+            // State banner
+            stateBannerEl = doc.createElement('div');
+            stateBannerEl.className = 'ms-state-banner';
+            stateBannerEl.setAttribute('data-testid', 'state-banner');
+
+            const bannerRow = doc.createElement('div');
+            bannerRow.className = 'ms-state-banner__row';
+
+            stateBannerIcon = doc.createElement('span');
+            stateBannerIcon.className = 'ms-state-banner__icon';
+
+            const bannerCopy = doc.createElement('div');
+            bannerCopy.className = 'ms-state-banner__copy';
+
+            stateBannerTitle = doc.createElement('div');
+            stateBannerTitle.className = 'ms-state-banner__title';
+            stateBannerTitle.setAttribute('data-testid', 'state-title');
+
+            stateBannerDesc = doc.createElement('div');
+            stateBannerDesc.className = 'ms-state-banner__desc';
+            stateBannerDesc.setAttribute('data-testid', 'state-desc');
+
+            stateBannerMeta = doc.createElement('div');
+            stateBannerMeta.className = 'ms-state-banner__meta';
+            stateBannerMeta.setAttribute('data-testid', 'state-meta');
+
+            stateBannerErrors = doc.createElement('ul');
+            stateBannerErrors.className = 'ms-state-banner__errors';
+            stateBannerErrors.setAttribute('data-testid', 'state-errors');
+
+            bannerCopy.appendChild(stateBannerTitle);
+            bannerCopy.appendChild(stateBannerDesc);
+            bannerCopy.appendChild(stateBannerMeta);
+            bannerCopy.appendChild(stateBannerErrors);
+
+            bannerRow.appendChild(stateBannerIcon);
+            bannerRow.appendChild(bannerCopy);
+
+            stateBannerActions = doc.createElement('div');
+            stateBannerActions.className = 'ms-state-banner__actions';
+            stateBannerActions.setAttribute('data-testid', 'state-actions');
+
+            stateBannerEl.appendChild(bannerRow);
+            stateBannerEl.appendChild(stateBannerActions);
+            panelEl.appendChild(stateBannerEl);
+
+            // Toolbar (Search + Filters)
+            toolbarEl = doc.createElement('div');
+            toolbarEl.className = 'ms-toolbar';
+            toolbarEl.setAttribute('data-visible', 'false');
+
+            const toolbarTop = doc.createElement('div');
+            toolbarTop.className = 'ms-toolbar__top';
+
+            searchInput = doc.createElement('input');
+            searchInput.type = 'search';
+            searchInput.className = 'ms-search';
+            searchInput.setAttribute('data-testid', 'search-input');
+            searchInput.setAttribute('placeholder', 'Поиск по вопросам и ответам…');
+            searchInput.setAttribute('aria-label', 'Поиск по вопросам и ответам');
+            searchInput.addEventListener('input', () => {
+                searchQuery = searchInput.value;
+                applyFiltersToCards();
+            });
+            toolbarTop.appendChild(searchInput);
+
+            tabsEl = doc.createElement('div');
+            tabsEl.className = 'ms-tabs';
+            tabsEl.setAttribute('role', 'group');
+            tabsEl.setAttribute('aria-label', 'Фильтр вопросов');
+
+            const filterDefs = [
+                { id: 'all', label: 'Все' },
+                { id: 'answered', label: 'С ответом' },
+                { id: 'missing', label: 'Без ответа' },
+                { id: 'similar', label: 'Похожие' },
+                { id: 'errors', label: 'Ошибки' }
+            ];
+
+            filterDefs.forEach((def) => {
+                const btn = doc.createElement('button');
+                btn.type = 'button';
+                btn.className = 'ms-tab';
+                btn.setAttribute('data-filter', def.id);
+                btn.setAttribute('aria-pressed', String(def.id === activeFilter));
+                const lbl = doc.createElement('span');
+                lbl.textContent = def.label;
+                const cnt = doc.createElement('span');
+                cnt.className = 'ms-tab__count';
+                cnt.textContent = '0';
+                btn.appendChild(lbl);
+                btn.appendChild(cnt);
+                btn.addEventListener('click', () => {
+                    setFilter(def.id);
+                });
+                filterButtons.set(def.id, { btn, countEl: cnt });
+                tabsEl.appendChild(btn);
+            });
+
+            toolbarEl.appendChild(toolbarTop);
+            toolbarEl.appendChild(tabsEl);
+            panelEl.appendChild(toolbarEl);
+
+            // Scrollable Body
+            bodyEl = doc.createElement('div');
+            bodyEl.className = 'ms-body';
+            bodyEl.setAttribute('data-testid', 'stick-body');
+
+            emptyBoxEl = doc.createElement('div');
+            emptyBoxEl.className = 'ms-empty-box';
+            emptyBoxEl.setAttribute('data-testid', 'empty-box');
+            emptyBoxTitle = doc.createElement('div');
+            emptyBoxTitle.className = 'ms-empty-box__title';
+            emptyBoxDesc = doc.createElement('div');
+            emptyBoxDesc.className = 'ms-empty-box__desc';
+            emptyBoxEl.appendChild(emptyBoxTitle);
+            emptyBoxEl.appendChild(emptyBoxDesc);
+
+            cardsContainerEl = doc.createElement('div');
+            cardsContainerEl.className = 'ms-cards';
+            cardsContainerEl.style.display = 'flex';
+            cardsContainerEl.style.flexDirection = 'column';
+            cardsContainerEl.style.gap = '10px';
+            cardsContainerEl.setAttribute('data-testid', 'cards-container');
+
+            bodyEl.appendChild(emptyBoxEl);
+            bodyEl.appendChild(cardsContainerEl);
+            panelEl.appendChild(bodyEl);
+
+            // Footer
+            footerEl = doc.createElement('footer');
+            footerEl.className = 'ms-footer';
+
+            const leftGroup = doc.createElement('div');
+            leftGroup.className = 'ms-footer__group';
+
+            applyAllBtn = doc.createElement('button');
+            applyAllBtn.type = 'button';
+            applyAllBtn.className = 'ms-btn ms-btn--primary';
+            applyAllBtn.setAttribute('data-testid', 'apply-all-btn');
+            applyAllBtn.textContent = 'Применить проверенные';
+            applyAllBtn.addEventListener('click', () => {
+                if (typeof opts.onApplyAll === 'function') {
+                    const verifiedQuestions = questions.filter((q) => q.answers.some((a) => a.source === ANSWER_SOURCES.VERIFIED));
+                    opts.onApplyAll({ questions: verifiedQuestions, allQuestions: questions, ui: api });
+                }
+            });
+            leftGroup.appendChild(applyAllBtn);
+
+            const rightGroup = doc.createElement('div');
+            rightGroup.className = 'ms-footer__group';
+
+            hideWandsBtn = doc.createElement('button');
+            hideWandsBtn.type = 'button';
+            hideWandsBtn.className = 'ms-btn ms-btn--subtle';
+            hideWandsBtn.setAttribute('data-testid', 'hide-wands-btn');
+            hideWandsBtn.appendChild(createSvgIcon(doc, 'eye-off', 'ms-icon--xs'));
+            const hideLabel = doc.createElement('span');
+            hideLabel.textContent = 'Скрыть палочки';
+            hideWandsBtn.appendChild(hideLabel);
+            hideWandsBtn.addEventListener('click', () => {
+                setHidden(true);
+                if (typeof opts.onToggleWandsVisibility === 'function') {
+                    opts.onToggleWandsVisibility(true, { source: 'panel-footer', ui: api });
+                }
+            });
+            rightGroup.appendChild(hideWandsBtn);
+
+            footerEl.appendChild(leftGroup);
+            footerEl.appendChild(rightGroup);
+            panelEl.appendChild(footerEl);
+
+            layerEl.appendChild(panelEl);
+
+            // Portal Overlay Popover (inside Shadow Root, fixed positioned via getBoundingClientRect)
+            popoverEl = doc.createElement('div');
+            popoverEl.id = instanceId + '-popover';
+            popoverEl.className = 'ms-popover';
+            popoverEl.setAttribute('role', 'dialog');
+            popoverEl.setAttribute('aria-modal', 'false');
+            popoverEl.setAttribute('aria-label', 'Варианты ответов');
+            popoverEl.setAttribute('data-testid', 'portal-popover');
+            popoverEl.setAttribute('data-open', 'false');
+            popoverEl.setAttribute('data-hidden', String(isHidden));
+
+            const popHeader = doc.createElement('div');
+            popHeader.className = 'ms-popover__header';
+
+            popoverTitleEl = doc.createElement('div');
+            popoverTitleEl.className = 'ms-popover__title';
+            popoverTitleEl.setAttribute('data-testid', 'popover-title');
+
+            popoverCloseBtn = doc.createElement('button');
+            popoverCloseBtn.type = 'button';
+            popoverCloseBtn.className = 'ms-icon-btn';
+            popoverCloseBtn.setAttribute('data-testid', 'popover-close-btn');
+            popoverCloseBtn.setAttribute('aria-label', 'Закрыть меню ответов');
+            popoverCloseBtn.setAttribute('title', 'Закрыть (Esc)');
+            popoverCloseBtn.appendChild(createSvgIcon(doc, 'close', 'ms-icon--sm'));
+            popoverCloseBtn.addEventListener('click', () => {
+                closePopover({ restoreFocus: true });
+            });
+
+            popHeader.appendChild(popoverTitleEl);
+            popHeader.appendChild(popoverCloseBtn);
+
+            popoverBodyEl = doc.createElement('div');
+            popoverBodyEl.className = 'ms-popover__body';
+
+            popoverMetaEl = doc.createElement('div');
+            popoverMetaEl.className = 'ms-popover__meta';
+
+            popoverErrorEl = doc.createElement('div');
+            popoverErrorEl.className = 'ms-card__error';
+            popoverErrorEl.style.margin = '0';
+            popoverErrorEl.style.display = 'none';
+
+            popoverListEl = doc.createElement('ul');
+            popoverListEl.className = 'ms-answers';
+            popoverListEl.style.padding = '0';
+            popoverListEl.setAttribute('data-testid', 'popover-answers');
+
+            popoverShowMoreBtn = doc.createElement('button');
+            popoverShowMoreBtn.type = 'button';
+            popoverShowMoreBtn.className = 'ms-show-more-btn';
+            popoverShowMoreBtn.setAttribute('data-testid', 'popover-show-more');
+            popoverShowMoreBtn.style.display = 'none';
+            popoverShowMoreBtn.addEventListener('click', () => {
+                if (!openPopoverQuestionId) {
+                    return;
+                }
+                if (expandedAnswerLists.has(openPopoverQuestionId)) {
+                    expandedAnswerLists.delete(openPopoverQuestionId);
+                } else {
+                    expandedAnswerLists.add(openPopoverQuestionId);
+                }
+                const q = questionsById.get(openPopoverQuestionId);
+                if (q) {
+                    renderPopoverContent(q);
+                    const cardRec = cardMap.get(q.id);
+                    if (cardRec) {
+                        updateCardAnswers(cardRec, q);
+                    }
+                    repositionPopover();
+                }
+            });
+
+            popoverBodyEl.appendChild(popoverMetaEl);
+            popoverBodyEl.appendChild(popoverErrorEl);
+            popoverBodyEl.appendChild(popoverListEl);
+            popoverBodyEl.appendChild(popoverShowMoreBtn);
+
+            popoverEl.appendChild(popHeader);
+            popoverEl.appendChild(popoverBodyEl);
+            layerEl.appendChild(popoverEl);
+
+            shadowRoot.appendChild(layerEl);
+        }
+
+        function ensureMounted() {
+            if (destroyed) {
+                return false;
+            }
+            if (!rootHost) {
+                buildRootShadowDom();
+            }
+            const target = getTargetContainer();
+            if (!target) {
+                return false;
+            }
+            let healed = false;
+            if (!rootHost.isConnected) {
+                applyHostIsolationStyles(rootHost);
+                target.appendChild(rootHost);
+                healed = true;
+            }
+
+            // Also heal detached inline triggers whose anchor is still in DOM
+            inlineTriggers.forEach((rec) => {
+                if (rec.anchorEl && rec.anchorEl.isConnected && rec.host && !rec.host.isConnected) {
+                    applyInlineHostIsolationStyles(rec.host);
+                    rec.anchorEl.appendChild(rec.host);
+                    healed = true;
+                }
+            });
+
+            syncThemeAttributes();
+            return healed || rootHost.isConnected;
+        }
+
+        function computeStatsSummary() {
+            const total = questions.length;
+            let answered = 0;
+            let verified = 0;
+            let missing = 0;
+            let similar = 0;
+            let errors = 0;
+
+            questions.forEach((q) => {
+                if (q.validationError) {
+                    errors += 1;
+                }
+                if (q.answers.length > 0 && !q.validationError) {
+                    answered += 1;
+                } else if (!q.validationError) {
+                    missing += 1;
+                }
+                if (q.kind === 'verified') {
+                    verified += 1;
+                }
+                if (q.kind === 'similar') {
+                    similar += 1;
+                }
+            });
+
+            return { total, answered, verified, missing, similar, errors };
+        }
+
+        function renderToggleState() {
+            if (!toggleBtn) {
+                return;
+            }
+            const meta = STATE_CATALOG[currentState.status] || STATE_CATALOG[STATES.INITIALIZING];
+            const summary = computeStatsSummary();
+
+            setAttrIfChanged(toggleBtn, 'data-tone', meta.tone);
+            setAttrIfChanged(toggleBtn, 'aria-expanded', String(isOpen && !isHidden));
+            setAttrIfChanged(toggleBtn, 'data-hidden', String(isHidden));
+
+            const desiredIcon = meta.icon === 'spinner' ? 'spinner' : 'wand';
+            if (toggleIconWrap.dataset.iconName !== desiredIcon) {
+                toggleIconWrap.dataset.iconName = desiredIcon;
+                toggleIconWrap.replaceChildren(createSvgIcon(doc, desiredIcon));
+            }
+
+            let badgeText = meta.badge;
+            if (currentState.status === STATES.RATE_LIMITED && rateLimitRemaining > 0) {
+                badgeText = rateLimitRemaining + 'с';
+            } else if (badgeText === null) {
+                const matched = Number.isFinite(currentState.matchedCount) ? currentState.matchedCount : summary.answered;
+                const total = Number.isFinite(currentState.totalCount) ? currentState.totalCount : summary.total;
+                badgeText = total > 0 ? (matched + '/' + total) : '0';
+            }
+            setTextIfChanged(toggleBadge, badgeText);
+
+            const labelText = isOpen
+                ? ('Свернуть панель ' + (opts.title || 'MooDuSh'))
+                : ('Открыть ' + (opts.title || 'MooDuSh') + ': ' + meta.title + (summary.total > 0 ? (' (' + summary.answered + ' из ' + summary.total + ')') : ''));
+            setAttrIfChanged(toggleBtn, 'aria-label', labelText);
+            setAttrIfChanged(toggleBtn, 'title', labelText);
+        }
+
+        function renderVisibility() {
+            if (!panelEl || !toggleBtn || !restorePillBtn || !popoverEl) {
+                return;
+            }
+            setAttrIfChanged(toggleBtn, 'data-hidden', String(isHidden));
+            setAttrIfChanged(panelEl, 'data-hidden', String(isHidden));
+            setAttrIfChanged(panelEl, 'data-open', String(isOpen && !isHidden));
+            setAttrIfChanged(popoverEl, 'data-hidden', String(isHidden));
+            setAttrIfChanged(popoverEl, 'data-open', String(Boolean(openPopoverQuestionId) && !isHidden));
+            setAttrIfChanged(restorePillBtn, 'data-visible', String(isHidden && showRestorePill));
+
+            const isNarrow = Boolean(win && Number(win.innerWidth) > 0 && win.innerWidth < 640);
+            setAttrIfChanged(backdropEl, 'data-visible', String(!isHidden && isOpen && isNarrow));
+
+            inlineTriggers.forEach((rec) => {
+                if (rec.button) {
+                    setAttrIfChanged(rec.button, 'data-hidden', String(isHidden));
+                }
+                if (rec.host) {
+                    rec.host.style.setProperty('display', isHidden ? 'none' : 'inline-flex', 'important');
+                }
+            });
+        }
+
+        function createActionButton(label, testId, variant, onClick, disabled) {
+            const btn = doc.createElement('button');
+            btn.type = 'button';
+            btn.className = 'ms-btn' + (variant ? (' ms-btn--' + variant) : '');
+            if (testId) {
+                btn.setAttribute('data-testid', testId);
+            }
+            btn.textContent = label;
+            btn.disabled = Boolean(disabled);
+            btn.addEventListener('click', onClick);
+            return btn;
+        }
+
+        function renderStateBanner() {
+            if (!stateBannerEl) {
+                return;
+            }
+            const status = currentState.status;
+            const meta = STATE_CATALOG[status] || STATE_CATALOG[STATES.INITIALIZING];
+            const summary = computeStatsSummary();
+
+            setAttrIfChanged(stateBannerEl, 'data-state', status);
+            setAttrIfChanged(stateBannerEl, 'data-tone', meta.tone);
+
+            if (stateBannerIcon.dataset.iconName !== meta.icon) {
+                stateBannerIcon.dataset.iconName = meta.icon;
+                stateBannerIcon.replaceChildren(createSvgIcon(doc, meta.icon, 'ms-icon--sm'));
+            }
+
+            let title = meta.title;
+            let desc = currentState.message || meta.description;
+            let metaText = '';
+
+            if (status === STATES.PARTIAL) {
+                const matched = Number.isFinite(currentState.matchedCount) ? currentState.matchedCount : summary.answered;
+                const total = Number.isFinite(currentState.totalCount) ? currentState.totalCount : summary.total;
+                if (total > 0) {
+                    title = `Найдены ответы для ${matched} из ${total}`;
+                }
+            } else if (status === STATES.READY && summary.total > 0) {
+                title = `Готово · ${summary.answered} из ${summary.total}`;
+                if (!currentState.message) {
+                    desc = summary.verified > 0
+                        ? `Проверенных вопросов: ${summary.verified}. Можно применять ответы.`
+                        : 'Найдены варианты по статистике пользователей.';
+                }
+            } else if (status === STATES.RATE_LIMITED) {
+                metaText = rateLimitRemaining > 0
+                    ? `Повторный запрос возможен через ${rateLimitRemaining} с`
+                    : 'Ограничение снято — можно повторить запрос';
+            } else if (status === STATES.OFFLINE_WITH_CACHE) {
+                const stamp = formatTimestamp(currentState.cachedAt || currentState.updatedAt);
+                metaText = stamp
+                    ? `Источник: локальный кэш · обновлено ${stamp}`
+                    : 'Источник: локальный кэш (время обновления неизвестно)';
+            } else if (currentState.detail) {
+                metaText = String(currentState.detail);
+            } else if (currentState.updatedAt) {
+                metaText = 'Обновлено: ' + formatTimestamp(currentState.updatedAt);
+            }
+
+            setTextIfChanged(stateBannerTitle, title);
+            setTextIfChanged(stateBannerDesc, desc);
+
+            if (metaText) {
+                stateBannerMeta.style.display = 'inline-flex';
+                setTextIfChanged(stateBannerMeta, metaText);
+            } else {
+                stateBannerMeta.style.display = 'none';
+                setTextIfChanged(stateBannerMeta, '');
+            }
+
+            // Detailed validation errors list (e.g. 422 specific questions)
+            const errorsList = Array.isArray(currentState.errors) ? currentState.errors : [];
+            if (status === STATES.VALIDATION_ERROR && errorsList.length > 0) {
+                stateBannerErrors.style.display = 'flex';
+                const signature = errorsList.map((e) => (e.questionId || '') + '|' + (e.title || '') + '|' + (e.reason || '')).join(';;');
+                if (stateBannerErrors.dataset.sig !== signature) {
+                    stateBannerErrors.dataset.sig = signature;
+                    stateBannerErrors.replaceChildren();
+                    errorsList.forEach((err) => {
+                        const li = doc.createElement('li');
+                        const prefix = err.title
+                            ? err.title
+                            : (err.questionIndex != null ? ('Вопрос ' + (Number(err.questionIndex) + 1)) : (err.questionId ? ('Вопрос ' + err.questionId) : 'Вопрос'));
+                        const reason = err.reason || err.message || 'Неверный формат данных';
+                        const limitSuffix = (Number.isFinite(err.optionsCount) && Number.isFinite(err.limit))
+                            ? ` (${err.optionsCount} из допустимых ${err.limit})`
+                            : '';
+                        li.textContent = `${prefix}: ${reason}${limitSuffix}`;
+                        stateBannerErrors.appendChild(li);
+                    });
+                }
+            } else {
+                stateBannerErrors.style.display = 'none';
+                if (stateBannerErrors.dataset.sig) {
+                    stateBannerErrors.dataset.sig = '';
+                    stateBannerErrors.replaceChildren();
+                }
+            }
+
+            // Contextual state action buttons (re-rendered only when action signature changes)
+            const actionDescriptors = [];
+            if (status === STATES.AUTH_REQUIRED && typeof opts.onOpenSettings === 'function') {
+                actionDescriptors.push({
+                    key: 'open-settings',
+                    label: 'Как подключить',
+                    variant: 'primary',
+                    disabled: false,
+                    handler: () => opts.onOpenSettings({ ui: api, reason: 'auth-required' })
+                });
+            }
+            if (status === STATES.VALIDATION_ERROR && typeof opts.onRetry === 'function') {
+                actionDescriptors.push({
+                    key: 'retry-validation',
+                    label: 'Повторить проверку',
+                    variant: 'primary',
+                    disabled: false,
+                    handler: () => opts.onRetry({ ui: api, status })
+                });
+            }
+            if (status === STATES.RATE_LIMITED && typeof opts.onRetry === 'function') {
+                actionDescriptors.push({
+                    key: 'retry-rate-limit:' + (rateLimitRemaining > 0 ? 'wait' : 'ready'),
+                    label: rateLimitRemaining > 0 ? `Повторить (${rateLimitRemaining} с)` : 'Повторить сейчас',
+                    variant: 'primary',
+                    disabled: rateLimitRemaining > 0,
+                    handler: () => opts.onRetry({ ui: api, status })
+                });
+            }
+            if ((status === STATES.OFFLINE_WITH_CACHE || status === STATES.EMPTY || status === STATES.UNSUPPORTED) && typeof opts.onRefresh === 'function') {
+                actionDescriptors.push({
+                    key: 'refresh-' + status,
+                    label: status === STATES.OFFLINE_WITH_CACHE ? 'Повторить подключение' : 'Обновить',
+                    variant: status === STATES.OFFLINE_WITH_CACHE ? 'primary' : 'subtle',
+                    disabled: false,
+                    handler: () => opts.onRefresh({ ui: api, status })
+                });
+            }
+
+            const actionSig = actionDescriptors.map((a) => a.key + '|' + a.label + '|' + a.disabled).join(';');
+            if (stateBannerActions.dataset.sig !== actionSig) {
+                stateBannerActions.dataset.sig = actionSig;
+                stateBannerActions.replaceChildren();
+                actionDescriptors.forEach((act) => {
+                    const testId = act.key.startsWith('retry-rate-limit') ? 'state-retry-btn' : ('state-action-' + act.key);
+                    stateBannerActions.appendChild(createActionButton(act.label, testId, act.variant, act.handler, act.disabled));
+                });
+            }
+            stateBannerActions.style.display = actionDescriptors.length > 0 ? 'flex' : 'none';
+        }
+
+        function updateToolbarCounts() {
+            const summary = computeStatsSummary();
+            setAttrIfChanged(toolbarEl, 'data-visible', String(summary.total > 0));
+
+            const counts = {
+                all: summary.total,
+                answered: summary.answered,
+                missing: summary.missing,
+                similar: summary.similar,
+                errors: summary.errors
+            };
+
+            filterButtons.forEach((rec, id) => {
+                setTextIfChanged(rec.countEl, String(counts[id] || 0));
+                setAttrIfChanged(rec.btn, 'aria-pressed', String(activeFilter === id));
+                if (id === 'errors') {
+                    rec.btn.style.display = counts.errors > 0 || activeFilter === 'errors' ? 'inline-flex' : 'none';
+                }
+            });
+
+            if (applyAllBtn) {
+                const canApplyAll = typeof opts.onApplyAll === 'function' && summary.verified > 0;
+                applyAllBtn.style.display = typeof opts.onApplyAll === 'function' ? 'inline-flex' : 'none';
+                applyAllBtn.disabled = !canApplyAll;
+                setTextIfChanged(
+                    applyAllBtn,
+                    summary.verified > 0 ? `Применить проверенные (${summary.verified})` : 'Применить проверенные'
+                );
+            }
+        }
+
+        function matchesFilterAndSearch(question) {
+            if (activeFilter === 'answered' && !(question.answers.length > 0 && !question.validationError)) {
+                return false;
+            }
+            if (activeFilter === 'missing' && !(question.answers.length === 0 && !question.validationError)) {
+                return false;
+            }
+            if (activeFilter === 'similar' && question.kind !== 'similar') {
+                return false;
+            }
+            if (activeFilter === 'errors' && !question.validationError) {
+                return false;
+            }
+            const q = searchQuery.trim().toLowerCase();
+            if (!q) {
+                return true;
+            }
+            if (question.prompt.toLowerCase().includes(q)) {
+                return true;
+            }
+            return question.answers.some((a) => a.text.toLowerCase().includes(q));
+        }
+
+        function applyFiltersToCards() {
+            let visibleCount = 0;
+            questions.forEach((question) => {
+                const rec = cardMap.get(question.id);
+                if (!rec) {
+                    return;
+                }
+                const visible = matchesFilterAndSearch(question);
+                setAttrIfChanged(rec.root, 'data-filtered-out', String(!visible));
+                if (visible) {
+                    visibleCount += 1;
+                }
+            });
+
+            if (questions.length === 0) {
+                emptyBoxEl.style.display = 'flex';
+                const meta = STATE_CATALOG[currentState.status] || STATE_CATALOG[STATES.EMPTY];
+                setTextIfChanged(emptyBoxTitle, meta.title);
+                setTextIfChanged(emptyBoxDesc, currentState.message || meta.description);
+            } else if (visibleCount === 0) {
+                emptyBoxEl.style.display = 'flex';
+                setTextIfChanged(emptyBoxTitle, 'Ничего не найдено по фильтру');
+                setTextIfChanged(emptyBoxDesc, 'Попробуйте сбросить поиск или выбрать вкладку «Все».');
+            } else {
+                emptyBoxEl.style.display = 'none';
+            }
+        }
+
+        function formatAnswerApplyResult(result) {
+            if (result === false) {
+                return { status: 'error', text: 'Не удалось применить', canUndo: false };
+            }
+            if (result === true || result == null) {
+                return { status: 'ok', text: 'Применено', canUndo: true };
+            }
+            if (typeof result === 'object') {
+                const ok = result.ok !== false;
+                const applied = Number(result.appliedCount);
+                const total = Number(result.totalCount);
+                if (Number.isFinite(applied) && Number.isFinite(total) && total > 0) {
+                    const text = result.message || `Заполнено ${applied} из ${total}`;
+                    const status = !ok || applied === 0
+                        ? 'error'
+                        : (applied < total ? 'partial' : 'ok');
+                    return { status, text, canUndo: ok && applied > 0 && result.canUndo !== false };
+                }
+                if (!ok) {
+                    return { status: 'error', text: result.message || 'Не удалось применить', canUndo: false };
+                }
+                return { status: 'ok', text: result.message || 'Применено', canUndo: result.canUndo !== false };
+            }
+            return { status: 'ok', text: 'Применено', canUndo: true };
+        }
+
+        function syncAnswerRowFeedback(rowRec, compositeKey) {
+            const feedback = applyFeedbackByKey.get(compositeKey);
+            if (!feedback) {
+                rowRec.resultEl.style.display = 'none';
+                rowRec.undoBtn.style.display = 'none';
+                return;
+            }
+            rowRec.resultEl.style.display = 'inline-flex';
+            setAttrIfChanged(rowRec.resultEl, 'data-status', feedback.status);
+            setTextIfChanged(rowRec.resultEl, feedback.text);
+
+            const showUndo = Boolean(feedback.canUndo && typeof opts.onUndo === 'function' && feedback.status !== 'undone');
+            rowRec.undoBtn.style.display = showUndo ? 'inline-flex' : 'none';
+        }
+
+        function createAnswerRow(questionId, answerKey) {
+            const li = doc.createElement('li');
+            li.className = 'ms-answer';
+            li.setAttribute('data-answer-id', answerKey);
+
+            const top = doc.createElement('div');
+            top.className = 'ms-answer__top';
+
+            const badges = doc.createElement('div');
+            badges.className = 'ms-answer__badges';
+
+            const primaryBadge = doc.createElement('span');
+            primaryBadge.className = 'ms-badge';
+
+            const staleBadge = doc.createElement('span');
+            staleBadge.className = 'ms-badge';
+            staleBadge.setAttribute('data-source', ANSWER_SOURCES.STALE);
+            staleBadge.textContent = SOURCE_LABELS[ANSWER_SOURCES.STALE];
+            staleBadge.style.display = 'none';
+
+            badges.appendChild(primaryBadge);
+            badges.appendChild(staleBadge);
+
+            const countEl = doc.createElement('span');
+            countEl.className = 'ms-answer__count';
+
+            top.appendChild(badges);
+            top.appendChild(countEl);
+
+            const textWrap = doc.createElement('div');
+            textWrap.className = 'ms-answer__text-wrap';
+
+            const textEl = doc.createElement('div');
+            textEl.className = 'ms-answer__text';
+
+            const expandTextBtn = doc.createElement('button');
+            expandTextBtn.type = 'button';
+            expandTextBtn.className = 'ms-link-btn';
+            expandTextBtn.setAttribute('data-testid', 'expand-answer-text');
+            expandTextBtn.style.display = 'none';
+
+            textWrap.appendChild(textEl);
+            textWrap.appendChild(expandTextBtn);
+
+            const footer = doc.createElement('div');
+            footer.className = 'ms-answer__footer';
+
+            const modeEl = doc.createElement('span');
+            modeEl.className = 'ms-answer__mode';
+
+            const actions = doc.createElement('div');
+            actions.className = 'ms-answer__actions';
+
+            const resultEl = doc.createElement('span');
+            resultEl.className = 'ms-answer__result';
+            resultEl.setAttribute('data-testid', 'apply-result');
+            resultEl.style.display = 'none';
+
+            const undoBtn = doc.createElement('button');
+            undoBtn.type = 'button';
+            undoBtn.className = 'ms-btn ms-btn--subtle';
+            undoBtn.setAttribute('data-testid', 'undo-answer-btn');
+            undoBtn.textContent = 'Отменить';
+            undoBtn.style.display = 'none';
+
+            const applyBtn = doc.createElement('button');
+            applyBtn.type = 'button';
+            applyBtn.className = 'ms-btn ms-btn--primary';
+            applyBtn.setAttribute('data-testid', 'apply-answer-btn');
+
+            actions.appendChild(resultEl);
+            actions.appendChild(undoBtn);
+            actions.appendChild(applyBtn);
+
+            footer.appendChild(modeEl);
+            footer.appendChild(actions);
+
+            li.appendChild(top);
+            li.appendChild(textWrap);
+            li.appendChild(footer);
+
+            const rowRec = {
+                root: li,
+                primaryBadge,
+                staleBadge,
+                countEl,
+                textEl,
+                expandTextBtn,
+                modeEl,
+                resultEl,
+                undoBtn,
+                applyBtn,
+                boundQuestion: null,
+                boundAnswer: null,
+                boundIndex: 0
+            };
+
+            const compositeKey = questionId + '::' + answerKey;
+
+            expandTextBtn.addEventListener('click', () => {
+                if (expandedAnswerTexts.has(compositeKey)) {
+                    expandedAnswerTexts.delete(compositeKey);
+                } else {
+                    expandedAnswerTexts.add(compositeKey);
+                }
+                if (rowRec.boundQuestion && rowRec.boundAnswer) {
+                    updateAnswerRow(rowRec, rowRec.boundQuestion, rowRec.boundAnswer, rowRec.boundIndex);
+                    syncMatchingRowAcrossViews(rowRec.boundQuestion, rowRec.boundAnswer, rowRec.boundIndex);
+                }
+            });
+
+            applyBtn.addEventListener('click', () => {
+                const q = rowRec.boundQuestion;
+                const a = rowRec.boundAnswer;
+                if (!q || !a || typeof opts.onApplyAnswer !== 'function') {
+                    return;
+                }
+                const payload = {
+                    questionId: q.id,
+                    question: q.raw,
+                    normalizedQuestion: q,
+                    answer: a.raw,
+                    normalizedAnswer: a,
+                    mode: a.applyMode,
+                    willReplaceExisting: a.willReplaceExisting,
+                    index: rowRec.boundIndex,
+                    ui: api
+                };
+                try {
+                    const res = opts.onApplyAnswer(payload);
+                    if (res && typeof res.then === 'function') {
+                        applyBtn.disabled = true;
+                        res.then((resolved) => {
+                            applyBtn.disabled = false;
+                            const formatted = formatAnswerApplyResult(resolved);
+                            applyFeedbackByKey.set(compositeKey, Object.assign({ result: resolved }, formatted));
+                            announce(formatted.text);
+                            syncMatchingRowAcrossViews(q, a, rowRec.boundIndex);
+                        }).catch((err) => {
+                            applyBtn.disabled = false;
+                            const formatted = { status: 'error', text: err?.message || 'Ошибка применения', canUndo: false };
+                            applyFeedbackByKey.set(compositeKey, formatted);
+                            announce(formatted.text);
+                            syncMatchingRowAcrossViews(q, a, rowRec.boundIndex);
+                        });
+                    } else {
+                        const formatted = formatAnswerApplyResult(res);
+                        applyFeedbackByKey.set(compositeKey, Object.assign({ result: res }, formatted));
+                        announce(formatted.text);
+                        syncMatchingRowAcrossViews(q, a, rowRec.boundIndex);
+                    }
+                } catch (err) {
+                    const formatted = { status: 'error', text: err?.message || 'Ошибка применения', canUndo: false };
+                    applyFeedbackByKey.set(compositeKey, formatted);
+                    announce(formatted.text);
+                    syncMatchingRowAcrossViews(q, a, rowRec.boundIndex);
+                }
+            });
+
+            undoBtn.addEventListener('click', () => {
+                const q = rowRec.boundQuestion;
+                const a = rowRec.boundAnswer;
+                if (!q || !a || typeof opts.onUndo !== 'function') {
+                    return;
+                }
+                const prev = applyFeedbackByKey.get(compositeKey);
+                const undoPayload = {
+                    questionId: q.id,
+                    question: q.raw,
+                    answer: a.raw,
+                    result: prev?.result,
+                    ui: api
+                };
+                const finishUndo = () => {
+                    applyFeedbackByKey.set(compositeKey, { status: 'undone', text: 'Отменено', canUndo: false });
+                    announce('Применение ответа отменено');
+                    syncMatchingRowAcrossViews(q, a, rowRec.boundIndex);
+                };
+                try {
+                    const res = opts.onUndo(undoPayload);
+                    if (res && typeof res.then === 'function') {
+                        res.then(finishUndo).catch(() => {
+                            applyFeedbackByKey.set(compositeKey, { status: 'error', text: 'Не удалось отменить', canUndo: true });
+                            syncMatchingRowAcrossViews(q, a, rowRec.boundIndex);
+                        });
+                    } else {
+                        finishUndo();
+                    }
+                } catch (_) {
+                    applyFeedbackByKey.set(compositeKey, { status: 'error', text: 'Не удалось отменить', canUndo: true });
+                    syncMatchingRowAcrossViews(q, a, rowRec.boundIndex);
+                }
+            });
+
+            return rowRec;
+        }
+
+        function syncMatchingRowAcrossViews(question, answer, index) {
+            const cardRec = cardMap.get(question.id);
+            if (cardRec) {
+                const cardRow = cardRec.answerRowMap.get(answer.id);
+                if (cardRow) {
+                    updateAnswerRow(cardRow, question, answer, index);
+                }
+            }
+            if (openPopoverQuestionId === question.id) {
+                const popRow = popoverRowMap.get(answer.id);
+                if (popRow) {
+                    updateAnswerRow(popRow, question, answer, index);
+                }
+            }
+        }
+
+        function updateAnswerRow(rowRec, question, answer, index) {
+            rowRec.boundQuestion = question;
+            rowRec.boundAnswer = answer;
+            rowRec.boundIndex = index;
+
+            const compositeKey = question.id + '::' + answer.id;
+
+            setAttrIfChanged(rowRec.root, 'data-source', answer.source);
+            setAttrIfChanged(rowRec.primaryBadge, 'data-source', answer.source);
+
+            let badgeLabel = SOURCE_LABELS[answer.source] || SOURCE_LABELS[ANSWER_SOURCES.FALLBACK];
+            if (answer.source === ANSWER_SOURCES.SIMILAR && answer.similarity != null) {
+                const pct = answer.similarity <= 1 ? Math.round(answer.similarity * 100) : Math.round(answer.similarity);
+                badgeLabel += ` (${pct}%)`;
+            }
+            setTextIfChanged(rowRec.primaryBadge, badgeLabel);
+
+            const showExtraStale = (answer.isStale || currentState.status === STATES.OFFLINE_WITH_CACHE) && answer.source !== ANSWER_SOURCES.STALE;
+            rowRec.staleBadge.style.display = showExtraStale ? 'inline-flex' : 'none';
+
+            let countText = '';
+            if (answer.source === ANSWER_SOURCES.VERIFIED && answer.count > 0) {
+                countText = `${answer.count} подтв.`;
+            } else if (answer.source === ANSWER_SOURCES.INCORRECT && answer.count > 0) {
+                countText = `${answer.count} неверн.`;
+            } else if (answer.count > 0) {
+                countText = `${answer.count} выб.`;
+            }
+            setTextIfChanged(rowRec.countEl, countText);
+
+            const isLong = answer.text.length > longAnswerThreshold || answer.text.includes('\n');
+            const isExpanded = expandedAnswerTexts.has(compositeKey);
+            setTextIfChanged(rowRec.textEl, answer.text || 'Пустой вариант ответа');
+            setAttrIfChanged(rowRec.textEl, 'data-clamped', String(isLong && !isExpanded));
+
+            if (isLong) {
+                rowRec.expandTextBtn.style.display = 'inline-block';
+                setTextIfChanged(rowRec.expandTextBtn, isExpanded ? 'Свернуть текст' : 'Показать полностью');
+                setAttrIfChanged(rowRec.expandTextBtn, 'aria-expanded', String(isExpanded));
+            } else {
+                rowRec.expandTextBtn.style.display = 'none';
+            }
+
+            const modeHint = answer.source === ANSWER_SOURCES.INCORRECT
+                ? (answer.note || 'Помечен как неверный — проверьте перед выбором')
+                : (answer.note || formatApplyModeHint(answer));
+            setTextIfChanged(rowRec.modeEl, modeHint);
+
+            if (typeof opts.onApplyAnswer === 'function') {
+                rowRec.applyBtn.style.display = 'inline-flex';
+                const btnLabel = answer.source === ANSWER_SOURCES.INCORRECT ? 'Выбрать всё равно' : formatApplyButtonLabel(answer);
+                setTextIfChanged(rowRec.applyBtn, btnLabel);
+                rowRec.applyBtn.className = answer.source === ANSWER_SOURCES.INCORRECT
+                    ? 'ms-btn ms-btn--danger'
+                    : 'ms-btn ms-btn--primary';
+            } else {
+                rowRec.applyBtn.style.display = 'none';
+            }
+
+            syncAnswerRowFeedback(rowRec, compositeKey);
+        }
+
+        /**
+         * Keyed reconciliation of an answer list without destroying existing DOM nodes or focus.
+         */
+        function reconcileAnswerList(listEl, rowMap, showMoreBtn, question) {
+            const isExpanded = expandedAnswerLists.has(question.id);
+            const totalAnswers = question.answers.length;
+            const visibleAnswers = isExpanded
+                ? question.answers
+                : question.answers.slice(0, initialVisibleAnswers);
+
+            const desiredKeys = new Set(visibleAnswers.map((a) => a.id));
+
+            // Remove rows no longer visible
+            Array.from(rowMap.keys()).forEach((key) => {
+                if (!desiredKeys.has(key)) {
+                    const rec = rowMap.get(key);
+                    if (rec && rec.root && rec.root.parentNode === listEl) {
+                        listEl.removeChild(rec.root);
+                    }
+                    rowMap.delete(key);
+                }
+            });
+
+            // Remove empty placeholder if answers exist
+            const existingEmpty = listEl.querySelector(':scope > [data-empty-placeholder="true"]');
+            if (visibleAnswers.length > 0 && existingEmpty) {
+                listEl.removeChild(existingEmpty);
+            }
+
+            if (visibleAnswers.length === 0) {
+                if (!existingEmpty) {
+                    const emptyLi = doc.createElement('li');
+                    emptyLi.setAttribute('data-empty-placeholder', 'true');
+                    emptyLi.style.fontSize = '12px';
+                    emptyLi.style.color = 'var(--ms-text-secondary)';
+                    emptyLi.style.padding = '4px 2px';
+                    emptyLi.textContent = question.validationError
+                        ? 'Ответы недоступны из-за ошибки проверки вопроса.'
+                        : 'Для этого вопроса ответов пока нет.';
+                    listEl.appendChild(emptyLi);
+                }
+            } else {
+                visibleAnswers.forEach((answer, idx) => {
+                    let rowRec = rowMap.get(answer.id);
+                    if (!rowRec) {
+                        rowRec = createAnswerRow(question.id, answer.id);
+                        rowMap.set(answer.id, rowRec);
+                    }
+                    updateAnswerRow(rowRec, question, answer, idx);
+
+                    // Only move DOM node if out of position (preserves focus & scroll!)
+                    const currentAtIdx = listEl.children[idx];
+                    if (currentAtIdx !== rowRec.root) {
+                        listEl.insertBefore(rowRec.root, currentAtIdx || null);
+                    }
+                });
+            }
+
+            if (showMoreBtn) {
+                if (totalAnswers > initialVisibleAnswers) {
+                    showMoreBtn.style.display = 'block';
+                    setTextIfChanged(
+                        showMoreBtn,
+                        isExpanded
+                            ? `Свернуть до ${initialVisibleAnswers}`
+                            : `Показать все ${totalAnswers} ${pluralVariants(totalAnswers)}`
+                    );
+                    setAttrIfChanged(showMoreBtn, 'aria-expanded', String(isExpanded));
+                } else {
+                    showMoreBtn.style.display = 'none';
+                }
+            }
+        }
+
+        function createQuestionCard(question) {
+            const card = doc.createElement('article');
+            card.className = 'ms-card';
+            card.setAttribute('data-question-id', question.id);
+
+            const header = doc.createElement('div');
+            header.className = 'ms-card__header';
+
+            const heading = doc.createElement('div');
+            heading.className = 'ms-card__heading';
+
+            const kicker = doc.createElement('div');
+            kicker.className = 'ms-card__kicker';
+
+            const numberEl = doc.createElement('span');
+            const kindBadge = doc.createElement('span');
+            kindBadge.className = 'ms-badge';
+
+            kicker.appendChild(numberEl);
+            kicker.appendChild(kindBadge);
+
+            const promptEl = doc.createElement('div');
+            promptEl.className = 'ms-card__prompt';
+
+            const promptExpandBtn = doc.createElement('button');
+            promptExpandBtn.type = 'button';
+            promptExpandBtn.className = 'ms-link-btn';
+            promptExpandBtn.style.display = 'none';
+
+            heading.appendChild(kicker);
+            heading.appendChild(promptEl);
+            heading.appendChild(promptExpandBtn);
+
+            header.appendChild(heading);
+
+            const errorEl = doc.createElement('div');
+            errorEl.className = 'ms-card__error';
+            errorEl.style.display = 'none';
+
+            const staleEl = doc.createElement('div');
+            staleEl.className = 'ms-card__stale-note';
+            staleEl.style.display = 'none';
+
+            const answersListEl = doc.createElement('ul');
+            answersListEl.className = 'ms-answers';
+
+            const showMoreWrap = doc.createElement('div');
+            showMoreWrap.style.padding = '0 12px 8px';
+
+            const showMoreBtn = doc.createElement('button');
+            showMoreBtn.type = 'button';
+            showMoreBtn.className = 'ms-show-more-btn';
+            showMoreBtn.setAttribute('data-testid', 'card-show-more');
+            showMoreBtn.style.display = 'none';
+            showMoreWrap.appendChild(showMoreBtn);
+
+            const cardFooter = doc.createElement('div');
+            cardFooter.className = 'ms-card__footer';
+
+            const focusBtn = doc.createElement('button');
+            focusBtn.type = 'button';
+            focusBtn.className = 'ms-btn ms-btn--subtle';
+            focusBtn.setAttribute('data-testid', 'scroll-to-question-btn');
+            focusBtn.textContent = 'К вопросу';
+
+            const metaRight = doc.createElement('span');
+            metaRight.style.fontSize = '11px';
+            metaRight.style.color = 'var(--ms-text-muted)';
+
+            cardFooter.appendChild(focusBtn);
+            cardFooter.appendChild(metaRight);
+
+            card.appendChild(header);
+            card.appendChild(errorEl);
+            card.appendChild(staleEl);
+            card.appendChild(answersListEl);
+            card.appendChild(showMoreWrap);
+            card.appendChild(cardFooter);
+
+            const rec = {
+                root: card,
+                numberEl,
+                kindBadge,
+                promptEl,
+                promptExpandBtn,
+                errorEl,
+                staleEl,
+                answersListEl,
+                showMoreBtn,
+                showMoreWrap,
+                cardFooter,
+                focusBtn,
+                metaRight,
+                answerRowMap: new Map(),
+                boundQuestion: question
+            };
+
+            promptExpandBtn.addEventListener('click', () => {
+                const q = rec.boundQuestion;
+                if (!q) {
+                    return;
+                }
+                if (expandedPrompts.has(q.id)) {
+                    expandedPrompts.delete(q.id);
+                } else {
+                    expandedPrompts.add(q.id);
+                }
+                updateQuestionCard(rec, q);
+            });
+
+            showMoreBtn.addEventListener('click', () => {
+                const q = rec.boundQuestion;
+                if (!q) {
+                    return;
+                }
+                if (expandedAnswerLists.has(q.id)) {
+                    expandedAnswerLists.delete(q.id);
+                } else {
+                    expandedAnswerLists.add(q.id);
+                }
+                updateCardAnswers(rec, q);
+                if (openPopoverQuestionId === q.id) {
+                    renderPopoverContent(q);
+                }
+            });
+
+            focusBtn.addEventListener('click', () => {
+                const q = rec.boundQuestion;
+                if (q && typeof opts.onScrollToQuestion === 'function') {
+                    opts.onScrollToQuestion(q.raw, { questionId: q.id, ui: api });
+                }
+            });
+
+            return rec;
+        }
+
+        function updateCardAnswers(cardRec, question) {
+            reconcileAnswerList(cardRec.answersListEl, cardRec.answerRowMap, cardRec.showMoreBtn, question);
+            cardRec.showMoreWrap.style.display = cardRec.showMoreBtn.style.display === 'none' ? 'none' : 'block';
+        }
+
+        function updateQuestionCard(cardRec, question) {
+            cardRec.boundQuestion = question;
+            setAttrIfChanged(cardRec.root, 'data-kind', question.kind);
+            setTextIfChanged(cardRec.numberEl, 'Вопрос ' + question.number);
+
+            const badgeMap = {
+                verified: { source: ANSWER_SOURCES.VERIFIED, label: SOURCE_LABELS[ANSWER_SOURCES.VERIFIED] },
+                fallback: { source: ANSWER_SOURCES.FALLBACK, label: SOURCE_LABELS[ANSWER_SOURCES.FALLBACK] },
+                similar: { source: ANSWER_SOURCES.SIMILAR, label: SOURCE_LABELS[ANSWER_SOURCES.SIMILAR] },
+                incorrect: { source: ANSWER_SOURCES.INCORRECT, label: SOURCE_LABELS[ANSWER_SOURCES.INCORRECT] },
+                error: { source: ANSWER_SOURCES.INCORRECT, label: 'Ошибка проверки' },
+                missing: { source: 'none', label: 'Без ответа' }
+            };
+            const badgeInfo = badgeMap[question.kind] || badgeMap.missing;
+            setAttrIfChanged(cardRec.kindBadge, 'data-source', badgeInfo.source);
+            setTextIfChanged(cardRec.kindBadge, badgeInfo.label);
+
+            const isLongPrompt = question.prompt.length > DEFAULT_LONG_PROMPT_THRESHOLD;
+            const isPromptExpanded = expandedPrompts.has(question.id);
+            setTextIfChanged(cardRec.promptEl, question.prompt);
+            setAttrIfChanged(cardRec.promptEl, 'data-clamped', String(isLongPrompt && !isPromptExpanded));
+
+            if (isLongPrompt) {
+                cardRec.promptExpandBtn.style.display = 'inline-block';
+                setTextIfChanged(cardRec.promptExpandBtn, isPromptExpanded ? 'Свернуть вопрос' : 'Весь текст вопроса');
+            } else {
+                cardRec.promptExpandBtn.style.display = 'none';
+            }
+
+            if (question.validationError) {
+                cardRec.errorEl.style.display = 'block';
+                const codeNote = question.validationError.code ? ` [${question.validationError.code}]` : '';
+                setTextIfChanged(cardRec.errorEl, question.validationError.reason + codeNote);
+            } else {
+                cardRec.errorEl.style.display = 'none';
+            }
+
+            if (question.isStale || currentState.status === STATES.OFFLINE_WITH_CACHE) {
+                cardRec.staleEl.style.display = 'block';
+                const ts = formatTimestamp(question.cachedAt || currentState.cachedAt || currentState.updatedAt);
+                setTextIfChanged(
+                    cardRec.staleEl,
+                    ts ? `Локальный кэш · обновлено ${ts}` : 'Локальный кэш (возможны устаревшие данные)'
+                );
+            } else {
+                cardRec.staleEl.style.display = 'none';
+            }
+
+            updateCardAnswers(cardRec, question);
+
+            cardRec.focusBtn.style.display = typeof opts.onScrollToQuestion === 'function' ? 'inline-flex' : 'none';
+            const total = question.answers.length;
+            setTextIfChanged(
+                cardRec.metaRight,
+                total > 0 ? `${total} ${pluralVariants(total)}` : 'Нет статистики'
+            );
+            cardRec.cardFooter.style.display = (typeof opts.onScrollToQuestion === 'function' || total > 0) ? 'flex' : 'none';
+        }
+
+        function reconcileQuestionCards() {
+            const desiredIds = new Set(questions.map((q) => q.id));
+
+            Array.from(cardMap.keys()).forEach((id) => {
+                if (!desiredIds.has(id)) {
+                    const rec = cardMap.get(id);
+                    if (rec && rec.root && rec.root.parentNode === cardsContainerEl) {
+                        cardsContainerEl.removeChild(rec.root);
+                    }
+                    cardMap.delete(id);
+                }
+            });
+
+            questions.forEach((question, idx) => {
+                let cardRec = cardMap.get(question.id);
+                if (!cardRec) {
+                    cardRec = createQuestionCard(question);
+                    cardMap.set(question.id, cardRec);
+                }
+                updateQuestionCard(cardRec, question);
+
+                const currentAtIdx = cardsContainerEl.children[idx];
+                if (currentAtIdx !== cardRec.root) {
+                    cardsContainerEl.insertBefore(cardRec.root, currentAtIdx || null);
+                }
+            });
+
+            updateToolbarCounts();
+            applyFiltersToCards();
+        }
+
+        function updateInlineTriggerAppearance(rec, metaOverride) {
+            const q = questionsById.get(rec.questionId);
+            const mergedMeta = Object.assign({}, rec.meta || {}, metaOverride || {});
+            rec.meta = mergedMeta;
+
+            let tone = mergedMeta.tone || 'neutral';
+            let countLabel = mergedMeta.label || '';
+
+            if (q) {
+                if (q.validationError) {
+                    tone = 'error';
+                    countLabel = '!';
+                } else if (q.isStale || currentState.status === STATES.OFFLINE_WITH_CACHE) {
+                    tone = 'stale';
+                    countLabel = String(q.answers.length);
+                } else if (q.kind === 'verified') {
+                    tone = 'verified';
+                    countLabel = String(q.answers.length);
+                } else if (q.kind === 'similar') {
+                    tone = 'similar';
+                    countLabel = String(q.answers.length);
+                } else if (q.kind === 'incorrect') {
+                    tone = 'incorrect';
+                    countLabel = '!';
+                } else if (q.answers.length > 0) {
+                    tone = 'fallback';
+                    countLabel = String(q.answers.length);
+                } else {
+                    tone = 'neutral';
+                    countLabel = '0';
+                }
+            } else if (!countLabel) {
+                countLabel = currentState.status === STATES.LOADING ? '…' : '0';
+            }
+
+            setAttrIfChanged(rec.button, 'data-tone', tone);
+            setAttrIfChanged(rec.button, 'aria-expanded', String(openPopoverQuestionId === rec.questionId && !isHidden));
+            setAttrIfChanged(rec.button, 'data-hidden', String(isHidden));
+            setTextIfChanged(rec.countEl, countLabel);
+
+            const ariaLabel = mergedMeta.ariaLabel
+                || (q
+                    ? `Ответы MooDuSh для вопроса ${q.number}: найдено ${q.answers.length}`
+                    : `Ответы MooDuSh для вопроса ${rec.questionId}`);
+            setAttrIfChanged(rec.button, 'aria-label', ariaLabel);
+            setAttrIfChanged(rec.button, 'title', ariaLabel);
+        }
+
+        function syncAllInlineTriggers() {
+            inlineTriggers.forEach((rec) => {
+                updateInlineTriggerAppearance(rec);
+            });
+        }
+
+        function renderPopoverContent(question) {
+            if (!popoverEl || !question) {
+                return;
+            }
+            if (popoverRenderQuestionId !== question.id) {
+                // Switching to a different question: clear old row bindings
+                popoverRowMap.clear();
+                popoverListEl.replaceChildren();
+                popoverRenderQuestionId = question.id;
+            }
+
+            setTextIfChanged(popoverTitleEl, `Вопрос ${question.number}: ${question.prompt}`);
+
+            const metaParts = [];
+            if (question.answers.length > 0) {
+                metaParts.push(`${question.answers.length} ${pluralVariants(question.answers.length)}`);
+            }
+            if (question.isStale || currentState.status === STATES.OFFLINE_WITH_CACHE) {
+                const ts = formatTimestamp(question.cachedAt || currentState.cachedAt || currentState.updatedAt);
+                metaParts.push(ts ? `Локальный кэш (${ts})` : 'Локальный кэш');
+            }
+            setTextIfChanged(popoverMetaEl, metaParts.join(' · '));
+            popoverMetaEl.style.display = metaParts.length > 0 ? 'block' : 'none';
+
+            if (question.validationError) {
+                popoverErrorEl.style.display = 'block';
+                setTextIfChanged(popoverErrorEl, question.validationError.reason);
+            } else {
+                popoverErrorEl.style.display = 'none';
+            }
+
+            reconcileAnswerList(popoverListEl, popoverRowMap, popoverShowMoreBtn, question);
+        }
+
+        function repositionPopover() {
+            if (!openPopoverQuestionId || !popoverEl || isHidden) {
+                return null;
+            }
+            const anchor = activePopoverAnchor || inlineTriggers.get(openPopoverQuestionId)?.button || null;
+            if (!anchor || typeof anchor.getBoundingClientRect !== 'function') {
+                return null;
+            }
+            const anchorRect = anchor.getBoundingClientRect();
+            const popRect = typeof popoverEl.getBoundingClientRect === 'function'
+                ? popoverEl.getBoundingClientRect()
+                : { width: 340, height: 260 };
+            const viewport = {
+                width: Number(win?.innerWidth) || 1024,
+                height: Number(win?.innerHeight) || 768
+            };
+
+            const pos = computePopoverPosition(
+                anchorRect,
+                {
+                    width: popRect.width > 0 ? popRect.width : 340,
+                    height: popRect.height > 0 ? popRect.height : 260
+                },
+                viewport
+            );
+
+            popoverEl.style.top = pos.top + 'px';
+            popoverEl.style.left = pos.left + 'px';
+            popoverEl.style.width = pos.width + 'px';
+            popoverEl.style.maxHeight = pos.maxHeight + 'px';
+            setAttrIfChanged(popoverEl, 'data-placement', pos.placement);
+            setAttrIfChanged(popoverEl, 'data-flipped', String(pos.flippedVertical));
+            setAttrIfChanged(popoverEl, 'data-shifted', String(pos.shiftedHorizontal));
+
+            return pos;
+        }
+
+        function openPopover(questionId, anchorEl) {
+            if (destroyed) {
+                return false;
+            }
+            ensureMounted();
+            if (isHidden) {
+                return false;
+            }
+            const qId = String(questionId);
+            let question = questionsById.get(qId);
+            if (!question) {
+                question = normalizeQuestion({ id: qId, prompt: 'Вопрос ' + qId, answers: [] }, 0);
+            }
+
+            const triggerRec = inlineTriggers.get(qId);
+            activePopoverAnchor = anchorEl || triggerRec?.button || triggerRec?.host || null;
+            activePopoverTriggerButton = triggerRec?.button || (anchorEl && typeof anchorEl.focus === 'function' ? anchorEl : null);
+            openPopoverQuestionId = qId;
+
+            renderPopoverContent(question);
+            setAttrIfChanged(popoverEl, 'data-open', 'true');
+            setAttrIfChanged(popoverEl, 'data-question-id', qId);
+            syncAllInlineTriggers();
+            repositionPopover();
+            return true;
+        }
+
+        function closePopover(closeOpts) {
+            if (!openPopoverQuestionId) {
+                return;
+            }
+            const restoreFocus = closeOpts?.restoreFocus !== false;
+            const focusTarget = activePopoverTriggerButton;
+
+            openPopoverQuestionId = null;
+            activePopoverAnchor = null;
+            activePopoverTriggerButton = null;
+
+            if (popoverEl) {
+                setAttrIfChanged(popoverEl, 'data-open', 'false');
+            }
+            syncAllInlineTriggers();
+
+            if (restoreFocus && focusTarget && typeof focusTarget.focus === 'function') {
+                focusTarget.focus();
+            }
+        }
+
+        function openPanel() {
+            if (destroyed) {
+                return;
+            }
+            ensureMounted();
+            if (isHidden) {
+                setHidden(false);
+            }
+            if (!isOpen) {
+                isOpen = true;
+                renderVisibility();
+                renderToggleState();
+                if (typeof opts.onPanelToggle === 'function') {
+                    opts.onPanelToggle(true, { ui: api });
+                }
+            }
+        }
+
+        function closePanel(closeOpts) {
+            if (!isOpen) {
+                return;
+            }
+            const restoreFocus = closeOpts?.restoreFocus !== false;
+            isOpen = false;
+            renderVisibility();
+            renderToggleState();
+            if (typeof opts.onPanelToggle === 'function') {
+                opts.onPanelToggle(false, { ui: api });
+            }
+            if (restoreFocus && !isHidden && toggleBtn && typeof toggleBtn.focus === 'function') {
+                toggleBtn.focus();
+            }
+        }
+
+        function togglePanel(force) {
+            const next = typeof force === 'boolean' ? force : !isOpen;
+            if (next) {
+                openPanel();
+            } else {
+                closePanel({ restoreFocus: false });
+            }
+        }
+
+        function setHidden(hidden) {
+            if (destroyed) {
+                return;
+            }
+            ensureMounted();
+            const nextHidden = Boolean(hidden);
+            if (nextHidden && openPopoverQuestionId) {
+                closePopover({ restoreFocus: false });
+            }
+            isHidden = nextHidden;
+            renderVisibility();
+            renderToggleState();
+            syncAllInlineTriggers();
+            announce(nextHidden ? 'Палочки MooDuSh скрыты. Используйте кнопку в углу, чтобы вернуть их.' : 'Палочки MooDuSh снова показаны.');
+        }
+
+        function setTheme(theme) {
+            if (!THEME_MODES.includes(theme)) {
+                return;
+            }
+            themePreference = theme;
+            syncThemeAttributes();
+            if (typeof opts.onThemeChange === 'function') {
+                opts.onThemeChange(getTheme(), { ui: api });
+            }
+        }
+
+        function getTheme() {
+            return {
+                preference: themePreference,
+                resolved: resolveTheme()
+            };
+        }
+
+        function setState(nextState) {
+            if (destroyed) {
+                return;
+            }
+            ensureMounted();
+            const patch = typeof nextState === 'string'
+                ? { status: nextState }
+                : (nextState && typeof nextState === 'object' ? nextState : {});
+
+            const nextStatus = Object.values(STATES).includes(patch.status)
+                ? patch.status
+                : currentState.status;
+
+            currentState = {
+                status: nextStatus,
+                message: patch.message !== undefined ? String(patch.message) : (patch.status && patch.status !== currentState.status ? '' : currentState.message),
+                detail: patch.detail !== undefined ? String(patch.detail) : (patch.status && patch.status !== currentState.status ? '' : currentState.detail),
+                retryAfterSeconds: patch.retryAfterSeconds !== undefined
+                    ? Math.max(0, Number(patch.retryAfterSeconds) || 0)
+                    : (patch.retryAfter !== undefined ? Math.max(0, Number(patch.retryAfter) || 0) : 0),
+                cachedAt: patch.cachedAt !== undefined ? patch.cachedAt : (nextStatus === STATES.OFFLINE_WITH_CACHE ? currentState.cachedAt : null),
+                updatedAt: patch.updatedAt !== undefined ? patch.updatedAt : currentState.updatedAt,
+                errors: Array.isArray(patch.errors) ? patch.errors : (nextStatus === STATES.VALIDATION_ERROR ? currentState.errors : []),
+                matchedCount: patch.matchedCount !== undefined ? patch.matchedCount : null,
+                totalCount: patch.totalCount !== undefined ? patch.totalCount : null,
+                canRetry: patch.canRetry !== undefined ? Boolean(patch.canRetry) : true
+            };
+
+            if (nextStatus === STATES.RATE_LIMITED) {
+                startRateLimitTimer(currentState.retryAfterSeconds);
+            } else {
+                stopRateLimitTimer();
+                rateLimitRemaining = 0;
+            }
+
+            renderStateBanner();
+            renderToggleState();
+            reconcileQuestionCards();
+            syncAllInlineTriggers();
+
+            if (openPopoverQuestionId) {
+                const openQ = questionsById.get(openPopoverQuestionId);
+                if (openQ) {
+                    renderPopoverContent(openQ);
+                }
+            }
+
+            const stateMeta = STATE_CATALOG[nextStatus];
+            if (stateMeta) {
+                announce(stateMeta.title);
+            }
+        }
+
+        function getState() {
+            return Object.assign({}, currentState, {
+                rateLimitRemaining,
+                isOpen,
+                isHidden,
+                theme: getTheme(),
+                openPopoverQuestionId
+            });
+        }
+
+        function setQuestions(rawQuestions) {
+            if (destroyed) {
+                return;
+            }
+            ensureMounted();
+            const list = Array.isArray(rawQuestions) ? rawQuestions : [];
+            questions = list.map((q, idx) => normalizeQuestion(q, idx));
+            questionsById = new Map();
+            questions.forEach((q) => {
+                questionsById.set(q.id, q);
+            });
+
+            reconcileQuestionCards();
+            renderStateBanner();
+            renderToggleState();
+            syncAllInlineTriggers();
+
+            // Keyed update of open popover without closing or stealing focus
+            if (openPopoverQuestionId) {
+                const updatedQ = questionsById.get(openPopoverQuestionId);
+                if (updatedQ) {
+                    renderPopoverContent(updatedQ);
+                    repositionPopover();
+                }
+            }
+        }
+
+        function getQuestions() {
+            return questions.slice();
+        }
+
+        function setFilter(filterId) {
+            if (!filterButtons.has(filterId)) {
+                return;
+            }
+            activeFilter = filterId;
+            updateToolbarCounts();
+            applyFiltersToCards();
+        }
+
+        function setSearch(query) {
+            searchQuery = String(query || '');
+            if (searchInput && searchInput.value !== searchQuery) {
+                searchInput.value = searchQuery;
+            }
+            applyFiltersToCards();
+        }
+
+        /**
+         * Mount or update an isolated Shadow DOM inline trigger button for a question.
+         */
+        function mountInlineTrigger(anchorEl, questionId, meta) {
+            if (destroyed || !anchorEl) {
+                return null;
+            }
+            ensureMounted();
+            const qId = String(questionId);
+            let rec = inlineTriggers.get(qId);
+
+            if (rec) {
+                rec.anchorEl = anchorEl;
+                if (!rec.host.isConnected || rec.host.parentNode !== anchorEl) {
+                    applyInlineHostIsolationStyles(rec.host);
+                    anchorEl.appendChild(rec.host);
+                }
+                updateInlineTriggerAppearance(rec, meta);
+                return rec.handle;
+            }
+
+            const host = doc.createElement('span');
+            host.setAttribute('data-moodush-host', 'inline-trigger');
+            host.setAttribute('data-question-id', qId);
+            host.setAttribute('data-moodush-instance', instanceId);
+            applyInlineHostIsolationStyles(host);
+
+            const tShadow = host.attachShadow({ mode: 'open' });
+            const styleEl = doc.createElement('style');
+            styleEl.setAttribute('data-moodush-style', 'inline-trigger');
+            styleEl.textContent = inlineCss;
+            tShadow.appendChild(styleEl);
+
+            const btn = doc.createElement('button');
+            btn.type = 'button';
+            btn.className = 'ms-inline-trigger';
+            btn.setAttribute('data-testid', 'inline-trigger');
+            btn.setAttribute('data-question-id', qId);
+            btn.setAttribute('aria-haspopup', 'dialog');
+            btn.setAttribute('aria-controls', instanceId + '-popover');
+            btn.setAttribute('aria-expanded', 'false');
+
+            const iconEl = createSvgIcon(doc, 'wand', 'ms-icon--xs');
+            const dotEl = doc.createElement('span');
+            dotEl.className = 'ms-inline-trigger__dot';
+            dotEl.setAttribute('aria-hidden', 'true');
+            const countEl = doc.createElement('span');
+            countEl.className = 'ms-inline-trigger__count';
+            countEl.textContent = '0';
+
+            btn.appendChild(iconEl);
+            btn.appendChild(dotEl);
+            btn.appendChild(countEl);
+
+            btn.addEventListener('click', (event) => {
+                event.stopPropagation();
+                if (openPopoverQuestionId === qId) {
+                    closePopover({ restoreFocus: true });
+                } else {
+                    openPopover(qId, btn);
+                }
+            });
+
+            tShadow.appendChild(btn);
+            anchorEl.appendChild(host);
+
+            const handle = {
+                questionId: qId,
+                host,
+                shadowRoot: tShadow,
+                button: btn,
+                update(nextMeta) {
+                    updateInlineTriggerAppearance(rec, nextMeta);
+                },
+                unmount() {
+                    unmountInlineTrigger(qId);
+                }
+            };
+
+            rec = {
+                questionId: qId,
+                anchorEl,
+                host,
+                shadowRoot: tShadow,
+                button: btn,
+                countEl,
+                meta: meta || {},
+                handle,
+                isConnected() {
+                    return Boolean(host && host.isConnected);
+                }
+            };
+
+            inlineTriggers.set(qId, rec);
+            syncThemeAttributes();
+            updateInlineTriggerAppearance(rec, meta);
+            return handle;
+        }
+
+        function unmountInlineTrigger(questionId) {
+            const qId = String(questionId);
+            const rec = inlineTriggers.get(qId);
+            if (!rec) {
+                return;
+            }
+            if (openPopoverQuestionId === qId) {
+                closePopover({ restoreFocus: false });
+            }
+            if (rec.host && rec.host.parentNode) {
+                rec.host.parentNode.removeChild(rec.host);
+            }
+            inlineTriggers.delete(qId);
+        }
+
+        // Global event listeners (Escape, Outside click, Scroll/Resize reposition)
+        function handleDocumentKeydown(event) {
+            if (destroyed || isHidden) {
+                return;
+            }
+            if (event.key === 'Escape') {
+                if (openPopoverQuestionId) {
+                    event.preventDefault();
+                    closePopover({ restoreFocus: true });
+                } else if (isOpen) {
+                    event.preventDefault();
+                    closePanel({ restoreFocus: true });
+                }
+            }
+        }
+
+        function handleDocumentPointerDown(event) {
+            if (destroyed || !openPopoverQuestionId) {
+                return;
+            }
+            const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+            if (path.includes(popoverEl)) {
+                return;
+            }
+            const triggerRec = inlineTriggers.get(openPopoverQuestionId);
+            if (triggerRec && (path.includes(triggerRec.host) || path.includes(triggerRec.button))) {
+                return;
+            }
+            if (activePopoverAnchor && path.includes(activePopoverAnchor)) {
+                return;
+            }
+            closePopover({ restoreFocus: false });
+        }
+
+        function handleViewportChange() {
+            if (destroyed) {
+                return;
+            }
+            if (openPopoverQuestionId) {
+                repositionPopover();
+            }
+            renderVisibility();
+        }
+
+        function handleSystemThemeChange() {
+            if (!destroyed && themePreference === 'auto') {
+                syncThemeAttributes();
+            }
+        }
+
+        function attachGlobalListeners() {
+            doc.addEventListener('keydown', handleDocumentKeydown, true);
+            doc.addEventListener('pointerdown', handleDocumentPointerDown, true);
+            doc.addEventListener('mousedown', handleDocumentPointerDown, true);
+            doc.addEventListener('scroll', handleViewportChange, true);
+            if (win) {
+                win.addEventListener('resize', handleViewportChange);
+                if (typeof win.matchMedia === 'function') {
+                    try {
+                        mediaQueryList = win.matchMedia('(prefers-color-scheme: dark)');
+                        if (typeof mediaQueryList.addEventListener === 'function') {
+                            mediaQueryList.addEventListener('change', handleSystemThemeChange);
+                        }
+                    } catch (_) {
+                        mediaQueryList = null;
+                    }
+                }
+            }
+
+            if (opts.autoHeal !== false && typeof win?.MutationObserver === 'function') {
+                const observeTarget = doc.documentElement || doc.body;
+                if (observeTarget) {
+                    healObserver = new win.MutationObserver(() => {
+                        if (!destroyed && rootHost && !rootHost.isConnected) {
+                            ensureMounted();
+                        }
+                    });
+                    healObserver.observe(observeTarget, { childList: true, subtree: true });
+                }
+            }
+        }
+
+        function destroy() {
+            if (destroyed) {
+                return;
+            }
+            destroyed = true;
+            stopRateLimitTimer();
+
+            if (healObserver) {
+                healObserver.disconnect();
+                healObserver = null;
+            }
+            doc.removeEventListener('keydown', handleDocumentKeydown, true);
+            doc.removeEventListener('pointerdown', handleDocumentPointerDown, true);
+            doc.removeEventListener('mousedown', handleDocumentPointerDown, true);
+            doc.removeEventListener('scroll', handleViewportChange, true);
+            if (win) {
+                win.removeEventListener('resize', handleViewportChange);
+            }
+            if (mediaQueryList && typeof mediaQueryList.removeEventListener === 'function') {
+                mediaQueryList.removeEventListener('change', handleSystemThemeChange);
+            }
+
+            Array.from(inlineTriggers.keys()).forEach((qId) => {
+                unmountInlineTrigger(qId);
+            });
+            inlineTriggers.clear();
+
+            if (rootHost && rootHost.parentNode) {
+                rootHost.parentNode.removeChild(rootHost);
+            }
+
+            cardMap.clear();
+            popoverRowMap.clear();
+            globalInstances.delete(api);
+        }
+
+        const api = {
+            id: instanceId,
+            setState,
+            getState,
+            setQuestions,
+            getQuestions,
+            mountInlineTrigger,
+            unmountInlineTrigger,
+            openPopover,
+            closePopover,
+            repositionPopover,
+            openPanel,
+            closePanel,
+            togglePanel,
+            setHidden,
+            isHidden: () => isHidden,
+            setTheme,
+            getTheme,
+            setFilter,
+            setSearch,
+            ensureMounted,
+            getRegistry: () => createPublicRegistry(api),
+            getRootHost: () => rootHost,
+            getShadowRoot: () => shadowRoot,
+            _getInlineTriggerRecords: () => Array.from(inlineTriggers.values()).map((r) => ({
+                questionId: r.questionId,
+                host: r.host,
+                shadowRoot: r.shadowRoot,
+                button: r.button,
+                anchorEl: r.anchorEl,
+                isConnected: r.isConnected()
+            })),
+            destroy
+        };
+
+        // Initial mount & render
+        ensureMounted();
+        renderStateBanner();
+        renderToggleState();
+        renderVisibility();
+        applyFiltersToCards();
+        attachGlobalListeners();
+        globalInstances.add(api);
+
+        return api;
+    }
+
+    return {
+        createMoodushStickUI,
+        getRegistry,
+        computePopoverPosition,
+        STATES,
+        ANSWER_SOURCES,
+        SOURCE_LABELS,
+        DEFAULT_SHADOW_CSS
+    };
+});
+
+    </script>
+
+    <script>
+        (function () {
+            const logEl = document.getElementById("event-log");
+            function log(msg) {
+                const time = new Date().toLocaleTimeString("ru-RU");
+                logEl.textContent = "[" + time + "] " + msg + "\n" + logEl.textContent;
+            }
+
+            let syncTick = 0;
+            function buildDemoQuestions() {
+                return [
+                    {
+                        id: "q-1",
+                        number: 1,
+                        prompt: "Какой принцип лежит в основе критического рационализма К. Поппера?",
+                        hasExistingValue: true,
+                        answers: [
+                            {
+                                id: "a-1",
+                                text: "Принцип фальсифицируемости научных теорий",
+                                source: "verified",
+                                count: 14 + syncTick,
+                                applyMode: "replace",
+                                willReplaceExisting: true
+                            },
+                            {
+                                id: "a-2",
+                                text: "Принцип верификации эмпирических суждений",
+                                source: "incorrect",
+                                count: 5
+                            },
+                            {
+                                id: "a-3",
+                                text: "Принцип индуктивного обобщения фактов",
+                                source: "fallback",
+                                count: 3 + syncTick
+                            }
+                        ]
+                    },
+                    {
+                        id: "q-2",
+                        number: 2,
+                        prompt: "Выберите все характеристики диалектического метода и системного анализа в современной науке (множественный выбор, 9 вариантов).",
+                        allowsMultipleAnswers: true,
+                        answers: [
+                            {
+                                id: "b-1",
+                                text: "Рассмотрение объектов и явлений в их непрерывном развитии, внутренней противоречивости, взаимной обусловленности и исторической изменчивости, с учётом перехода количественных изменений в качественные на разных уровнях организации системы.",
+                                source: "similar",
+                                similarity: 0.94,
+                                count: 11 + syncTick,
+                                applyMode: "add"
+                            },
+                            { id: "b-2", text: "Принцип единства исторического и логического в познании", source: "verified", count: 9, applyMode: "add" },
+                            { id: "b-3", text: "Опора на системную взаимосвязь элементов и эмерджентность", source: "verified", count: 8, applyMode: "add" },
+                            { id: "b-4", text: "Учёт качественных скачков при накоплении изменений", source: "fallback", count: 6, applyMode: "add" },
+                            { id: "b-5", text: "Анализ единства и борьбы противоположностей", source: "fallback", count: 5, applyMode: "add" },
+                            { id: "b-6", text: "Отрицание отрицания как спираль развития", source: "fallback", count: 4, applyMode: "add" },
+                            { id: "b-7", text: "Скрытый ранее вариант №7 — теперь доступен по кнопке «Показать все»", source: "fallback", count: 3, applyMode: "add" },
+                            { id: "b-8", text: "Скрытый ранее вариант №8 — проверка полной пагинации без обрезки", source: "stale", count: 2, applyMode: "add" },
+                            { id: "b-9", text: "Исключительно механистическая редукция к сумме частей", source: "incorrect", count: 4, applyMode: "add" }
+                        ]
+                    },
+                    {
+                        id: "q-3",
+                        number: 3,
+                        prompt: "Соотнесите средства, методы и тесты контроля физических качеств (Физическая культура)",
+                        validationError: {
+                            reason: "Слишком много вариантов ответа в декартовой таблице: 93 при лимите сервера 80. Остальные вопросы на странице загружены отдельно.",
+                            code: "too_long"
+                        },
+                        answers: []
+                    },
+                    {
+                        id: "q-4",
+                        number: 4,
+                        prompt: "Какой протокол обеспечивает надёжную доставку с установлением соединения?",
+                        isStale: true,
+                        cachedAt: new Date(Date.now() - 1000 * 60 * 37),
+                        answers: [
+                            { id: "d-1", text: "TCP (Transmission Control Protocol)", source: "verified", isStale: true, count: 21, applyMode: "replace" },
+                            { id: "d-2", text: "UDP (User Datagram Protocol)", source: "incorrect", isStale: true, count: 6 }
+                        ]
+                    }
+                ];
+            }
+
+            let prevQ1Value = "Принцип верификации эмпирических суждений";
+
+            const ui = window.createMoodushStickUI({
+                theme: "light",
+                title: "MooDuSh v2",
+                subtitle: "OpenEdu",
+                hotkeyHint: "Alt+Shift+M",
+                initialOpen: true,
+                onApplyAnswer: function (payload) {
+                    log("onApplyAnswer(" + payload.questionId + ", mode=" + payload.mode + "): " + payload.normalizedAnswer.text.slice(0, 48));
+                    if (payload.questionId === "q-1") {
+                        const checked = document.querySelector("#q1-inputs input:checked");
+                        prevQ1Value = checked ? checked.value : prevQ1Value;
+                        const target = Array.from(document.querySelectorAll("#q1-inputs input"))
+                            .find((el) => el.value === payload.normalizedAnswer.text);
+                        if (target) {
+                            target.checked = true;
+                            return { ok: true, appliedCount: 1, totalCount: 1, undoToken: prevQ1Value };
+                        }
+                    }
+                    if (payload.questionId === "q-2") {
+                        return { ok: true, appliedCount: 2, totalCount: 3, undoToken: "partial-demo" };
+                    }
+                    return { ok: true, appliedCount: 1, totalCount: 1 };
+                },
+                onUndo: function (payload) {
+                    log("onUndo(" + payload.questionId + ")");
+                    if (payload.questionId === "q-1" && payload.result && payload.result.undoToken) {
+                        const prev = Array.from(document.querySelectorAll("#q1-inputs input"))
+                            .find((el) => el.value === payload.result.undoToken);
+                        if (prev) prev.checked = true;
+                    }
+                },
+                onApplyAll: function (payload) {
+                    log("onApplyAll: применено проверенных вопросов — " + payload.questions.length);
+                },
+                onRefresh: function () {
+                    log("onRefresh: имитация обновления статистики…");
+                    ui.setState("loading");
+                    setTimeout(function () {
+                        syncTick += 1;
+                        ui.setQuestions(buildDemoQuestions());
+                        ui.setState({ status: "partial", matchedCount: 3, totalCount: 4, updatedAt: new Date() });
+                    }, 600);
+                },
+                onOpenSettings: function () {
+                    log("onOpenSettings: открыто окно настроек расширения");
+                },
+                onToggleWandsVisibility: function (hidden) {
+                    log("onToggleWandsVisibility: hidden=" + hidden);
+                },
+                onRetry: function (ctx) {
+                    log("onRetry (из состояния " + ctx.status + ")");
+                    ui.setState("ready");
+                },
+                onScrollToQuestion: function (q) {
+                    log("onScrollToQuestion: " + q.id);
+                    const el = document.getElementById("lms-" + q.id.replace("-", ""));
+                    if (el) {
+                        el.scrollIntoView({ behavior: "smooth", block: "center" });
+                        el.classList.add("is-highlighted");
+                        setTimeout(() => el.classList.remove("is-highlighted"), 1200);
+                    }
+                },
+                onThemeChange: function (t) {
+                    log("onThemeChange: " + t.preference + " (resolved=" + t.resolved + ")");
+                    syncPageTheme(t.preference, t.resolved);
+                }
+            });
+
+            ui.setQuestions(buildDemoQuestions());
+            ui.setState({ status: "partial", matchedCount: 3, totalCount: 4, updatedAt: new Date() });
+
+            ui.mountInlineTrigger(document.getElementById("anchor-q1"), "q-1");
+            ui.mountInlineTrigger(document.getElementById("anchor-q2"), "q-2");
+            ui.mountInlineTrigger(document.getElementById("anchor-q3"), "q-3");
+            ui.mountInlineTrigger(document.getElementById("anchor-q4"), "q-4");
+
+            // State presets
+            const statePresets = [
+                { id: "initializing", label: "initializing", payload: "initializing" },
+                { id: "parsing", label: "parsing", payload: "parsing" },
+                { id: "loading", label: "loading", payload: "loading" },
+                { id: "ready", label: "ready", payload: { status: "ready", updatedAt: new Date() } },
+                { id: "partial", label: "partial (3/4)", payload: { status: "partial", matchedCount: 3, totalCount: 4 } },
+                { id: "empty", label: "empty", payload: "empty" },
+                { id: "unsupported", label: "unsupported", payload: "unsupported" },
+                { id: "auth-required", label: "auth-required", payload: "auth-required" },
+                {
+                    id: "validation-error",
+                    label: "validation-error (422)",
+                    payload: {
+                        status: "validation-error",
+                        errors: [
+                            { questionIndex: 2, title: "Физическая культура (таблица)", reason: "Превышен лимит вариантов ответа", optionsCount: 93, limit: 80 }
+                        ]
+                    }
+                },
+                { id: "rate-limited", label: "rate-limited (429)", payload: { status: "rate-limited", retryAfterSeconds: 25 } },
+                { id: "offline-with-cache", label: "offline-with-cache", payload: { status: "offline-with-cache", cachedAt: new Date(Date.now() - 1000 * 60 * 37) } }
+            ];
+
+            const stateButtonsWrap = document.getElementById("state-buttons");
+            statePresets.forEach((preset) => {
+                const b = document.createElement("button");
+                b.className = "demo-btn" + (preset.id === "partial" ? " is-active" : "");
+                b.textContent = preset.label;
+                b.addEventListener("click", () => {
+                    stateButtonsWrap.querySelectorAll(".demo-btn").forEach((x) => x.classList.remove("is-active"));
+                    b.classList.add("is-active");
+                    if (preset.id === "empty" || preset.id === "unsupported") {
+                        ui.setQuestions([]);
+                    } else if (ui.getQuestions().length === 0) {
+                        ui.setQuestions(buildDemoQuestions());
+                    }
+                    ui.setState(preset.payload);
+                    log("Состояние -> " + preset.id);
+                });
+                stateButtonsWrap.appendChild(b);
+            });
+
+            function syncPageTheme(pref, resolved) {
+                document.documentElement.setAttribute("data-demo-theme", resolved);
+                document.getElementById("btn-theme-auto").classList.toggle("is-active", pref === "auto");
+                document.getElementById("btn-theme-light").classList.toggle("is-active", pref === "light");
+                document.getElementById("btn-theme-dark").classList.toggle("is-active", pref === "dark");
+            }
+
+            document.getElementById("btn-theme-auto").addEventListener("click", () => ui.setTheme("auto"));
+            document.getElementById("btn-theme-light").addEventListener("click", () => ui.setTheme("light"));
+            document.getElementById("btn-theme-dark").addEventListener("click", () => ui.setTheme("dark"));
+
+            const hostileStyle = document.getElementById("hostile-lms-css");
+            hostileStyle.disabled = true;
+            hostileStyle.media = "all";
+            const hostileBtn = document.getElementById("btn-hostile-css");
+            hostileBtn.addEventListener("click", () => {
+                hostileStyle.disabled = !hostileStyle.disabled;
+                const enabled = !hostileStyle.disabled;
+                hostileBtn.textContent = "Враждебный CSS: " + (enabled ? "ВКЛ" : "ВЫКЛ");
+                hostileBtn.classList.toggle("is-active", enabled);
+                log("Враждебный CSS LMS: " + (enabled ? "включён (проверьте, что Shadow DOM не сломался!)" : "выключен"));
+            });
+
+            document.getElementById("btn-self-heal").addEventListener("click", () => {
+                const host = ui.getRootHost();
+                host.remove();
+                log("rootHost.remove() вызван вручную -> ожидаем авто-восстановление MutationObserver…");
+                setTimeout(() => {
+                    log("Проверка host.isConnected = " + ui.getRootHost().isConnected);
+                }, 40);
+            });
+
+            document.getElementById("btn-bg-sync").addEventListener("click", () => {
+                syncTick += 1;
+                ui.setQuestions(buildDemoQuestions());
+                log("Фоновый sync #" + syncTick + ": открытое меню, фокус и фильтры сохранены!");
+            });
+
+            document.getElementById("btn-open-panel").addEventListener("click", () => ui.openPanel());
+            document.getElementById("btn-hide-wands").addEventListener("click", () => ui.setHidden(true));
+            document.getElementById("btn-restore-wands").addEventListener("click", () => {
+                window.MoodushStickUI.getRegistry().restoreAll();
+                log("getRegistry().restoreAll() восстановил палочки");
+            });
+
+            // Viewport simulator iframe (375x660 bottom-sheet & 900x500 short screen)
+            const stage = document.getElementById("viewport-stage");
+            const stageTitle = document.getElementById("viewport-stage-title");
+            const iframe = document.getElementById("viewport-iframe");
+            const inlineBundleText = document.querySelector("script[data-moodush-bundle=\"inline\"]").textContent;
+
+            function openSimulator(mode) {
+                if (mode === "none") {
+                    stage.classList.remove("is-visible");
+                    iframe.srcdoc = "";
+                    return;
+                }
+                const isMobile = mode === "mobile";
+                iframe.style.width = isMobile ? "375px" : "900px";
+                iframe.style.height = isMobile ? "660px" : "500px";
+                stageTitle.textContent = isMobile
+                    ? "Симулятор узкого экрана 375×660 (Bottom-Sheet)"
+                    : "Симулятор низкого экрана 900×500 (строго внутри 100dvh)";
+                stage.classList.add("is-visible");
+
+                const theme = ui.getTheme().resolved;
+                const docHtml = "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><style>body{margin:0;padding:16px;font-family:sans-serif;background:" + (theme === "dark" ? "#020617;color:#f8fafc" : "#f8fafc;color:#0f172a") + ";}</style></head><body><h3 style=\"margin:0 0 8px\">Тестовая страница (" + (isMobile ? "375×660" : "900×500") + ")</h3><p style=\"font-size:13px;opacity:.8\">Панель строго ограничена высотой окна и на ширине &lt;640px переходит в bottom-sheet.</p><div id=\"m-anchor\" style=\"margin-top:20px;\">Inline-триггер: </div><script>" + inlineBundleText.replace(/<\/script>/gi, "<\\/script>") + "<\/script><script>const subUi=window.createMoodushStickUI({theme:\"" + theme + "\",initialOpen:true,title:\"MooDuSh\",subtitle:\"" + (isMobile ? "Bottom-Sheet 375px" : "Viewport 500px") + "\",onApplyAnswer:()=>({ok:true,appliedCount:1,totalCount:1}),onUndo:()=>{}});subUi.setQuestions([{id:\"s1\",number:1,prompt:\"Пример вопроса в ограниченном окне\",answers:[{id:\"sa1\",text:\"Проверенный ответ\",source:\"verified\",count:12},{id:\"sa2\",text:\"Популярный вариант\",source:\"fallback\",count:4},{id:\"sa3\",text:\"Неверный вариант\",source:\"incorrect\",count:2}]}]);subUi.setState(\"ready\");subUi.mountInlineTrigger(document.getElementById(\"m-anchor\"),\"s1\");<\/script></body></html>";
+                iframe.srcdoc = docHtml;
+                log("Открыт симулятор viewport: " + mode);
+            }
+
+            document.querySelectorAll("[data-vp]").forEach((btn) => {
+                btn.addEventListener("click", () => {
+                    document.querySelectorAll("[data-vp]").forEach((x) => x.classList.remove("is-active"));
+                    btn.classList.add("is-active");
+                    openSimulator(btn.getAttribute("data-vp"));
+                });
+            });
+            document.getElementById("btn-close-stage").addEventListener("click", () => {
+                document.querySelectorAll("[data-vp]").forEach((x) => x.classList.toggle("is-active", x.getAttribute("data-vp") === "none"));
+                openSimulator("none");
+            });
+
+            log("Стенд готов. Попробуйте все 11 состояний, inline-триггеры, Escape и фоновый sync.");
+        })();
+    </script>
+</body>
+</html>

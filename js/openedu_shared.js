@@ -653,7 +653,60 @@
         return answerEvidenceCount < questionCount;
     }
 
+    // Wire projection never mutates parser options: their IDs remain available for apply.
+    function compactAnswers(options, attempts = false) {
+        const seen = new Set(), keys = new Set();
+        return (options || []).filter(o => !attempts || o.selected || o.correct || o.incorrect)
+            .filter(o => {
+                const key = normalizeText(o.answerText || '');
+                if (!key || seen.has(key) || (o.answerKey && keys.has(o.answerKey))) return false;
+                seen.add(key);
+                if (o.answerKey) keys.add(o.answerKey);
+                return true;
+            });
+    }
+
+    function queryAnswers(options) {
+        const unique = compactAnswers(options).filter(o => o.inputType !== 'text');
+        if (unique.length <= 80) return unique.map(o => o.answerText);
+        // Matching candidates are represented by their unique cells and titles, not M*N pairs.
+        if (unique.every(o => ['matching-table', 'drag-matching-table', 'select'].includes(o.inputType))) {
+            return [...new Set(unique.flatMap(o => o.answerAliases?.length ? o.answerAliases : [o.answerText]))];
+        }
+        return unique.map(o => o.answerText);
+    }
+
+    function preflightQuestions(questions) {
+        const isolated = [], valid = [];
+        for (const q of questions || []) {
+            if (!q || !q.questionKey || !Array.isArray(q.answers) || q.answers.length > (root.ParamExtOpeneduRules?.get().limits.maxAnswersPerQuestion || 80)) {
+                isolated.push({ questionKey: q?.questionKey || '', error: 'Вопрос изолирован: некорректные данные или более 80 ответов' });
+            } else valid.push(q);
+        }
+        const chunks = [];
+        for (let i = 0; i < valid.length; i += (root.ParamExtOpeneduRules?.get().limits.maxQuestionsPerBatch || 100)) chunks.push(valid.slice(i, i + (root.ParamExtOpeneduRules?.get().limits.maxQuestionsPerBatch || 100)));
+        return { chunks, isolated };
+    }
+
+    const MARKERS = '.jsinput, [data-block-type="lti"], [data-block-type="lti_consumer"], [data-block-type="drag-and-drop-v2"], [data-block-type="drag_and_drop_v2"], [data-block-type="openassessment"], [data-block-type="peerinstruction"]';
+
+    function findUnsupportedTasks(doc) {
+        // Inspect decoded problem markup as well: Open edX can mount it later.
+        const roots = [...doc.querySelectorAll('.problems-wrapper, [data-block-type="lti"], [data-block-type="lti_consumer"], [data-block-type="drag-and-drop-v2"], [data-block-type="drag_and_drop_v2"], [data-block-type="openassessment"], [data-block-type="peerinstruction"]')];
+        for (const selector of (root.ParamExtOpeneduRules?.get().selectors.unsupported || [])) { try { roots.push(...doc.querySelectorAll(selector)); } catch (_) {} }
+        return [...new Set(roots)].filter(root => {
+            if (root.matches(MARKERS) || root.querySelector(MARKERS)) return true;
+            const encoded = root.getAttribute('data-content');
+            if (!encoded) return false;
+            const template = doc.createElement('template');
+            template.innerHTML = encoded;
+            return Boolean(template.content.querySelector(MARKERS));
+        });
+    }
+
     const api = {
+        findUnsupportedTasks,
+        compactAnswers, queryAnswers, preflightQuestions,
         collapseWhitespace,
         normalizeText,
         normalizeTexMathText,

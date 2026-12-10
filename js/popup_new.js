@@ -86,7 +86,16 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     refs.versionPill.textContent = 'v' + (manifest.version || 'unknown');
     refs.buildStatus.textContent = String(buildConfig.buildChannel || 'local') + ' / ' + String(buildConfig.buildId || 'local-dev').slice(0, 8);
-    const configuredBotLink = String(buildConfig.botLink || '').trim();
+    async function updateRulesStatus() {
+        try {
+            const cache = (await chrome.storage.local.get('openeduRulesCache')).openeduRulesCache;
+            document.getElementById('rulesVersion').textContent = cache?.rulesVersion ? 'Правила: ' + cache.rulesVersion : 'Встроенные правила';
+        } catch (_) { document.getElementById('rulesVersion').textContent = 'Встроенные правила'; }
+    }
+    document.getElementById('btn-reset-rules')?.addEventListener('click', async () => { await window.ParamExtOpeneduRules?.reset(); await updateRulesStatus(); });
+    chrome.storage.onChanged?.addListener((changes, area) => { if (area === 'local' && changes.openeduRulesCache) void updateRulesStatus(); });
+    void updateRulesStatus();
+    const configuredBotLink = String(buildConfig.botLink || 'https://t.me/paramext_bot').trim();
     const configuredTelegramChannelLink = String(buildConfig.telegramChannelLink || buildConfig.telegramLink || '').trim();
     refs.telegramChannelLink.href = configuredTelegramChannelLink || '#';
     refs.telegramChannelLink.classList.toggle('hidden', !configuredTelegramChannelLink);
@@ -150,7 +159,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.setupBackBtn.classList.toggle('hidden', !setupOpenedFromApp);
         refs.headerStatus.textContent = name === 'privacy'
             ? 'Нужно согласие'
-            : (name === 'setup' ? (isMoodleOnlyMode() ? 'Подключение OpenEdu' : 'Нужно подключение') : 'Готово к работе');
+            : (name === 'setup' ? (isMoodleOnlyMode() ? 'Подключение OpenEdu' : 'Нужен токен из @paramext_bot') : (isMoodleOnlyMode() ? 'Режим только Moodle активен' : 'Токен сохранён · OpenEdu'));
     }
 
     function route() {
@@ -251,11 +260,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         document.querySelectorAll('.tab[data-tab="openedu"], .tab[data-tab="stats"]').forEach((tab) => {
             tab.classList.toggle('hidden', moodleOnly);
         });
-        refs.setupDescription.textContent = moodleOnly
-            ? 'Moodle уже доступен без Telegram-ключа. Чтобы вернуть OpenEdu, получите ключ у бота и подключите его здесь.'
-            : 'Откройте бота, получите персональный ключ и вставьте его ниже. Если нужен только Moodle, этот шаг можно пропустить.';
-        refs.setupContinueBtn.textContent = moodleOnly ? 'Проверить и подключить OpenEdu' : 'Проверить и продолжить';
-        refs.setupMoodleOnlyBtn.textContent = moodleOnly ? 'Оставаться только с Moodle' : 'Использовать только Moodle';
+        refs.setupDescription.textContent = '1. Откройте бота @paramext_bot в Telegram. 2. Нажмите /start и скопируйте ваш личный токен. 3. Вставьте токен ниже и нажмите «Подключить».';
+        refs.setupContinueBtn.textContent = 'Подключить';
+        refs.setupMoodleOnlyBtn.textContent = 'Мне нужен только Moodle (без токена)';
         refs.setupMoodleOnlyBtn.classList.toggle('hidden', Boolean(refs.backendApiToken.value.trim()));
         updateModeVisibility();
         setTab(settings.ui?.lastTab || settings.activePlatform || 'openedu', false);
@@ -301,7 +308,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         return settingsApi.normalizeSettings(next);
     }
 
-    async function persistSettings(next, reason) {
+    let saveChain = Promise.resolve();
+    function persistSettings(next, reason) {
+        const snapshot = settingsApi.normalizeSettings(next);
+        saveChain = saveChain.catch(() => {}).then(() => persistSettingsNow(snapshot, reason));
+        return saveChain;
+    }
+
+    async function persistSettingsNow(next, reason) {
         settings = settingsApi.normalizeSettings(next);
         settings = await settingsApi.saveSettings(settings);
         sendToActiveTab({ type: 'SETTINGS_UPDATED', settings, reason: reason || 'popup' });
@@ -403,6 +417,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     function setBackendStatus(text, ok) {
+        refs.headerStatus.textContent = isMoodleOnlyMode() ? 'Режим только Moodle активен' : text;
+        refs.headerStatus.classList.toggle('connected', isMoodleOnlyMode() || (ok === true && Boolean(refs.backendApiToken.value.trim())));
         refs.backendPingStatus.textContent = text;
         refs.backendCompactStatus.textContent = text;
         [refs.backendPingStatus, refs.backendCompactStatus].forEach((node) => {
@@ -424,11 +440,11 @@ document.addEventListener('DOMContentLoaded', async () => {
                 headers: token ? { Authorization: 'Bearer ' + token } : {},
                 cache: 'no-store'
             });
-            const ok = response.ok || response.status === 401 || response.status === 403;
-            setBackendStatus(ok ? 'Онлайн' : 'Ошибка ' + response.status, ok);
+            const ok = response.ok;
+            setBackendStatus(response.status === 401 ? 'Токен не подошёл — получите новый в @paramext_bot' : ok ? 'Подключено к OpenEdu' : 'Сервер временно недоступен', ok);
             return ok;
         } catch (_) {
-            setBackendStatus('Оффлайн', false);
+            setBackendStatus('Сервер временно недоступен', false);
             return false;
         }
     }
@@ -497,7 +513,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             const data = await response.json();
             const projectVersion = data.projectVersion || data.latestVersion || '';
             if (projectVersion) {
-                refs.versionPill.textContent = 'v' + projectVersion;
+                refs.versionPill.title = 'Доступная версия: ' + projectVersion;
             }
         } catch (_) {
             refs.versionPill.textContent = 'v' + (manifest.version || 'unknown');
@@ -618,6 +634,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         scheduleAppSave('platform-moodle');
         applyStateToUi();
     });
+    function flushPendingSave() {
+        if (!saveTimer) return;
+        clearTimeout(saveTimer);
+        saveTimer = 0;
+        save('popup-close', true);
+    }
+    document.addEventListener('visibilitychange', () => { if (document.hidden) flushPendingSave(); });
+    window.addEventListener('pagehide', flushPendingSave);
+
     refs.btnSave.addEventListener('click', () => save('save-button', false));
     refs.statsRefreshBtn.addEventListener('click', refreshStats);
     refs.updateCheckBtn.addEventListener('click', checkUpdate);
@@ -670,4 +695,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     pingBackend();
     checkUpdate();
     refreshStats();
+});
+
+document.addEventListener('DOMContentLoaded', async () => {
+ const toggle = document.getElementById('reminders-auto-open');
+ if (!toggle) return;
+ try { toggle.checked = (await chrome.storage.local.get('moodushRemindersAutoOpen')).moodushRemindersAutoOpen === true; } catch (_) { toggle.checked = false; }
+ toggle.addEventListener('change', () => chrome.storage.local.set({moodushRemindersAutoOpen: toggle.checked}));
+ document.getElementById('open-reminders').addEventListener('click', () => chrome.runtime.sendMessage({type:'MOODUSH_OPEN_REMINDERS'}));
 });

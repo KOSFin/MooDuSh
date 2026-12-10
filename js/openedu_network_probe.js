@@ -1,4 +1,17 @@
 (function () {
+    // Refresh serialization only; submission remains under LMS control.
+    window.addEventListener('message', event => {
+        if (event.source !== window || event.origin !== location.origin || event.data?.type !== 'PARAMEXT_CAPA_REFRESH') return;
+        const wrapper = [...document.querySelectorAll('.problems-wrapper[data-url]')].find(node => node.getAttribute('data-moodush-capa-id') === event.data.marker);
+        const $ = window.jQuery || window.$;
+        if (!wrapper || !$ || typeof window.Problem !== 'function') return;
+        try {
+            const runtime = Object.create(window.Problem.prototype);
+            runtime.el = $(wrapper);
+            runtime.inputs = runtime.el.find('input[id^="input_"], select[id^="input_"], textarea[id^="input_"]');
+            runtime.refreshAnswers();
+        } catch (_) { /* Unsupported CAPA versions retain native input/change. */ }
+    });
     const EVENT_TYPE = 'PARAMEXT_OPENEDU_COURSE_PAYLOAD';
     const TARGET_RE = /\/api\/(?:courses\/v2\/blocks\/|courseware\/course\/|courseware\/sequence\/)/;
 

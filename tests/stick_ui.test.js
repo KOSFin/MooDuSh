@@ -1,0 +1,614 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { JSDOM } = require('jsdom');
+
+const MoodushStickUI = require('../js/ui/moodush_stick_ui.js');
+const {
+    createMoodushStickUI,
+    computePopoverPosition,
+    getRegistry,
+    STATES,
+    ANSWER_SOURCES,
+    DEFAULT_SHADOW_CSS
+} = MoodushStickUI;
+
+function createDomEnv(options = {}) {
+    const html = options.html || `<!doctype html>
+        <html lang="ru">
+        <head>
+            <style>
+                button { display: none !important; color: red !important; }
+                aside { width: 10px !important; }
+                .hidden { display: block !important; }
+                .active { background: yellow !important; }
+            </style>
+        </head>
+        <body>
+            <main id="lms-page">
+                <div class="q-block" id="q1-anchor" style="overflow: hidden;">Вопрос 1</div>
+                <div class="q-block" id="q2-anchor" style="overflow: hidden;">Вопрос 2</div>
+            </main>
+        </body>
+        </html>`;
+    const dom = new JSDOM(html, {
+        url: 'https://courses.openedu.ru/course/test',
+        pretendToBeVisual: true
+    });
+    const { window } = dom;
+    Object.defineProperty(window, 'innerWidth', { value: options.width || 1280, configurable: true, writable: true });
+    Object.defineProperty(window, 'innerHeight', { value: options.height || 720, configurable: true, writable: true });
+
+    const prefersDark = Boolean(options.prefersDark);
+    window.matchMedia = (query) => ({
+        matches: query.includes('prefers-color-scheme: dark') ? prefersDark : false,
+        media: query,
+        addEventListener() {},
+        removeEventListener() {}
+    });
+
+    return { dom, window, document: window.document };
+}
+
+function sampleQuestions() {
+    return [
+        {
+            id: 'q-1',
+            number: 1,
+            prompt: 'Какой принцип лежит в основе критического рационализма К. Поппера?',
+            hasExistingValue: true,
+            answers: [
+                { id: 'a-1', text: 'Принцип фальсифицируемости научных теорий', source: 'verified', count: 14, applyMode: 'replace', willReplaceExisting: true },
+                { id: 'a-2', text: 'Принцип верификации эмпирических суждений', source: 'incorrect', count: 5 },
+                { id: 'a-3', text: 'Принцип индуктивного обобщения фактов', source: 'fallback', count: 3 }
+            ]
+        },
+        {
+            id: 'q-2',
+            number: 2,
+            prompt: 'Выберите все характеристики диалектического метода (множественный выбор).',
+            allowsMultipleAnswers: true,
+            answers: Array.from({ length: 9 }, (_, i) => ({
+                id: 'b-' + (i + 1),
+                text: i === 0
+                    ? 'Очень длинный развёрнутый вариант ответа для проверки того, что длинные формулировки не обрезаются навсегда многоточием и их можно раскрыть кнопкой показа полного текста без потери смысла и контекста.'
+                    : ('Вариант ответа №' + (i + 1)),
+                source: i === 0 ? 'similar' : 'fallback',
+                similarity: i === 0 ? 0.92 : undefined,
+                count: 10 - i,
+                applyMode: 'add'
+            }))
+        },
+        {
+            id: 'q-3',
+            number: 3,
+            prompt: 'Таблица соответствия из курса Физическая культура',
+            validationError: {
+                reason: 'Слишком много вариантов ответа (93 при лимите 80)',
+                code: 'too_long'
+            },
+            answers: []
+        }
+    ];
+}
+
+test('CSS single source of truth: DEFAULT_SHADOW_CSS matches css/widgets/moodush_stick_shadow.css', () => {
+    const cssPath = path.join(__dirname, '..', 'css', 'widgets', 'moodush_stick_shadow.css');
+    const diskCss = fs.readFileSync(cssPath, 'utf8');
+    assert.equal(DEFAULT_SHADOW_CSS.trim(), diskCss.trim());
+});
+
+test('Shadow DOM isolation, :host reset, SVG wand icon (no |*), and defensive host styles', () => {
+    const { document } = createDomEnv();
+    const ui = createMoodushStickUI({ document, initialOpen: true });
+
+    try {
+        const host = ui.getRootHost();
+        const sr = ui.getShadowRoot();
+        assert.ok(host.isConnected, 'root host is mounted');
+        assert.equal(host.getAttribute('data-moodush-host'), 'root');
+        assert.ok(sr, 'open shadow root exists');
+        assert.equal(host.style.getPropertyPriority('position'), 'important');
+        assert.equal(host.style.getPropertyPriority('z-index'), 'important');
+
+        const styleEl = sr.querySelector('style[data-moodush-style="root"]');
+        assert.ok(styleEl);
+        assert.ok(styleEl.textContent.includes('all: initial !important'));
+
+        const toggle = sr.querySelector('[data-testid="stick-toggle"]');
+        assert.ok(toggle.querySelector('svg'), 'floating toggle renders crisp SVG wand icon');
+        assert.ok(!toggle.textContent.includes('|*'), 'legacy |* glyph is gone');
+        assert.ok(!sr.querySelector('.hidden'), 'no generic .hidden class used');
+        assert.ok(!sr.querySelector('.active'), 'no generic .active class used');
+    } finally {
+        ui.destroy();
+    }
+});
+
+test('Self-healing: root host and inline triggers recover after external DOM removal', async () => {
+    const { document } = createDomEnv();
+    const ui = createMoodushStickUI({ document, initialOpen: true, theme: 'dark' });
+
+    try {
+        ui.setQuestions(sampleQuestions());
+        ui.setFilter('similar');
+        const anchor = document.getElementById('q1-anchor');
+        const trigger = ui.mountInlineTrigger(anchor, 'q-1');
+        assert.ok(trigger.host.isConnected);
+
+        // Simulate aggressive LMS/SPA DOM wipe removing the root host and inline trigger
+        const host = ui.getRootHost();
+        host.remove();
+        trigger.host.remove();
+        assert.equal(host.isConnected, false);
+        assert.equal(trigger.host.isConnected, false);
+
+        // Explicit synchronous healing restores both without losing state
+        ui.ensureMounted();
+        assert.equal(host.isConnected, true);
+        assert.equal(trigger.host.isConnected, true);
+        assert.equal(ui.getTheme().preference, 'dark');
+        assert.equal(ui.getState().isOpen, true);
+
+        // Also verify MutationObserver auto-heal on host removal
+        host.remove();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(host.isConnected, true, 'MutationObserver auto-heals detached host');
+    } finally {
+        ui.destroy();
+    }
+});
+
+test('Explicit state machine covers all 11 states including 422 details, 429 countdown, and offline cache timestamp', async () => {
+    const { document } = createDomEnv();
+    let settingsOpened = 0;
+    let retried = 0;
+    let refreshed = 0;
+
+    const ui = createMoodushStickUI({
+        document,
+        initialOpen: true,
+        onOpenSettings: () => { settingsOpened += 1; },
+        onRetry: () => { retried += 1; },
+        onRefresh: () => { refreshed += 1; }
+    });
+
+    try {
+        const sr = ui.getShadowRoot();
+        const banner = sr.querySelector('[data-testid="state-banner"]');
+        const title = sr.querySelector('[data-testid="state-title"]');
+        const meta = sr.querySelector('[data-testid="state-meta"]');
+        const errorsList = sr.querySelector('[data-testid="state-errors"]');
+
+        for (const stateName of [
+            STATES.INITIALIZING,
+            STATES.PARSING,
+            STATES.LOADING,
+            STATES.READY,
+            STATES.PARTIAL,
+            STATES.EMPTY,
+            STATES.UNSUPPORTED
+        ]) {
+            ui.setState(stateName);
+            assert.equal(banner.getAttribute('data-state'), stateName);
+            assert.ok(title.textContent.trim().length > 0);
+        }
+
+        // Auth required + settings action
+        ui.setState(STATES.AUTH_REQUIRED);
+        assert.equal(banner.getAttribute('data-state'), 'auth-required');
+        const settingsAction = sr.querySelector('[data-testid="state-action-open-settings"]');
+        assert.ok(settingsAction);
+        settingsAction.click();
+        assert.equal(settingsOpened, 1);
+
+        // Validation error (422) explains specific question instead of dry HTTP code
+        ui.setState({
+            status: STATES.VALIDATION_ERROR,
+            errors: [
+                {
+                    questionId: 'q-3',
+                    title: 'Физическая культура (таблица)',
+                    reason: 'Слишком много вариантов ответа',
+                    optionsCount: 93,
+                    limit: 80
+                }
+            ]
+        });
+        assert.equal(banner.getAttribute('data-state'), 'validation-error');
+        assert.ok(errorsList.textContent.includes('Физическая культура (таблица)'));
+        assert.ok(errorsList.textContent.includes('93 из допустимых 80'));
+        sr.querySelector('[data-testid="state-action-retry-validation"]').click();
+        assert.equal(retried, 1);
+
+        // Rate limited (429) live countdown timer ticks to 0 and enables Retry
+        ui.setState({ status: STATES.RATE_LIMITED, retryAfterSeconds: 2 });
+        assert.ok(meta.textContent.includes('2 с'));
+        const retryBtnWait = sr.querySelector('[data-testid="state-retry-btn"]');
+        assert.equal(retryBtnWait.disabled, true);
+        await new Promise((r) => setTimeout(r, 1100));
+        assert.ok(meta.textContent.includes('1 с'), 'countdown ticks down');
+        await new Promise((r) => setTimeout(r, 1100));
+        const retryBtnReady = sr.querySelector('[data-testid="state-retry-btn"]');
+        assert.equal(retryBtnReady.disabled, false, 'retry button becomes enabled at 0s');
+        retryBtnReady.click();
+        assert.equal(retried, 2);
+
+        // Offline with cache shows stale label + formatted timestamp
+        ui.setState({
+            status: STATES.OFFLINE_WITH_CACHE,
+            cachedAt: new Date('2026-12-10T18:30:00Z')
+        });
+        assert.equal(banner.getAttribute('data-state'), 'offline-with-cache');
+        assert.ok(meta.textContent.includes('локальный кэш'));
+        assert.ok(meta.textContent.includes('2026'));
+        sr.querySelector('[data-testid="state-action-refresh-offline-with-cache"]').click();
+        assert.equal(refreshed, 1);
+    } finally {
+        ui.destroy();
+    }
+});
+
+test('Keyed rendering preserves open popover, focused control, filter, search, and expanded list on setQuestions()', () => {
+    const { document } = createDomEnv();
+    const ui = createMoodushStickUI({
+        document,
+        initialOpen: true,
+        onApplyAnswer: () => ({ ok: true, appliedCount: 1, totalCount: 1 })
+    });
+
+    try {
+        const sr = ui.getShadowRoot();
+        const initial = sampleQuestions();
+        ui.setQuestions(initial);
+        ui.setState(STATES.READY);
+
+        // Mount inline trigger & open portal popover for q-1
+        const anchor1 = document.getElementById('q1-anchor');
+        ui.mountInlineTrigger(anchor1, 'q-1');
+        ui.openPopover('q-1', anchor1);
+
+        const popover = sr.querySelector('[data-testid="portal-popover"]');
+        assert.equal(popover.getAttribute('data-open'), 'true');
+
+        // Focus first apply button inside open popover
+        const popoverApplyBtn = popover.querySelector('[data-answer-id="a-1"] [data-testid="apply-answer-btn"]');
+        assert.ok(popoverApplyBtn);
+        popoverApplyBtn.focus();
+        assert.equal(sr.activeElement, popoverApplyBtn);
+
+        // Set filter and search, expand 9-answer card
+        ui.setFilter('answered');
+        ui.setSearch('метода');
+        const q2Card = sr.querySelector('[data-question-id="q-2"]');
+        const showMoreBtn = q2Card.querySelector('[data-testid="card-show-more"]');
+        assert.equal(q2Card.querySelectorAll('.ms-answer').length, 6);
+        assert.ok(showMoreBtn.textContent.includes('Показать все 9 вариантов'));
+        showMoreBtn.click();
+        assert.equal(q2Card.querySelectorAll('.ms-answer').length, 9);
+
+        // Background sync pushes updated counts for same questions
+        const updated = sampleQuestions();
+        updated[0].answers[0].count = 99;
+        ui.setQuestions(updated);
+
+        // Verify popover stayed open, same DOM button node kept focus, count updated in place!
+        assert.equal(popover.getAttribute('data-open'), 'true');
+        const popoverApplyBtnAfter = popover.querySelector('[data-answer-id="a-1"] [data-testid="apply-answer-btn"]');
+        assert.equal(popoverApplyBtnAfter, popoverApplyBtn, 'DOM node identity preserved by keyed update');
+        assert.equal(sr.activeElement, popoverApplyBtn, 'keyboard focus not lost on rerender');
+        assert.ok(popover.querySelector('[data-answer-id="a-1"] .ms-answer__count').textContent.includes('99 подтв.'));
+
+        // Filter, search, scrollTop, and expanded 9-answer list preserved
+        assert.equal(sr.querySelector('[data-filter="answered"]').getAttribute('aria-pressed'), 'true');
+        assert.equal(sr.querySelector('[data-testid="search-input"]').value, 'метода');
+        assert.equal(q2Card.querySelectorAll('.ms-answer').length, 9);
+
+        // Scroll position and focus inside a card also survive background setQuestions
+        const body = sr.querySelector('[data-testid="stick-body"]');
+        body.scrollTop = 180;
+        ui.closePopover({ restoreFocus: false });
+        const cardApplyBtn = q2Card.querySelector('[data-answer-id="b-1"] [data-testid="apply-answer-btn"]');
+        cardApplyBtn.focus();
+        assert.equal(sr.activeElement, cardApplyBtn);
+
+        const updatedAgain = sampleQuestions();
+        updatedAgain[1].answers[0].count = 77;
+        ui.setQuestions(updatedAgain);
+        assert.equal(body.scrollTop, 180, 'panel scrollTop preserved');
+        assert.equal(sr.activeElement, cardApplyBtn, 'card button focus preserved across rerender');
+    } finally {
+        ui.destroy();
+    }
+});
+
+test('Apply All Verified button and Popover "Показать все N вариантов" work end-to-end', () => {
+    const { document } = createDomEnv();
+    const applyAllCalls = [];
+    const ui = createMoodushStickUI({
+        document,
+        initialOpen: true,
+        onApplyAll: (payload) => applyAllCalls.push(payload)
+    });
+
+    try {
+        ui.setQuestions(sampleQuestions());
+        const sr = ui.getShadowRoot();
+
+        const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
+        assert.equal(applyAllBtn.disabled, false);
+        assert.ok(applyAllBtn.textContent.includes('(1)'));
+        applyAllBtn.click();
+        assert.equal(applyAllCalls.length, 1);
+        assert.equal(applyAllCalls[0].questions.length, 1);
+        assert.equal(applyAllCalls[0].questions[0].id, 'q-1');
+
+        // Popover shows 6 answers initially and expands to all 9 via button
+        const anchor2 = document.getElementById('q2-anchor');
+        ui.mountInlineTrigger(anchor2, 'q-2');
+        ui.openPopover('q-2', anchor2);
+        const popover = sr.querySelector('[data-testid="portal-popover"]');
+        assert.equal(popover.querySelectorAll('.ms-answer').length, 6);
+        const popShowMore = popover.querySelector('[data-testid="popover-show-more"]');
+        assert.ok(popShowMore.textContent.includes('Показать все 9 вариантов'));
+        popShowMore.click();
+        assert.equal(popover.querySelectorAll('.ms-answer').length, 9);
+        assert.ok(popShowMore.textContent.includes('Свернуть до 6'));
+    } finally {
+        ui.destroy();
+    }
+});
+
+test('Expandable long answers avoid permanent ellipsis truncation & source badges are distinct', () => {
+    const { document } = createDomEnv();
+    const ui = createMoodushStickUI({ document, initialOpen: true });
+
+    try {
+        ui.setQuestions(sampleQuestions());
+        const sr = ui.getShadowRoot();
+
+        // Check source badges
+        const q1Badges = Array.from(sr.querySelectorAll('[data-question-id="q-1"] .ms-answer .ms-badge'))
+            .map((el) => el.textContent);
+        assert.ok(q1Badges.includes('Проверено'));
+        assert.ok(q1Badges.includes('Неверный'));
+        assert.ok(q1Badges.includes('Выбирали'));
+
+        const q2SimilarBadge = sr.querySelector('[data-question-id="q-2"] [data-answer-id="b-1"] .ms-badge');
+        assert.equal(q2SimilarBadge.textContent, 'Похожий вопрос (92%)');
+
+        // Expand long answer text
+        const longTextEl = sr.querySelector('[data-question-id="q-2"] [data-answer-id="b-1"] .ms-answer__text');
+        const expandBtn = sr.querySelector('[data-question-id="q-2"] [data-answer-id="b-1"] [data-testid="expand-answer-text"]');
+        assert.equal(longTextEl.getAttribute('data-clamped'), 'true');
+        assert.equal(expandBtn.textContent, 'Показать полностью');
+
+        expandBtn.click();
+        assert.equal(longTextEl.getAttribute('data-clamped'), 'false');
+        assert.equal(expandBtn.textContent, 'Свернуть текст');
+    } finally {
+        ui.destroy();
+    }
+});
+
+test('Portal overlay popover flip/shift positioning handles bottom/right viewport edges and narrow screens', () => {
+    // Bottom-right corner -> flips vertically to top and shifts horizontally left
+    const bottomRight = computePopoverPosition(
+        { top: 670, bottom: 700, left: 1180, right: 1240, width: 60, height: 30 },
+        { width: 360, height: 280 },
+        { width: 1280, height: 720 }
+    );
+    assert.equal(bottomRight.placement, 'top');
+    assert.equal(bottomRight.flippedVertical, true);
+    assert.equal(bottomRight.shiftedHorizontal, true);
+    assert.ok(bottomRight.left + bottomRight.width <= 1280 - 12);
+    assert.ok(bottomRight.top >= 12);
+
+    // Narrow 320px viewport -> clamps width inside viewport margins
+    const narrow = computePopoverPosition(
+        { top: 100, bottom: 132, left: 260, right: 310, width: 50, height: 32 },
+        { width: 360, height: 240 },
+        { width: 320, height: 500 }
+    );
+    assert.ok(narrow.width <= 320 - 24);
+    assert.ok(narrow.left >= 12);
+    assert.ok(narrow.left + narrow.width <= 320 - 12);
+
+    // DOM integration: trigger inside overflow:hidden container renders popover inside root Shadow DOM
+    const { document } = createDomEnv({ width: 800, height: 500 });
+    const ui = createMoodushStickUI({ document });
+
+    try {
+        ui.setQuestions(sampleQuestions());
+        const anchor = document.getElementById('q1-anchor');
+        const trigger = ui.mountInlineTrigger(anchor, 'q-1');
+        trigger.button.getBoundingClientRect = () => ({
+            top: 440,
+            bottom: 472,
+            left: 720,
+            right: 780,
+            width: 60,
+            height: 32
+        });
+
+        trigger.button.click();
+        const popover = ui.getShadowRoot().querySelector('[data-testid="portal-popover"]');
+        assert.equal(popover.getAttribute('data-open'), 'true');
+        assert.equal(popover.getAttribute('data-placement'), 'top');
+        assert.equal(popover.getAttribute('data-flipped'), 'true');
+        assert.equal(popover.getAttribute('data-shifted'), 'true');
+        assert.equal(trigger.button.getAttribute('aria-expanded'), 'true');
+        assert.ok(!anchor.contains(popover), 'popover is portaled out of overflow:hidden ancestor');
+    } finally {
+        ui.destroy();
+    }
+});
+
+test('Accessibility: Escape closes popover then panel with focus return, and outside pointerdown closes popover', () => {
+    const { document, window } = createDomEnv();
+    const ui = createMoodushStickUI({ document, initialOpen: true });
+
+    try {
+        ui.setQuestions(sampleQuestions());
+        const sr = ui.getShadowRoot();
+        const anchor = document.getElementById('q1-anchor');
+        const trigger = ui.mountInlineTrigger(anchor, 'q-1');
+
+        // Open popover via inline trigger
+        trigger.button.click();
+        assert.equal(ui.getState().openPopoverQuestionId, 'q-1');
+
+        // Escape closes popover first (panel stays open) and returns focus to trigger button
+        document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.equal(ui.getState().openPopoverQuestionId, null);
+        assert.equal(ui.getState().isOpen, true);
+        assert.equal(trigger.shadowRoot.activeElement, trigger.button);
+
+        // Second Escape closes panel and returns focus to floating toggle
+        document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.equal(ui.getState().isOpen, false);
+        assert.equal(sr.activeElement, sr.querySelector('[data-testid="stick-toggle"]'));
+
+        // Re-open popover and click outside to close
+        trigger.button.click();
+        assert.equal(ui.getState().openPopoverQuestionId, 'q-1');
+        const outsideEl = document.getElementById('q2-anchor');
+        outsideEl.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true, composed: true }));
+        assert.equal(ui.getState().openPopoverQuestionId, null);
+    } finally {
+        ui.destroy();
+    }
+});
+
+test('Collapse panel vs Hide wands visibility separation, persistent restore pill, and public registry', () => {
+    const { document } = createDomEnv();
+    const visibilityEvents = [];
+    const ui = createMoodushStickUI({
+        document,
+        initialOpen: true,
+        onToggleWandsVisibility: (hidden) => visibilityEvents.push(hidden)
+    });
+
+    try {
+        const sr = ui.getShadowRoot();
+        const anchor = document.getElementById('q1-anchor');
+        const trigger = ui.mountInlineTrigger(anchor, 'q-1');
+
+        // 1. Collapse panel only: toggle & inline trigger stay visible
+        sr.querySelector('[data-testid="collapse-panel-btn"]').click();
+        assert.equal(ui.getState().isOpen, false);
+        assert.equal(ui.isHidden(), false);
+        assert.equal(sr.querySelector('[data-testid="stick-toggle"]').getAttribute('data-hidden'), 'false');
+        assert.equal(trigger.button.getAttribute('data-hidden'), 'false');
+
+        // 2. Open panel and click "Hide wands"
+        ui.openPanel();
+        sr.querySelector('[data-testid="hide-wands-btn"]').click();
+        assert.equal(ui.isHidden(), true);
+        assert.deepEqual(visibilityEvents, [true]);
+        assert.equal(sr.querySelector('[data-testid="stick-toggle"]').getAttribute('data-hidden'), 'true');
+        assert.equal(trigger.button.getAttribute('data-hidden'), 'true');
+        assert.equal(sr.querySelector('[data-testid="restore-wands-pill"]').getAttribute('data-visible'), 'true');
+
+        // 3. Click persistent restore pill to bring everything back
+        sr.querySelector('[data-testid="restore-wands-pill"]').click();
+        assert.equal(ui.isHidden(), false);
+        assert.deepEqual(visibilityEvents, [true, false]);
+        assert.equal(sr.querySelector('[data-testid="restore-wands-pill"]').getAttribute('data-visible'), 'false');
+        assert.equal(trigger.button.getAttribute('data-hidden'), 'false');
+
+        // 4. Registry sees triggers & supports global toggle/restore
+        const reg = getRegistry();
+        assert.equal(reg.getInlineTriggers().length, 1);
+        reg.setAllHidden(true);
+        assert.equal(ui.isHidden(), true);
+        reg.restoreAll();
+        assert.equal(ui.isHidden(), false);
+    } finally {
+        ui.destroy();
+    }
+});
+
+test('Theme switching (auto | light | dark) syncs root host and inline triggers', () => {
+    const { document } = createDomEnv({ prefersDark: true });
+    const themeChanges = [];
+    const ui = createMoodushStickUI({
+        document,
+        theme: 'auto',
+        initialOpen: true,
+        onThemeChange: (t) => themeChanges.push(t)
+    });
+
+    try {
+        const anchor = document.getElementById('q1-anchor');
+        const trigger = ui.mountInlineTrigger(anchor, 'q-1');
+
+        assert.deepEqual(ui.getTheme(), { preference: 'auto', resolved: 'dark' });
+        assert.equal(ui.getRootHost().getAttribute('data-resolved-theme'), 'dark');
+        assert.equal(trigger.host.getAttribute('data-resolved-theme'), 'dark');
+
+        ui.setTheme('light');
+        assert.deepEqual(ui.getTheme(), { preference: 'light', resolved: 'light' });
+        assert.equal(ui.getRootHost().getAttribute('data-resolved-theme'), 'light');
+        assert.equal(trigger.host.getAttribute('data-resolved-theme'), 'light');
+
+        // Toggle button cycles light -> dark -> auto
+        const themeBtn = ui.getShadowRoot().querySelector('[data-testid="theme-toggle-btn"]');
+        themeBtn.click();
+        assert.equal(ui.getTheme().preference, 'dark');
+        themeBtn.click();
+        assert.equal(ui.getTheme().preference, 'auto');
+        assert.equal(themeChanges.length, 3);
+    } finally {
+        ui.destroy();
+    }
+});
+
+test('Per-answer Apply displays replace/add mode, "Заполнено X из Y" result, and Undo callback', async () => {
+    const { document } = createDomEnv();
+    const applied = [];
+    const undone = [];
+
+    const ui = createMoodushStickUI({
+        document,
+        initialOpen: true,
+        onApplyAnswer: async (payload) => {
+            applied.push(payload);
+            return { ok: true, appliedCount: 2, totalCount: 3, undoToken: 'tok-1' };
+        },
+        onUndo: (payload) => {
+            undone.push(payload);
+        }
+    });
+
+    try {
+        ui.setQuestions(sampleQuestions());
+        const sr = ui.getShadowRoot();
+        const row = sr.querySelector('[data-question-id="q-1"] [data-answer-id="a-1"]');
+
+        // Mode indicator explicitly warns about replacing existing answer
+        assert.ok(row.querySelector('.ms-answer__mode').textContent.includes('Заменит'));
+        assert.equal(row.querySelector('[data-testid="apply-answer-btn"]').textContent, 'Заменить');
+
+        // Click apply and await async resolution
+        row.querySelector('[data-testid="apply-answer-btn"]').click();
+        await new Promise((r) => setTimeout(r, 15));
+
+        assert.equal(applied.length, 1);
+        const resultEl = row.querySelector('[data-testid="apply-result"]');
+        assert.equal(resultEl.textContent, 'Заполнено 2 из 3');
+        assert.equal(resultEl.getAttribute('data-status'), 'partial');
+
+        const undoBtn = row.querySelector('[data-testid="undo-answer-btn"]');
+        assert.notEqual(undoBtn.style.display, 'none');
+
+        undoBtn.click();
+        assert.equal(undone.length, 1);
+        assert.equal(undone[0].result.undoToken, 'tok-1');
+        assert.equal(resultEl.textContent, 'Отменено');
+        assert.equal(resultEl.getAttribute('data-status'), 'undone');
+    } finally {
+        ui.destroy();
+    }
+});

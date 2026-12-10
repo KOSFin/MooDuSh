@@ -46,8 +46,8 @@
     const MUTATION_TRIGGER_THROTTLE_MS = 3000;
     const DEBUG_SYNC_STORAGE_KEY = 'paramExtOpeneduDebug';
     const PARTICIPANT_KEY_STORAGE = 'paramExtOpeneduParticipantKey';
-    const OPENEDU_TOKEN_REQUIRED_TITLE = 'Нужен токен OpenEdu';
-    const OPENEDU_TOKEN_REQUIRED_TEXT = 'Чтобы синхронизировать ответы и статистику OpenEdu, укажите Bearer токен в настройках расширения: API OpenEdu.';
+    const OPENEDU_TOKEN_REQUIRED_TITLE = 'Нужен токен из @paramext_bot';
+    const OPENEDU_TOKEN_REQUIRED_TEXT = 'Откройте @paramext_bot, нажмите /start и вставьте личный токен в настройках расширения.';
     const OPENEDU_PARSER_VERSION = window.ParamExtOpeneduParser?.VERSION || 'openedu-parser-v2.0.0';
 
     const NEGATIVE_MARK_RE = /(choicegroup_incorrect|[✗✘✕❌×]|(^|[^a-zа-яё])(incorrect|wrong|false|неверн|неправильн|ошиб)([^a-zа-яё]|$))/i;
@@ -490,6 +490,8 @@
                 scheduleActiveTabPostSubmitRefresh(String(event.data.source || 'iframe-request'));
             }
         } else if (event.data.type === 'PARAMEXT_OPENEDU_FORCE_SYNC') {
+            cyclesStopped = false;
+            consecutiveCycleFailures = 0;
             if (!settings) {
                 setTimeout(() => {
                     if (settings) {
@@ -543,6 +545,8 @@
             }
 
             if (question) {
+                question.applyMode = event.data.applyMode === 'auto' ? 'auto' : 'manual';
+                question.matchSource = event.data.matchSource || 'local';
                 applyAnswersToQuestion(question, answers, mode);
                 return;
             }
@@ -963,6 +967,11 @@
             || extractOpeneduBlockId(question?.sourcePath || '');
     }
 
+    window.ParamExtOpeneduTelemetryContext = () => {
+        const ref = getCourseRefForQuestion(null);
+        return { courseId: ref.courseId, verticalId: ref.verticalId, testKey: getCourseContext().testKey };
+    };
+
     function getCourseRefForQuestion(question) {
         const source = String(question?.sourcePath || location.href || '');
         const verticalId = getQuestionVerticalBlockId(question)
@@ -1085,17 +1094,26 @@
         };
     }
 
+    const backendIssueTimes = new Map();
+    const invalidPayloads = new Map();
+    let rejectedAuthToken = null;
+    let rateLimitUntil = 0;
+    let rateLimitCount = 0;
+
     function maybeLogBackendIssue(kind, payload) {
         if (!window.ParamExtTelemetry || typeof window.ParamExtTelemetry.push !== 'function') {
             return;
         }
 
-        const signature = kind + '|' + String(payload?.path || '') + '|' + String(payload?.status || 0) + '|' + String(payload?.error || '');
+        const signature = kind + '|' + String(payload?.path || '') + '|' + String(payload?.status || 0) + '|' + hash(String(payload?.error || ''));
         const now = Date.now();
-        if (signature === lastBackendIssueSignature && now - lastBackendIssueAt < BACKEND_LOG_THROTTLE_MS) {
+        for (const [key, at] of backendIssueTimes) if (now - at >= BACKEND_LOG_THROTTLE_MS) backendIssueTimes.delete(key);
+        if (backendIssueTimes.has(signature)) {
             return;
         }
 
+        backendIssueTimes.set(signature, now);
+        payload = { ...payload, error: String(payload?.error || '').slice(0, 1500) };
         lastBackendIssueSignature = signature;
         lastBackendIssueAt = now;
         window.ParamExtTelemetry.push(kind, payload, 'openedu-content');
@@ -1109,6 +1127,8 @@
         if (typeof raw === 'string') {
             return raw;
         }
+
+        if (Array.isArray(raw.detail)) return raw.detail.map(e => (e.loc || []).join('.') + ': ' + (e.msg || e.type || 'validation error')).join('; ').slice(0, 1500);
 
         if (typeof raw.detail === 'string') {
             return raw.detail;
@@ -1184,10 +1204,11 @@
         const bgResponse = await requestViaBackground(request);
         if (bgResponse) {
             if (!bgResponse.ok) {
-                const bgError = String(bgResponse.error || errorMessageFromPayload(bgResponse.json) || bgResponse.text || ('http_' + String(bgResponse.status || 0))).trim();
+                const bgError = String(errorMessageFromPayload(bgResponse.json) || bgResponse.error || bgResponse.text || ('http_' + String(bgResponse.status || 0))).trim();
                 const result = {
                     ok: false,
                     status: Number(bgResponse.status || 0),
+                    retryAfter: bgResponse.retryAfter || '',
                     error: bgError || 'request_failed',
                     data: null
                 };
@@ -1287,6 +1308,7 @@
                 const result = {
                     ok: false,
                     status: Number(response.status || 0),
+                    retryAfter: response.headers.get('Retry-After') || '',
                     error: contentError,
                     data: null
                 };
@@ -1374,6 +1396,13 @@
     }
 
     async function postWithRetry(path, body, retries) {
+        const token = getAuthHeaders(false).Authorization || '';
+        if (!token || token === rejectedAuthToken) return { ok: false, status: 401, error: 'Требуется обновить API токен' };
+        if (rejectedAuthToken && token !== rejectedAuthToken) { rejectedAuthToken = null; clearSyncBlock(); }
+        const signature = path + '|' + hash(JSON.stringify(body));
+        if (invalidPayloads.has(signature)) return invalidPayloads.get(signature);
+        if (Date.now() < rateLimitUntil) return { ok: false, status: 429, retryAfterSec: Math.max(1, Math.ceil((rateLimitUntil - Date.now()) / 1000)), error: 'Слишком много запросов; ожидаем повтор' };
+
         let last = {
             ok: false,
             status: 0,
@@ -1398,9 +1427,22 @@
 
             last = await requestJson('POST', path, body, true);
             if (last.ok) {
+                rateLimitCount = 0;
                 return last;
             }
 
+            if (last.status === 422) {
+                invalidPayloads.set(signature, last);
+                if (invalidPayloads.size > 200) invalidPayloads.delete(invalidPayloads.keys().next().value);
+            }
+            if (last.status === 429) {
+                const seconds = Number(last.retryAfter);
+                const retryMs = Number.isFinite(seconds) ? (seconds > 0 ? seconds * 1000 : 0) : Math.max(0, Date.parse(last.retryAfter) - Date.now()) || 0;
+                rateLimitUntil = Date.now() + Math.max(retryMs, Math.min(300000, 5000 * 2 ** rateLimitCount++));
+                last.retryAfterSec = Math.max(1, Math.ceil((rateLimitUntil - Date.now()) / 1000));
+                break;
+            }
+            if (last.status === 401) rejectedAuthToken = token;
             if (last.status === 401 || last.status === 403) {
                 blockSync('auth_' + String(last.status), AUTH_FAILURE_COOLDOWN_MS);
                 break;
@@ -1450,6 +1492,7 @@
 
     function setWandsHidden(hidden, persist) {
         wandsHidden = Boolean(hidden);
+        if (window.MoodushStickUI) ensureShadowStickUI().setHidden(wandsHidden);
         const visible = !wandsHidden;
 
         const docs = getSearchDocuments();
@@ -1577,7 +1620,7 @@
         }
 
         if (result.error === 'auth_401' || result.error === 'auth_403') {
-            return result.error === 'auth_401' ? '401 (токен)' : '403 (доступ)';
+            return result.error === 'auth_401' ? 'Нужен токен из @paramext_bot' : 'Нет доступа к серверу';
         }
 
         if (result.error === 'sync_blocked') {
@@ -1589,19 +1632,21 @@
         }
 
         if (result.status === 401) {
-            return '401 (токен)';
+            return 'Нужен токен из @paramext_bot';
         }
 
         if (result.status === 403) {
-            return '403 (доступ)';
+            return 'Нет доступа к серверу';
         }
 
         if (result.status === 404) {
-            return '404 (роут)';
+            return 'Сервис временно недоступен';
         }
 
+        if (result.isolated?.length) return result.isolated.map(item => item.error).join('; ');
+        if (result.status === 422) return 'Не удалось проверить часть заданий';
         if (result.status > 0) {
-            return String(result.status);
+            return 'Сервер временно недоступен';
         }
 
         return String(result.error || 'network');
@@ -1883,7 +1928,7 @@
 
         let current = control;
         while (current && current !== current.ownerDocument.documentElement) {
-            if (current instanceof HTMLElement && current.matches(QUESTION_ROOT_SELECTOR) && isQuestionRootCandidate(current)) {
+            if (current instanceof HTMLElement && current.matches([QUESTION_ROOT_SELECTOR, ...(window.ParamExtOpeneduRules?.get().selectors.roots || [])].join(',')) && isQuestionRootCandidate(current)) {
                 return current;
             }
             current = current.parentElement;
@@ -2596,7 +2641,7 @@
             return true;
         }
 
-        return /^(?:выберите|отметьте)\s+(?:один\s+|все\s+|несколько\s+)?(?:правильн\w+|верн\w+)\s+вариант(?:ы)?(?:\s+ответ(?:а|ов)?)?$/i.test(text)
+        return (window.ParamExtOpeneduRules?.get().genericInstructionPatterns || []).some(pattern => new RegExp(pattern, 'i').test(text)) || /^(?:выберите|отметьте)\s+(?:один\s+|все\s+|несколько\s+)?(?:правильн[а-яё]+|верн[а-яё]+)\s+вариант(?:ы)?(?:\s+ответ(?:а|ов)?)?$/i.test(text)
             || /^выберите\s+(?:правильный|верный)\s+ответ$/i.test(text)
             || /^выберите\s+ответ$/i.test(text)
             || /^дополните(?:\s+(?:предложение|фразу|текст|утверждение))?$/i.test(text)
@@ -2609,7 +2654,7 @@
         if (!text) {
             return true;
         }
-        return PROMPT_NOISE_RE.test(text) || looksLikeCssNoiseText(text);
+        return (window.ParamExtOpeneduRules?.get().uiNoisePhrases || []).some(phrase => normalizeText(phrase) === text) || PROMPT_NOISE_RE.test(text) || looksLikeCssNoiseText(text);
     }
 
     function getFirstPromptCandidate(root, selectorGroups) {
@@ -2724,6 +2769,15 @@
             return mergePromptWithAdjacentContext(root, localPrompt);
         }
 
+        // CAPA can place the actual instruction immediately before a fieldset,
+        // outside the root selected for its radio buttons. Prefer that response
+        // paragraph over the outer LMS title (for example, "Шаг 5").
+        const response = root.closest('.wrapper-problem-response');
+        if (response && response !== root) {
+            const responsePrompt = getFirstPromptCandidate(response, [':scope > .problem-group-label', ':scope > legend', ':scope > p']);
+            if (responsePrompt) return mergePromptWithAdjacentContext(root, responsePrompt);
+        }
+
         const problemContainer = root.closest('.xblock-student_view-problem, [data-problem-id], .problems-wrapper, .vert');
         if (problemContainer instanceof HTMLElement && problemContainer !== root) {
             const containerPrompt = getFirstPromptCandidate(problemContainer, [
@@ -2774,6 +2828,7 @@
 
         const value = normalizeText(option.value || '');
         const text = normalizeText(textOf(option) || option.label || '');
+        if ((window.ParamExtOpeneduRules?.get().placeholderOptionPatterns || []).some(pattern => new RegExp(pattern, 'i').test(text))) return true;
         if (option.disabled) {
             return true;
         }
@@ -3088,7 +3143,7 @@
                 return marker;
             }
 
-            if (current.matches(QUESTION_ROOT_SELECTOR)) {
+            if (current.matches([QUESTION_ROOT_SELECTOR, ...(window.ParamExtOpeneduRules?.get().selectors.roots || [])].join(','))) {
                 break;
             }
 
@@ -3491,6 +3546,9 @@
             if (!answerText) {
                 return;
             }
+            // Standalone instruction labels are not answer choices. The same
+            // problem can be visited through both its select and hidden LMS input.
+            if (!input && isGenericQuestionInstructionText(answerText)) return;
             const answerAliases = getOptionAnswerAliases(label, input, mediaDescriptors, answerText);
 
             const dedupeKey = groupKey + '|' + (inputId || answerText);
@@ -3818,6 +3876,9 @@
             incorrectAnswers: normalizeAnswerStatsList(source?.incorrectAnswers),
             fallbackAnswers: normalizeAnswerStatsList(source?.fallbackAnswers),
             localOnly: Boolean(localOnly),
+            matchSource: source?.matchSource,
+            error: source?.error,
+            status: source?.status,
             similarMatch: Boolean(source?.similarMatch),
             matchedBy: typeof source?.matchedBy === 'string'
                 ? source.matchedBy
@@ -3832,7 +3893,7 @@
         const incorrectAnswers = normalizeAnswerStatsList(stats?.incorrectAnswers);
         const fallbackAnswers = normalizeAnswerStatsList(stats?.fallbackAnswers);
         const hasAnswers = verifiedAnswers.length > 0 || incorrectAnswers.length > 0 || fallbackAnswers.length > 0;
-        const matchKind = String(stats?.matchedBy || (stats?.similarMatch ? 'similar' : 'exact'));
+        const matchKind = String(stats?.matchSource || stats?.matchedBy || (stats?.similarMatch ? 'similar' : 'exact'));
 
         return {
             verifiedAnswers,
@@ -3840,7 +3901,7 @@
             fallbackAnswers,
             hasAnswers,
             matchKind,
-            isSimilar: matchKind === 'similar',
+            isSimilar: matchKind === 'similar' || matchKind === 'course_fallback',
             isContentMatch: matchKind === 'content'
         };
     }
@@ -3887,6 +3948,7 @@
             const localIncorrect = normalizeAnswerStatsList(local?.incorrectAnswers);
             const hasRemoteAnswers = remoteVerified.length > 0 || remoteIncorrect.length > 0 || remoteFallback.length > 0;
 
+            if (remote.status === "isolated") { merged[key] = buildMergedStatsEntry(remote, false); return; }
             if (hasRemoteAnswers || !local) {
                 if (hasRemoteAnswers) {
                     const verifiedAnswers = mergeAnswerStatsLists(remoteVerified, localVerified);
@@ -3898,6 +3960,9 @@
                         incorrectAnswers,
                         fallbackAnswers: remoteFallback,
                         localOnly: false,
+                        matchSource: remote.matchSource,
+                        error: remote.error,
+                        status: remote.status,
                         similarMatch: hasLocalVerified ? false : Boolean(remote.similarMatch),
                         matchedBy: hasLocalVerified
                             ? 'local'
@@ -4124,6 +4189,7 @@
                 const contextualNearPrompt = nearPrompt ? mergePromptWithAdjacentContext(root, nearPrompt) : '';
                 const prompt = sanitizeQuestionPromptText(
                     (getMatchingTableData(groupRoot) ? getMatchingTablePrompt(groupRoot) : '')
+                        || getInlineInputPrompt(groupRoot, groupOptions)
                         || getMultiInputPrompt(groupRoot)
                         || contextualNearPrompt
                         || getQuestionPrompt(groupRoot)
@@ -4186,7 +4252,12 @@
         });
 
         const dedupedBySignature = new Map();
+        const unsupportedByDocument = new Map();
         rawQuestions.forEach((question) => {
+            const doc = question.ownerDocument || document;
+            if (!unsupportedByDocument.has(doc)) unsupportedByDocument.set(doc, openeduShared.findUnsupportedTasks(doc));
+            for (const root of unsupportedByDocument.get(doc)) globalThis.ParamExtOpeneduUnknownCapture?.capture(root, 'unsupported_xblock', settings?.backend?.openedu);
+            if (unsupportedByDocument.get(doc).some(root => root === question.root || root.contains(question.root))) return;
             const previous = dedupedBySignature.get(question.signature);
             if (!previous) {
                 dedupedBySignature.set(question.signature, question);
@@ -4219,7 +4290,7 @@
             }
         });
 
-        return deduped.map((item) => {
+        const parsedQuestions = deduped.map((item) => {
             const question = {
                 questionKey: item.questionKey,
                 domId: item.domId,
@@ -4236,8 +4307,13 @@
                 sourcePath: item.sourcePath,
                 orderIndex: item.orderIndex
             };
+            question.courseId = getCourseRefForQuestion(question).courseId;
             return Object.assign(question, enrichQuestionForV2(question));
         });
+        for (const container of document.querySelectorAll('.problems-wrapper, [data-problem-id]')) {
+            globalThis.ParamExtOpeneduUnknownCapture?.inspectParsed(container, parsedQuestions.filter(q => container === q.root || container.contains(q.root)), settings?.backend?.openedu);
+        }
+        return parsedQuestions;
     }
 
     function isWholePageCompleted(questions) {
@@ -4245,6 +4321,22 @@
             return false;
         }
         return questions.every((question) => question.correct);
+    }
+
+    async function postQuestionBatches(path, payload, retries) {
+        const { chunks, isolated } = openeduShared.preflightQuestions(payload.questions);
+        if (isolated.length) globalThis.ParamExtOpeneduUnknownCapture?.capture(document.querySelector('.problems-wrapper'), 'isolated_oversized', settings?.backend?.openedu);
+        const data = { statsByQuestion: {} };
+        let failure = null;
+        for (const questions of chunks) {
+            const batch = { ...payload, questions };
+            if (payload.questionKeys) batch.questionKeys = questions.map(q => q.questionKey);
+            const result = await postWithRetry(path, batch, retries);
+            if (!result.ok) failure = result;
+            else Object.assign(data.statsByQuestion, result.data?.statsByQuestion || {});
+        }
+        for (const item of isolated) data.statsByQuestion[item.questionKey] = { error: item.error, status: 'isolated' };
+        return { ...(failure || { ok: chunks.length > 0, status: 200 }), data, isolated };
     }
 
     async function pushAttemptSnapshot(questions) {
@@ -4268,7 +4360,7 @@
                     course: resolveCourseRefForQuestion(question),
                     verified: question.hasVerifiedAnswer,
                     isCorrect: question.correct,
-                    answers: question.options.map((option) => ({
+                    answers: openeduShared.compactAnswers(question.options, true).map((option) => ({
                         answerKey: option.answerKey,
                         answerText: sanitizeAnswerText(option.answerText),
                         selected: option.selected,
@@ -4288,7 +4380,7 @@
             questions: summarizeQuestionsForDebug(questions)
         });
 
-        const result = await postWithRetry(openeduApiPrefix() + '/openedu/attempts', payload, 2);
+        const result = await postQuestionBatches(openeduApiPrefix() + '/openedu/attempts', payload, 2);
         debugSync('push_attempt_snapshot_result', {
             ok: result.ok,
             status: result.status,
@@ -4347,10 +4439,7 @@
             client: getClientMeta(),
             questionKeys: questions.map((question) => question.questionKey),
             questions: questions.map((question) => {
-                const answers = question.options
-                    .filter((option) => option.inputType !== 'text')
-                    .map((option) => sanitizeAnswerText(option.answerText))
-                    .filter(Boolean);
+                const answers = openeduShared.queryAnswers(question.options).map(sanitizeAnswerText).filter(Boolean);
                 return {
                     questionKey: question.questionKey,
                     prompt: sanitizeQuestionPromptText(question.prompt, answers),
@@ -4370,7 +4459,7 @@
             questionKeys: queryPayload.questionKeys
         });
 
-        const result = await postWithRetry(openeduApiPrefix() + '/openedu/solutions/query', queryPayload, 1);
+        const result = await postQuestionBatches(openeduApiPrefix() + '/openedu/solutions/query', queryPayload, 1);
         const statsByQuestion = result?.data?.statsByQuestion;
         const statsKeys = statsByQuestion && typeof statsByQuestion === 'object' ? Object.keys(statsByQuestion) : [];
         const nonEmptyStatsKeys = statsKeys.filter((key) => {
@@ -4483,6 +4572,9 @@
             incorrectAnswers: mergeAnswerStatsLists(previous.incorrectAnswers, next?.incorrectAnswers),
             fallbackAnswers: mergeAnswerStatsLists(previous.fallbackAnswers, next?.fallbackAnswers),
             localOnly: Boolean(previous.localOnly) && Boolean(next?.localOnly),
+            matchSource: [previous.matchSource, next?.matchSource].includes("course_fallback") ? "course_fallback" : previous.matchSource || next?.matchSource,
+            error: next?.error || previous.error,
+            status: next?.status || previous.status,
             similarMatch: Boolean(previous.similarMatch) || Boolean(next?.similarMatch),
             matchedBy: previous.matchedBy || next?.matchedBy || '',
             matchedQuestionKey: previous.matchedQuestionKey || next?.matchedQuestionKey || '',
@@ -4520,6 +4612,13 @@
         topFrameIframeQuestions = questions;
         topFrameIframeStats = stats;
         topFrameIframeSyncAt = latestSyncAt;
+        const snapshots = [...topFrameIframeSnapshots.values()];
+        const failures = snapshots.filter(s => s.result && (!s.result.ok || s.result.isolated?.length));
+        shadowResult = failures[0]?.result || snapshots.find(s => s.result)?.result || null;
+        const dates = snapshots.map(s => new Date(s.cachedAt || 0).getTime()).filter(Boolean);
+        shadowCachedAt = dates.length ? new Date(Math.min(...dates)) : null;
+        shadowUnsupported = snapshots.some(s => s.unsupported);
+        rateLimitUntil = Math.max(0, ...snapshots.map(s => s.retryAt || 0));
     }
 
     function updateTopFrameIframeSnapshot(event) {
@@ -4527,6 +4626,7 @@
         const sourceKey = getTopFrameIframeSourceKey(event);
         topFrameIframeSnapshots.set(sourceKey, {
             updatedAt: now,
+            retryAt: Number(event.data.rateLimitUntil || 0), result: event.data.result || null, cachedAt: event.data.cachedAt || null, unsupported: Boolean(event.data.unsupported),
             stats: event?.data?.stats && typeof event.data.stats === 'object' ? event.data.stats : {},
             questions: Array.isArray(event?.data?.questions) ? event.data.questions : []
         });
@@ -4567,7 +4667,10 @@
         return broadcastOpeneduMessageToChildFrames(payload);
     }
 
-    function requestApplyAnswers(question, answers, mode) {
+    function requestApplyAnswers(question, answers, mode, applyMode = 'manual', matchSource) {
+        if (!question) return false;
+        question.applyMode = applyMode;
+        question.matchSource = matchSource || (typeof shadowStats !== 'undefined' ? shadowStats[question.questionKey]?.matchSource : null) || question.matchSource || 'local';
         if (!question) {
             return false;
         }
@@ -4583,6 +4686,7 @@
                         options: Array.isArray(question.options) ? question.options : []
                     },
                     answers: Array.isArray(answers) ? answers : [],
+                    applyMode: question.applyMode, matchSource: question.matchSource,
                     mode: typeof mode === 'string' ? mode : 'add',
                     frameId: question.frameId || ''
                 })
@@ -4599,7 +4703,8 @@
                     options: Array.isArray(question.options) ? question.options : []
                 },
                 answers: Array.isArray(answers) ? answers : [],
-                mode: typeof mode === 'string' ? mode : 'add',
+                applyMode: question.applyMode, matchSource: question.matchSource,
+                    mode: typeof mode === 'string' ? mode : 'add',
                 frameId: question.frameId || ''
             });
         }
@@ -4719,9 +4824,10 @@
             return;
         }
 
-        input.checked = checked;
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        input.dispatchEvent(new Event('change', { bubbles: true }));
+        // CAPA binds checkbox readiness to click, not input/change. Native
+        // activation changes the property and emits the expected events once.
+        // It also respects disabled controls instead of editing a closed problem.
+        input.click();
     }
 
     function dispatchAnswerMutationEvents(element) {
@@ -4738,12 +4844,24 @@
         });
     }
 
+    function refreshCapaAnswerState(block) {
+        const wrapper = block?.closest('.problems-wrapper[data-url]');
+        if (!wrapper) return;
+        let marker = wrapper.getAttribute('data-moodush-capa-id');
+        if (!marker) {
+            marker = crypto.randomUUID();
+            wrapper.setAttribute('data-moodush-capa-id', marker);
+        }
+        window.postMessage({ type: 'PARAMEXT_CAPA_REFRESH', id: crypto.randomUUID(), marker }, location.origin);
+    }
+
     function notifyQuestionAnswerChanged(block, primaryControl) {
         if (!(block instanceof HTMLElement)) {
             return;
         }
 
         dispatchAnswerMutationEvents(primaryControl);
+        refreshCapaAnswerState(block);
         const form = block.closest('form');
         dispatchAnswerMutationEvents(form);
         dispatchAnswerMutationEvents(block);
@@ -4765,6 +4883,7 @@
     }
 
     function resolveTargetOptions(options, targetAnswers) {
+        const clean = value => normalizeText(String(value || '').replace(/[«»“”"']/g, ''));
         const targets = Array.isArray(targetAnswers) ? targetAnswers : [];
         const resolved = [];
         const seen = new Set();
@@ -4774,30 +4893,31 @@
                 return false;
             }
 
-            if (normalizeText(option?.answerText || '') === expectedText) {
+            if (clean(option?.answerText || '') === expectedText) {
                 return true;
             }
 
             return (Array.isArray(option?.answerAliases) ? option.answerAliases : [])
-                .some((alias) => normalizeText(alias) === expectedText);
+                .some((alias) => clean(alias) === expectedText);
         }
 
         targets.forEach((target) => {
             const expectedKey = String(target?.answerKey || '').trim();
-            const expectedText = normalizeText(target?.answerText || target || '');
+            const expectedText = clean(target?.answerText || target || '');
 
             let matched = null;
             if (expectedKey) {
                 matched = options.find((option) => option.answerKey === expectedKey) || null;
             }
             if (!matched && expectedText) {
-                matched = options.find((option) => optionMatchesText(option, expectedText)) || null;
+                const pairText = target?.cellLabel && target?.answerTitle ? clean(target.cellLabel + ': ' + target.answerTitle) : expectedText;
+                matched = options.find(option => !seen.has(option.answerKey + '|' + clean(option.answerText)) && optionMatchesText(option, pairText)) || null;
             }
             if (!matched) {
                 return;
             }
 
-            const key = matched.answerKey + '|' + normalizeText(matched.answerText);
+            const key = matched.answerKey + '|' + clean(matched.answerText);
             if (seen.has(key)) {
                 return;
             }
@@ -4891,7 +5011,7 @@
         const normalized = typeof openeduShared.normalizeMatchingText === 'function'
             ? openeduShared.normalizeMatchingText(decoded)
             : normalizeText(decoded);
-        return normalizeText(String(normalized || '').replace(/\s*[:/|]\s*/g, ': '));
+        return normalizeText(String(normalized || '').replace(/[«»“”„"']/g, '').replace(/\s*[:/|]\s*/g, ': '));
     }
 
     function matchingTargetMatchesImportedText(target, rawText) {
@@ -5259,7 +5379,9 @@
             item.answerTitle = String(candidate.answerTitle || '').trim();
             item.cellLabel = String(candidate.cellLabel || '').trim();
             byKey.set('match:' + cellId + ':' + answerId, item);
-            byText.set(normalizeMatchingTargetKey(answerText), item);
+            const textKey = normalizeMatchingTargetKey(answerText);
+            if (!byText.has(textKey)) byText.set(textKey, []);
+            byText.get(textKey).push(item);
             const answerTitleKey = normalizeMatchingTargetKey(item.answerTitle);
             if (answerTitleKey) {
                 if (byAnswerTitle.has(answerTitleKey)) {
@@ -5278,9 +5400,10 @@
             const rawText = String(answer?.answerText || answer || '').trim();
             const textKey = normalizeMatchingTargetKey(rawText);
             const keyedMatch = byKey.get(rawKey);
-            const match = keyedMatch && matchingTargetMatchesImportedText(keyedMatch, rawText)
+            const pairText = answer?.cellLabel && answer?.answerTitle ? normalizeMatchingTargetKey(answer.cellLabel + ': ' + answer.answerTitle) : textKey;
+            const match = keyedMatch && (!rawText || matchingTargetMatchesImportedText(keyedMatch, rawText))
                 ? keyedMatch
-                : (byText.get(textKey) || byAnswerTitle.get(textKey));
+                : ((byText.get(pairText) || []).find(item => !seenTargets.has(item.cellId + '|' + item.answerId)) || byAnswerTitle.get(textKey));
             if (!match) {
                 return;
             }
@@ -5350,7 +5473,10 @@
         setNativeInputValue(matchingData.input, JSON.stringify({ answer: nextAnswer }));
         matchingData.input.dispatchEvent(new Event('input', { bubbles: true }));
         matchingData.input.dispatchEvent(new Event('change', { bubbles: true }));
+        matchingData.input.dispatchEvent(new Event('blur', { bubbles: true }));
         const visualSynced = syncMatchingTableVisualAnswers(matchingData, targets);
+        const persisted = parseOpenEduDataLiteral(matchingData.input.value || '')?.answer || {};
+        question.applyResult = { applied: targets.filter(t => persisted[t.cellId]?.includes(t.answerId)).length, total: Math.max(targets.length, requestedTargetCount) };
         notifyQuestionAnswerChanged(block, matchingData.input);
         highlightQuestionBlock(block);
         debugSync('apply_answers_success', {
@@ -5362,7 +5488,7 @@
                 answerKey: 'match:' + item.cellId + ':' + item.answerId
             }))
         });
-        return true;
+        return question.applyResult.applied === question.applyResult.total;
     }
 
     function updateDragMatchingTextarea(dragData) {
@@ -5386,6 +5512,7 @@
         setNativeInputValue(dragData.textarea, JSON.stringify({ answer }));
         dragData.textarea.dispatchEvent(new Event('input', { bubbles: true }));
         dragData.textarea.dispatchEvent(new Event('change', { bubbles: true }));
+        dragData.textarea.dispatchEvent(new Event('blur', { bubbles: true }));
         notifyQuestionAnswerChanged(dragData.container, dragData.textarea);
     }
 
@@ -5395,6 +5522,7 @@
         }
         target.dispatchEvent(new Event('input', { bubbles: true }));
         target.dispatchEvent(new Event('change', { bubbles: true }));
+        target.dispatchEvent(new Event('blur', { bubbles: true }));
         target.dispatchEvent(new Event('sortupdate', { bubbles: true }));
         target.dispatchEvent(new Event('sortreceive', { bubbles: true }));
     }
@@ -5457,6 +5585,8 @@
         });
 
         updateDragMatchingTextarea(dragData);
+        const persisted = parseOpenEduDataLiteral(dragData.textarea?.value || '')?.answer || {};
+        question.applyResult = { applied: targets.filter(t => persisted[t.cellId]?.includes(t.answerId) && dragData.container.querySelector('#' + escapeSelector(t.cellId))?.contains(dragData.container.querySelector('#' + escapeSelector(t.answerId)))).length, total: Math.max(targets.length, countImportedAnswerTargets(answers)) };
         highlightQuestionBlock(block);
         debugSync('apply_answers_success', {
             questionKey: question?.questionKey || '',
@@ -5468,7 +5598,7 @@
                 answerKey: item.answerKey
             }))
         });
-        return true;
+        return question.applyResult.applied === question.applyResult.total;
     }
 
     function applySelectAnswers(block, question, answers, mode) {
@@ -5561,13 +5691,15 @@
             if (!changed) {
                 return;
             }
-            appliedCount += 1;
             select.dispatchEvent(new Event('input', { bubbles: true }));
             select.dispatchEvent(new Event('change', { bubbles: true }));
+            select.dispatchEvent(new Event('blur', { bubbles: true }));
+            if (optionNodes.filter(shouldSelectOption).length && optionNodes.every(o => o.selected === (shouldSelectOption(o) || (select.multiple && modeName !== 'set-all' && o.selected)))) appliedCount++;
             notifyQuestionAnswerChanged(block, select);
         });
 
-        if (appliedCount === 0) {
+        question.applyResult = { applied: appliedCount, total: Math.max(targetsBySelect.size, block.querySelectorAll('select').length) };
+        if (appliedCount !== question.applyResult.total) {
             debugSync('apply_answers_failed', {
                 reason: 'select_option_not_found',
                 questionKey: question?.questionKey || ''
@@ -5588,7 +5720,31 @@
         return true;
     }
 
+    const failedApplyQuestionKeys = new Set();
     function applyAnswersToQuestion(question, answers, mode) {
+        let ok = false;
+        question.applyResult = { applied: 0, total: Math.max(1, (Array.isArray(answers) ? answers : [answers]).length) };
+        try { ok = applyAnswersToQuestionInternal(question, answers, mode); return ok; }
+        finally {
+            const result = question.applyResult;
+            const status = result.applied >= result.total && ok ? 'full' : result.applied ? 'partial' : 'failed';
+            globalThis.ParamExtOpeneduUnknownCapture?.enqueue('apply-events', {
+                courseId: question.courseId || '', questionType: question.questionType || question.type || 'unknown',
+                matchSource: ['exact', 'fingerprint', 'course_fallback', 'local'].includes(question.matchSource) ? question.matchSource : 'local', applyMode: question.applyMode === 'auto' ? 'auto' : 'manual', status,
+                appliedCount: result.applied, totalCount: result.total
+            }, settings?.backend?.openedu);
+            if (typeof failedApplyQuestionKeys !== 'undefined') {
+                if (status === 'full') failedApplyQuestionKeys.delete(question.questionKey);
+                else failedApplyQuestionKeys.add(question.questionKey);
+            }
+            if (status !== 'full') {
+                const block = locateQuestionBlock(question);
+                globalThis.ParamExtOpeneduUnknownCapture?.capture(block, block?.querySelector('table') ? 'complex_table' : 'apply_failed', settings?.backend?.openedu);
+            }
+        }
+    }
+
+    function applyAnswersToQuestionInternal(question, answers, mode) {
         const block = locateQuestionBlock(question);
         if (!block) {
             debugSync('apply_answers_failed', {
@@ -5606,40 +5762,28 @@
             return applyDragMatchingTableAnswers(block, question, answers, mode);
         }
 
-        // Text input questions: fill the field directly instead of
-        // going through the radio/checkbox resolve logic.
-        const textInput = block.querySelector('input[type="text"]');
-        if (textInput instanceof HTMLInputElement) {
-            const targetText = String(
-                (Array.isArray(answers) ? answers[0] : answers)?.answerText
-                || (Array.isArray(answers) ? answers[0] : answers)
-                || ''
-            ).trim();
-            if (!targetText) {
-                debugSync('apply_answers_failed', {
-                    reason: 'text_input_empty_target',
-                    questionKey: question?.questionKey || ''
-                });
-                return false;
-            }
-
-            setNativeInputValue(textInput, targetText);
-            textInput.dispatchEvent(new Event('input', { bubbles: true }));
-            textInput.dispatchEvent(new Event('change', { bubbles: true }));
-            notifyQuestionAnswerChanged(block, textInput);
-            highlightQuestionBlock(block);
-            debugSync('apply_answers_success', {
-                questionKey: question?.questionKey || '',
-                mode: 'text',
-                answerText: targetText
-            });
-            return true;
-        }
-
         const hasSelectOption = Array.isArray(question?.options)
-            && question.options.some((option) => option.inputType === 'select');
-        if (hasSelectOption) {
-            return applySelectAnswers(block, question, answers, mode);
+            && question.options.some(option => option.inputType === 'select');
+        if (hasSelectOption) return applySelectAnswers(block, question, answers, mode);
+
+        const textInputs = Array.from(block.querySelectorAll('input[type="text"], input[type="number"], textarea'));
+        if (textInputs.length) {
+            const requested = Array.isArray(answers) ? answers : [answers];
+            let applied = 0;
+            textInputs.forEach((input, index) => {
+                const target = requested[index];
+                const value = String(target?.answerText ?? target ?? '').trim();
+                if (!value) return;
+                setNativeInputValue(input, value);
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                input.dispatchEvent(new Event('change', { bubbles: true }));
+                input.dispatchEvent(new Event('blur', { bubbles: true }));
+                notifyQuestionAnswerChanged(block, input);
+                if (input.value === value) applied++;
+            });
+            question.applyResult = { applied, total: textInputs.length };
+            debugSync('apply_text_result', question.applyResult);
+            return applied === textInputs.length;
         }
 
         const options = getAnswerOptions(block);
@@ -5657,6 +5801,17 @@
         }
 
         const multi = questionAllowsMultipleAnswers(block);
+        const radioGroups = new Set(Array.from(block.querySelectorAll('input[type="radio"]')).map(i => i.name));
+        if (!multi && radioGroups.size > 1) {
+            const inputs = targets.map(t => findInputForOption(block, t)).filter(i => i instanceof HTMLInputElement);
+            for (const input of inputs) {
+                if (!input.disabled && !input.checked) input.click();
+                for (const event of ['input', 'change', 'blur']) input.dispatchEvent(new Event(event, { bubbles: true }));
+            }
+            question.applyResult = { applied: inputs.filter(i => i.checked).length, total: Math.max(radioGroups.size, countImportedAnswerTargets(answers)) };
+            notifyQuestionAnswerChanged(block, inputs[0] || null);
+            return question.applyResult.applied === question.applyResult.total;
+        }
         if (!multi) {
             const input = findInputForOption(block, targets[0]);
             if (!(input instanceof HTMLInputElement)) {
@@ -5671,8 +5826,11 @@
                 return false;
             }
 
-            input.click();
+            if (!input.disabled && !input.checked) input.click();
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            question.applyResult = { applied: Number(input.checked), total: 1 };
             input.dispatchEvent(new Event('change', { bubbles: true }));
+                input.dispatchEvent(new Event('blur', { bubbles: true }));
             notifyQuestionAnswerChanged(block, input);
             highlightQuestionBlock(block);
             debugSync('apply_answers_success', {
@@ -5683,7 +5841,7 @@
                     answerText: targets[0]?.answerText || ''
                 }]
             });
-            return true;
+            return question.applyResult.applied === 1;
         }
 
         const selectedInputs = new Set();
@@ -5716,6 +5874,8 @@
             });
         }
 
+        question.applyResult = { applied: [...selectedInputs].filter(i => i.checked).length, total: Math.max(targets.length, countImportedAnswerTargets(answers)) };
+        for (const input of selectedInputs) { input.dispatchEvent(new Event('input', { bubbles: true })); input.dispatchEvent(new Event('change', { bubbles: true })); input.dispatchEvent(new Event('blur', { bubbles: true })); }
         notifyQuestionAnswerChanged(block, selectedInputs.values().next().value || null);
         highlightQuestionBlock(block);
         debugSync('apply_answers_success', {
@@ -5726,7 +5886,7 @@
                 answerText: item.answerText
             }))
         });
-        return true;
+        return question.applyResult.applied === question.applyResult.total;
     }
 
     function applyAnswerToQuestion(question, answer) {
@@ -5749,7 +5909,7 @@
     function getAutoAnswerCandidates(stats) {
         const presentation = getQuestionPresentationState(stats);
         const canUseSimilar = Boolean(settings?.openedu?.autoUseSimilarAnswers);
-        const canUseFallback = Boolean(settings?.openedu?.autoUseFallbackAnswers);
+        const canUseFallback = canUseSimilar && Boolean(settings?.openedu?.autoUseFallbackAnswers) && window.ParamExtOpeneduRules?.get().flags.courseFallbackEnabled !== false;
         if (presentation.isSimilar && !canUseSimilar) {
             return [];
         }
@@ -5776,7 +5936,8 @@
             return null;
         }
 
-        const problem = block.closest('[data-problem-id], .problem, .xblock-student_view-problem, .problems-wrapper');
+        const problem = block.closest('.problems-wrapper[data-url]')
+            || block.closest('[data-problem-id], .problem, .xblock-student_view-problem, .problems-wrapper');
         return problem instanceof HTMLElement ? problem : block;
     }
 
@@ -6343,7 +6504,9 @@
                 answerKey: String(option.answerKey || '').trim()
             };
             byKey.set(target.answerKey, target);
-            byText.set(normalizeMatchingTargetKey(target.answerText), target);
+            const key = normalizeMatchingTargetKey(target.answerText);
+            if (!byText.has(key)) byText.set(key, []);
+            byText.get(key).push(target);
         });
 
         const resolved = [];
@@ -6352,7 +6515,8 @@
         (Array.isArray(answers) ? answers : []).forEach((answer) => {
             const rawKey = String(answer?.answerKey || '').trim();
             const rawText = String(answer?.answerText || answer || '').trim();
-            const target = byKey.get(rawKey) || byText.get(normalizeMatchingTargetKey(rawText));
+            const pairText = answer?.cellLabel && answer?.answerTitle ? answer.cellLabel + ': ' + answer.answerTitle : rawText;
+            const target = byKey.get(rawKey) || (byText.get(normalizeMatchingTargetKey(pairText)) || []).find(t => !seenAnswers.has(t.answerId) && (isDragOrder || !seenCells.has(t.cellId)));
             if (!target || seenAnswers.has(target.answerId) || (!isDragOrder && seenCells.has(target.cellId))) {
                 return;
             }
@@ -6401,17 +6565,12 @@
             return false;
         }
 
-        const textInput = block.querySelector('input[type="text"]');
-        if (!(textInput instanceof HTMLInputElement)) {
-            return false;
-        }
-
-        const targetText = String(
-            (Array.isArray(answers) ? answers[0] : answers)?.answerText
-            || (Array.isArray(answers) ? answers[0] : answers)
-            || ''
-        ).trim();
-        return Boolean(targetText) && textInput.value.trim() === targetText;
+        const fields = Array.from(block.querySelectorAll('input[type="text"], input[type="number"], textarea'));
+        const requested = Array.isArray(answers) ? answers : [answers];
+        return fields.length > 0 && fields.every((input, index) => {
+            const value = String(requested[index]?.answerText ?? requested[index] ?? '').trim();
+            return Boolean(value) && input.value.trim() === value;
+        });
     }
 
     function areSelectAnswersApplied(block, answers) {
@@ -6421,26 +6580,12 @@
             return false;
         }
 
-        const select = findSelectForOption(block, targets[0]);
-        if (!(select instanceof HTMLSelectElement)) {
-            return false;
-        }
-
-        const selectedValues = new Set(
-            Array.from(select.options || [])
-                .filter((option) => option instanceof HTMLOptionElement && option.selected)
-                .map((option) => normalizeText(option.value || ''))
-        );
-        const selectedTexts = new Set(
-            Array.from(select.options || [])
-                .filter((option) => option instanceof HTMLOptionElement && option.selected)
-                .map((option) => normalizeText(getSelectOptionAnswerText(option)))
-        );
-
-        return targets.every((target) => {
-            const value = normalizeText(target?.inputValue || '');
-            const text = normalizeText(target?.answerText || '');
-            return (value && selectedValues.has(value)) || (text && selectedTexts.has(text));
+        return targets.every(target => {
+            const select = findSelectForOption(block, target);
+            if (!(select instanceof HTMLSelectElement)) return false;
+            return Array.from(select.selectedOptions).some(option =>
+                normalizeText(option.value) === normalizeText(target.inputValue || '')
+                || normalizeText(getSelectOptionAnswerText(option)) === normalizeText(target.answerText || ''));
         });
     }
 
@@ -6452,6 +6597,8 @@
         }
 
         const multi = questionAllowsMultipleAnswers(block);
+        const radioGroups = new Set(Array.from(block.querySelectorAll('input[type="radio"]')).map(i => i.name));
+        if (!multi && radioGroups.size > 1) return targets.length >= radioGroups.size && targets.every(t => findInputForOption(block, t)?.checked);
         if (!multi) {
             const input = findInputForOption(block, targets[0]);
             return input instanceof HTMLInputElement && input.checked;
@@ -6498,7 +6645,7 @@
             return areSelectAnswersApplied(block, answers);
         }
 
-        if (block.querySelector('input[type="text"]') instanceof HTMLInputElement) {
+        if (block.querySelector('input[type="text"], input[type="number"], textarea')) {
             return areTextAnswersApplied(block, answers);
         }
 
@@ -6542,7 +6689,7 @@
                 return;
             }
 
-            const applied = requestApplyAnswers(question, payload, mode);
+            const applied = requestApplyAnswers(question, payload, mode, 'auto', statsByQuestion[question.questionKey]?.matchSource || 'local');
             if (applied) {
                 appliedCount += 1;
                 readyCount += 1;
@@ -6921,7 +7068,128 @@
         return merged;
     }
 
+    let shadowStickUI = null;
+    let shadowQuestions = [];
+    let shadowInlineKeys = new Set();
+    let shadowStats = {};
+    let shadowResult = null;
+    let shadowCachedAt = null;
+    let shadowUnsupported = false;
+    function refreshShadowStick() {
+        cyclesStopped = false;
+        consecutiveCycleFailures = 0;
+        if (isTopFrame) broadcastOpeneduMessageToChildFrames({type:'PARAMEXT_OPENEDU_FORCE_SYNC', source:'shadow-refresh'});
+        return runStickCycle(true);
+    }
+    function ensureShadowStickUI() {
+        if (!window.MoodushStickUI) return null;
+        if (!shadowStickUI) shadowStickUI = window.MoodushStickUI.createMoodushStickUI({
+            subtitle: 'OpenEdu',
+            inlineOnly: !isTopFrame,
+            onApplyAnswer: ({questionId, answer, mode}) => {
+                const question = shadowQuestions.find(q => q.questionKey === questionId);
+                if (!question) return {ok:false, appliedCount:0, totalCount:1};
+                delete question.applyResult;
+                const ok = requestApplyAnswers(question, [answer.original || answer], mode === 'add' ? 'add' : 'set-all');
+                return {ok, appliedCount:question.applyResult?.applied ?? (ok ? 1 : 0), totalCount:question.applyResult?.total ?? 1};
+            },
+            onApplyAll: () => shadowQuestions.forEach(q => {
+                const answers = getQuestionPresentationState(shadowStats[q.questionKey] || createEmptyStatsEntry()).verifiedAnswers;
+                if (answers.length) requestApplyAnswers(q, answers, 'set-all');
+            }),
+            onRefresh: refreshShadowStick,
+            onRetry: refreshShadowStick,
+            onToggleWandsVisibility: hidden => setWandsHidden(hidden, true)
+        });
+        shadowStickUI.ensureMounted();
+        return shadowStickUI;
+    }
+
+    function renderShadowStick(stats, questions) {
+        const ui = ensureShadowStickUI();
+        if (!ui) return;
+        if (isTopFrame && !questions?.length && topFrameIframeQuestions?.length) { questions = topFrameIframeQuestions; stats = topFrameIframeStats; }
+        shadowQuestions = questions || [];
+        shadowStats = stats || {};
+        const models = shadowQuestions.map((q, index) => {
+            const presentation = getQuestionPresentationState(shadowStats[q.questionKey] || createEmptyStatsEntry());
+            return {id:q.questionKey, number:index+1, prompt:q.prompt || q.questionText || q.questionKey,
+                allowsMultipleAnswers: Boolean(q.allowsMultipleAnswers),
+                hasExistingValue: Boolean(q.options?.some(o => o.selected)),
+                matchKind: presentation.matchKind,
+                validationError: shadowStats[q.questionKey]?.error || null,
+                answers:['verified','fallback','incorrect'].flatMap(source => (presentation[source+'Answers'] || []).map((a, n) => ({
+                    id:source+':'+(a.answerKey || n), text:a.answerText, source: presentation.isSimilar && source !== "incorrect" ? "similar" : source, matchKind:presentation.matchKind, original:a, count:a.count
+                })))};
+        });
+        ui.setQuestions(models);
+        const matchedCount = models.filter(q => q.answers.length).length;
+        const result = shadowResult;
+        let status = !hasOpeneduApiToken() || result?.status === 401 ? 'auth-required'
+            : result?.status === 429 ? 'rate-limited'
+            : result?.status === 422 || result?.isolated?.length ? 'validation-error'
+            : result && !result.ok && shadowCachedAt ? 'offline-with-cache'
+            : !models.length ? ((shadowUnsupported || window.ParamExtOpeneduReminders?.hasSavedUnsupportedTask() || openeduShared.findUnsupportedTasks(document).length) ? 'unsupported' : 'empty')
+            : matchedCount === models.length ? 'ready' : matchedCount ? 'partial' : 'empty';
+        ui.setState({status, matchedCount, totalCount:models.length, cachedAt:shadowCachedAt,
+            retryAfterSeconds:Math.max(1, Math.ceil(((rateLimitUntil || (Date.now() + (result?.retryAfterSec || 1) * 1000)) - Date.now()) / 1000)),
+            errors:(result?.isolated || []).map(x => ({questionId:x.questionKey, title:x.questionKey, reason:x.error})).concat(result?.status === 422 ? [{reason:describeRequestError(result)}] : [])});
+        const activeInlineKeys = new Set(shadowQuestions.map(q => q.questionKey));
+        shadowInlineKeys.forEach(key => { if (!activeInlineKeys.has(key)) ui.unmountInlineTrigger(key); });
+        shadowInlineKeys = activeInlineKeys;
+        shadowQuestions.forEach(q => { const block = locateQuestionBlock(q); if (block) ui.mountInlineTrigger(block, q.questionKey); });
+    }
+
+    function getInlineInputPrompt(block, options) {
+        const type = options[0]?.inputType;
+        if (!['text', 'select'].includes(type) || options.some(option => option.inputType !== type)) return '';
+        const selector = type === 'select' ? 'select' : 'input[type="text"], textarea';
+        const scopeSelector = type === 'select' ? '.inline-optionresponse-text-wrap, .inline-optionresponse' : '.inline-input-task';
+        const target = [...block.querySelectorAll(selector)].find(control => options.some(option =>
+            (option.inputId && control.id === option.inputId)
+            || (option.inputName && control.name === option.inputName)));
+        const scope = target?.closest(scopeSelector) || block.closest(scopeSelector);
+        return scope ? (readInputContext(scope, options, selector)?.text || '') : '';
+    }
+
+    function readInputContext(scope, options, selector = 'input[type="text"], textarea') {
+        const controls = [...scope.querySelectorAll(selector)];
+        const targets = controls.filter(control => options.some(option =>
+            (option.inputId && control.id === option.inputId)
+            || (option.inputName && control.name === option.inputName)));
+        if (!targets.length) return null;
+        const clone = scope.cloneNode(true);
+        const markers = [];
+        [...clone.querySelectorAll(selector)].forEach((control, index) => {
+            const marker = (targets.includes(controls[index]) ? 'ANSWER ' : 'BLANK ') + (index + 1);
+            if (targets.includes(controls[index])) markers.push('[' + marker + ']');
+            control.replaceWith(clone.ownerDocument.createTextNode(' [' + marker + '] '));
+        });
+        clone.querySelectorAll([
+            PARAMEXT_WIDGET_SELECTOR, 'script', 'style', 'noscript', 'template', 'button', 'input', 'select',
+            '[hidden]', '[aria-hidden="true"]', '.status', '.status-icon', '.indicator-container',
+            '[id^="answer_"]', '.feedback', '.message', '.notification', '.solution', '.solution-span', '.trailing_text', '.hint',
+            '.problem-progress', '.problem-results', '.submission-feedback', '.action', '.actions',
+            '.sr', '.sr-only', '.MathJax_Preview', '.MJX_Assistive_MathML', 'mjx-assistive-mml'
+        ].join(',')).forEach(node => node.remove());
+        // Keep boundaries between block elements without losing the text nodes
+        // on either side of an inline input. Do not read current input values.
+        const read = node => {
+            if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
+            if (node.nodeType !== Node.ELEMENT_NODE) return '';
+            if (node.tagName === 'BR') return ' ';
+            const text = [...node.childNodes].map(read).join('');
+            return /^(P|DIV|LI|TR|TD|TH|H[1-6]|LEGEND|FIELDSET|SECTION)$/.test(node.tagName) ? ' ' + text + ' ' : text;
+        };
+        const text = collapseWhitespace([read(clone), ...collectPromptMediaTokens(clone)].join(' '))
+            .replace(/\s+([,.;:!?])/g, '$1');
+        if (!text || !markers.every(marker => text.includes(marker))) return null;
+        return { text, markers };
+    }
+
+
     function renderInlineWands(statsByQuestion, questions) {
+        if (window.MoodushStickUI) { renderShadowStick(statsByQuestion, questions); return; }
         const activeKeys = new Set();
 
         const docsForCleanup = getSearchDocuments();
@@ -7628,6 +7896,7 @@
     }
 
     function renderStick(statsByQuestion, questions) {
+        if (window.MoodushStickUI) { renderShadowStick(statsByQuestion, questions); return; }
         if (!stickBody) {
             return;
         }
@@ -7772,6 +8041,7 @@
     }
 
     function toggleStick(forceState) {
+        if (window.MoodushStickUI) { ensureShadowStickUI().togglePanel(forceState); return; }
         if (!stickRoot || !wandToggle) {
             return;
         }
@@ -7791,6 +8061,7 @@
     }
 
     function ensureStickUi() {
+        if (window.MoodushStickUI) { ensureShadowStickUI(); return; }
         if (!isTopFrame) {
             return;
         }
@@ -7912,6 +8183,8 @@
                 type: 'PARAMEXT_OPENEDU_QUESTIONS_SYNC',
                 frameId: frameSyncId,
                 stats: statsByQuestion,
+                result: shadowResult, cachedAt: shadowCachedAt, rateLimitUntil,
+                unsupported: Boolean(openeduShared.findUnsupportedTasks(document).length || window.ParamExtOpeneduReminders?.hasSavedUnsupportedTask()),
                 questions: simplifiedQuestions
             }, '*');
             window.top.postMessage({
@@ -7954,6 +8227,7 @@
             if (allowNetwork) {
                 await refreshCourseDiscovery(false);
             }
+            ensureShadowStickUI()?.setState("parsing");
             const questions = parseQuestions();
             iframeQuestionsCache = questions;
             lastParsedQuestionCount = questions.length;
@@ -8002,10 +8276,11 @@
                 }
 
                 if (retainRenderedAnswers) {
+                    renderShadowStick(lastMergedStatsByQuestion, lastRenderedQuestions);
                     return;
                 }
 
-                renderInlineWands({}, []);
+                if (!isTopFrame) renderInlineWands({}, []);
                 lastMergedStatsByQuestion = null;
                 lastRenderedQuestions = [];
 
@@ -8036,7 +8311,7 @@
                     source
                 });
 
-                renderInlineWands({}, []);
+                if (!isTopFrame) renderInlineWands({}, []);
                 lastMergedStatsByQuestion = null;
                 lastRenderedQuestions = snapshotQuestionReferences(questions);
 
@@ -8109,7 +8384,7 @@
 
             if (isSyncBlocked()) {
                 const reason = syncBlockedReason === 'auth_401'
-                    ? '401 токен'
+                    ? 'Нужен токен из @paramext_bot'
                     : (syncBlockedReason === 'auth_403'
                         ? '403 доступ'
                         : (syncBlockedReason === 'network_0' ? 'network 0 (пауза)' : syncBlockedReason || 'blocked'));
@@ -8163,6 +8438,7 @@
             let didPushUpdate = false;
 
             if (allowNetwork) {
+                ensureShadowStickUI()?.setState("loading");
                 const context = getCourseContext();
                 const normalizedQuestions = questions.map((question) => ({
                     questionKey: String(question.questionKey || ''),
@@ -8291,6 +8567,8 @@
                     : 0
             });
 
+            shadowResult = statsResult;
+            if (statsResult.ok && allowNetwork) shadowCachedAt = new Date();
             renderInlineWands(mergedStatsByQuestion, questions);
             lastMergedStatsByQuestion = mergedStatsByQuestion;
             lastRenderedQuestions = snapshotQuestionReferences(questions);
@@ -8549,6 +8827,7 @@
     }
 
     function maybeClickNextOnSequencePage() {
+        if (lastRenderedQuestions.some(q => !q.correct && failedApplyQuestionKeys.has(q.questionKey))) return;
         if (!isTopFrame) {
             return;
         }
@@ -8768,7 +9047,7 @@
 
     function installKeyboardToggle() {
         document.addEventListener('keydown', (event) => {
-            if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) {
+            if (event.composedPath().some(node => node?.matches?.("input, textarea, select, [contenteditable]:not([contenteditable=false])"))) {
                 return;
             }
 
@@ -8797,6 +9076,7 @@
             if (hasSettingsChange) {
                 const previousSettings = settings;
                 settings = await window.ParamExtSettings.getSettings();
+        void window.ParamExtOpeneduRules?.start(settings?.backend?.openedu?.apiBaseUrl || window.ParamExtBuildConfig.openeduApiBaseUrl);
                 const backendChanged =
                     String(previousSettings?.backend?.openedu?.apiBaseUrl || '') !== String(settings?.backend?.openedu?.apiBaseUrl || '')
                     || String(previousSettings?.backend?.openedu?.apiToken || '') !== String(settings?.backend?.openedu?.apiToken || '')
@@ -8819,6 +9099,7 @@
 
     async function boot() {
         settings = await window.ParamExtSettings.getSettings();
+        void window.ParamExtOpeneduRules?.start(settings?.backend?.openedu?.apiBaseUrl || window.ParamExtBuildConfig.openeduApiBaseUrl);
         wandsHidden = await loadWandsHiddenState();
 
         if (window.ParamExtTelemetry) {
