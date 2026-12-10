@@ -50,7 +50,7 @@
         let context = {};
         try { context = root.ParamExtOpeneduTelemetryContext?.() || {}; } catch (_) {}
         config = { ...config, ...context };
-        const snapshot = buildSanitizedDomSnapshot(el);
+        const snapshot = buildSanitizedDomSnapshot(el, Math.min(24000, root.ParamExtOpeneduRules?.get().limits?.unknownCaptureMaxBytes || 24000));
         if (seen.has(snapshot.structureHash)) return;
         try { if (root.sessionStorage?.getItem('moodush-unknown-' + snapshot.structureHash)) return; } catch (_) {}
         seen.add(snapshot.structureHash);
@@ -61,7 +61,7 @@
             reason, parserVersion: root.ParamExtBuildConfig?.parserVersion || '',
             extensionVersion: root.chrome?.runtime?.getManifest?.().version || '3.2.0',
             sampleUrl: (() => { try { const url = new URL(root.location.href); url.search = ''; url.hash = ''; return url.origin + scrub(url.pathname); } catch (_) { return ''; } })(),
-            promptPreview: '', sanitizedDom: snapshot.tree, structureSummary: snapshot.structureSummary
+            promptPreview: '', sanitizedDom: JSON.stringify(snapshot.tree), structureSummary: snapshot.structureSummary
         }, config);
     }
     function inspectParsed(el, questions, config) {

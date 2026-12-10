@@ -1,20 +1,20 @@
 /* Declarative rules only. No downloaded executable code. */
 (function (root) {
-    const defaults = { schemaVersion: 1, selectors: { roots: [], unsupported: [] }, uiNoisePhrases: [], genericInstructionPatterns: [], placeholderOptionPatterns: [], limits: { maxAnswersPerQuestion: 80, maxQuestionsPerBatch: 100 }, flags: { unknownCaptureEnabled: true, applyTelemetryEnabled: true, courseFallbackEnabled: true }, notice: null };
+    const defaults = { schemaVersion: 1, selectors: { extraQuestionRoots: [], extraPromptSelectors: [], extraUnsupportedSelectors: [], extraTableRootSelectors: [] }, uiNoisePhrases: [], genericInstructionPatterns: [], placeholderOptionPatterns: [], limits: { maxAnswersPerQuestion: 80, maxQuestionsPerBatch: 100, unknownCaptureMaxBytes: 24000 }, flags: { unknownCaptureEnabled: true, applyTelemetryEnabled: true, courseFallbackEnabled: true, autoSolveVerifiedOnlyDefault: true }, notice: null };
     const key = 'openeduRulesCache', ttl = 6 * 3600000;
     let rules = defaults, cache = null, pending = null;
     function patterns(list) {
-        return (Array.isArray(list) ? list : []).slice(0, 60).filter(s => typeof s === 'string' && s.length <= 160 && !/[(){}]|\\[1-9]/.test(s)).filter(s => { try { new RegExp(s, 'i'); return true; } catch (_) { return false; } });
+        return (Array.isArray(list) ? list : []).slice(0, 60).filter(s => typeof s === 'string' && s.length <= 200 && !/\([^()]*[+*][^()]*\)[+*{]|\\[1-9]|\(\?<[=!]/.test(s)).filter(s => { try { new RegExp(s, 'i'); return true; } catch (_) { return false; } });
     }
     function validate(value) {
         if (!value || value.schemaVersion !== 1) return defaults;
         const next = JSON.parse(JSON.stringify(defaults));
-        for (const name of ['roots', 'unsupported']) next.selectors[name] = (Array.isArray(value.selectors?.[name]) ? value.selectors[name] : []).slice(0, 40).filter(s => typeof s === 'string' && s.length < 240 && (() => { try { root.document?.querySelector(s); return true; } catch (_) { return false; } })());
-        next.uiNoisePhrases = (Array.isArray(value.uiNoisePhrases) ? value.uiNoisePhrases : []).filter(s => typeof s === 'string' && s.length <= 120).slice(0, 100);
+        for (const name of Object.keys(next.selectors)) next.selectors[name] = (Array.isArray(value.selectors?.[name]) ? value.selectors[name] : []).slice(0, 50).filter(s => typeof s === 'string' && s.length <= 240 && (() => { try { root.document?.querySelector(s); return true; } catch (_) { return false; } })());
+        next.uiNoisePhrases = (Array.isArray(value.uiNoisePhrases) ? value.uiNoisePhrases : []).filter(s => typeof s === 'string' && s.length <= 200).slice(0, 200);
         for (const name of ['genericInstructionPatterns', 'placeholderOptionPatterns']) next[name] = patterns(value[name]);
-        for (const name of Object.keys(next.limits)) next.limits[name] = Math.max(1, Math.min(defaults.limits[name], Number(value.limits?.[name]) || defaults.limits[name]));
+        for (const name of Object.keys(next.limits)) next.limits[name] = Math.max(1, Math.min(({maxAnswersPerQuestion:500,maxQuestionsPerBatch:200,unknownCaptureMaxBytes:65536})[name], Number(value.limits?.[name]) || defaults.limits[name]));
         for (const name of Object.keys(next.flags)) if (typeof value.flags?.[name] === 'boolean') next.flags[name] = value.flags[name];
-        if (value.notice?.enabled && typeof value.notice.text === 'string') next.notice = { enabled: true, text: value.notice.text.slice(0, 400) };
+        if (value.notice?.enabled && typeof value.notice.text === 'string') next.notice = { enabled: true, level: ['info', 'warning', 'danger'].includes(value.notice.level) ? value.notice.level : 'info', text: value.notice.text.slice(0, 500) };
         return next;
     }
     async function request(request) {
@@ -28,7 +28,7 @@
             try {
                 const result = await request({ url: baseUrl.replace(/\/$/, '') + '/v2/openedu/rules', headers: cache?.etag ? { 'If-None-Match': cache.etag } : {} });
                 if (result.status === 304 && cache) cache.fetchedAt = Date.now();
-                else if (result.status === 200 && result.json?.schemaVersion === 1) cache = { etag: result.etag || '', rulesVersion: result.json.rulesVersion || '', fetchedAt: Date.now(), rules: validate(result.json) };
+                else if (result.status === 200 && (result.json?.rules?.schemaVersion === 1 || result.json?.schemaVersion === 1)) cache = { etag: result.etag || '', rulesVersion: result.json.rulesVersion || '', fetchedAt: Date.now(), updatedAt: result.json.updatedAt || null, rules: validate(result.json.rules || result.json) };
                 else return;
                 rules = validate(cache.rules);
                 await root.chrome?.storage?.local?.set({ [key]: cache });

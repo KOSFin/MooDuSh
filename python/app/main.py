@@ -146,7 +146,7 @@ def create_app(app_env: str | None = None) -> FastAPI:
         allow_credentials=False,
         allow_methods=['*'],
         allow_headers=['*'],
-        expose_headers=['*'],
+        expose_headers=['ETag'],
         max_age=86400,
     )
 

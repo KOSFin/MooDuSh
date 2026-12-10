@@ -327,7 +327,15 @@ def test_get_openedu_rules_etag_and_304(monkeypatch):
     monkeypatch.setattr(database, 'get_openedu_runtime_rules', fake_get_rules)
     client = TestClient(create_app(app_env='development'))
 
-    r1 = client.get('/v2/openedu/rules')
+    origin = 'https://courses.openedu.ru'
+    preflight = client.options('/v2/openedu/rules', headers={
+        'Origin': origin, 'Access-Control-Request-Method': 'GET',
+        'Access-Control-Request-Headers': 'If-None-Match',
+    })
+    assert preflight.status_code == 200
+    assert 'if-none-match' in preflight.headers['access-control-allow-headers'].lower()
+    r1 = client.get('/v2/openedu/rules', headers={'Origin': origin})
+    assert 'etag' in r1.headers['access-control-expose-headers'].lower()
     assert r1.status_code == 200
     assert r1.headers['cache-control'] == 'public, max-age=300'
     expected_etag = compute_rules_etag(3, rules)
@@ -839,3 +847,44 @@ async def test_wave3_db_queries_placeholder_and_syntax_alignment():
 
     for sql, args in conn.executed + conn.fetched + conn.fetchrowed + conn.fetchvaled:
         _assert_sql_placeholders_match(sql, args)
+
+
+def test_browser_contracts_against_server_models_and_rules():
+    """Exercise actual JS producers/consumers against the Python wire contract."""
+    import subprocess
+    script = r'''
+const fs = require('fs');
+const {JSDOM} = require('jsdom');
+const dom = new JSDOM('<body><input type="text"></body>', {runScripts:'outside-only', url:'https://courses.openedu.ru/test'});
+const w = dom.window;
+w.TextEncoder = TextEncoder;
+w.setTimeout = () => 0;
+for (const name of ['openedu_rules_client', 'openedu_unknown_capture']) w.eval(fs.readFileSync('js/'+name+'.js','utf8'));
+const envelope = JSON.parse(fs.readFileSync(0,'utf8'));
+let captured;
+w.chrome = {runtime:{sendMessage:async () => ({status:200,etag:'"contract"',json:envelope})}};
+(async () => {
+ await w.ParamExtOpeneduRules.refresh('https://example.test');
+ const rules = w.ParamExtOpeneduRules.get();
+ w.ParamExtOpeneduRules.request = async r => { captured=JSON.parse(r.body); return {status:200}; };
+ w.ParamExtOpeneduUnknownCapture.capture(w.document.body,'parse_failed',{apiBaseUrl:'https://example.test'});
+ await w.ParamExtOpeneduUnknownCapture.flush('unknown-tasks',{apiBaseUrl:'https://example.test'});
+ console.log(JSON.stringify({rules,cache:w.ParamExtOpeneduRules.status(),captured}));
+ dom.window.close();
+})();
+'''
+    rules = get_default_runtime_rules()
+    rules['selectors']['extraQuestionRoots'] = ['.contract-root']
+    envelope = {'rulesVersion': 42, 'updatedAt': '2026-12-10T00:00:00Z', 'rules': rules}
+    result = subprocess.run(['node', '-e', script], input=json.dumps(envelope), text=True,
+                            capture_output=True, check=True, cwd=Path(__file__).resolve().parents[2])
+    output = json.loads(result.stdout)
+    for key in ('selectors', 'uiNoisePhrases', 'genericInstructionPatterns', 'placeholderOptionPatterns', 'limits', 'flags'):
+        assert output['rules'][key] == rules[key]
+    assert output['cache']['rulesVersion'] == 42
+    assert output['cache']['updatedAt'] == envelope['updatedAt']
+    batch = UnknownTasksBatchIn.model_validate(output['captured'])
+    assert batch.items[0].promptPreview == ''
+    assert batch.items[0].reason == 'parse_failed'
+    assert json.loads(batch.items[0].sanitizedDom)['tag'] == 'body'
+    assert batch.items[0].structureSummary['inputTypes'] == {'text': 1}

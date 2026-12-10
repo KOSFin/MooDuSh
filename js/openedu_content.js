@@ -1928,7 +1928,7 @@
 
         let current = control;
         while (current && current !== current.ownerDocument.documentElement) {
-            if (current instanceof HTMLElement && current.matches([QUESTION_ROOT_SELECTOR, ...(window.ParamExtOpeneduRules?.get().selectors.roots || [])].join(',')) && isQuestionRootCandidate(current)) {
+            if (current instanceof HTMLElement && current.matches([QUESTION_ROOT_SELECTOR, ...(window.ParamExtOpeneduRules?.get().selectors.extraQuestionRoots || [])].join(',')) && isQuestionRootCandidate(current)) {
                 return current;
             }
             current = current.parentElement;
@@ -3143,7 +3143,7 @@
                 return marker;
             }
 
-            if (current.matches([QUESTION_ROOT_SELECTOR, ...(window.ParamExtOpeneduRules?.get().selectors.roots || [])].join(','))) {
+            if (current.matches([QUESTION_ROOT_SELECTOR, ...(window.ParamExtOpeneduRules?.get().selectors.extraQuestionRoots || [])].join(','))) {
                 break;
             }
 
