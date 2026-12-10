@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from aiogram.exceptions import TelegramForbiddenError
 from aiogram.methods import SendMessage
@@ -95,14 +97,89 @@ def test_docs_disabled_in_production_and_enabled_in_dev():
 
 def test_get_client_ip_proxy_vs_spoofed_xff():
     # Direct public peer cannot spoof X-Forwarded-For
-    req_public = _make_request('203.0.113.10', {'X-Forwarded-For': '1.2.3.4'})
+    req_public = _make_request('203.0.113.10', {'X-Forwarded-For': '8.8.8.8'})
     assert security.get_client_ip(req_public) == '203.0.113.10'
     assert admin._client_key(req_public) == '203.0.113.10'
 
-    # Behind private proxy (Traefik 10.0.1.27), rightmost non-private IP wins (ignoring spoofed left IP)
-    req_proxy = _make_request('10.0.1.27', {'X-Forwarded-For': '1.2.3.4, 198.51.100.77'})
-    assert security.get_client_ip(req_proxy) == '198.51.100.77'
-    assert admin._client_key(req_proxy) == '198.51.100.77'
+    # Behind private proxies (Traefik 10.0.1.27 or Docker 172.18.0.2), rightmost non-private IP wins
+    # so a client-spoofed prefix (8.8.8.8) cannot bypass throttling.
+    for proxy_peer in ('10.0.1.27', '172.18.0.2'):
+        req_proxy = _make_request(proxy_peer, {'X-Forwarded-For': '8.8.8.8, 1.1.1.1'})
+        assert security.get_client_ip(req_proxy) == '1.1.1.1'
+        assert admin._client_key(req_proxy) == '1.1.1.1'
+
+
+def test_dockerfile_disables_wildcard_uvicorn_proxy_headers():
+    dockerfile_path = Path(__file__).resolve().parents[1] / 'Dockerfile'
+    content = dockerfile_path.read_text(encoding='utf-8')
+    assert '--forwarded-allow-ips' not in content
+    assert '"--proxy-headers"' not in content
+    assert '--no-proxy-headers' in content
+
+
+@pytest.mark.asyncio
+async def test_spoofed_xff_prefix_cannot_bypass_throttling_via_real_asgi_scope(monkeypatch):
+    from fastapi import Request
+
+    monkeypatch.setattr(settings, 'extension_events_rate_limit_per_minute', 2)
+
+    def _asgi_request(peer_ip: str, xff: str) -> Request:
+        scope = {
+            'type': 'http',
+            'method': 'POST',
+            'path': '/api/v2/extension/events',
+            'headers': [(b'x-forwarded-for', xff.encode('latin-1'))],
+            'client': (peer_ip, 51234),
+            'scheme': 'http',
+            'server': ('localhost', 8000),
+            'query_string': b'',
+        }
+        return Request(scope)
+
+    # Rotate spoofed leftmost prefix while real client IP (1.1.1.1) stays behind proxy 172.18.0.2
+    security.enforce_ip_rate_limit(_asgi_request('172.18.0.2', '8.8.8.8, 1.1.1.1'), 'extension_events', 2)
+    security.enforce_ip_rate_limit(_asgi_request('172.18.0.2', '9.9.9.9, 1.1.1.1'), 'extension_events', 2)
+    with pytest.raises(HTTPException) as exc_info:
+        security.enforce_ip_rate_limit(_asgi_request('172.18.0.2', '4.2.2.1, 1.1.1.1'), 'extension_events', 2)
+    assert exc_info.value.status_code == 429
+
+    # Same protection for admin login rate-limit
+    for idx in range(admin.LOGIN_MAX_ATTEMPTS):
+        admin._record_failed_login(_asgi_request('10.0.1.27', f'8.8.8.{idx + 1}, 1.1.1.1'))
+    assert admin._login_limited(_asgi_request('10.0.1.27', '9.9.9.9, 1.1.1.1')) is True
+
+
+@pytest.mark.asyncio
+async def test_healthcheck_times_out_when_pool_acquire_hangs():
+    from contextlib import asynccontextmanager
+
+    class StalledPool:
+        @asynccontextmanager
+        async def acquire(self):
+            await asyncio.sleep(5.0)
+            yield None
+
+    db = Database()
+    db.pool = StalledPool()
+
+    started = time.monotonic()
+    ok = await db.check_health(timeout=0.05)
+    elapsed = time.monotonic() - started
+    assert ok is False
+    assert elapsed < 0.5
+
+
+@pytest.mark.asyncio
+async def test_telegram_http_client_supports_http_and_socks5_proxies(monkeypatch):
+    await telegram.close_telegram_http_client()
+    try:
+        for proxy_url in ('http://127.0.0.1:8080', 'socks5://127.0.0.1:1080'):
+            monkeypatch.setattr(settings, 'telegram_proxy_url', proxy_url)
+            client = await telegram._get_http_client()
+            assert isinstance(client, httpx.AsyncClient)
+            assert not client.is_closed
+    finally:
+        await telegram.close_telegram_http_client()
 
 
 @pytest.mark.asyncio

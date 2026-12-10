@@ -435,10 +435,15 @@ class Database:
     async def check_health(self, timeout: float = 2.0) -> bool:
         if self.pool is None:
             return False
-        try:
+
+        async def _probe() -> bool:
+            assert self.pool is not None
             async with self.pool.acquire() as conn:
-                result = await asyncio.wait_for(conn.fetchval('SELECT 1'), timeout=timeout)
+                result = await conn.fetchval('SELECT 1')
                 return result == 1
+
+        try:
+            return await asyncio.wait_for(_probe(), timeout=timeout)
         except Exception as exc:
             logger.warning('Database healthcheck failed: %s', exc)
             return False
