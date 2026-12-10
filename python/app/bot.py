@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.exceptions import TelegramForbiddenError
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
@@ -27,6 +28,40 @@ def _set_db(db: Database) -> None:
     _db = db
 
 
+async def _safe_answer(message: Message, text: str, **kwargs: Any) -> bool:
+    try:
+        await message.answer(text, **kwargs)
+        return True
+    except TelegramForbiddenError:
+        tg_id = message.from_user.id if message.from_user else 'unknown'
+        logger.warning('Telegram user %s blocked the bot during answer', tg_id)
+        return False
+
+
+async def _safe_edit_text(callback: CallbackQuery, text: str, **kwargs: Any) -> bool:
+    try:
+        if callback.message:
+            await callback.message.edit_text(text, **kwargs)
+        return True
+    except TelegramForbiddenError:
+        tg_id = callback.from_user.id if callback.from_user else 'unknown'
+        logger.warning('Telegram user %s blocked the bot during edit_text', tg_id)
+        return False
+
+
+async def _safe_callback_answer(callback: CallbackQuery, text: str | None = None, **kwargs: Any) -> bool:
+    try:
+        if text is None:
+            await callback.answer(**kwargs)
+        else:
+            await callback.answer(text, **kwargs)
+        return True
+    except TelegramForbiddenError:
+        tg_id = callback.from_user.id if callback.from_user else 'unknown'
+        logger.warning('Telegram user %s blocked the bot during callback.answer', tg_id)
+        return False
+
+
 # ── Handlers ───────────────────────────────────────────────────────
 
 @router.message(Command('start'))
@@ -41,7 +76,8 @@ async def cmd_start(message: Message) -> None:
         user = await _db.create_user(tg_id, username, first_name)
 
     token = user['api_token']
-    await message.answer(
+    await _safe_answer(
+        message,
         f"Добро пожаловать в MooDuSh!\n\n"
         f"Ваш персональный токен:\n<code>{token}</code>\n\n"
         f"<b>Как настроить:</b>\n"
@@ -59,13 +95,14 @@ async def cmd_token(message: Message) -> None:
     assert _db is not None
     user = await _db.get_user_by_telegram_id(message.from_user.id)
     if not user:
-        await message.answer("Вы не зарегистрированы. Отправьте /start")
+        await _safe_answer(message, "Вы не зарегистрированы. Отправьте /start")
         return
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text='Перегенерировать токен', callback_data='regen_token')],
     ])
-    await message.answer(
+    await _safe_answer(
+        message,
         f"Ваш текущий токен:\n<code>{user['api_token']}</code>",
         parse_mode='HTML',
         reply_markup=kb,
@@ -77,34 +114,40 @@ async def cb_regen_token(callback: CallbackQuery) -> None:
     assert _db is not None
     user = await _db.get_user_by_telegram_id(callback.from_user.id)
     if not user:
-        await callback.answer('Вы не зарегистрированы', show_alert=True)
+        await _safe_callback_answer(callback, 'Вы не зарегистрированы', show_alert=True)
         return
 
     new_token = await _db.regenerate_user_token(user['id'])
-    await callback.message.edit_text(
+    await _safe_edit_text(
+        callback,
         f"Токен обновлён!\n\nНовый токен:\n<code>{new_token}</code>\n\n"
         f"Старый токен больше не работает. Обновите его в расширении.",
         parse_mode='HTML',
     )
-    await callback.answer()
+    await _safe_callback_answer(callback)
 
 
 @router.message(Command('stats'))
 async def cmd_stats(message: Message) -> None:
     assert _db is not None
     stats = await _db.get_user_stats(message.from_user.id)
-    await message.answer(
-        f"Ваша статистика:\n\n"
-        f"Тестов: <b>{stats['tests']}</b>\n"
-        f"Вопросов: <b>{stats['questions']}</b>\n"
-        f"Правильных: <b>{stats['completions']}</b>",
-        parse_mode='HTML',
-    )
+    lines = ["Ваша статистика (OpenEdu):\n"]
+    if stats.get('courses', 0) or stats.get('source') == 'v2':
+        lines.append(f"Курсов: <b>{stats.get('courses', 0)}</b>")
+    lines.append(f"Тестов: <b>{stats.get('tests', 0)}</b>")
+    lines.append(f"Вопросов: <b>{stats.get('questions', 0)}</b>")
+    lines.append(f"Правильных: <b>{stats.get('completions', 0)}</b>")
+    if stats.get('attempts', 0) or stats.get('source') == 'v2':
+        lines.append(f"Попыток: <b>{stats.get('attempts', 0)}</b>")
+    if stats.get('source') == 'v1_fallback':
+        lines.append("\n<i>Показаны данные из архивной базы V1.</i>")
+    await _safe_answer(message, "\n".join(lines), parse_mode='HTML')
 
 
 @router.message(Command('help'))
 async def cmd_help(message: Message) -> None:
-    await message.answer(
+    await _safe_answer(
+        message,
         "<b>MooDuSh — расширение для OpenEdu</b>\n\n"
         "<b>Команды:</b>\n"
         "/start — Регистрация и получение токена\n"
@@ -112,11 +155,11 @@ async def cmd_help(message: Message) -> None:
         "/stats — Ваша статистика\n"
         "/help — Эта справка\n\n"
         "<b>Настройка расширения:</b>\n"
-        "1. Установите расширение MooDuSh\n"
-        "2. Откройте popup расширения\n"
-        "3. Разверните раздел «Бэкенд»\n"
-        "4. В поле «Bearer токен» вставьте токен из /token\n"
-        "5. Нажмите «Проверить»\n\n"
+        "1. Установите и откройте расширение MooDuSh\n"
+        "2. Нажмите на раздел «Настройки API» внизу страницы\n"
+        "3. Перейдите в раздел OpenEdu\n"
+        "4. Вставьте токен из /token в поле «Bearer токен»\n"
+        "5. Нажмите «Проверить API»\n\n"
         "После этого расширение будет собирать и показывать статистику ответов.",
         parse_mode='HTML',
     )

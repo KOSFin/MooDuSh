@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import re
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
+
+_EVENT_VERSION_RE = re.compile(r'^(?:unknown|[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:-[0-9A-Za-z.]{1,12})?)$')
+_EVENT_BUILD_ID_RE = re.compile(r'^[0-9A-Za-z._-]{0,64}$')
 
 
 class ContextModel(BaseModel):
@@ -99,7 +103,7 @@ class OpenEduV2QuestionIn(BaseModel):
     rawType: str = Field(default='', max_length=128)
     verified: bool = False
     isCorrect: bool = False
-    answers: list[OpenEduV2AnswerIn] = Field(default_factory=list, max_length=80)
+    answers: list[OpenEduV2AnswerIn] = Field(default_factory=list, max_length=500)
     course: OpenEduV2CourseRef = Field(default_factory=OpenEduV2CourseRef)
 
 
@@ -108,25 +112,55 @@ class OpenEduV2AttemptIn(BaseModel):
     context: ContextModel
     client: ClientMeta
     completed: bool = False
-    questions: list[OpenEduV2QuestionIn] = Field(default_factory=list, max_length=120)
+    questions: list[OpenEduV2QuestionIn] = Field(default_factory=list, max_length=200)
 
 
 class OpenEduV2QuestionQueryItem(BaseModel):
     questionKey: str = Field(..., min_length=1, max_length=256)
     prompt: str = Field(default='', max_length=12000)
-    answers: list[str] = Field(default_factory=list, max_length=80)
+    answers: list[str] = Field(default_factory=list, max_length=1000)
     questionType: str = Field(default='unknown', max_length=96)
     questionFingerprint: str = Field(default='', max_length=128)
     parserSource: str = Field(default='dom', max_length=64)
     parseConfidence: float = Field(default=0.0, ge=0.0, le=1.0)
     course: OpenEduV2CourseRef = Field(default_factory=OpenEduV2CourseRef)
+    _raw_answers_len: int = PrivateAttr(default=0)
+
+    def __init__(self, **data: Any) -> None:
+        raw_answers = data.get('answers')
+        raw_len = len(raw_answers) if isinstance(raw_answers, list) else 0
+        super().__init__(**data)
+        self._raw_answers_len = max(raw_len, len(self.answers))
+
+    @property
+    def raw_answers_len(self) -> int:
+        return self._raw_answers_len
+
+    @field_validator('answers', mode='before')
+    @classmethod
+    def dedupe_and_cap_answers(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            return value
+        seen: set[str] = set()
+        deduped: list[str] = []
+        for item in value:
+            if item is None:
+                continue
+            text = str(item)
+            if text in seen:
+                continue
+            seen.add(text)
+            deduped.append(text[:4000])
+            if len(deduped) >= 1000:
+                break
+        return deduped
 
 
 class OpenEduV2SolutionsQueryIn(BaseModel):
     context: ContextModel
     client: ClientMeta
-    questionKeys: list[str] = Field(default_factory=list, max_length=120)
-    questions: list[OpenEduV2QuestionQueryItem] = Field(default_factory=list, max_length=120)
+    questionKeys: list[str] = Field(default_factory=list, max_length=200)
+    questions: list[OpenEduV2QuestionQueryItem] = Field(default_factory=list, max_length=200)
 
 
 class LogPayloadV2In(BaseModel):
@@ -146,8 +180,34 @@ class LogPayloadV2In(BaseModel):
 
 class ExtensionEventIn(BaseModel):
     eventName: Literal['extension_installed', 'popup_opened', 'moodle_only_enabled', 'openedu_connected']
-    extensionVersion: str = Field(default='unknown', max_length=32)
-    buildId: str = Field(default='', max_length=96)
-    channel: str = Field(default='local', max_length=32)
+    extensionVersion: str = Field(default='unknown', max_length=24)
+    buildId: str = Field(default='', max_length=64)
+    channel: Literal['stable', 'dev', 'beta', 'local', 'unknown'] = 'local'
     platform: Literal['openedu', 'moodle', 'unknown'] = 'unknown'
     authMode: Literal['anonymous', 'moodle-only', 'openedu-token'] = 'anonymous'
+
+    @field_validator('extensionVersion', mode='before')
+    @classmethod
+    def validate_extension_version(cls, value: Any) -> str:
+        text = str(value or 'unknown').strip()
+        if not text:
+            return 'unknown'
+        if not _EVENT_VERSION_RE.match(text):
+            raise ValueError('invalid extensionVersion format')
+        return text
+
+    @field_validator('buildId', mode='before')
+    @classmethod
+    def validate_build_id(cls, value: Any) -> str:
+        text = str(value or '').strip()
+        if not _EVENT_BUILD_ID_RE.match(text):
+            raise ValueError('invalid buildId format')
+        return text
+
+    @field_validator('channel', mode='before')
+    @classmethod
+    def normalize_channel(cls, value: Any) -> str:
+        text = str(value or 'local').strip().lower()
+        if text in {'stable', 'dev', 'beta', 'local', 'unknown'}:
+            return text
+        return 'unknown'
