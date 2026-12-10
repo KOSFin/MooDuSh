@@ -7,6 +7,7 @@
     const queue = [];
     let flushInFlight = false;
     let blockedUntil = 0;
+    let rejectedToken = null;
 
     function safeGetExtensionVersion() {
         try {
@@ -201,7 +202,7 @@
             return;
         }
 
-        if (blockedUntil > Date.now()) {
+        if (blockedUntil > Date.now() && rejectedToken === null) {
             return;
         }
 
@@ -216,6 +217,8 @@
             }
 
             const token = backendConfig?.apiToken || '';
+            if (!token || token === rejectedToken) return;
+            if (rejectedToken !== null) { rejectedToken = null; blockedUntil = 0; }
             const timeoutMs = Number(backendConfig?.requestTimeoutMs || 4000);
 
             while (queue.length > 0) {
@@ -245,6 +248,7 @@
                         } else {
                             const status = Number(bgResponse.status || 0);
                             if (status === 401 || status === 403) {
+                                rejectedToken = token;
                                 blockedUntil = Date.now() + AUTH_BLOCK_MS;
                                 queue.shift();
                                 break;
@@ -265,6 +269,7 @@
                             delivered = true;
                         } else {
                             if (response.status === 401 || response.status === 403) {
+                                rejectedToken = token;
                                 blockedUntil = Date.now() + AUTH_BLOCK_MS;
                                 queue.shift();
                                 break;

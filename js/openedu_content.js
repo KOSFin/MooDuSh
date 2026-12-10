@@ -1085,17 +1085,26 @@
         };
     }
 
+    const backendIssueTimes = new Map();
+    const invalidPayloads = new Map();
+    let rejectedAuthToken = null;
+    let rateLimitUntil = 0;
+    let rateLimitCount = 0;
+
     function maybeLogBackendIssue(kind, payload) {
         if (!window.ParamExtTelemetry || typeof window.ParamExtTelemetry.push !== 'function') {
             return;
         }
 
-        const signature = kind + '|' + String(payload?.path || '') + '|' + String(payload?.status || 0) + '|' + String(payload?.error || '');
+        const signature = kind + '|' + String(payload?.path || '') + '|' + String(payload?.status || 0) + '|' + hash(String(payload?.error || ''));
         const now = Date.now();
-        if (signature === lastBackendIssueSignature && now - lastBackendIssueAt < BACKEND_LOG_THROTTLE_MS) {
+        for (const [key, at] of backendIssueTimes) if (now - at >= BACKEND_LOG_THROTTLE_MS) backendIssueTimes.delete(key);
+        if (backendIssueTimes.has(signature)) {
             return;
         }
 
+        backendIssueTimes.set(signature, now);
+        payload = { ...payload, error: String(payload?.error || '').slice(0, 1500) };
         lastBackendIssueSignature = signature;
         lastBackendIssueAt = now;
         window.ParamExtTelemetry.push(kind, payload, 'openedu-content');
@@ -1109,6 +1118,8 @@
         if (typeof raw === 'string') {
             return raw;
         }
+
+        if (Array.isArray(raw.detail)) return raw.detail.map(e => (e.loc || []).join('.') + ': ' + (e.msg || e.type || 'validation error')).join('; ').slice(0, 1500);
 
         if (typeof raw.detail === 'string') {
             return raw.detail;
@@ -1184,10 +1195,11 @@
         const bgResponse = await requestViaBackground(request);
         if (bgResponse) {
             if (!bgResponse.ok) {
-                const bgError = String(bgResponse.error || errorMessageFromPayload(bgResponse.json) || bgResponse.text || ('http_' + String(bgResponse.status || 0))).trim();
+                const bgError = String(errorMessageFromPayload(bgResponse.json) || bgResponse.error || bgResponse.text || ('http_' + String(bgResponse.status || 0))).trim();
                 const result = {
                     ok: false,
                     status: Number(bgResponse.status || 0),
+                    retryAfter: bgResponse.retryAfter || '',
                     error: bgError || 'request_failed',
                     data: null
                 };
@@ -1287,6 +1299,7 @@
                 const result = {
                     ok: false,
                     status: Number(response.status || 0),
+                    retryAfter: response.headers.get('Retry-After') || '',
                     error: contentError,
                     data: null
                 };
@@ -1374,6 +1387,13 @@
     }
 
     async function postWithRetry(path, body, retries) {
+        const token = getAuthHeaders(false).Authorization || '';
+        if (!token || token === rejectedAuthToken) return { ok: false, status: 401, error: 'Требуется обновить API токен' };
+        if (rejectedAuthToken && token !== rejectedAuthToken) { rejectedAuthToken = null; clearSyncBlock(); }
+        const signature = path + '|' + hash(JSON.stringify(body));
+        if (invalidPayloads.has(signature)) return invalidPayloads.get(signature);
+        if (Date.now() < rateLimitUntil) return { ok: false, status: 429, error: 'Слишком много запросов; ожидаем повтор' };
+
         let last = {
             ok: false,
             status: 0,
@@ -1398,9 +1418,21 @@
 
             last = await requestJson('POST', path, body, true);
             if (last.ok) {
+                rateLimitCount = 0;
                 return last;
             }
 
+            if (last.status === 422) {
+                invalidPayloads.set(signature, last);
+                if (invalidPayloads.size > 200) invalidPayloads.delete(invalidPayloads.keys().next().value);
+            }
+            if (last.status === 429) {
+                const seconds = Number(last.retryAfter);
+                const retryMs = seconds > 0 ? seconds * 1000 : Math.max(0, Date.parse(last.retryAfter) - Date.now()) || 0;
+                rateLimitUntil = Date.now() + Math.max(retryMs, Math.min(300000, 5000 * 2 ** rateLimitCount++));
+                break;
+            }
+            if (last.status === 401) rejectedAuthToken = token;
             if (last.status === 401 || last.status === 403) {
                 blockSync('auth_' + String(last.status), AUTH_FAILURE_COOLDOWN_MS);
                 break;
@@ -1600,6 +1632,8 @@
             return '404 (роут)';
         }
 
+        if (result.isolated?.length) return result.isolated.map(item => item.error).join('; ');
+        if (result.status === 422) return '422: ' + String(result.error || 'Ошибка валидации');
         if (result.status > 0) {
             return String(result.status);
         }
@@ -4247,6 +4281,21 @@
         return questions.every((question) => question.correct);
     }
 
+    async function postQuestionBatches(path, payload, retries) {
+        const { chunks, isolated } = openeduShared.preflightQuestions(payload.questions);
+        const data = { statsByQuestion: {} };
+        let failure = null;
+        for (const questions of chunks) {
+            const batch = { ...payload, questions };
+            if (payload.questionKeys) batch.questionKeys = questions.map(q => q.questionKey);
+            const result = await postWithRetry(path, batch, retries);
+            if (!result.ok) failure = result;
+            else Object.assign(data.statsByQuestion, result.data?.statsByQuestion || {});
+        }
+        for (const item of isolated) data.statsByQuestion[item.questionKey] = { error: item.error, status: 'isolated' };
+        return { ...(failure || { ok: chunks.length > 0, status: 200 }), data, isolated };
+    }
+
     async function pushAttemptSnapshot(questions) {
         const context = getCourseContext();
         const payload = {
@@ -4268,7 +4317,7 @@
                     course: resolveCourseRefForQuestion(question),
                     verified: question.hasVerifiedAnswer,
                     isCorrect: question.correct,
-                    answers: question.options.map((option) => ({
+                    answers: openeduShared.compactAnswers(question.options, true).map((option) => ({
                         answerKey: option.answerKey,
                         answerText: sanitizeAnswerText(option.answerText),
                         selected: option.selected,
@@ -4288,7 +4337,7 @@
             questions: summarizeQuestionsForDebug(questions)
         });
 
-        const result = await postWithRetry(openeduApiPrefix() + '/openedu/attempts', payload, 2);
+        const result = await postQuestionBatches(openeduApiPrefix() + '/openedu/attempts', payload, 2);
         debugSync('push_attempt_snapshot_result', {
             ok: result.ok,
             status: result.status,
@@ -4347,10 +4396,7 @@
             client: getClientMeta(),
             questionKeys: questions.map((question) => question.questionKey),
             questions: questions.map((question) => {
-                const answers = question.options
-                    .filter((option) => option.inputType !== 'text')
-                    .map((option) => sanitizeAnswerText(option.answerText))
-                    .filter(Boolean);
+                const answers = openeduShared.queryAnswers(question.options).map(sanitizeAnswerText).filter(Boolean);
                 return {
                     questionKey: question.questionKey,
                     prompt: sanitizeQuestionPromptText(question.prompt, answers),
@@ -4370,7 +4416,7 @@
             questionKeys: queryPayload.questionKeys
         });
 
-        const result = await postWithRetry(openeduApiPrefix() + '/openedu/solutions/query', queryPayload, 1);
+        const result = await postQuestionBatches(openeduApiPrefix() + '/openedu/solutions/query', queryPayload, 1);
         const statsByQuestion = result?.data?.statsByQuestion;
         const statsKeys = statsByQuestion && typeof statsByQuestion === 'object' ? Object.keys(statsByQuestion) : [];
         const nonEmptyStatsKeys = statsKeys.filter((key) => {
@@ -5567,7 +5613,8 @@
             notifyQuestionAnswerChanged(block, select);
         });
 
-        if (appliedCount === 0) {
+        question.applyResult = { applied: appliedCount, total: targetsBySelect.size };
+        if (appliedCount !== targetsBySelect.size) {
             debugSync('apply_answers_failed', {
                 reason: 'select_option_not_found',
                 questionKey: question?.questionKey || ''
@@ -5606,40 +5653,27 @@
             return applyDragMatchingTableAnswers(block, question, answers, mode);
         }
 
-        // Text input questions: fill the field directly instead of
-        // going through the radio/checkbox resolve logic.
-        const textInput = block.querySelector('input[type="text"]');
-        if (textInput instanceof HTMLInputElement) {
-            const targetText = String(
-                (Array.isArray(answers) ? answers[0] : answers)?.answerText
-                || (Array.isArray(answers) ? answers[0] : answers)
-                || ''
-            ).trim();
-            if (!targetText) {
-                debugSync('apply_answers_failed', {
-                    reason: 'text_input_empty_target',
-                    questionKey: question?.questionKey || ''
-                });
-                return false;
-            }
-
-            setNativeInputValue(textInput, targetText);
-            textInput.dispatchEvent(new Event('input', { bubbles: true }));
-            textInput.dispatchEvent(new Event('change', { bubbles: true }));
-            notifyQuestionAnswerChanged(block, textInput);
-            highlightQuestionBlock(block);
-            debugSync('apply_answers_success', {
-                questionKey: question?.questionKey || '',
-                mode: 'text',
-                answerText: targetText
-            });
-            return true;
-        }
-
         const hasSelectOption = Array.isArray(question?.options)
-            && question.options.some((option) => option.inputType === 'select');
-        if (hasSelectOption) {
-            return applySelectAnswers(block, question, answers, mode);
+            && question.options.some(option => option.inputType === 'select');
+        if (hasSelectOption) return applySelectAnswers(block, question, answers, mode);
+
+        const textInputs = Array.from(block.querySelectorAll('input[type="text"], input[type="number"], textarea'));
+        if (textInputs.length) {
+            const requested = Array.isArray(answers) ? answers : [answers];
+            let applied = 0;
+            textInputs.forEach((input, index) => {
+                const target = requested[index];
+                const value = String(target?.answerText ?? target ?? '').trim();
+                if (!value) return;
+                setNativeInputValue(input, value);
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                input.dispatchEvent(new Event('change', { bubbles: true }));
+                notifyQuestionAnswerChanged(block, input);
+                if (input.value === value) applied++;
+            });
+            question.applyResult = { applied, total: textInputs.length };
+            debugSync('apply_text_result', question.applyResult);
+            return applied === textInputs.length;
         }
 
         const options = getAnswerOptions(block);
@@ -6401,17 +6435,12 @@
             return false;
         }
 
-        const textInput = block.querySelector('input[type="text"]');
-        if (!(textInput instanceof HTMLInputElement)) {
-            return false;
-        }
-
-        const targetText = String(
-            (Array.isArray(answers) ? answers[0] : answers)?.answerText
-            || (Array.isArray(answers) ? answers[0] : answers)
-            || ''
-        ).trim();
-        return Boolean(targetText) && textInput.value.trim() === targetText;
+        const fields = Array.from(block.querySelectorAll('input[type="text"], input[type="number"], textarea'));
+        const requested = Array.isArray(answers) ? answers : [answers];
+        return fields.length > 0 && fields.every((input, index) => {
+            const value = String(requested[index]?.answerText ?? requested[index] ?? '').trim();
+            return Boolean(value) && input.value.trim() === value;
+        });
     }
 
     function areSelectAnswersApplied(block, answers) {
@@ -6421,26 +6450,12 @@
             return false;
         }
 
-        const select = findSelectForOption(block, targets[0]);
-        if (!(select instanceof HTMLSelectElement)) {
-            return false;
-        }
-
-        const selectedValues = new Set(
-            Array.from(select.options || [])
-                .filter((option) => option instanceof HTMLOptionElement && option.selected)
-                .map((option) => normalizeText(option.value || ''))
-        );
-        const selectedTexts = new Set(
-            Array.from(select.options || [])
-                .filter((option) => option instanceof HTMLOptionElement && option.selected)
-                .map((option) => normalizeText(getSelectOptionAnswerText(option)))
-        );
-
-        return targets.every((target) => {
-            const value = normalizeText(target?.inputValue || '');
-            const text = normalizeText(target?.answerText || '');
-            return (value && selectedValues.has(value)) || (text && selectedTexts.has(text));
+        return targets.every(target => {
+            const select = findSelectForOption(block, target);
+            if (!(select instanceof HTMLSelectElement)) return false;
+            return Array.from(select.selectedOptions).some(option =>
+                normalizeText(option.value) === normalizeText(target.inputValue || '')
+                || normalizeText(getSelectOptionAnswerText(option)) === normalizeText(target.answerText || ''));
         });
     }
 
@@ -6498,7 +6513,7 @@
             return areSelectAnswersApplied(block, answers);
         }
 
-        if (block.querySelector('input[type="text"]') instanceof HTMLInputElement) {
+        if (block.querySelector('input[type="text"], input[type="number"], textarea')) {
             return areTextAnswersApplied(block, answers);
         }
 

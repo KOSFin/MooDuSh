@@ -653,7 +653,43 @@
         return answerEvidenceCount < questionCount;
     }
 
+    // Wire projection never mutates parser options: their IDs remain available for apply.
+    function compactAnswers(options, attempts = false) {
+        const seen = new Set(), keys = new Set();
+        return (options || []).filter(o => !attempts || o.selected || o.correct || o.incorrect)
+            .filter(o => {
+                const key = normalizeText(o.answerText || '');
+                if (!key || seen.has(key) || (o.answerKey && keys.has(o.answerKey))) return false;
+                seen.add(key);
+                if (o.answerKey) keys.add(o.answerKey);
+                return true;
+            });
+    }
+
+    function queryAnswers(options) {
+        const unique = compactAnswers(options).filter(o => o.inputType !== 'text');
+        if (unique.length <= 80) return unique.map(o => o.answerText);
+        // Matching candidates are represented by their unique cells and titles, not M*N pairs.
+        if (unique.every(o => ['matching-table', 'drag-matching-table', 'select'].includes(o.inputType))) {
+            return [...new Set(unique.flatMap(o => o.answerAliases?.length ? o.answerAliases : [o.answerText]))];
+        }
+        return unique.map(o => o.answerText);
+    }
+
+    function preflightQuestions(questions) {
+        const isolated = [], valid = [];
+        for (const q of questions || []) {
+            if (!q || !q.questionKey || !Array.isArray(q.answers) || q.answers.length > 80) {
+                isolated.push({ questionKey: q?.questionKey || '', error: 'Вопрос изолирован: некорректные данные или более 80 ответов' });
+            } else valid.push(q);
+        }
+        const chunks = [];
+        for (let i = 0; i < valid.length; i += 100) chunks.push(valid.slice(i, i + 100));
+        return { chunks, isolated };
+    }
+
     const api = {
+        compactAnswers, queryAnswers, preflightQuestions,
         collapseWhitespace,
         normalizeText,
         normalizeTexMathText,
