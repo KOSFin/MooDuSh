@@ -13,6 +13,7 @@ import asyncpg
 
 from .config import settings
 from .runtime_rules import (
+    DEFAULT_GENERIC_INSTRUCTION_PATTERNS,
     DEFAULT_UI_NOISE_PHRASES,
     get_default_runtime_rules,
     validate_runtime_rules,
@@ -247,12 +248,74 @@ def prepare_unknown_task_record(
     }
 
 
+_admin_query_slots = asyncio.Semaphore(2)
+
+
+def limited_admin_query(func):
+    from functools import wraps
+
+    @wraps(func)
+    async def wrapped(*args, **kwargs):
+        from fastapi import HTTPException
+        try:
+            await asyncio.wait_for(_admin_query_slots.acquire(), timeout=1.0)
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=503, detail='Admin queries busy; retry shortly')
+        try:
+            return await func(*args, **kwargs)
+        finally:
+            _admin_query_slots.release()
+    return wrapped
+
+
+def is_generic_fallback_prompt(value: str) -> bool:
+    text = value.strip().rstrip('.!?:;…').strip().lower()
+    return text in {
+        'учебное задание', 'дополнительная информация', 'тест', 'контрольный тест',
+        'контрольное задание', 'итоговый тест', 'итоговое задание', 'оцениваемое задание',
+        'практическое задание', 'вопрос без текста', 'информация', 'задание', 'вопрос',
+    } or any(re.search(pattern, text, re.I) for pattern in DEFAULT_GENERIC_INSTRUCTION_PATTERNS)
+
+
+def fallback_types_compatible(incoming: str, stored: str, fingerprint_hit: bool) -> bool:
+    if incoming == 'unknown':
+        return fingerprint_hit
+    tables = {'drag_table', 'matching_table', 'drag_order'}
+    return incoming == stored or (incoming in tables and stored in tables)
+
+
+def fallback_answers_compatible(item: dict[str, Any], entry: dict[str, Any]) -> bool:
+    options = {normalize_answer_text(a) for a in item['answersRaw'] if normalize_answer_text(a)}
+    kind = item['questionType']
+    if not options or kind in {'text_input', 'drag_table', 'matching_table', 'drag_order'}:
+        return True
+    verified = entry['verifiedAnswers']
+    answers = verified or entry['fallbackAnswers'][:1]
+    if not answers:
+        return False
+    if kind == 'select':
+        def option(value):
+            return normalize_answer_text(value.split(':', 1)[-1])
+        options = options | {option(a) for a in options}
+        hits = sum(normalize_answer_text(a['answerText']) in options or option(a['answerText']) in options for a in answers)
+        return hits >= max(1, (len(answers) + 1) // 2)
+    if kind == 'single_choice':
+        return normalize_answer_text(answers[0]['answerText']) in options
+    hits = sum(normalize_answer_text(a['answerText']) in options for a in answers)
+    if len(answers) <= 2:
+        return hits == len(answers)
+    return hits >= 2 and hits / len(answers) >= .8
+
+
 def collapse_whitespace(value: Any) -> str:
     return _NORM_WS_RE.sub(' ', html.unescape(str(value or ''))).strip()
 
 
 def normalize_tex_math_text(value: Any) -> str:
     text = html.unescape(str(value or ''))
+    if text.strip().startswith(('{', '[')) or '{"answer"' in text or '":' in text:
+        return text.strip()
+    has_tex = any(marker in text for marker in ('\\', '$', '^', '_'))
     for _ in range(3):
         next_text = re.sub(r'\\\(([\s\S]*?)\\\)', r'\1', text)
         next_text = re.sub(r'\\\[([\s\S]*?)\\\]', r'\1', next_text)
@@ -264,14 +327,15 @@ def normalize_tex_math_text(value: Any) -> str:
 
     for _ in range(4):
         next_text = re.sub(r'\\(?:text|mathrm|mathbf|mathit|mathsf|textrm)\s*\{([^{}]*)\}', r'\1', text)
-        next_text = re.sub(r'\{([^{}]*)\}', r'\1', next_text)
+        if has_tex:
+            next_text = re.sub(r'\{([^{}]*)\}', r'\1', next_text)
         if next_text == text:
             break
         text = next_text
 
     text = re.sub(r'\\[,;:! ]', ' ', text)
     text = re.sub(
-        r'\\([A-Za-z]+)\b',
+        r'\\([A-Za-z]+)',
         lambda match: _TEX_COMMANDS.get(match.group(1), match.group(1)),
         text,
     )
@@ -700,7 +764,7 @@ class Database:
                 latest_client_platform = COALESCE(NULLIF($5, ''), latest_client_platform),
                 latest_client_id = COALESCE(NULLIF($6, ''), latest_client_id),
                 latest_client_seen_at = NOW()
-            WHERE id = $1
+            WHERE id = $1 AND ((NULLIF($2, '') IS NOT NULL AND latest_extension_version IS DISTINCT FROM $2) OR (NULLIF($3, '') IS NOT NULL AND latest_build_id IS DISTINCT FROM $3) OR (NULLIF($4, '') IS NOT NULL AND latest_parser_version IS DISTINCT FROM $4) OR (NULLIF($5, '') IS NOT NULL AND latest_client_platform IS DISTINCT FROM $5) OR (NULLIF($6, '') IS NOT NULL AND latest_client_id IS DISTINCT FROM $6))
             """,
             user_id,
             extension_version,
@@ -719,7 +783,10 @@ class Database:
             database=settings.database_name,
             min_size=settings.database_min_connections,
             max_size=settings.database_max_connections,
-            command_timeout=15,
+            # PostgreSQL enforces 12s normally; allow explicit 60s maintenance overrides.
+            command_timeout=65,
+            server_settings={"lock_timeout": "3000", "statement_timeout": "12000",
+                             "idle_in_transaction_session_timeout": "15000"},
         )
         await self._init_schema()
 
@@ -745,9 +812,10 @@ class Database:
 
     async def _init_schema(self) -> None:
         assert self.pool is not None
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire() as conn, conn.transaction():
             await conn.execute(
                 """
+                SET LOCAL statement_timeout = '60000';
                 CREATE TABLE IF NOT EXISTS users (
                     id BIGSERIAL PRIMARY KEY,
                     telegram_id BIGINT UNIQUE NOT NULL,
@@ -1114,6 +1182,8 @@ class Database:
                     last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
 
+                CREATE INDEX IF NOT EXISTS idx_openedu_v2_answers_contradictions ON openedu_v2_answers (test_key, question_key) WHERE verified_count > 0 AND incorrect_count > 0;
+                CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_vertical_unmapped ON openedu_v2_questions (vertical_id) WHERE vertical_id != '' AND (course_id = '' OR chapter_id = '' OR sequential_id = '');
                 CREATE TABLE IF NOT EXISTS openedu_runtime_rules (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     rules_version INTEGER NOT NULL DEFAULT 1,
@@ -1193,7 +1263,8 @@ class Database:
 
     async def _backfill_prompt_norms(self) -> None:
         assert self.pool is not None
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout = '1000'")
             # Reset broken values left by the old SQL backfill (Cyrillic was
             # stripped, leaving whitespace-only strings like ' ').
             await conn.execute(
@@ -1225,7 +1296,8 @@ class Database:
 
     async def _backfill_question_fingerprints(self) -> None:
         assert self.pool is not None
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout = '1000'")
             rows = await conn.fetch(
                 """
                 SELECT
@@ -1262,7 +1334,8 @@ class Database:
 
     async def _sanitize_openedu_questions(self, limit: int = 10000) -> int:
         assert self.pool is not None
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout = '1000'")
             rows = await conn.fetch(
                 """
                 SELECT
@@ -1324,7 +1397,8 @@ class Database:
 
     async def _sanitize_openedu_answer_stats(self, limit: int = 10000) -> int:
         assert self.pool is not None
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout = '1000'")
             rows = await conn.fetch(
                 """
                 SELECT test_key, question_key, answer_key, answer_text, answer_norm
@@ -1372,7 +1446,8 @@ class Database:
 
     async def _backfill_answer_norms(self) -> None:
         assert self.pool is not None
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout = '1000'")
             rows = await conn.fetch(
                 """
                 SELECT test_key, question_key, answer_key, answer_text
@@ -1419,7 +1494,8 @@ class Database:
 
     async def _merge_duplicate_openedu_answers(self) -> None:
         assert self.pool is not None
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout = '1000'")
             groups = await conn.fetch(
                 """
                 SELECT test_key, question_key, answer_norm, array_agg(answer_key ORDER BY answer_key) AS answer_keys
@@ -1538,7 +1614,8 @@ class Database:
     async def _repair_openedu_v2_hierarchy(self) -> None:
         """Backfill V2 hierarchy on rows that were saved before course metadata arrived."""
         assert self.pool is not None
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout = '1000'")
             await conn.execute(
                 """
                 UPDATE openedu_v2_tests t
@@ -1584,12 +1661,13 @@ class Database:
         assert self.pool is not None
         client_logs_days = max(1, int(settings.client_logs_retention_days or 30))
         parse_reports_days = max(1, int(settings.parse_reports_retention_days or 30))
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout = '1000'")
             deleted_logs = self._command_count(
                 await conn.execute(
                     """
                     DELETE FROM client_logs
-                    WHERE created_at < NOW() - ($1::int * INTERVAL '1 day')
+                    WHERE id IN (SELECT id FROM client_logs WHERE created_at < NOW() - ($1::int * INTERVAL '1 day') LIMIT 5000)
                     """,
                     client_logs_days,
                 )
@@ -1598,7 +1676,7 @@ class Database:
                 await conn.execute(
                     """
                     DELETE FROM openedu_v2_parse_reports
-                    WHERE created_at < NOW() - ($1::int * INTERVAL '1 day')
+                    WHERE id IN (SELECT id FROM openedu_v2_parse_reports WHERE created_at < NOW() - ($1::int * INTERVAL '1 day') LIMIT 5000)
                     """,
                     parse_reports_days,
                 )
@@ -1607,8 +1685,8 @@ class Database:
                 await conn.execute(
                     """
                     DELETE FROM openedu_v2_unknown_tasks
-                    WHERE status = 'ignored'
-                      AND last_seen_at < NOW() - INTERVAL '60 days'
+                    WHERE id IN (SELECT id FROM openedu_v2_unknown_tasks WHERE status = 'ignored'
+                      AND last_seen_at < NOW() - INTERVAL '60 days' LIMIT 5000)
                     """
                 )
             )
@@ -1619,7 +1697,7 @@ class Database:
         }
 
     async def run_repair_worker(self) -> None:
-        interval = max(30, int(settings.database_repair_interval_seconds or 300))
+        interval = max(900, int(settings.database_repair_interval_seconds or 900))
         while True:
             try:
                 await self.repair_openedu_data()
@@ -1645,7 +1723,8 @@ class Database:
     async def _merge_duplicate_openedu_questions(self) -> None:
         """Collapse old OpenEdu rows that only differ by unstable question keys."""
         assert self.pool is not None
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout = '1000'")
             groups = await conn.fetch(
                 """
                 SELECT test_key, array_agg(question_key ORDER BY question_key) AS question_keys
@@ -1843,7 +1922,7 @@ class Database:
         assert self.pool is not None
         async with self.pool.acquire() as conn:
             await conn.execute(
-                "UPDATE users SET last_active_at = NOW() WHERE id = $1",
+                "UPDATE users SET last_active_at = NOW() WHERE id = $1 AND (last_active_at IS NULL OR last_active_at < NOW() - INTERVAL '60 seconds')",
                 user_id,
             )
 
@@ -2498,7 +2577,8 @@ class Database:
                 DO UPDATE SET host = COALESCE(NULLIF(EXCLUDED.host, ''), openedu_v2_courses.host),
                               title = COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_courses.title),
                               updated_at = NOW()
-                """,
+                    WHERE openedu_v2_courses.host IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.host, ''), openedu_v2_courses.host) OR openedu_v2_courses.title IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_courses.title)
+                    """,
                 course_id,
                 host,
                 course_title,
@@ -2518,6 +2598,7 @@ class Database:
                     ON CONFLICT (course_id, chapter_id)
                     DO UPDATE SET title = COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_chapters.title),
                                   updated_at = NOW()
+                    WHERE openedu_v2_chapters.title IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_chapters.title)
                     """,
                     course_id,
                     chapter_id,
@@ -2539,6 +2620,7 @@ class Database:
                     DO UPDATE SET chapter_id = COALESCE(NULLIF(EXCLUDED.chapter_id, ''), openedu_v2_sequentials.chapter_id),
                                   title = COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_sequentials.title),
                                   updated_at = NOW()
+                    WHERE openedu_v2_sequentials.chapter_id IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.chapter_id, ''), openedu_v2_sequentials.chapter_id) OR openedu_v2_sequentials.title IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_sequentials.title)
                     """,
                     course_id,
                     chapter_id,
@@ -2562,6 +2644,7 @@ class Database:
                                   sequential_id = COALESCE(NULLIF(EXCLUDED.sequential_id, ''), openedu_v2_verticals.sequential_id),
                                   title = COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_verticals.title),
                                   updated_at = NOW()
+                    WHERE openedu_v2_verticals.chapter_id IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.chapter_id, ''), openedu_v2_verticals.chapter_id) OR openedu_v2_verticals.sequential_id IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.sequential_id, ''), openedu_v2_verticals.sequential_id) OR openedu_v2_verticals.title IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_verticals.title)
                     """,
                     course_id,
                     chapter_id,
@@ -2599,40 +2682,6 @@ class Database:
 
         async with self.pool.acquire() as conn:
             async with conn.transaction():
-                await self._touch_user_client_meta(conn, user_id, client)
-                hierarchy_cache: dict[str, set[tuple[str, ...]]] = {
-                    'courses': set(),
-                    'chapters': set(),
-                    'sequentials': set(),
-                    'verticals': set(),
-                }
-                first_course = (ordered_questions[0].get('course') if ordered_questions else {}) or {}
-                await self._upsert_openedu_v2_hierarchy(conn, context, first_course, cache=hierarchy_cache)
-                await conn.execute(
-                    """
-                    INSERT INTO openedu_v2_tests
-                        (test_key, host, path, title, course_id, chapter_id, sequential_id, vertical_id, updated_at)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
-                    ON CONFLICT (test_key)
-                    DO UPDATE SET host = EXCLUDED.host,
-                                  path = EXCLUDED.path,
-                                  title = COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_tests.title),
-                                  course_id = COALESCE(NULLIF(EXCLUDED.course_id, ''), openedu_v2_tests.course_id),
-                                  chapter_id = COALESCE(NULLIF(EXCLUDED.chapter_id, ''), openedu_v2_tests.chapter_id),
-                                  sequential_id = COALESCE(NULLIF(EXCLUDED.sequential_id, ''), openedu_v2_tests.sequential_id),
-                                  vertical_id = COALESCE(NULLIF(EXCLUDED.vertical_id, ''), openedu_v2_tests.vertical_id),
-                                  updated_at = NOW()
-                    """,
-                    context['testKey'],
-                    context['host'],
-                    context['path'],
-                    context.get('title', ''),
-                    first_course.get('courseId', ''),
-                    first_course.get('chapterId', ''),
-                    first_course.get('sequentialId', ''),
-                    first_course.get('verticalId', ''),
-                )
-
                 inserted_attempt = await conn.fetchval(
                     """
                     INSERT INTO openedu_v2_attempts
@@ -2655,6 +2704,40 @@ class Database:
                 )
                 if not inserted_attempt:
                     return {'accepted': 0, 'quarantined': 0, 'duplicate': 1}
+
+                hierarchy_cache: dict[str, set[tuple[str, ...]]] = {
+                    'courses': set(),
+                    'chapters': set(),
+                    'sequentials': set(),
+                    'verticals': set(),
+                }
+                first_course = (ordered_questions[0].get('course') if ordered_questions else {}) or {}
+                await self._upsert_openedu_v2_hierarchy(conn, context, first_course, cache=hierarchy_cache)
+                await conn.execute(
+                    """
+                    INSERT INTO openedu_v2_tests
+                        (test_key, host, path, title, course_id, chapter_id, sequential_id, vertical_id, updated_at)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+                    ON CONFLICT (test_key)
+                    DO UPDATE SET host = EXCLUDED.host,
+                                  path = EXCLUDED.path,
+                                  title = COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_tests.title),
+                                  course_id = COALESCE(NULLIF(EXCLUDED.course_id, ''), openedu_v2_tests.course_id),
+                                  chapter_id = COALESCE(NULLIF(EXCLUDED.chapter_id, ''), openedu_v2_tests.chapter_id),
+                                  sequential_id = COALESCE(NULLIF(EXCLUDED.sequential_id, ''), openedu_v2_tests.sequential_id),
+                                  vertical_id = COALESCE(NULLIF(EXCLUDED.vertical_id, ''), openedu_v2_tests.vertical_id),
+                                  updated_at = NOW()
+                    WHERE openedu_v2_tests.host IS DISTINCT FROM EXCLUDED.host OR openedu_v2_tests.path IS DISTINCT FROM EXCLUDED.path OR openedu_v2_tests.title IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_tests.title) OR openedu_v2_tests.course_id IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.course_id, ''), openedu_v2_tests.course_id) OR openedu_v2_tests.chapter_id IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.chapter_id, ''), openedu_v2_tests.chapter_id) OR openedu_v2_tests.sequential_id IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.sequential_id, ''), openedu_v2_tests.sequential_id) OR openedu_v2_tests.vertical_id IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.vertical_id, ''), openedu_v2_tests.vertical_id)
+                    """,
+                    context['testKey'],
+                    context['host'],
+                    context['path'],
+                    context.get('title', ''),
+                    first_course.get('courseId', ''),
+                    first_course.get('chapterId', ''),
+                    first_course.get('sequentialId', ''),
+                    first_course.get('verticalId', ''),
+                )
 
                 for question in ordered_questions:
                     question_key = str(question.get('questionKey') or '').strip()
@@ -2898,6 +2981,7 @@ class Database:
                         verified_contributions,
                     )
 
+            await self._touch_user_client_meta(conn, user_id, client)
         return {'accepted': accepted, 'quarantined': quarantined, 'duplicate': 0}
 
     @staticmethod
@@ -3338,7 +3422,7 @@ class Database:
                 server_fp = compute_question_fingerprint(cleaned_prompt or prompt_raw, answers_raw) if (cleaned_prompt or prompt_raw or answers_raw) else ''
                 fingerprints = [fp for fp in dict.fromkeys([client_fp, server_fp]) if fp]
                 prompt_norm = normalize_prompt(cleaned_prompt) if cleaned_prompt else ''
-                prompt_norm_lookup = prompt_norm if len(prompt_norm) >= 12 else ''
+                prompt_norm_lookup = prompt_norm if len(prompt_norm) >= 12 and not is_generic_fallback_prompt(prompt_norm) and qtype != 'unknown' else ''
                 if not fingerprints and not prompt_norm_lookup and not is_table_query:
                     continue
                 course = q.get('course') or {}
@@ -3375,21 +3459,24 @@ class Database:
                            COALESCE(SUM(a.incorrect_count), 0) AS incorrect_sum,
                            COALESCE(SUM(a.fallback_count), 0) AS fallback_sum,
                            q.updated_at
-                    FROM openedu_v2_questions q
-                    JOIN openedu_v2_answers a
-                        ON a.test_key = q.test_key AND a.question_key = q.question_key
-                    WHERE q.test_key = $1
-                      AND (
-                          ($2::text[] != '{}' AND q.question_fingerprint != '' AND q.question_fingerprint = ANY($2::text[]))
-                          OR ($3::text[] != '{}' AND q.prompt_norm != '' AND md5(q.prompt_norm) = ANY(ARRAY(SELECT md5(p) FROM unnest($3::text[]) AS p)) AND q.prompt_norm = ANY($3::text[]))
-                      )
+                    FROM (
+                        SELECT * FROM openedu_v2_questions WHERE test_key = $1 AND question_fingerprint != '' AND question_fingerprint = ANY($2::text[])
+                        UNION ALL
+                        SELECT * FROM openedu_v2_questions WHERE test_key = $1 AND prompt_norm != '' AND md5(prompt_norm) = ANY($4::text[]) AND prompt_norm = ANY($3::text[]) AND NOT (question_fingerprint != '' AND question_fingerprint = ANY($2::text[]))
+                    ) q
+                    JOIN openedu_v2_answers a ON a.test_key = q.test_key AND a.question_key = q.question_key
                     GROUP BY q.test_key, q.question_key, q.question_type, q.question_fingerprint, q.prompt_norm, q.completed_count, q.updated_at
                     HAVING COALESCE(SUM(a.verified_count + a.incorrect_count + a.fallback_count), 0) > 0
                     """,
                     test_key,
                     all_fps,
                     all_prompts,
+                    [hashlib.md5(p.encode()).hexdigest() for p in all_prompts],
                 )
+
+            candidate_stats, candidate_orders = await self._fetch_v2_stats_for_pairs(
+                conn, [(c['test_key'], c['question_key']) for c in same_test_candidates]
+            )
 
             def _pick_best_candidate(
                 item: dict[str, Any],
@@ -3407,6 +3494,15 @@ class Database:
                     fp_hit = bool(fp_set and cand['question_fingerprint'] in fp_set)
                     prompt_hit = bool(pnorm and cand['prompt_norm'] == pnorm)
                     if not fp_hit and not prompt_hit:
+                        continue
+                    if not fallback_types_compatible(item['questionType'], str(self._row_get(cand, 'question_type', '') or 'unknown'), fp_hit):
+                        continue
+                    pair = (cand['test_key'], cand['question_key'])
+                    preview = self._build_v2_stats_entry(
+                        int(cand['completed_count'] or 0), candidate_stats.get(pair, []),
+                        candidate_orders.get(pair), question_type=str(self._row_get(cand, 'question_type', '') or item['questionType']),
+                    )
+                    if not fallback_answers_compatible(item, preview):
                         continue
                     rank = (
                         1 if fp_hit else 0,
@@ -3440,9 +3536,9 @@ class Database:
                         order_by_pair.get(pair),
                         match_source='fingerprint',
                         question_type=str(self._row_get(matched, 'question_type', '') or item['questionType']),
-                        extra={'matchedQuestionKey': matched['question_key']},
+                        extra={'matchedQuestionKey': matched['question_key'], 'matchedBy': 'question_fingerprint' if matched['question_fingerprint'] in item['fingerprints'] else 'prompt_fallback'},
                     )
-                    if cand_entry['verifiedAnswers'] or cand_entry['fallbackAnswers'] or (cand_entry['incorrectAnswers'] and not item['hadExactIncorrect']):
+                    if fallback_answers_compatible(item, cand_entry) and (cand_entry['verifiedAnswers'] or cand_entry['fallbackAnswers'] or (cand_entry['incorrectAnswers'] and not item['hadExactIncorrect'])):
                         result[qk] = cand_entry
                         if matched['test_key'] == test_key:
                             matched_same_test_question_keys.add(matched['question_key'])
@@ -3493,21 +3589,25 @@ class Database:
                                    COALESCE(SUM(a.incorrect_count), 0) AS incorrect_sum,
                                    COALESCE(SUM(a.fallback_count), 0) AS fallback_sum,
                                    q.updated_at
-                            FROM openedu_v2_questions q
-                            JOIN openedu_v2_answers a
-                                ON a.test_key = q.test_key AND a.question_key = q.question_key
-                            WHERE q.course_id = ANY($1::text[])
-                              AND (
-                                  ($2::text[] != '{}' AND q.question_fingerprint != '' AND q.question_fingerprint = ANY($2::text[]))
-                                  OR ($3::text[] != '{}' AND q.prompt_norm != '' AND md5(q.prompt_norm) = ANY(ARRAY(SELECT md5(p) FROM unnest($3::text[]) AS p)) AND q.prompt_norm = ANY($3::text[]))
-                              )
+                            FROM (
+                        SELECT * FROM openedu_v2_questions WHERE course_id = ANY($1::text[]) AND question_fingerprint != '' AND question_fingerprint = ANY($2::text[])
+                        UNION ALL
+                        SELECT * FROM openedu_v2_questions WHERE course_id = ANY($1::text[]) AND prompt_norm != '' AND md5(prompt_norm) = ANY($4::text[]) AND prompt_norm = ANY($3::text[]) AND NOT (question_fingerprint != '' AND question_fingerprint = ANY($2::text[]))
+                    ) q
+                    JOIN openedu_v2_answers a ON a.test_key = q.test_key AND a.question_key = q.question_key
                             GROUP BY q.course_id, q.test_key, q.question_key, q.question_type, q.question_fingerprint, q.prompt_norm, q.completed_count, q.updated_at
                             HAVING COALESCE(SUM(a.verified_count + a.incorrect_count + a.fallback_count), 0) > 0
                             """,
                             course_ids,
                             rem_fps,
                             rem_prompts,
+                            [hashlib.md5(p.encode()).hexdigest() for p in rem_prompts],
                         )
+                    more_stats, more_orders = await self._fetch_v2_stats_for_pairs(
+                        conn, [(c['test_key'], c['question_key']) for c in course_candidates]
+                    )
+                    candidate_stats.update(more_stats)
+                    candidate_orders.update(more_orders)
                     candidates_by_course: dict[str, list[Any]] = {}
                     for cand in course_candidates:
                         candidates_by_course.setdefault(cand['course_id'], []).append(cand)
@@ -3537,9 +3637,10 @@ class Database:
                                 extra={
                                     'matchedQuestionKey': matched['question_key'],
                                     'matchedTestKey': matched['test_key'],
+                                    'matchedBy': 'question_fingerprint' if matched['question_fingerprint'] in item['fingerprints'] else 'course_prompt_fallback',
                                 },
                             )
-                            if cand_entry['verifiedAnswers'] or cand_entry['fallbackAnswers'] or (cand_entry['incorrectAnswers'] and not item['hadExactIncorrect']):
+                            if fallback_answers_compatible(item, cand_entry) and (cand_entry['verifiedAnswers'] or cand_entry['fallbackAnswers'] or (cand_entry['incorrectAnswers'] and not item['hadExactIncorrect'])):
                                 result[qk] = cand_entry
                                 resolved_qks.add(qk)
                         still_missing = [item for item in still_missing if item['questionKey'] not in resolved_qks]
@@ -3639,7 +3740,7 @@ class Database:
                                    ARRAY_AGG(a.answer_text ORDER BY a.verified_count DESC, a.fallback_count DESC, a.answer_key ASC)
                                        FILTER (WHERE a.answer_text != '' AND (a.verified_count > 0 OR a.fallback_count > 0)) AS answer_texts,
                                    q.updated_at
-                            FROM openedu_v2_questions q
+                            FROM (SELECT * FROM openedu_v2_questions WHERE course_id = ANY($1::text[]) AND completed_count > 0 AND question_type IN ('drag_table', 'matching_table', 'drag_order') ORDER BY completed_count DESC LIMIT 200) q
                             JOIN openedu_v2_answers a
                                 ON a.test_key = q.test_key AND a.question_key = q.question_key
                             WHERE q.course_id = ANY($1::text[])
@@ -3759,7 +3860,7 @@ class Database:
                 if answers_len > bucket['max_answers_len']:
                     bucket['max_answers_len'] = answers_len
 
-            for (cid, qtype), counts in buckets.items():
+            for (cid, qtype), counts in sorted(buckets.items()):
                 await conn.execute(
                     """
                     INSERT INTO openedu_v2_query_metrics_daily
@@ -4090,7 +4191,7 @@ class Database:
             async with conn.transaction():
                 if client:
                     await self._touch_user_client_meta(conn, user_id, client)
-                for (course_id, question_type, match_source, apply_mode), counts in buckets.items():
+                for (course_id, question_type, match_source, apply_mode), counts in sorted(buckets.items()):
                     await conn.execute(
                         """
                         INSERT INTO openedu_v2_apply_metrics_daily (
@@ -4636,6 +4737,7 @@ class Database:
             },
         }
 
+    @limited_admin_query
     async def get_admin_metrics(self) -> dict[str, Any]:
         assert self.pool is not None
         async with self.pool.acquire() as conn:
@@ -5437,6 +5539,7 @@ class Database:
             if not dry_run and recoverable_report_ids:
                 work_items.sort(key=lambda item: (item['test_key'], item['question_key']))
                 async with conn.transaction():
+                    await conn.execute("SET LOCAL statement_timeout = '60000'")
                     hierarchy_cache: dict[str, set[tuple[str, ...]]] = {
                         'courses': set(),
                         'chapters': set(),
@@ -5697,7 +5800,8 @@ class Database:
             if include_tables
             else ['multiple_choice']
         )
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute("SET LOCAL statement_timeout = '60000'")
             summary_rows = await conn.fetch(
                 """
                 SELECT q.question_type,
@@ -5920,6 +6024,7 @@ class Database:
 
         return {'total': int(total or 0), 'courses': row_items, 'search': search_clean}
 
+    @limited_admin_query
     async def get_admin_v2_course_detail(self, course_id: str) -> dict[str, Any]:
         assert self.pool is not None
         course_filter = self._v2_admin_course_filter(course_id)
@@ -5973,16 +6078,14 @@ class Database:
             )
             chapters = await conn.fetch(
                 """
-                SELECT ch.chapter_id, ch.title,
-                       COUNT(DISTINCT s.sequential_id) AS sequential_count,
-                       COUNT(DISTINCT v.vertical_id) AS vertical_count,
-                       COUNT(DISTINCT q.question_key) AS question_count
+                WITH sc AS (SELECT chapter_id, COUNT(*) AS n FROM openedu_v2_sequentials WHERE course_id = $1 GROUP BY chapter_id),
+                     vc AS (SELECT chapter_id, COUNT(*) AS n FROM openedu_v2_verticals WHERE course_id = $1 GROUP BY chapter_id),
+                     qc AS (SELECT chapter_id, COUNT(DISTINCT question_key) AS n FROM openedu_v2_questions WHERE course_id = $1 GROUP BY chapter_id)
+                SELECT ch.chapter_id, ch.title, COALESCE(sc.n, 0) AS sequential_count,
+                       COALESCE(vc.n, 0) AS vertical_count, COALESCE(qc.n, 0) AS question_count
                 FROM openedu_v2_chapters ch
-                LEFT JOIN openedu_v2_sequentials s ON s.course_id = ch.course_id AND s.chapter_id = ch.chapter_id
-                LEFT JOIN openedu_v2_verticals v ON v.course_id = ch.course_id AND v.chapter_id = ch.chapter_id
-                LEFT JOIN openedu_v2_questions q ON q.course_id = ch.course_id AND q.chapter_id = ch.chapter_id
+                LEFT JOIN sc USING (chapter_id) LEFT JOIN vc USING (chapter_id) LEFT JOIN qc USING (chapter_id)
                 WHERE ch.course_id = $1
-                GROUP BY ch.chapter_id, ch.title, ch.order_index
                 ORDER BY ch.order_index, ch.title, ch.chapter_id
                 """,
                 course_filter,

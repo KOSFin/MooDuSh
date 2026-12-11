@@ -282,7 +282,7 @@ async def test_query_openedu_v2_stats_fallback_fingerprint_and_course():
         if op == 'fetch' and 'FROM openedu_v2_participant_question_state' in sql and 'unnest' not in sql:
             return []
         # Step 1: same test_key fallback matches q_fp via client FNV-128 fingerprint
-        if op == 'fetch' and 'WHERE q.test_key = $1' in sql and 'question_fingerprint' in sql:
+        if op == 'fetch' and 'WHERE test_key = $1' in sql and 'question_fingerprint' in sql:
             return [
                 {
                     'test_key': 'test_current',
@@ -297,7 +297,7 @@ async def test_query_openedu_v2_stats_fallback_fingerprint_and_course():
                 }
             ]
         # Step 2: course_id fallback matches q_course via server SHA256 fingerprint
-        if op == 'fetch' and 'WHERE q.course_id = ANY($1::text[])' in sql:
+        if op == 'fetch' and 'WHERE course_id = ANY($1::text[])' in sql:
             return [
                 {
                     'course_id': 'course-v1:urfu+ITS+fall_2026',

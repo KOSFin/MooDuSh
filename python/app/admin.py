@@ -1,4 +1,5 @@
 import json
+from jinja2 import StrictUndefined
 from pathlib import Path
 import time
 from collections import deque
@@ -30,6 +31,7 @@ from .security import (
 )
 
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / 'templates'))
+templates.env.undefined = StrictUndefined
 
 admin_router = APIRouter()
 
