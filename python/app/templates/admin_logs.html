@@ -86,6 +86,15 @@
 {% if op_notice is defined and op_notice %}
 <div class="panel" style="padding: 12px 16px; border-left: 4px solid #2563eb; margin-bottom: 16px;">
     <strong>Результат операции:</strong> {{ op_notice }}
+    {% if next_cursor is defined and next_cursor %}
+    <form method="post" action="/admin/v2/quarantine/recover" style="display: inline-flex; gap: 6px; align-items: center; margin-left: 12px;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="limit" value="5000">
+        <input type="hidden" name="after_id" value="{{ next_cursor }}">
+        <button type="submit" name="dry_run" value="true" class="btn btn-secondary">Следующий батч dry-run с after_id={{ next_cursor }}</button>
+        <button type="submit" name="dry_run" value="false" class="btn" onclick="return confirm('Продолжить восстановление следующего батча с after_id={{ next_cursor }}?');">Следующий батч с after_id={{ next_cursor }}</button>
+    </form>
+    {% endif %}
 </div>
 {% endif %}
 
@@ -94,9 +103,12 @@
     <div class="panel-head" style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;">
         <h2>Карантин V2 (openedu_v2_parse_reports) <span class="text-muted">({{ data.parse_reports_total }})</span></h2>
         <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center;">
-            <form method="post" action="/admin/v2/quarantine/recover" style="display: inline-flex; gap: 6px; align-items: center;">
+            <form method="post" action="/admin/v2/quarantine/recover" style="display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="limit" value="5000">
+                <label class="text-muted" style="font-size: 12px;">after_id:
+                    <input type="number" name="after_id" min="0" value="{{ next_cursor if (next_cursor is defined and next_cursor) else 0 }}" class="search-input" style="width: 100px; padding: 4px 8px;">
+                </label>
                 <button type="submit" name="dry_run" value="true" class="btn btn-secondary">Dry-run recovery</button>
                 <button type="submit" name="dry_run" value="false" class="btn" onclick="return confirm('Восстановить подходящие записи из карантина в базу V2?');">Восстановить карантин</button>
             </form>

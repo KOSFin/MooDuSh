@@ -234,6 +234,7 @@ async def admin_logs(
     status: str = '',
     reason: str = '',
     op_notice: str = '',
+    next_cursor: int = 0,
     page: int = 1,
 ):
     _require_admin_or_login(request)
@@ -257,43 +258,92 @@ async def admin_logs(
             page=max(1, page),
             page_size=PAGE_SIZE,
             op_notice=str(op_notice or '')[:400],
+            next_cursor=max(0, int(next_cursor or 0)),
         ),
     )
 
 
+def _normalize_str_list(value) -> list[str]:
+    if isinstance(value, list):
+        return [str(v).strip() for v in value if str(v or '').strip()]
+    return _split_csv_list(str(value or ''))
+
+
+def _parse_int_param(value, *, default: int, minimum: int = 0, maximum: int | None = None) -> int:
+    try:
+        parsed = int(str(value).strip()) if value is not None and str(value).strip() != '' else default
+    except (TypeError, ValueError):
+        parsed = default
+    if parsed < minimum:
+        parsed = minimum
+    if maximum is not None and parsed > maximum:
+        parsed = maximum
+    return parsed
+
+
 @admin_router.post('/admin/v2/quarantine/recover')
 @admin_router.post('/api/admin/v2/quarantine/recover')
-async def admin_v2_quarantine_recover(
-    request: Request,
-    dry_run: str = Form('true'),
-    limit: int = Form(5000),
-    reasons: str = Form(''),
-    question_types: str = Form(''),
-    csrf_token: str = Form(..., alias=ADMIN_CSRF_FIELD),
-):
-    if _wants_json(request):
+async def admin_v2_quarantine_recover(request: Request):
+    content_type = (request.headers.get('content-type') or '').lower()
+    is_json_request = 'application/json' in content_type
+    wants_json = _wants_json(request) or is_json_request
+    if wants_json:
         require_admin_session(request)
     else:
         _require_admin_or_login(request)
+
+    if is_json_request:
+        try:
+            raw_body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=f'Invalid JSON body: {exc}') from exc
+        if not isinstance(raw_body, dict):
+            raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail='JSON body must be an object')
+        csrf_token = str(raw_body.get(ADMIN_CSRF_FIELD) or request.headers.get('x-csrf-token') or '')
+        raw_dry_run = raw_body.get('dry_run', request.query_params.get('dry_run', 'true'))
+        raw_limit = raw_body.get('limit', request.query_params.get('limit', 5000))
+        raw_after_id = raw_body.get('after_id', request.query_params.get('after_id', 0))
+        raw_reasons = raw_body.get('reasons', request.query_params.get('reasons', ''))
+        raw_qtypes = raw_body.get('question_types', request.query_params.get('question_types', ''))
+    else:
+        form = await request.form()
+        csrf_token = str(form.get(ADMIN_CSRF_FIELD) or request.headers.get('x-csrf-token') or '')
+        raw_dry_run = form.get('dry_run', request.query_params.get('dry_run', 'true'))
+        raw_limit = form.get('limit', request.query_params.get('limit', 5000))
+        raw_after_id = form.get('after_id', request.query_params.get('after_id', 0))
+        raw_reasons = form.get('reasons', request.query_params.get('reasons', ''))
+        raw_qtypes = form.get('question_types', request.query_params.get('question_types', ''))
+
     verify_admin_csrf(request, csrf_token)
-    is_dry_run = _parse_bool_flag(dry_run, default=True)
+    is_dry_run = _parse_bool_flag(raw_dry_run, default=True)
+    safe_limit = _parse_int_param(raw_limit, default=5000, minimum=1, maximum=5000)
+    safe_after_id = _parse_int_param(raw_after_id, default=0, minimum=0)
     result = await database.recover_v2_quarantine(
         dry_run=is_dry_run,
-        limit=max(1, min(int(limit or 5000), 5000)),
-        reasons=_split_csv_list(reasons) or None,
-        question_types=_split_csv_list(question_types) or None,
+        limit=safe_limit,
+        after_id=safe_after_id,
+        reasons=_normalize_str_list(raw_reasons) or None,
+        question_types=_normalize_str_list(raw_qtypes) or None,
     )
-    if _wants_json(request):
+    if wants_json:
         return JSONResponse(result)
     mode_label = 'Dry-run карантина' if is_dry_run else 'Восстановление карантина'
+    cursor_suffix = (
+        f", next_cursor={result['next_cursor']}"
+        if result.get('next_cursor') is not None
+        else ', достигнут конец очереди'
+    )
     notice = (
-        f"{mode_label}: просмотрено {result['scanned']}, "
+        f"{mode_label} (after_id={result.get('after_id', safe_after_id)}): просмотрено {result['scanned']}, "
         f"подходят {result['recoverable_reports']} (уникальных попыток {result['unique_recoverable_attempts']}, "
         f"дубликатов схлопнуто {result['duplicates_collapsed']}, вопросов {result['unique_questions']}, "
-        f"ответов {result['recovered_answers']}, проверенных {result['verified_answers']})"
+        f"ответов {result['recovered_answers']}, проверенных {result['verified_answers']}){cursor_suffix}"
     )
+    redirect_params: dict[str, str | int] = {'tab': 'parse_reports', 'op_notice': notice}
+    if result.get('next_cursor') is not None:
+        redirect_params['next_cursor'] = int(result['next_cursor'])
     return RedirectResponse(
-        url='/admin/logs?' + urlencode({'tab': 'parse_reports', 'op_notice': notice}),
+        url='/admin/logs?' + urlencode(redirect_params),
         status_code=303,
     )
 

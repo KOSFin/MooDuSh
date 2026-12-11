@@ -685,8 +685,11 @@ def test_admin_recovery_and_cleanup_routes_enforce_auth_and_csrf(monkeypatch):
         rec_calls.append(kwargs)
         return {
             'ok': True, 'dry_run': kwargs['dry_run'], 'limit': kwargs['limit'],
+            'after_id': kwargs.get('after_id', 0), 'next_cursor': 500 if kwargs.get('after_id', 0) == 0 else None,
+            'has_more': kwargs.get('after_id', 0) == 0,
             'scanned': 10, 'recoverable_reports': 8, 'unique_recoverable_attempts': 4,
-            'duplicates_collapsed': 4, 'unique_questions': 3, 'recovered_answers': 12,
+            'duplicates_collapsed': 4, 'legacy_anonymous_actor_rows': 0,
+            'unique_questions': 3, 'recovered_answers': 12,
             'verified_answers': 10, 'applied_questions': 0 if kwargs['dry_run'] else 3,
             'applied_answers': 0 if kwargs['dry_run'] else 12, 'marked_reports': 0 if kwargs['dry_run'] else 8,
             'by_question_type': {'drag_table': 4}, 'by_original_reason': {'empty_prompt': 8},
@@ -715,15 +718,23 @@ def test_admin_recovery_and_cleanup_routes_enforce_auth_and_csrf(monkeypatch):
     assert auth.post('/admin/v2/quarantine/recover', data={'dry_run': 'true', 'csrf_token': 'bad'}, headers={'Accept': 'application/json'}).status_code == 403
     assert auth.post('/admin/v2/contradictions/cleanup-mc', data={'dry_run': 'true', 'csrf_token': 'bad'}, headers={'Accept': 'application/json'}).status_code == 403
 
-    # Valid CSRF + JSON Accept -> JSON response
+    # Valid CSRF + JSON Accept (form) -> JSON response with after_id
     r1 = auth.post(
         '/api/admin/v2/quarantine/recover',
-        data={'dry_run': 'true', 'limit': '500', 'reasons': 'empty_prompt,low_confidence', 'question_types': 'drag_table', 'csrf_token': csrf},
+        data={'dry_run': 'true', 'limit': '500', 'after_id': '120', 'reasons': 'empty_prompt,low_confidence', 'question_types': 'drag_table', 'csrf_token': csrf},
         headers={'Accept': 'application/json'},
     )
     assert r1.status_code == 200
     assert r1.json()['recoverable_reports'] == 8
-    assert rec_calls[-1] == {'dry_run': True, 'limit': 500, 'reasons': ['empty_prompt', 'low_confidence'], 'question_types': ['drag_table']}
+    assert rec_calls[-1] == {'dry_run': True, 'limit': 500, 'after_id': 120, 'reasons': ['empty_prompt', 'low_confidence'], 'question_types': ['drag_table']}
+
+    # Valid CSRF + JSON body -> JSON response with after_id
+    r1_json = auth.post(
+        '/api/admin/v2/quarantine/recover',
+        json={'dry_run': False, 'limit': 250, 'after_id': 500, 'reasons': ['empty_prompt'], 'csrf_token': csrf},
+    )
+    assert r1_json.status_code == 200
+    assert rec_calls[-1] == {'dry_run': False, 'limit': 250, 'after_id': 500, 'reasons': ['empty_prompt'], 'question_types': None}
 
     r2 = auth.post(
         '/admin/v2/quarantine/recover',
@@ -732,6 +743,7 @@ def test_admin_recovery_and_cleanup_routes_enforce_auth_and_csrf(monkeypatch):
     )
     assert r2.status_code == 303
     assert '/admin/logs?' in r2.headers['location']
+    assert 'next_cursor=500' in r2.headers['location']
     assert rec_calls[-1]['dry_run'] is False
 
     r3 = auth.post(
@@ -795,6 +807,31 @@ def test_admin_logs_template_renders_payload_details_under_strict_undefined():
     assert 'recovered' in rendered
     assert 'Dry-run: ok' in rendered
 
+    # Also verify rendering with next_cursor set (button for next batch) under StrictUndefined
+    rendered_cursor = tmpl.render(
+        active_page='logs',
+        csrf_token='csrf-test',
+        app_env='development',
+        op_notice='Batch done',
+        next_cursor=5000,
+        page=1,
+        page_size=50,
+        data={
+            'tab': 'parse_reports',
+            'kind': '',
+            'status_filter': '',
+            'reason': '',
+            'client_logs': [],
+            'client_logs_total': 0,
+            'parse_reports': [],
+            'parse_reports_total': 0,
+            'available_kinds': [],
+            'available_reasons': [],
+        },
+    )
+    assert 'after_id=5000' in rendered_cursor
+    assert 'name="after_id"' in rendered_cursor
+
 
 # ── 8. No raw B-tree indexes on unbounded TEXT columns in _init_schema ───────
 
@@ -823,13 +860,15 @@ async def test_init_schema_has_no_raw_btree_index_on_unbounded_text_columns():
     assert any('idx_openedu_v2_parse_reports_unrecovered' in line for line in v2_index_lines)
 
 
-# ── 9. Contract test: DEFAULT_OPENEDU_RUNTIME_RULES vs live JS v3.2.0 ────────
+# ── 9. Contract test: DEFAULT_OPENEDU_RUNTIME_RULES vs real js/openedu_content.js ──
 
 
-def test_default_runtime_rules_contract_with_js_rules_client_and_prompt_sanitization():
+def test_default_runtime_rules_contract_with_real_openedu_content_js():
+    """Executes the real isGenericQuestionInstructionText from js/openedu_content.js against server rules."""
     rules = validate_runtime_rules(get_default_runtime_rules())
     script = r'''
 const fs = require('fs');
+const vm = require('vm');
 const { JSDOM } = require('jsdom');
 const dom = new JSDOM('<body></body>', { runScripts: 'outside-only', url: 'https://courses.openedu.ru/test' });
 const w = dom.window;
@@ -839,23 +878,38 @@ const rules = JSON.parse(fs.readFileSync(0, 'utf8'));
 const validated = w.ParamExtOpeneduRules.validate(rules);
 w.ParamExtOpeneduRules.get = () => validated;
 
-const isGeneric = (raw) => {
-  const text = String(raw || '').replace(/[.!?:;…]+$/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
-  return (validated.genericInstructionPatterns || []).some(p => new RegExp(p, 'i').test(text));
-};
+// Extract real isGenericQuestionInstructionText directly from js/openedu_content.js!
+const contentSrc = fs.readFileSync('js/openedu_content.js', 'utf8');
+const fnStart = contentSrc.indexOf('function isGenericQuestionInstructionText(');
+if (fnStart < 0) throw new Error('isGenericQuestionInstructionText not found in js/openedu_content.js');
+let depth = 0, fnEnd = -1;
+for (let i = contentSrc.indexOf('{', fnStart); i < contentSrc.length; i++) {
+  if (contentSrc[i] === '{') depth++;
+  else if (contentSrc[i] === '}') { depth--; if (depth === 0) { fnEnd = i + 1; break; } }
+}
+const fnCode = contentSrc.slice(fnStart, fnEnd);
+const ctx = vm.createContext({
+  window: w,
+  normalizeText: (v) => w.ParamExtOpeneduShared.normalizeText(v),
+});
+vm.runInContext(fnCode, ctx);
+const isGeneric = ctx.isGenericQuestionInstructionText;
 
 const out = {
   patternCountIn: rules.genericInstructionPatterns.length,
   patternCountValidated: validated.genericInstructionPatterns.length,
   // Real questions MUST NOT be rejected as generic instructions:
-  realMatchTable: isGeneric('Сопоставьте группы средств физической культуры с примерами'),
+  realMatchTable: isGeneric('Сопоставьте группы средств физической культуры'),
+  realSoftSkills: isGeneric('Соотнесите названия техник тайм-менеджмента с их сутью'),
   realSetCorrespondence: isGeneric('Установите соответствие между названиями техник тайм-менеджмента и их сутью'),
-  realSingleChoice: isGeneric('Выберите один правильный ответ: Какая модель используется в Agile?'),
-  // Standalone boilerplate labels MUST be rejected (eliminates phantom unknown_question_type):
-  boilerEnterMissing: isGeneric('Введите пропущенные слова'),
+  realSingleChoice: isGeneric('Выберите один правильный ответ: какой протокол используется на транспортном уровне?'),
+  // Standalone boilerplate labels MUST be rejected:
+  boilerChooseOneAnswer: isGeneric('Выберите один правильный ответ.'),
+  boilerChooseMultiAnswers: isGeneric('Выберите несколько правильных ответов'),
+  boilerEnterMissingColon: isGeneric('Введите пропущенные слова:'),
   boilerInsertMissing: isGeneric('Вставьте пропущенные слова'),
   boilerMatchElements: isGeneric('Соотнесите элементы.'),
-  boilerTaskNumber: isGeneric('Задание 2'),
+  boilerTaskNumber: isGeneric('Задание 1'),
   // MatchingTable version noise MUST be stripped from prompts:
   cleanedMatchingPrompt: w.ParamExtOpeneduShared.sanitizeQuestionPrompt('Сопоставьте группы средств MatchingTable v.1.0.2', []),
 };
@@ -873,9 +927,12 @@ dom.window.close();
     res = json.loads(proc.stdout)
     assert res['patternCountValidated'] == res['patternCountIn']
     assert res['realMatchTable'] is False
+    assert res['realSoftSkills'] is False
     assert res['realSetCorrespondence'] is False
     assert res['realSingleChoice'] is False
-    assert res['boilerEnterMissing'] is True
+    assert res['boilerChooseOneAnswer'] is True
+    assert res['boilerChooseMultiAnswers'] is True
+    assert res['boilerEnterMissingColon'] is True
     assert res['boilerInsertMissing'] is True
     assert res['boilerMatchElements'] is True
     assert res['boilerTaskNumber'] is True
@@ -892,3 +949,334 @@ def test_v2_rate_limit_default_raised_to_240(monkeypatch):
     assert fresh.v2_rate_limit_per_minute == 240
     assert 'V2_RATE_LIMIT_PER_MINUTE:-240' in (REPO_ROOT / 'docker-compose.yml').read_text(encoding='utf-8')
     assert 'V2_RATE_LIMIT_PER_MINUTE=240' in (REPO_ROOT / 'env.example').read_text(encoding='utf-8')
+
+
+# ── 11. Codex P1 Regression: Recovery keyset cursor advances past skipped prefix ──
+
+
+@pytest.mark.asyncio
+async def test_recover_v2_quarantine_keyset_cursor_advances_past_unrecoverable_prefix():
+    """5 unrecoverable prefix rows + 2 valid tail rows with limit=3 MUST recover tail via after_id cursor."""
+    empty_payload = {
+        'question': {
+            'questionKey': 'q2_empty',
+            'prompt': '',
+            'questionType': 'drag_table',
+            'parseConfidence': 0.25,
+            'isCorrect': False,
+            'answers': [],
+        },
+        'client': {'clientId': 'cid_empty'},
+    }
+    valid_payload_1 = {
+        'question': {
+            'questionKey': 'q2_tail_1',
+            'prompt': '',
+            'questionType': 'drag_table',
+            'parseConfidence': 0.25,
+            'verified': True,
+            'isCorrect': True,
+            'course': {'courseId': 'course-v1:urfu+PhysCult+fall_2026'},
+            'answers': [
+                {'answerKey': 'm:c1:a1', 'answerText': 'Строка 1: Значение 1', 'selected': True, 'correct': True, 'inputType': 'matching-table'},
+                {'answerKey': 'm:c2:a2', 'answerText': 'Строка 2: Значение 2', 'selected': True, 'correct': True, 'inputType': 'matching-table'},
+            ],
+        },
+        'client': {'clientId': 'cid_tail_1'},
+    }
+    valid_payload_2 = {
+        'question': {
+            'questionKey': 'q2_tail_2',
+            'prompt': '',
+            'questionType': 'drag_table',
+            'parseConfidence': 0.25,
+            'verified': True,
+            'isCorrect': True,
+            'course': {'courseId': 'course-v1:urfu+PhysCult+fall_2026'},
+            'answers': [
+                {'answerKey': 'm:c3:a3', 'answerText': 'Строка 3: Значение 3', 'selected': True, 'correct': True, 'inputType': 'matching-table'},
+                {'answerKey': 'm:c4:a4', 'answerText': 'Строка 4: Значение 4', 'selected': True, 'correct': True, 'inputType': 'matching-table'},
+            ],
+        },
+        'client': {'clientId': 'cid_tail_2'},
+    }
+
+    all_rows = [
+        {'id': idx, 'test_key': 't1', 'question_key': f'q2_skip_{idx}', 'course_id': 'c1', 'vertical_id': 'v1', 'reason': 'empty_prompt', 'prompt_preview': '', 'question_type': 'drag_table', 'parser_version': 'v2', 'parser_source': 'live_dom', 'parse_confidence': 0.25, 'payload': empty_payload, 'created_at': None}
+        for idx in range(1, 6)
+    ] + [
+        {'id': 6, 'test_key': 't1', 'question_key': 'q2_tail_1', 'course_id': 'c1', 'vertical_id': 'v1', 'reason': 'empty_prompt', 'prompt_preview': '', 'question_type': 'drag_table', 'parser_version': 'v2', 'parser_source': 'live_dom', 'parse_confidence': 0.25, 'payload': valid_payload_1, 'created_at': None},
+        {'id': 7, 'test_key': 't1', 'question_key': 'q2_tail_2', 'course_id': 'c1', 'vertical_id': 'v1', 'reason': 'empty_prompt', 'prompt_preview': '', 'question_type': 'drag_table', 'parser_version': 'v2', 'parser_source': 'live_dom', 'parse_confidence': 0.25, 'payload': valid_payload_2, 'created_at': None},
+    ]
+    recovered_ids: set[int] = set()
+
+    def handler(op, sql, args):
+        _assert_sql_placeholders_match(sql, args)
+        if op == 'fetch' and 'FROM openedu_v2_parse_reports' in sql:
+            after_id_arg = int(args[0])
+            limit_arg = int(args[3])
+            eligible = [r for r in all_rows if r['id'] not in recovered_ids and r['id'] > after_id_arg]
+            return eligible[:limit_arg]
+        if op == 'fetchrow' and 'FROM openedu_v2_participant_question_state' in sql:
+            return None
+        if op == 'execute' and 'UPDATE openedu_v2_parse_reports' in sql:
+            new_ids = [int(i) for i in args[0] if int(i) not in recovered_ids]
+            recovered_ids.update(new_ids)
+            return f'UPDATE {len(new_ids)}'
+        return None
+
+    db = Database()
+    db.pool = FakePool(FakeConnection(handler))
+
+    # Batch 1: hits first 3 unrecoverable rows -> returns next_cursor=3, has_more=True
+    b1 = await db.recover_v2_quarantine(dry_run=False, limit=3, after_id=0)
+    assert b1['scanned'] == 3
+    assert b1['recoverable_reports'] == 0
+    assert b1['has_more'] is True
+    assert b1['next_cursor'] == 3
+
+    # Batch 2: starts after_id=3 -> skips #4,#5 and recovers #6, returns next_cursor=6, has_more=True
+    b2 = await db.recover_v2_quarantine(dry_run=False, limit=3, after_id=b1['next_cursor'])
+    assert b2['scanned'] == 3
+    assert b2['recoverable_reports'] == 1
+    assert b2['applied_questions'] == 1
+    assert b2['has_more'] is True
+    assert b2['next_cursor'] == 6
+    assert recovered_ids == {6}
+
+    # Batch 3: starts after_id=6 -> recovers #7, reaches end (has_more=False, next_cursor=None)
+    b3 = await db.recover_v2_quarantine(dry_run=False, limit=3, after_id=b2['next_cursor'])
+    assert b3['scanned'] == 1
+    assert b3['recoverable_reports'] == 1
+    assert b3['applied_questions'] == 1
+    assert b3['has_more'] is False
+    assert b3['next_cursor'] is None
+    assert recovered_ids == {6, 7}
+
+
+# ── 12. Codex P1 Regression: Strict ambiguity & mapping checks in Stage A & B ──
+
+
+def test_table_fallback_rejects_ambiguous_conflicting_mappings_in_stage_a_and_b():
+    cand_popular = {
+        'course_id': 'course-v1:urfu+PhysCult+fall_2026',
+        'test_key': 't_physcult',
+        'question_key': 'q_table_v1',
+        'question_type': 'drag_table',
+        'completed_count': 100,
+        'verified_sum': 95,
+        'fallback_sum': 100,
+        'answer_texts': [
+            'Физические упражнения / Примеры средств физической культуры: бег',
+            'Естественные силы природы / Примеры средств физической культуры: закаливание',
+            'Гигиенические факторы / Примеры средств физической культуры: режим сна',
+        ],
+    }
+    cand_conflicting = {
+        'course_id': 'course-v1:urfu+PhysCult+fall_2026',
+        'test_key': 't_physcult',
+        'question_key': 'q_table_v2',
+        'question_type': 'drag_table',
+        'completed_count': 3,
+        'verified_sum': 2,
+        'fallback_sum': 3,
+        'answer_texts': [
+            'Физические упражнения / Примеры средств физической культуры: плавание',
+            'Естественные силы природы / Примеры средств физической культуры: солнце',
+            'Гигиенические факторы / Примеры средств физической культуры: питание',
+        ],
+    }
+    cand_compatible_dup = {
+        **cand_popular,
+        'question_key': 'q_table_v1_dup',
+        'completed_count': 5,
+        'verified_sum': 4,
+        'fallback_sum': 5,
+    }
+
+    noisy_item = {
+        'questionKey': 'q_incoming',
+        'promptRaw': (
+            'Группы средств физической культуры Примеры средств физической культуры '
+            'Физические упражнения Естественные силы природы Гигиенические факторы '
+            'Варианты ответа: MatchingTable v.1.0.2'
+        ),
+        'answersRaw': [],
+    }
+
+    # 1. Stage A with two conflicting tables -> MUST return None despite 95 vs 2 popularity!
+    assert Database._pick_best_table_label_candidate(
+        noisy_item,
+        [cand_popular, cand_conflicting],
+        exclude_test_key='t_physcult',
+        min_matched=2,
+        min_coverage=0.5,
+        allow_single_table_fallback=True,
+    ) is None
+
+    # 2. Stage B (course_id) with two conflicting tables -> MUST return None!
+    assert Database._pick_best_table_label_candidate(
+        noisy_item,
+        [cand_popular, {**cand_conflicting, 'test_key': 't_other'}],
+        exclude_test_key='t_new',
+        min_matched=3,
+        min_coverage=0.70,
+        allow_single_table_fallback=False,
+    ) is None
+
+    # 3. Compatible duplicates of the SAME table (same labels AND compatible mappings) -> MAY return best verified!
+    picked = Database._pick_best_table_label_candidate(
+        noisy_item,
+        [cand_compatible_dup, cand_popular],
+        exclude_test_key='t_physcult',
+        min_matched=2,
+        min_coverage=0.5,
+        allow_single_table_fallback=True,
+    )
+    assert picked is not None
+    assert picked['question_key'] == 'q_table_v1'
+
+    # 4. Partial 1-row structured answer with empty prompt against 3-row table -> 1/3 = 33% < 50% -> MUST NOT match!
+    partial_one_row_item = {
+        'questionKey': 'q_partial_row',
+        'promptRaw': '',
+        'answersRaw': ['Физические упражнения / Примеры средств физической культуры: бег'],
+    }
+    assert Database._pick_best_table_label_candidate(
+        partial_one_row_item,
+        [cand_popular],
+        exclude_test_key='t_physcult',
+        min_matched=2,
+        min_coverage=0.5,
+        allow_single_table_fallback=True,
+    ) is None
+
+    # 5. Two unanswered promptless tables on the same page against 1 answered table -> MUST NOT blindly map both!
+    empty_item = {'questionKey': 'q_empty_1', 'promptRaw': '', 'answersRaw': []}
+    assert Database._pick_best_table_label_candidate(
+        empty_item,
+        [cand_popular],
+        exclude_test_key='t_physcult',
+        min_matched=2,
+        min_coverage=0.5,
+        allow_single_table_fallback=True,
+        total_table_queries_in_test=2,
+    ) is None
+
+
+# ── 13. Codex P2 Regression: Full SHA-256 clientId digest & actorHash storage ──
+
+
+@pytest.mark.asyncio
+async def test_recover_v2_quarantine_full_client_id_digest_and_legacy_counter():
+    """Two 128-char clientIds sharing the same 64-char prefix MUST stay distinct participants."""
+    shared_prefix = 'a' * 64
+    cid_1 = shared_prefix + ('1' * 64)
+    cid_2 = shared_prefix + ('2' * 64)
+    assert len(cid_1) == 128 and len(cid_2) == 128
+
+    base_q = {
+        'questionKey': 'q2_shared_table',
+        'prompt': '',
+        'questionType': 'drag_table',
+        'parseConfidence': 0.25,
+        'verified': True,
+        'isCorrect': True,
+        'course': {'courseId': 'course-v1:urfu+PhysCult+fall_2026'},
+        'answers': [
+            {'answerKey': 'm:c1:a1', 'answerText': 'Строка 1: Ответ 1', 'selected': True, 'correct': True, 'inputType': 'matching-table'},
+            {'answerKey': 'm:c2:a2', 'answerText': 'Строка 2: Ответ 2', 'selected': True, 'correct': True, 'inputType': 'matching-table'},
+        ],
+    }
+    rows = [
+        {'id': 10, 'test_key': 't1', 'question_key': 'q2_shared_table', 'course_id': 'c1', 'vertical_id': 'v1', 'reason': 'empty_prompt', 'prompt_preview': '', 'question_type': 'drag_table', 'parser_version': 'v2', 'parser_source': 'live_dom', 'parse_confidence': 0.25, 'payload': {'question': base_q, 'client': {'clientId': cid_1}}, 'created_at': None},
+        {'id': 11, 'test_key': 't1', 'question_key': 'q2_shared_table', 'course_id': 'c1', 'vertical_id': 'v1', 'reason': 'empty_prompt', 'prompt_preview': '', 'question_type': 'drag_table', 'parser_version': 'v2', 'parser_source': 'live_dom', 'parse_confidence': 0.25, 'payload': {'question': base_q, 'client': {'clientId': cid_2}}, 'created_at': None},
+        # Legacy anonymous row with no clientId/sessionId/actorHash
+        {'id': 12, 'test_key': 't1', 'question_key': 'q2_shared_table', 'course_id': 'c1', 'vertical_id': 'v1', 'reason': 'empty_prompt', 'prompt_preview': '', 'question_type': 'drag_table', 'parser_version': 'v2', 'parser_source': 'live_dom', 'parse_confidence': 0.25, 'payload': {'question': base_q, 'client': {}}, 'created_at': None},
+    ]
+    state_store: dict[tuple[str, str, str], dict[str, Any]] = {}
+    verified_totals: dict[str, int] = {}
+    seen_pkeys: list[str] = []
+
+    def handler(op, sql, args):
+        _assert_sql_placeholders_match(sql, args)
+        if op == 'fetch' and 'FROM openedu_v2_parse_reports' in sql:
+            return rows
+        if op == 'fetchrow' and 'FROM openedu_v2_participant_question_state' in sql:
+            return state_store.get((args[0], args[1], args[2]))
+        if op == 'execute' and 'INSERT INTO openedu_v2_answers' in sql:
+            verified_totals[args[2]] = verified_totals.get(args[2], 0) + int(args[9])
+        if op == 'execute' and 'INSERT INTO openedu_v2_participant_question_state' in sql:
+            seen_pkeys.append(str(args[1]))
+            state_store[(args[0], args[1], args[2])] = {
+                'selected_answer_keys': list(args[4]),
+                'verified_answer_keys': list(args[5]),
+                'incorrect_answer_keys': list(args[6]),
+                'is_correct': bool(args[7]),
+            }
+        if op == 'execute' and 'UPDATE openedu_v2_parse_reports' in sql:
+            return f'UPDATE {len(args[0])}'
+        return None
+
+    db = Database()
+    db.pool = FakePool(FakeConnection(handler))
+    res = await db.recover_v2_quarantine(dry_run=False)
+
+    assert res['unique_recoverable_attempts'] == 3
+    assert res['legacy_anonymous_actor_rows'] == 1
+    assert len(set(seen_pkeys)) == 3  # cid_1, cid_2, and legacy anonymous are ALL distinct!
+    assert verified_totals['m:c1:a1'] == 3
+    assert verified_totals['m:c2:a2'] == 3
+
+
+@pytest.mark.asyncio
+async def test_upsert_v2_quarantine_stores_actor_hash_in_payload():
+    saved_payloads: list[dict[str, Any]] = []
+
+    def handler(op, sql, args):
+        _assert_sql_placeholders_match(sql, args)
+        if op == 'fetchval' and 'INSERT INTO openedu_v2_attempts' in sql:
+            return 303
+        if op == 'execute' and 'INSERT INTO openedu_v2_parse_reports' in sql:
+            saved_payloads.append(json.loads(args[10]))
+        return None
+
+    db = Database()
+    db.pool = FakePool(FakeConnection(handler))
+    res = await db.upsert_openedu_v2_attempt(
+        {
+            'source': 'extension',
+            'completed': False,
+            'context': {
+                'host': 'courses.openedu.ru',
+                'path': '/xblock/test',
+                'fullUrl': 'https://courses.openedu.ru/xblock/test',
+                'title': 'Test',
+                'testKey': 't_q',
+                'participantKey': 'p_real_actor',
+            },
+            'client': {
+                'platform': 'openedu',
+                'extensionVersion': '3.2.0',
+                'buildId': 'b320',
+                'parserVersion': 'openedu-parser-v2.0.0',
+                'clientId': 'cid',
+                'sessionId': 'sid',
+            },
+            'questions': [
+                {
+                    'questionKey': 'q_empty',
+                    'prompt': '',
+                    'questionType': 'drag_table',
+                    'parseConfidence': 0.25,
+                    'isCorrect': False,
+                    'answers': [],
+                }
+            ],
+        },
+        user_id=42,
+    )
+    assert res['quarantined'] == 1
+    assert len(saved_payloads) == 1
+    assert isinstance(saved_payloads[0].get('actorHash'), str)
+    assert len(saved_payloads[0]['actorHash']) == 32

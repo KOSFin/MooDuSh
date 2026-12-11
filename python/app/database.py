@@ -449,6 +449,21 @@ def extract_table_label_units(answer_texts: list[str]) -> set[str]:
     return units
 
 
+def extract_table_answer_mappings(answer_texts: list[str]) -> dict[str, set[str]]:
+    mappings: dict[str, set[str]] = {}
+    for raw_text in answer_texts or []:
+        cleaned = sanitize_answer_text(str(raw_text or ''))
+        if ':' not in cleaned:
+            continue
+        left, right = cleaned.split(':', 1)
+        left_norm = normalize_prompt(left)
+        right_norm = normalize_answer_text(right)
+        if not left_norm or not right_norm:
+            continue
+        mappings.setdefault(left_norm, set()).add(right_norm)
+    return mappings
+
+
 def is_generic_or_empty_table_prompt(prompt: str) -> bool:
     norm = normalize_prompt(sanitize_table_prompt(prompt, []))
     if not norm:
@@ -2670,6 +2685,7 @@ class Database:
                     )
                     if quarantine_reason:
                         quarantined += 1
+                        actor_hash = hashlib.sha256(actor_key.encode('utf-8')).hexdigest()[:32]
                         await conn.execute(
                             """
                             INSERT INTO openedu_v2_parse_reports
@@ -2686,7 +2702,7 @@ class Database:
                             str(client.get('parserVersion') or ''),
                             str(question.get('parserSource') or ''),
                             float(question.get('parseConfidence') or 0),
-                            self._safe_json({'question': question, 'client': client}),
+                            self._safe_json({'question': question, 'client': client, 'actorHash': actor_hash}),
                         )
                         continue
 
@@ -3007,6 +3023,30 @@ class Database:
             }
         return stats_by_pair, order_by_pair
 
+    @staticmethod
+    def _are_table_candidates_compatible(
+        units_a: frozenset[str],
+        mappings_a: dict[str, set[str]],
+        units_b: frozenset[str],
+        mappings_b: dict[str, set[str]],
+    ) -> bool:
+        if not units_a or units_a != units_b:
+            return False
+        if not mappings_a or not mappings_b:
+            return False
+        common_keys = set(mappings_a.keys()) & set(mappings_b.keys())
+        if not common_keys:
+            return False
+        min_keys = min(len(mappings_a), len(mappings_b))
+        if len(common_keys) * 2 < min_keys:
+            return False
+        for key in common_keys:
+            vals_a = mappings_a[key]
+            vals_b = mappings_b[key]
+            if not (vals_a <= vals_b or vals_b <= vals_a):
+                return False
+        return True
+
     @classmethod
     def _pick_best_table_label_candidate(
         cls,
@@ -3017,6 +3057,7 @@ class Database:
         min_matched: int,
         min_coverage: float,
         allow_single_table_fallback: bool,
+        total_table_queries_in_test: int = 1,
     ) -> Any | None:
         eligible = [
             cand for cand in (candidates or [])
@@ -3027,7 +3068,9 @@ class Database:
 
         prompt_raw = str(item.get('promptRaw') or '')
         answers_raw = list(item.get('answersRaw') or [])
-        incoming_prompt_norm = normalize_prompt(sanitize_table_prompt(prompt_raw, [])) if prompt_raw else ''
+        has_substantive_prompt = not is_generic_or_empty_table_prompt(prompt_raw)
+        incoming_prompt_norm = normalize_prompt(sanitize_table_prompt(prompt_raw, [])) if has_substantive_prompt else ''
+        incoming_mappings = extract_table_answer_mappings(answers_raw)
         incoming_answer_norms: set[str] = set()
         for ans in answers_raw:
             ans_clean = sanitize_answer_text(str(ans or ''))
@@ -3051,71 +3094,120 @@ class Database:
                     if len(part_norm) >= 3:
                         incoming_answer_norms.add(part_norm)
 
-        scored: list[tuple[tuple[float, int, int, int, int, int], frozenset[str], Any]] = []
-        units_by_cand: list[tuple[frozenset[str], Any]] = []
+        scored: list[tuple[tuple[int, float, int, int, int, int, int], frozenset[str], dict[str, set[str]], Any]] = []
+        parsed_eligible: list[tuple[frozenset[str], dict[str, set[str]], Any]] = []
         for cand in eligible:
-            cand_units = frozenset(extract_table_label_units(list(cls._row_get(cand, 'answer_texts', []) or [])))
-            units_by_cand.append((cand_units, cand))
+            cand_texts = list(cls._row_get(cand, 'answer_texts', []) or [])
+            cand_units = frozenset(extract_table_label_units(cand_texts))
+            cand_mappings = extract_table_answer_mappings(cand_texts)
+            parsed_eligible.append((cand_units, cand_mappings, cand))
             if not cand_units:
                 continue
-            matched_count = 0
+
+            matched_units_count = 0
             for unit in cand_units:
                 if (
                     unit in incoming_answer_norms
                     or (incoming_prompt_norm and unit in incoming_prompt_norm)
                     or (len(unit) >= 5 and any(unit in a_norm for a_norm in incoming_answer_norms))
                 ):
-                    matched_count += 1
+                    matched_units_count += 1
             total_units = len(cand_units)
-            coverage = matched_count / total_units if total_units > 0 else 0.0
-            single_unit_ok = (
-                allow_single_table_fallback
-                and total_units == 1
-                and matched_count == 1
-                and len(next(iter(cand_units))) >= 6
-            )
-            if (matched_count >= min_matched and coverage >= min_coverage) or single_unit_ok:
+            unit_coverage = matched_units_count / total_units if total_units > 0 else 0.0
+
+            matched_full_labels = 0
+            full_pair_hits = 0
+            for left_norm, right_vals in cand_mappings.items():
+                if (
+                    left_norm in incoming_mappings
+                    or left_norm in incoming_answer_norms
+                    or (incoming_prompt_norm and left_norm in incoming_prompt_norm)
+                ):
+                    matched_full_labels += 1
+                if left_norm in incoming_mappings and (incoming_mappings[left_norm] & right_vals):
+                    full_pair_hits += 1
+
+            # When matching solely from structured partial answers without a substantive prompt,
+            # require distinct full cell labels to meet the threshold so a single row + shared
+            # column header cannot inflate coverage across a multi-row table.
+            if not has_substantive_prompt and incoming_mappings:
+                label_total = len(cand_mappings)
+                label_coverage = matched_full_labels / label_total if label_total > 0 else 0.0
+                qualifies = (
+                    (matched_full_labels >= min_matched and label_coverage >= min_coverage)
+                    or (allow_single_table_fallback and label_total == 1 and matched_full_labels == 1)
+                )
+                effective_coverage = label_coverage
+                effective_matched = matched_full_labels
+            else:
+                single_unit_ok = (
+                    allow_single_table_fallback
+                    and total_units == 1
+                    and matched_units_count == 1
+                    and len(next(iter(cand_units))) >= 6
+                )
+                qualifies = (
+                    (matched_units_count >= min_matched and unit_coverage >= min_coverage)
+                    or single_unit_ok
+                )
+                effective_coverage = unit_coverage
+                effective_matched = matched_units_count
+
+            if qualifies:
                 verified_sum = int(cls._row_get(cand, 'verified_sum', 0) or 0)
                 completed_cnt = int(cls._row_get(cand, 'completed_count', 0) or 0)
                 fallback_sum = int(cls._row_get(cand, 'fallback_sum', 0) or 0)
                 rank = (
-                    round(coverage, 4),
-                    matched_count,
+                    full_pair_hits,
+                    round(effective_coverage, 4),
+                    effective_matched,
                     1 if verified_sum > 0 else 0,
                     verified_sum,
                     completed_cnt,
                     fallback_sum,
                 )
-                scored.append((rank, cand_units, cand))
+                scored.append((rank, cand_units, cand_mappings, cand))
 
         if scored:
             scored.sort(key=lambda entry: entry[0], reverse=True)
-            top_rank, top_units, top_cand = scored[0]
-            if not allow_single_table_fallback and len(scored) > 1:
-                second_rank, second_units, _ = scored[1]
-                if (
-                    second_rank[0] == top_rank[0]
-                    and second_rank[1] == top_rank[1]
-                    and second_units != top_units
-                ):
+            top_rank, top_units, top_mappings, top_cand = scored[0]
+            # Strict ambiguity guard in BOTH Stage A and Stage B: popularity (verified_sum /
+            # completed_count) must NEVER pick between incompatible tables with equal structural match.
+            for other_rank, other_units, other_mappings, _ in scored[1:]:
+                top_structurally_strictly_better = (
+                    top_rank[0] > other_rank[0]
+                    or (top_rank[1] > other_rank[1] and top_rank[2] >= other_rank[2])
+                    or (top_rank[1] >= other_rank[1] and top_rank[2] > other_rank[2])
+                )
+                if top_structurally_strictly_better:
+                    continue
+                if not cls._are_table_candidates_compatible(top_units, top_mappings, other_units, other_mappings):
                     return None
             return top_cand
 
-        if allow_single_table_fallback and is_generic_or_empty_table_prompt(prompt_raw):
-            incoming_table_units = extract_table_label_units(answers_raw)
-            if len(incoming_table_units) < 2:
-                distinct_non_empty_sets = {u for u, _ in units_by_cand if u}
-                if len(eligible) == 1 or len(distinct_non_empty_sets) == 1:
-                    best_single = max(
-                        eligible,
-                        key=lambda cand: (
-                            1 if int(cls._row_get(cand, 'verified_sum', 0) or 0) > 0 else 0,
-                            int(cls._row_get(cand, 'verified_sum', 0) or 0),
-                            int(cls._row_get(cand, 'completed_count', 0) or 0),
-                            int(cls._row_get(cand, 'fallback_sum', 0) or 0),
-                        ),
-                    )
-                    return best_single
+        if (
+            allow_single_table_fallback
+            and not has_substantive_prompt
+            and not incoming_mappings
+            and len(extract_table_label_units(answers_raw)) == 0
+            and total_table_queries_in_test <= 1
+        ):
+            if len(parsed_eligible) == 1:
+                return parsed_eligible[0][2]
+            first_units, first_mappings, _ = parsed_eligible[0]
+            if all(
+                cls._are_table_candidates_compatible(first_units, first_mappings, u, m)
+                for u, m, _ in parsed_eligible[1:]
+            ):
+                return max(
+                    eligible,
+                    key=lambda cand: (
+                        1 if int(cls._row_get(cand, 'verified_sum', 0) or 0) > 0 else 0,
+                        int(cls._row_get(cand, 'verified_sum', 0) or 0),
+                        int(cls._row_get(cand, 'completed_count', 0) or 0),
+                        int(cls._row_get(cand, 'fallback_sum', 0) or 0),
+                    ),
+                )
 
         return None
 
@@ -3467,6 +3559,7 @@ class Database:
 
                 same_test_table_matches: dict[str, tuple[dict[str, Any], Any]] = {}
                 remaining_table_missing: list[dict[str, Any]] = []
+                total_table_queries_in_test = len(table_missing)
                 for item in table_missing:
                     best = self._pick_best_table_label_candidate(
                         item,
@@ -3475,6 +3568,7 @@ class Database:
                         min_matched=2,
                         min_coverage=0.5,
                         allow_single_table_fallback=True,
+                        total_table_queries_in_test=total_table_queries_in_test,
                     )
                     if best is not None:
                         same_test_table_matches[item['questionKey']] = (item, best)
@@ -5147,11 +5241,13 @@ class Database:
         *,
         dry_run: bool = True,
         limit: int = 5000,
+        after_id: int = 0,
         reasons: list[str] | None = None,
         question_types: list[str] | None = None,
     ) -> dict[str, Any]:
         assert self.pool is not None
         safe_limit = max(1, min(int(limit or 5000), 5000))
+        safe_after_id = max(0, int(after_id or 0))
         clean_reasons = [str(r).strip() for r in (reasons or []) if str(r or '').strip()]
         clean_qtypes = [str(t).strip().lower() for t in (question_types or []) if str(t or '').strip()]
 
@@ -5164,15 +5260,21 @@ class Database:
                        payload, created_at
                 FROM openedu_v2_parse_reports
                 WHERE recovered_at IS NULL
-                  AND ($1::text[] = '{}' OR reason = ANY($1::text[]))
-                  AND ($2::text[] = '{}' OR question_type = ANY($2::text[]))
+                  AND id > $1
+                  AND ($2::text[] = '{}' OR reason = ANY($2::text[]))
+                  AND ($3::text[] = '{}' OR question_type = ANY($3::text[]))
                 ORDER BY id ASC
-                LIMIT $3
+                LIMIT $4
                 """,
+                safe_after_id,
                 clean_reasons,
                 clean_qtypes,
                 safe_limit,
             )
+
+            max_seen_id = max((int(r['id']) for r in rows), default=safe_after_id)
+            has_more = len(rows) == safe_limit
+            next_cursor = max_seen_id if has_more else None
 
             seen_dedup_keys: set[tuple[Any, ...]] = set()
             recoverable_report_ids: list[int] = []
@@ -5185,6 +5287,7 @@ class Database:
             duplicates_collapsed = 0
             recovered_answers = 0
             verified_answers = 0
+            legacy_anonymous_actor_rows = 0
 
             for row in rows:
                 row_id = int(row['id'])
@@ -5242,8 +5345,20 @@ class Database:
                     skipped_by_reason[key] = skipped_by_reason.get(key, 0) + 1
                     continue
 
-                actor_raw = str(client.get('clientId') or client.get('sessionId') or '').strip() or 'quarantine_actor'
-                participant_key = f'qrec:{actor_raw[:64]}'
+                actor_hash_stored = str(payload_obj.get('actorHash') or '').strip()
+                client_id_raw = str(client.get('clientId') or '').strip()
+                session_id_raw = str(client.get('sessionId') or '').strip()
+                if actor_hash_stored:
+                    actor_source = 'actor_hash:' + actor_hash_stored
+                elif client_id_raw:
+                    actor_source = 'client:' + client_id_raw
+                elif session_id_raw:
+                    actor_source = 'session:' + session_id_raw
+                else:
+                    actor_source = 'legacy:anonymous'
+                    legacy_anonymous_actor_rows += 1
+                actor_digest = hashlib.sha256(actor_source.encode('utf-8')).hexdigest()[:32]
+                participant_key = f'qrec:{actor_digest}'
                 is_correct = bool(question.get('isCorrect'))
                 answer_sig = tuple(
                     sorted(
@@ -5251,7 +5366,7 @@ class Database:
                         for entry in selected_or_correct
                     )
                 )
-                dedup_key = (actor_raw, test_key, question_key, is_correct, answer_sig)
+                dedup_key = (actor_digest, test_key, question_key, is_correct, answer_sig)
                 recoverable_report_ids.append(row_id)
 
                 orig_reason = str(row['reason'] or 'unknown')
@@ -5531,10 +5646,14 @@ class Database:
             'ok': True,
             'dry_run': bool(dry_run),
             'limit': safe_limit,
+            'after_id': safe_after_id,
+            'next_cursor': next_cursor,
+            'has_more': has_more,
             'scanned': len(rows),
             'recoverable_reports': len(recoverable_report_ids),
             'unique_recoverable_attempts': len(work_items),
             'duplicates_collapsed': duplicates_collapsed,
+            'legacy_anonymous_actor_rows': legacy_anonymous_actor_rows,
             'unique_questions': len(unique_questions),
             'recovered_answers': recovered_answers,
             'verified_answers': verified_answers,
