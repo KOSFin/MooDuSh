@@ -39,6 +39,26 @@ _NORM_PUNCT_RE = re.compile(r'[^\w\s]', re.UNICODE)
 _NORM_WS_RE = re.compile(r'\s+')
 _ZERO_WIDTH_RE = re.compile(r'[\u200b-\u200f\ufeff]')
 _QUESTION_UI_RE = re.compile(r'(\|\*\~?\??|\?+\s*(?=MooDuSh|Вставить)|похож\.)', re.IGNORECASE)
+_MATCHING_TABLE_VERSION_RE = re.compile(r'\bMatchingTable\s+v\.?\d+(?:\.\d+)*\b', re.IGNORECASE)
+_TABLE_ANSWER_BANK_RE = re.compile(r'\bВарианты\s+ответ(?:а|ов)\s*:', re.IGNORECASE)
+_TABLE_QUESTION_TYPES = frozenset({'drag_table', 'matching_table', 'drag_order'})
+_TABLE_FALLBACK_TYPES = frozenset({'drag_table', 'matching_table'})
+_STRUCTURED_CHOICE_TYPES = frozenset({'single_choice', 'multiple_choice', 'select'})
+_WHOLE_GROUP_GRADED_TYPES = frozenset({'multiple_choice', 'drag_table', 'matching_table', 'drag_order'})
+_TABLE_LABEL_STOPWORDS = frozenset({
+    'ячейка', 'ответ', 'ответы', 'вариант', 'варианты', 'значение',
+    'пример', 'таблица', 'строка', 'колонка', 'элемент', 'элементы',
+    'пункт', 'вопрос', 'задание',
+})
+_GENERIC_TABLE_PROMPT_RE = re.compile(
+    r'^(?:'
+    r'(?:вопрос|задание|question|task)\s*#?\d+'
+    r'|(?:сопоставьте|соотнесите)(?:\s+(?:элементы|понятия|термины|утверждения|варианты|пары))?'
+    r'|установите\s+соответствие'
+    r'|расположите\s+в\s+правильном\s+порядке'
+    r')$',
+    re.IGNORECASE,
+)
 _CSS_DECLARATION_RE = re.compile(
     r'\b(?:align-items|animation|background(?:-color)?|border(?:-(?:color|radius|top-color))?|box-sizing|color|display|font(?:-size|-weight)?|height|justify-content|line-height|margin(?:-(?:bottom|left|right|top))?|max-width|min-height|opacity|overflow|padding(?:-(?:bottom|left|right|top))?|pointer-events|position|text-align|transform|transition|width|z-index)\s*:',
     re.IGNORECASE,
@@ -264,6 +284,7 @@ def normalize_tex_math_text(value: Any) -> str:
 def _strip_question_ui_phrases(value: str) -> str:
     text = _ZERO_WIDTH_RE.sub(' ', str(value or ''))
     text = _QUESTION_UI_RE.sub(' ', text)
+    text = _MATCHING_TABLE_VERSION_RE.sub(' ', text)
     for phrase in _QUESTION_UI_PHRASES:
         text = re.sub(re.escape(phrase), ' ', text, flags=re.IGNORECASE)
     return text
@@ -271,7 +292,7 @@ def _strip_question_ui_phrases(value: str) -> str:
 
 def _has_question_ui_artifact(value: str) -> bool:
     text = str(value or '')
-    if _QUESTION_UI_RE.search(text):
+    if _QUESTION_UI_RE.search(text) or _MATCHING_TABLE_VERSION_RE.search(text):
         return True
     lowered = text.lower()
     return any(phrase.lower() in lowered for phrase in _QUESTION_UI_PHRASES)
@@ -371,7 +392,159 @@ def sanitize_question_prompt(prompt: str, answer_texts: list[str] | None = None)
     text = re.sub(r'\s+([?.!,;:])', r'\1', text)
 
     cleaned = collapse_whitespace(text)
+    if not cleaned and _MATCHING_TABLE_VERSION_RE.search(raw):
+        return ''
     return cleaned or raw
+
+
+def sanitize_table_prompt(prompt: str, answer_texts: list[str] | None = None) -> str:
+    raw = normalize_tex_math_text(prompt)
+    if not raw:
+        return ''
+    stripped = _MATCHING_TABLE_VERSION_RE.sub(' ', raw)
+    stripped = _TABLE_ANSWER_BANK_RE.sub(' ', stripped)
+    stripped = collapse_whitespace(stripped)
+    if not stripped:
+        return ''
+    return sanitize_question_prompt(stripped, answer_texts)
+
+
+def extract_table_cell_labels(answer_texts: list[str]) -> list[str]:
+    by_norm: dict[str, str] = {}
+    for raw_text in answer_texts or []:
+        cleaned = sanitize_answer_text(str(raw_text or ''))
+        if ':' not in cleaned:
+            continue
+        prefix = collapse_whitespace(cleaned.split(':', 1)[0])
+        if len(prefix) < 2:
+            continue
+        norm = normalize_answer_text(prefix)
+        if not norm or norm.isdigit() or norm in _TABLE_LABEL_STOPWORDS:
+            continue
+        if norm not in by_norm:
+            by_norm[norm] = prefix
+    return [by_norm[k] for k in sorted(by_norm.keys())]
+
+
+def extract_table_label_units(answer_texts: list[str]) -> set[str]:
+    units: set[str] = set()
+    for raw_text in answer_texts or []:
+        cleaned = sanitize_answer_text(str(raw_text or ''))
+        if ':' not in cleaned:
+            continue
+        prefix = collapse_whitespace(cleaned.split(':', 1)[0])
+        if not prefix:
+            continue
+        parts = [collapse_whitespace(part) for part in re.split(r'\s*[/|]\s*', prefix) if collapse_whitespace(part)]
+        added = False
+        for part in parts:
+            norm = normalize_prompt(part)
+            if len(norm) >= 3 and not norm.isdigit() and norm not in _TABLE_LABEL_STOPWORDS:
+                units.add(norm)
+                added = True
+        if not added:
+            norm_full = normalize_prompt(prefix)
+            if len(norm_full) >= 3 and not norm_full.isdigit() and norm_full not in _TABLE_LABEL_STOPWORDS:
+                units.add(norm_full)
+    return units
+
+
+def is_generic_or_empty_table_prompt(prompt: str) -> bool:
+    norm = normalize_prompt(sanitize_table_prompt(prompt, []))
+    if not norm:
+        return True
+    return bool(_GENERIC_TABLE_PROMPT_RE.match(norm))
+
+
+def infer_v2_question_type(raw_question_type: str, raw_answer_entries: list[dict[str, Any]]) -> str:
+    qtype = str(raw_question_type or 'unknown').strip().lower()
+    if qtype not in {'', 'unknown', 'unsupported'}:
+        return qtype
+    entries = [e for e in (raw_answer_entries or []) if isinstance(e, dict)]
+    if not entries:
+        return qtype or 'unknown'
+    input_types = {str(e.get('input_type') or e.get('inputType') or '').strip().lower() for e in entries}
+    input_types.discard('')
+    if input_types & {'drag-table', 'matching-table'}:
+        return 'drag_table'
+    if 'drag-order' in input_types:
+        return 'drag_order'
+    if 'checkbox' in input_types:
+        return 'multiple_choice'
+    if 'radio' in input_types:
+        return 'single_choice'
+    if 'select' in input_types:
+        return 'select'
+    if 'text' in input_types and any(collapse_whitespace(e.get('answer_text') or e.get('answerText') or '') for e in entries):
+        return 'text_input'
+    if input_types == {'label'}:
+        return 'unknown'
+    pair_entries = [
+        e for e in entries
+        if ':' in str(e.get('answer_text') or e.get('answerText') or '')
+        and all(
+            collapse_whitespace(part)
+            for part in str(e.get('answer_text') or e.get('answerText') or '').split(':', 1)
+        )
+    ]
+    if len(pair_entries) >= 2 and len(pair_entries) == len(entries) and any(
+        bool(e.get('selected')) or bool(e.get('correct')) for e in pair_entries
+    ):
+        return 'drag_table'
+    return qtype or 'unknown'
+
+
+def synthesize_v2_prompt(
+    question_key: str,
+    question_type: str,
+    raw_answer_entries: list[dict[str, Any]],
+    *,
+    is_correct: bool = False,
+    verified: bool = False,
+    completed: bool = False,
+) -> tuple[str, str, bool]:
+    qkey = str(question_key or '').strip()
+    qtype = str(question_type or 'unknown').strip().lower()
+    entries = [e for e in (raw_answer_entries or []) if isinstance(e, dict)]
+    non_empty_texts = [
+        sanitize_answer_text(str(e.get('answer_text') or e.get('answerText') or ''))
+        for e in entries
+    ]
+    non_empty_texts = [t for t in non_empty_texts if t and not looks_like_css_noise_text(t)]
+    if not qkey or len(qkey) < 3 or not non_empty_texts:
+        return '', '', False
+
+    has_positive_signal = bool(is_correct or verified or completed)
+    has_selected = any(bool(e.get('selected')) or bool(e.get('correct')) for e in entries)
+    unique_answers = sorted(
+        {t for t in non_empty_texts},
+        key=lambda t: (normalize_answer_text(t), t),
+    )
+
+    if qtype in _TABLE_QUESTION_TYPES:
+        cell_labels = extract_table_cell_labels(non_empty_texts)
+        if cell_labels:
+            prompt = ('Таблица соответствия: ' + ' | '.join(cell_labels))[:240].rstrip(' |')
+            prompt_norm = normalize_prompt(prompt) if len(cell_labels) >= 2 else ''
+            return prompt, prompt_norm, True
+        if has_positive_signal or has_selected or len(unique_answers) >= 2:
+            prefix = 'Порядок элементов: ' if qtype == 'drag_order' else 'Таблица соответствия: '
+            prompt = (prefix + ' | '.join(unique_answers))[:240].rstrip(' |')
+            prompt_norm = normalize_prompt(prompt) if len(unique_answers) >= 2 else ''
+            return prompt, prompt_norm, True
+        return '', '', False
+
+    if qtype in _STRUCTURED_CHOICE_TYPES:
+        if len(qkey) >= 6 and (has_positive_signal or has_selected or len(unique_answers) >= 2):
+            return f'Вопрос без текста ({qkey[:16]})', '', True
+        return '', '', False
+
+    if qtype == 'text_input':
+        if len(qkey) >= 6 and has_positive_signal:
+            return f'Текстовый ввод ({qkey[:16]})', '', True
+        return '', '', False
+
+    return '', '', False
 
 
 def sanitize_answer_text(answer_text: str) -> str:
@@ -953,6 +1126,8 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_course_fingerprint ON openedu_v2_questions (course_id, question_fingerprint) WHERE course_id != '' AND question_fingerprint != '';
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_test_prompt_norm ON openedu_v2_questions (test_key, md5(prompt_norm)) WHERE prompt_norm != '';
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_course_prompt_norm ON openedu_v2_questions (course_id, md5(prompt_norm)) WHERE course_id != '' AND prompt_norm != '';
+                CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_test_type ON openedu_v2_questions (test_key, question_type);
+                CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_course_type ON openedu_v2_questions (course_id, question_type) WHERE course_id != '';
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_answers_norm ON openedu_v2_answers (test_key, question_key, answer_norm) WHERE answer_norm != '';
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_attempts_test ON openedu_v2_attempts (test_key, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_openedu_v2_attempts_user_created ON openedu_v2_attempts (user_id, created_at DESC);
@@ -996,6 +1171,8 @@ class Database:
                 "ALTER TABLE openedu_v2_answers ADD COLUMN IF NOT EXISTS extension_version TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE openedu_v2_answers ADD COLUMN IF NOT EXISTS build_id TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE openedu_v2_answers ADD COLUMN IF NOT EXISTS parser_version TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE openedu_v2_parse_reports ADD COLUMN IF NOT EXISTS recovered_at TIMESTAMPTZ DEFAULT NULL",
+                "CREATE INDEX IF NOT EXISTS idx_openedu_v2_parse_reports_unrecovered ON openedu_v2_parse_reports (reason, question_type, id) WHERE recovered_at IS NULL",
             ]:
                 await conn.execute(stmt)
 
@@ -2129,23 +2306,95 @@ class Database:
 
     # ── OpenEdu V2 attempts ───────────────────────────────────────
 
-    def _v2_question_quarantine_reason(self, question: dict[str, Any], answer_texts: list[str]) -> str:
+    def _prepare_v2_question_for_storage(
+        self,
+        question: dict[str, Any],
+        raw_answer_entries: list[dict[str, Any]],
+        *,
+        completed: bool = False,
+    ) -> dict[str, Any]:
+        question_key = str(question.get('questionKey') or '').strip()
+        raw_type = str(question.get('questionType') or 'unknown').strip().lower()
+        question_type = infer_v2_question_type(raw_type, raw_answer_entries)
+        answer_texts = [
+            entry['answer_text']
+            for entry in raw_answer_entries
+            if entry['answer_text'] and entry['input_type'] != 'text'
+        ]
+        raw_prompt_str = str(question.get('prompt') or '')
+        if question_type in _TABLE_QUESTION_TYPES or _MATCHING_TABLE_VERSION_RE.search(raw_prompt_str):
+            prompt_raw = sanitize_table_prompt(raw_prompt_str, answer_texts)
+        else:
+            prompt_raw = sanitize_question_prompt(raw_prompt_str, answer_texts)
+
+        prompt_synthesized = False
+        if not prompt_raw:
+            synth_prompt, synth_norm, rescued = synthesize_v2_prompt(
+                question_key,
+                question_type,
+                raw_answer_entries,
+                is_correct=bool(question.get('isCorrect')),
+                verified=bool(question.get('verified')),
+                completed=completed,
+            )
+            if rescued:
+                prompt_raw = synth_prompt
+                prompt_norm = synth_norm
+                prompt_synthesized = True
+            else:
+                prompt_norm = ''
+        else:
+            prompt_norm = normalize_prompt(prompt_raw)
+
+        return {
+            'question_type': question_type,
+            'answer_texts': answer_texts,
+            'prompt_raw': prompt_raw,
+            'prompt_norm': prompt_norm,
+            'prompt_synthesized': prompt_synthesized,
+        }
+
+    def _v2_question_quarantine_reason(
+        self,
+        question: dict[str, Any],
+        answer_texts: list[str],
+        *,
+        prompt_synthesized: bool = False,
+        completed: bool = False,
+    ) -> str:
         prompt = collapse_whitespace(question.get('prompt', ''))
         confidence = float(question.get('parseConfidence') or 0)
-        question_type = str(question.get('questionType') or 'unknown').strip().lower()
+        raw_answers = question.get('answers') or []
+        question_type = infer_v2_question_type(
+            str(question.get('questionType') or 'unknown').strip().lower(),
+            raw_answers,
+        )
+        rescued_promptless = prompt_synthesized
         if not prompt:
-            return 'empty_prompt'
+            synth_prompt, _, rescued = synthesize_v2_prompt(
+                str(question.get('questionKey') or '').strip(),
+                question_type,
+                raw_answers,
+                is_correct=bool(question.get('isCorrect')),
+                verified=bool(question.get('verified')),
+                completed=completed,
+            )
+            if rescued and synth_prompt:
+                prompt = synth_prompt
+                rescued_promptless = True
+            else:
+                return 'empty_prompt'
         if looks_like_css_noise_text(prompt):
             return 'css_prompt_noise'
         if len(prompt) > 12000:
             return 'prompt_too_large'
         if question_type in {'', 'unknown', 'unsupported'}:
             return 'unknown_question_type'
-        if confidence < 0.45:
+        min_confidence = 0.20 if rescued_promptless else 0.45
+        if confidence < min_confidence:
             return 'low_confidence'
         if len(answer_texts) > 500:
             return 'too_many_answers'
-        raw_answers = question.get('answers') or []
         selected_count = sum(
             1
             for item in raw_answers
@@ -2401,15 +2650,24 @@ class Database:
                     await self._upsert_openedu_v2_hierarchy(conn, context, course, cache=hierarchy_cache)
                     answers = question.get('answers', [])
                     raw_answer_entries = self._dedupe_v2_answer_entries(answers, self._pick_answer_text)
-
-                    answer_texts = [
-                        entry['answer_text']
-                        for entry in raw_answer_entries
-                        if entry['answer_text'] and entry['input_type'] != 'text'
-                    ]
-                    prompt_raw = sanitize_question_prompt(str(question.get('prompt') or ''), answer_texts)
+                    prepared_q = self._prepare_v2_question_for_storage(
+                        question,
+                        raw_answer_entries,
+                        completed=completed,
+                    )
+                    question_type = prepared_q['question_type']
+                    answer_texts = prepared_q['answer_texts']
+                    prompt_raw = prepared_q['prompt_raw']
+                    prompt_norm = prepared_q['prompt_norm']
+                    prompt_synthesized = prepared_q['prompt_synthesized']
                     question['prompt'] = prompt_raw
-                    quarantine_reason = self._v2_question_quarantine_reason(question, answer_texts)
+                    question['questionType'] = question_type
+                    quarantine_reason = self._v2_question_quarantine_reason(
+                        question,
+                        answer_texts,
+                        prompt_synthesized=prompt_synthesized,
+                        completed=completed,
+                    )
                     if quarantine_reason:
                         quarantined += 1
                         await conn.execute(
@@ -2424,7 +2682,7 @@ class Database:
                             str(course.get('verticalId') or ''),
                             quarantine_reason,
                             prompt_raw[:500],
-                            str(question.get('questionType') or 'unknown'),
+                            question_type,
                             str(client.get('parserVersion') or ''),
                             str(question.get('parserSource') or ''),
                             float(question.get('parseConfidence') or 0),
@@ -2440,6 +2698,7 @@ class Database:
 
                     accepted += 1
                     question_correct = bool(question.get('isCorrect'))
+                    is_group_graded = question_type in _WHOLE_GROUP_GRADED_TYPES
                     selected_key_list = merge_key_order([
                         entry['answer_key'] for entry in raw_answer_entries if entry['selected']
                     ], [])
@@ -2448,9 +2707,16 @@ class Database:
                         for entry in raw_answer_entries
                         if question_correct and entry['selected'] and entry['correct']
                     ], [])
-                    current_incorrect_list = merge_key_order([
-                        entry['answer_key'] for entry in raw_answer_entries if entry['selected'] and entry['incorrect']
-                    ], [])
+                    # Group-graded questions (multiple_choice, drag_table, matching_table, drag_order)
+                    # are scored atomically by OpenEdu: marking all selected choices as incorrect
+                    # when a submission fails poisons genuinely correct individual options.
+                    current_incorrect_list = (
+                        []
+                        if is_group_graded
+                        else merge_key_order([
+                            entry['answer_key'] for entry in raw_answer_entries if entry['selected'] and entry['incorrect']
+                        ], [])
+                    )
                     selected_keys = set(selected_key_list)
                     current_verified = set(current_verified_list)
                     current_incorrect = set(current_incorrect_list)
@@ -2487,8 +2753,14 @@ class Database:
                                       sequential_id = COALESCE(NULLIF(EXCLUDED.sequential_id, ''), openedu_v2_questions.sequential_id),
                                       vertical_id = COALESCE(NULLIF(EXCLUDED.vertical_id, ''), openedu_v2_questions.vertical_id),
                                       problem_id = COALESCE(NULLIF(EXCLUDED.problem_id, ''), openedu_v2_questions.problem_id),
-                                      prompt = COALESCE(NULLIF(EXCLUDED.prompt, ''), openedu_v2_questions.prompt),
-                                      prompt_norm = COALESCE(NULLIF(EXCLUDED.prompt_norm, ''), openedu_v2_questions.prompt_norm),
+                                      prompt = CASE
+                                          WHEN $19::boolean AND openedu_v2_questions.prompt != '' THEN openedu_v2_questions.prompt
+                                          ELSE COALESCE(NULLIF(EXCLUDED.prompt, ''), openedu_v2_questions.prompt)
+                                      END,
+                                      prompt_norm = CASE
+                                          WHEN $19::boolean AND openedu_v2_questions.prompt_norm != '' THEN openedu_v2_questions.prompt_norm
+                                          ELSE COALESCE(NULLIF(EXCLUDED.prompt_norm, ''), openedu_v2_questions.prompt_norm)
+                                      END,
                                       question_type = COALESCE(NULLIF(EXCLUDED.question_type, ''), openedu_v2_questions.question_type),
                                       question_fingerprint = COALESCE(NULLIF(EXCLUDED.question_fingerprint, ''), openedu_v2_questions.question_fingerprint),
                                       extension_version = COALESCE(NULLIF(EXCLUDED.extension_version, ''), openedu_v2_questions.extension_version),
@@ -2508,8 +2780,8 @@ class Database:
                         str(course.get('verticalId') or ''),
                         str(course.get('problemId') or ''),
                         prompt_raw,
-                        normalize_prompt(prompt_raw),
-                        str(question.get('questionType') or 'unknown'),
+                        prompt_norm,
+                        question_type,
                         str(question.get('questionFingerprint') or '') or compute_question_fingerprint(prompt_raw, answer_texts),
                         str(client.get('extensionVersion') or ''),
                         str(client.get('buildId') or ''),
@@ -2518,6 +2790,7 @@ class Database:
                         str(question.get('rawType') or ''),
                         float(question.get('parseConfidence') or 0),
                         completed_delta,
+                        prompt_synthesized,
                     )
 
                     selected_increment_keys = selected_keys - prev_selected
@@ -2622,6 +2895,13 @@ class Database:
             )
         )
 
+    @staticmethod
+    def _row_get(row: Any, key: str, default: Any = None) -> Any:
+        try:
+            return row[key] if key in row else default
+        except TypeError:
+            return getattr(row, key, default)
+
     @classmethod
     def _build_v2_stats_entry(
         cls,
@@ -2630,6 +2910,7 @@ class Database:
         order_lookup: dict[str, int] | None = None,
         *,
         match_source: str | None = None,
+        question_type: str = '',
         extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         entry: dict[str, Any] = {
@@ -2639,6 +2920,7 @@ class Database:
             'fallbackAnswers': [],
         }
         orders = order_lookup or {}
+        is_group_graded = str(question_type or '').strip().lower() in _WHOLE_GROUP_GRADED_TYPES
         for row in stat_rows:
             v = int(row['verified_count'] or 0)
             i = int(row['incorrect_count'] or 0)
@@ -2649,7 +2931,13 @@ class Database:
                 entry['verifiedAnswers'].append(
                     {'answerKey': row['answer_key'], 'answerText': row['answer_text'], 'count': v, **order_payload}
                 )
+            include_incorrect = False
             if i > 0:
+                if is_group_graded:
+                    include_incorrect = (v == 0)
+                else:
+                    include_incorrect = not (v > 0 and v > i)
+            if include_incorrect:
                 entry['incorrectAnswers'].append(
                     {'answerKey': row['answer_key'], 'answerText': row['answer_text'], 'count': i, **order_payload}
                 )
@@ -2719,6 +3007,118 @@ class Database:
             }
         return stats_by_pair, order_by_pair
 
+    @classmethod
+    def _pick_best_table_label_candidate(
+        cls,
+        item: dict[str, Any],
+        candidates: list[Any],
+        *,
+        exclude_test_key: str,
+        min_matched: int,
+        min_coverage: float,
+        allow_single_table_fallback: bool,
+    ) -> Any | None:
+        eligible = [
+            cand for cand in (candidates or [])
+            if not (cand['test_key'] == exclude_test_key and cand['question_key'] == item['questionKey'])
+        ]
+        if not eligible:
+            return None
+
+        prompt_raw = str(item.get('promptRaw') or '')
+        answers_raw = list(item.get('answersRaw') or [])
+        incoming_prompt_norm = normalize_prompt(sanitize_table_prompt(prompt_raw, [])) if prompt_raw else ''
+        incoming_answer_norms: set[str] = set()
+        for ans in answers_raw:
+            ans_clean = sanitize_answer_text(str(ans or ''))
+            if not ans_clean:
+                continue
+            full_norm = normalize_prompt(ans_clean)
+            if full_norm:
+                incoming_answer_norms.add(full_norm)
+            if ':' in ans_clean:
+                prefix = collapse_whitespace(ans_clean.split(':', 1)[0])
+                prefix_norm = normalize_prompt(prefix)
+                if prefix_norm:
+                    incoming_answer_norms.add(prefix_norm)
+                for part in re.split(r'\s*[/|]\s*', prefix):
+                    part_norm = normalize_prompt(part)
+                    if len(part_norm) >= 3:
+                        incoming_answer_norms.add(part_norm)
+            else:
+                for part in re.split(r'\s*[/|]\s*', ans_clean):
+                    part_norm = normalize_prompt(part)
+                    if len(part_norm) >= 3:
+                        incoming_answer_norms.add(part_norm)
+
+        scored: list[tuple[tuple[float, int, int, int, int, int], frozenset[str], Any]] = []
+        units_by_cand: list[tuple[frozenset[str], Any]] = []
+        for cand in eligible:
+            cand_units = frozenset(extract_table_label_units(list(cls._row_get(cand, 'answer_texts', []) or [])))
+            units_by_cand.append((cand_units, cand))
+            if not cand_units:
+                continue
+            matched_count = 0
+            for unit in cand_units:
+                if (
+                    unit in incoming_answer_norms
+                    or (incoming_prompt_norm and unit in incoming_prompt_norm)
+                    or (len(unit) >= 5 and any(unit in a_norm for a_norm in incoming_answer_norms))
+                ):
+                    matched_count += 1
+            total_units = len(cand_units)
+            coverage = matched_count / total_units if total_units > 0 else 0.0
+            single_unit_ok = (
+                allow_single_table_fallback
+                and total_units == 1
+                and matched_count == 1
+                and len(next(iter(cand_units))) >= 6
+            )
+            if (matched_count >= min_matched and coverage >= min_coverage) or single_unit_ok:
+                verified_sum = int(cls._row_get(cand, 'verified_sum', 0) or 0)
+                completed_cnt = int(cls._row_get(cand, 'completed_count', 0) or 0)
+                fallback_sum = int(cls._row_get(cand, 'fallback_sum', 0) or 0)
+                rank = (
+                    round(coverage, 4),
+                    matched_count,
+                    1 if verified_sum > 0 else 0,
+                    verified_sum,
+                    completed_cnt,
+                    fallback_sum,
+                )
+                scored.append((rank, cand_units, cand))
+
+        if scored:
+            scored.sort(key=lambda entry: entry[0], reverse=True)
+            top_rank, top_units, top_cand = scored[0]
+            if not allow_single_table_fallback and len(scored) > 1:
+                second_rank, second_units, _ = scored[1]
+                if (
+                    second_rank[0] == top_rank[0]
+                    and second_rank[1] == top_rank[1]
+                    and second_units != top_units
+                ):
+                    return None
+            return top_cand
+
+        if allow_single_table_fallback and is_generic_or_empty_table_prompt(prompt_raw):
+            incoming_table_units = extract_table_label_units(answers_raw)
+            if len(incoming_table_units) < 2:
+                distinct_non_empty_sets = {u for u, _ in units_by_cand if u}
+                if len(eligible) == 1 or len(distinct_non_empty_sets) == 1:
+                    best_single = max(
+                        eligible,
+                        key=lambda cand: (
+                            1 if int(cls._row_get(cand, 'verified_sum', 0) or 0) > 0 else 0,
+                            int(cls._row_get(cand, 'verified_sum', 0) or 0),
+                            int(cls._row_get(cand, 'completed_count', 0) or 0),
+                            int(cls._row_get(cand, 'fallback_sum', 0) or 0),
+                        ),
+                    )
+                    return best_single
+
+        return None
+
     async def query_openedu_v2_stats(
         self,
         test_key: str,
@@ -2728,9 +3128,17 @@ class Database:
         assert self.pool is not None
         if not question_keys:
             return {}
+        incoming_type_by_qk: dict[str, str] = {}
+        for q in (questions or []):
+            if isinstance(q, dict):
+                qk_item = str(q.get('questionKey') or '').strip()
+                qt_item = str(q.get('questionType') or '').strip().lower()
+                if qk_item and qt_item:
+                    incoming_type_by_qk[qk_item] = qt_item
+
         async with self.pool.acquire() as conn:
             question_rows = await conn.fetch(
-                "SELECT question_key, completed_count FROM openedu_v2_questions WHERE test_key = $1 AND question_key = ANY($2::text[])",
+                "SELECT question_key, completed_count, question_type FROM openedu_v2_questions WHERE test_key = $1 AND question_key = ANY($2::text[])",
                 test_key,
                 question_keys,
             )
@@ -2764,6 +3172,10 @@ class Database:
             )
 
             completed_map = {row['question_key']: int(row['completed_count']) for row in question_rows}
+            qtype_map = {
+                row['question_key']: str(self._row_get(row, 'question_type', '') or '').strip().lower()
+                for row in question_rows
+            }
             order_map = {
                 row['question_key']: {
                     str(answer_key): index
@@ -2777,17 +3189,19 @@ class Database:
 
             result: dict[str, Any] = {}
             for qk in question_keys:
+                effective_qtype = qtype_map.get(qk) or incoming_type_by_qk.get(qk, '')
                 result[qk] = self._build_v2_stats_entry(
                     completed_map.get(qk, 0),
                     stats_by_qk.get(qk, []),
                     order_map.get(qk),
                     match_source='exact',
+                    question_type=effective_qtype,
                 )
 
             if not questions:
                 return result
 
-            # Identify missing questions that have lookup metadata for fallback matching.
+            # Identify missing questions (including 0-answer or incorrect-only exact rows) for fallback matching.
             missing_items: list[dict[str, Any]] = []
             for q in questions:
                 if not isinstance(q, dict):
@@ -2796,24 +3210,43 @@ class Database:
                 if not qk or qk not in result:
                     continue
                 entry = result[qk]
-                if entry['verifiedAnswers'] or entry['incorrectAnswers'] or entry['fallbackAnswers']:
+                if entry['verifiedAnswers'] or entry['fallbackAnswers']:
                     continue
                 prompt_raw = str(q.get('prompt') or '')
                 answers_raw = [str(a) for a in (q.get('answers') or []) if a is not None]
+                qtype = (
+                    str(q.get('questionType') or '').strip().lower()
+                    or qtype_map.get(qk, '')
+                    or 'unknown'
+                )
+                is_table_query = (
+                    qtype in _TABLE_FALLBACK_TYPES
+                    or (qtype == 'unknown' and len(extract_table_cell_labels(answers_raw)) >= 2)
+                )
                 client_fp = str(q.get('questionFingerprint') or '').strip()
-                server_fp = compute_question_fingerprint(prompt_raw, answers_raw) if (prompt_raw or answers_raw) else ''
+                cleaned_prompt = (
+                    sanitize_table_prompt(prompt_raw, answers_raw)
+                    if is_table_query or _MATCHING_TABLE_VERSION_RE.search(prompt_raw)
+                    else sanitize_question_prompt(prompt_raw, answers_raw)
+                )
+                server_fp = compute_question_fingerprint(cleaned_prompt or prompt_raw, answers_raw) if (cleaned_prompt or prompt_raw or answers_raw) else ''
                 fingerprints = [fp for fp in dict.fromkeys([client_fp, server_fp]) if fp]
-                prompt_norm = normalize_prompt(sanitize_question_prompt(prompt_raw, answers_raw)) if prompt_raw else ''
+                prompt_norm = normalize_prompt(cleaned_prompt) if cleaned_prompt else ''
                 prompt_norm_lookup = prompt_norm if len(prompt_norm) >= 12 else ''
-                if not fingerprints and not prompt_norm_lookup:
+                if not fingerprints and not prompt_norm_lookup and not is_table_query:
                     continue
                 course = q.get('course') or {}
                 course_id = str(course.get('courseId') or '').strip() if isinstance(course, dict) else ''
                 missing_items.append({
                     'questionKey': qk,
+                    'questionType': qtype,
+                    'isTableQuery': is_table_query,
+                    'promptRaw': prompt_raw,
+                    'answersRaw': answers_raw,
                     'fingerprints': fingerprints,
                     'promptNorm': prompt_norm_lookup,
                     'courseId': course_id,
+                    'hadExactIncorrect': bool(entry['incorrectAnswers']),
                 })
 
             if not missing_items:
@@ -2822,32 +3255,35 @@ class Database:
             all_fps = list(dict.fromkeys(fp for item in missing_items for fp in item['fingerprints']))
             all_prompts = list(dict.fromkeys(item['promptNorm'] for item in missing_items if item['promptNorm']))
 
-            same_test_candidates = await conn.fetch(
-                """
-                SELECT q.test_key,
-                       q.question_key,
-                       q.question_fingerprint,
-                       q.prompt_norm,
-                       q.completed_count,
-                       COALESCE(SUM(a.verified_count), 0) AS verified_sum,
-                       COALESCE(SUM(a.incorrect_count), 0) AS incorrect_sum,
-                       COALESCE(SUM(a.fallback_count), 0) AS fallback_sum,
-                       q.updated_at
-                FROM openedu_v2_questions q
-                JOIN openedu_v2_answers a
-                    ON a.test_key = q.test_key AND a.question_key = q.question_key
-                WHERE q.test_key = $1
-                  AND (
-                      ($2::text[] != '{}' AND q.question_fingerprint != '' AND q.question_fingerprint = ANY($2::text[]))
-                      OR ($3::text[] != '{}' AND q.prompt_norm != '' AND md5(q.prompt_norm) = ANY(ARRAY(SELECT md5(p) FROM unnest($3::text[]) AS p)) AND q.prompt_norm = ANY($3::text[]))
-                  )
-                GROUP BY q.test_key, q.question_key, q.question_fingerprint, q.prompt_norm, q.completed_count, q.updated_at
-                HAVING COALESCE(SUM(a.verified_count + a.incorrect_count + a.fallback_count), 0) > 0
-                """,
-                test_key,
-                all_fps,
-                all_prompts,
-            )
+            same_test_candidates: list[Any] = []
+            if all_fps or all_prompts:
+                same_test_candidates = await conn.fetch(
+                    """
+                    SELECT q.test_key,
+                           q.question_key,
+                           q.question_type,
+                           q.question_fingerprint,
+                           q.prompt_norm,
+                           q.completed_count,
+                           COALESCE(SUM(a.verified_count), 0) AS verified_sum,
+                           COALESCE(SUM(a.incorrect_count), 0) AS incorrect_sum,
+                           COALESCE(SUM(a.fallback_count), 0) AS fallback_sum,
+                           q.updated_at
+                    FROM openedu_v2_questions q
+                    JOIN openedu_v2_answers a
+                        ON a.test_key = q.test_key AND a.question_key = q.question_key
+                    WHERE q.test_key = $1
+                      AND (
+                          ($2::text[] != '{}' AND q.question_fingerprint != '' AND q.question_fingerprint = ANY($2::text[]))
+                          OR ($3::text[] != '{}' AND q.prompt_norm != '' AND md5(q.prompt_norm) = ANY(ARRAY(SELECT md5(p) FROM unnest($3::text[]) AS p)) AND q.prompt_norm = ANY($3::text[]))
+                      )
+                    GROUP BY q.test_key, q.question_key, q.question_type, q.question_fingerprint, q.prompt_norm, q.completed_count, q.updated_at
+                    HAVING COALESCE(SUM(a.verified_count + a.incorrect_count + a.fallback_count), 0) > 0
+                    """,
+                    test_key,
+                    all_fps,
+                    all_prompts,
+                )
 
             def _pick_best_candidate(
                 item: dict[str, Any],
@@ -2878,31 +3314,39 @@ class Database:
                         best = cand
                 return best
 
-            fingerprint_matches: dict[str, Any] = {}
+            fingerprint_matches: dict[str, tuple[dict[str, Any], Any]] = {}
             still_missing: list[dict[str, Any]] = []
             for item in missing_items:
                 best = _pick_best_candidate(item, same_test_candidates, exclude_same_pair=True)
                 if best is not None:
-                    fingerprint_matches[item['questionKey']] = best
+                    fingerprint_matches[item['questionKey']] = (item, best)
                 else:
                     still_missing.append(item)
 
             if fingerprint_matches:
-                pairs = [(m['test_key'], m['question_key']) for m in fingerprint_matches.values()]
+                pairs = [(m['test_key'], m['question_key']) for _, m in fingerprint_matches.values()]
                 stats_by_pair, order_by_pair = await self._fetch_v2_stats_for_pairs(conn, pairs)
-                for qk, matched in fingerprint_matches.items():
+                for qk, (item, matched) in fingerprint_matches.items():
                     pair = (matched['test_key'], matched['question_key'])
-                    result[qk] = self._build_v2_stats_entry(
+                    cand_entry = self._build_v2_stats_entry(
                         int(matched['completed_count'] or 0),
                         stats_by_pair.get(pair, []),
                         order_by_pair.get(pair),
                         match_source='fingerprint',
+                        question_type=str(self._row_get(matched, 'question_type', '') or item['questionType']),
                         extra={'matchedQuestionKey': matched['question_key']},
                     )
+                    if cand_entry['verifiedAnswers'] or cand_entry['fallbackAnswers'] or (cand_entry['incorrectAnswers'] and not item['hadExactIncorrect']):
+                        result[qk] = cand_entry
+                    else:
+                        still_missing.append(item)
 
-            if still_missing:
-                default_course_id = ''
-                if any(not item['courseId'] for item in still_missing):
+            default_course_id = ''
+            course_id_loaded = False
+
+            async def _get_default_course_id() -> str:
+                nonlocal default_course_id, course_id_loaded
+                if not course_id_loaded:
                     default_course_id = str(
                         await conn.fetchval(
                             "SELECT course_id FROM openedu_v2_tests WHERE test_key = $1",
@@ -2910,48 +3354,57 @@ class Database:
                         )
                         or ''
                     ).strip()
+                    course_id_loaded = True
+                return default_course_id
+
+            if still_missing:
+                if any(not item['courseId'] for item in still_missing):
+                    await _get_default_course_id()
                 course_missing = []
                 for item in still_missing:
                     cid = item['courseId'] or default_course_id
-                    if cid:
+                    if cid and (item['fingerprints'] or item['promptNorm']):
                         course_missing.append({**item, 'courseId': cid})
 
                 if course_missing:
                     course_ids = list(dict.fromkeys(item['courseId'] for item in course_missing))
                     rem_fps = list(dict.fromkeys(fp for item in course_missing for fp in item['fingerprints']))
                     rem_prompts = list(dict.fromkeys(item['promptNorm'] for item in course_missing if item['promptNorm']))
-                    course_candidates = await conn.fetch(
-                        """
-                        SELECT q.course_id,
-                               q.test_key,
-                               q.question_key,
-                               q.question_fingerprint,
-                               q.prompt_norm,
-                               q.completed_count,
-                               COALESCE(SUM(a.verified_count), 0) AS verified_sum,
-                               COALESCE(SUM(a.incorrect_count), 0) AS incorrect_sum,
-                               COALESCE(SUM(a.fallback_count), 0) AS fallback_sum,
-                               q.updated_at
-                        FROM openedu_v2_questions q
-                        JOIN openedu_v2_answers a
-                            ON a.test_key = q.test_key AND a.question_key = q.question_key
-                        WHERE q.course_id = ANY($1::text[])
-                          AND (
-                              ($2::text[] != '{}' AND q.question_fingerprint != '' AND q.question_fingerprint = ANY($2::text[]))
-                              OR ($3::text[] != '{}' AND q.prompt_norm != '' AND md5(q.prompt_norm) = ANY(ARRAY(SELECT md5(p) FROM unnest($3::text[]) AS p)) AND q.prompt_norm = ANY($3::text[]))
-                          )
-                        GROUP BY q.course_id, q.test_key, q.question_key, q.question_fingerprint, q.prompt_norm, q.completed_count, q.updated_at
-                        HAVING COALESCE(SUM(a.verified_count + a.incorrect_count + a.fallback_count), 0) > 0
-                        """,
-                        course_ids,
-                        rem_fps,
-                        rem_prompts,
-                    )
+                    course_candidates: list[Any] = []
+                    if rem_fps or rem_prompts:
+                        course_candidates = await conn.fetch(
+                            """
+                            SELECT q.course_id,
+                                   q.test_key,
+                                   q.question_key,
+                                   q.question_type,
+                                   q.question_fingerprint,
+                                   q.prompt_norm,
+                                   q.completed_count,
+                                   COALESCE(SUM(a.verified_count), 0) AS verified_sum,
+                                   COALESCE(SUM(a.incorrect_count), 0) AS incorrect_sum,
+                                   COALESCE(SUM(a.fallback_count), 0) AS fallback_sum,
+                                   q.updated_at
+                            FROM openedu_v2_questions q
+                            JOIN openedu_v2_answers a
+                                ON a.test_key = q.test_key AND a.question_key = q.question_key
+                            WHERE q.course_id = ANY($1::text[])
+                              AND (
+                                  ($2::text[] != '{}' AND q.question_fingerprint != '' AND q.question_fingerprint = ANY($2::text[]))
+                                  OR ($3::text[] != '{}' AND q.prompt_norm != '' AND md5(q.prompt_norm) = ANY(ARRAY(SELECT md5(p) FROM unnest($3::text[]) AS p)) AND q.prompt_norm = ANY($3::text[]))
+                              )
+                            GROUP BY q.course_id, q.test_key, q.question_key, q.question_type, q.question_fingerprint, q.prompt_norm, q.completed_count, q.updated_at
+                            HAVING COALESCE(SUM(a.verified_count + a.incorrect_count + a.fallback_count), 0) > 0
+                            """,
+                            course_ids,
+                            rem_fps,
+                            rem_prompts,
+                        )
                     candidates_by_course: dict[str, list[Any]] = {}
                     for cand in course_candidates:
                         candidates_by_course.setdefault(cand['course_id'], []).append(cand)
 
-                    course_matches: dict[str, Any] = {}
+                    course_matches: dict[str, tuple[dict[str, Any], Any]] = {}
                     for item in course_missing:
                         best = _pick_best_candidate(
                             item,
@@ -2959,23 +3412,169 @@ class Database:
                             exclude_same_pair=True,
                         )
                         if best is not None:
-                            course_matches[item['questionKey']] = best
+                            course_matches[item['questionKey']] = (item, best)
 
                     if course_matches:
-                        pairs = [(m['test_key'], m['question_key']) for m in course_matches.values()]
+                        pairs = [(m['test_key'], m['question_key']) for _, m in course_matches.values()]
                         stats_by_pair, order_by_pair = await self._fetch_v2_stats_for_pairs(conn, pairs)
-                        for qk, matched in course_matches.items():
+                        resolved_qks: set[str] = set()
+                        for qk, (item, matched) in course_matches.items():
                             pair = (matched['test_key'], matched['question_key'])
-                            result[qk] = self._build_v2_stats_entry(
+                            cand_entry = self._build_v2_stats_entry(
                                 int(matched['completed_count'] or 0),
                                 stats_by_pair.get(pair, []),
                                 order_by_pair.get(pair),
                                 match_source='course_fallback',
+                                question_type=str(self._row_get(matched, 'question_type', '') or item['questionType']),
                                 extra={
                                     'matchedQuestionKey': matched['question_key'],
                                     'matchedTestKey': matched['test_key'],
                                 },
                             )
+                            if cand_entry['verifiedAnswers'] or cand_entry['fallbackAnswers'] or (cand_entry['incorrectAnswers'] and not item['hadExactIncorrect']):
+                                result[qk] = cand_entry
+                                resolved_qks.add(qk)
+                        still_missing = [item for item in still_missing if item['questionKey'] not in resolved_qks]
+
+            # Smart cell-label fallback for drag_table / matching_table questions still missing answers.
+            table_missing = [item for item in still_missing if item.get('isTableQuery')]
+            if table_missing:
+                same_test_table_candidates = await conn.fetch(
+                    """
+                    SELECT q.test_key,
+                           q.question_key,
+                           q.question_type,
+                           q.prompt,
+                           q.prompt_norm,
+                           q.completed_count,
+                           COALESCE(SUM(a.verified_count), 0) AS verified_sum,
+                           COALESCE(SUM(a.fallback_count), 0) AS fallback_sum,
+                           ARRAY_AGG(a.answer_text ORDER BY a.verified_count DESC, a.fallback_count DESC, a.answer_key ASC)
+                               FILTER (WHERE a.answer_text != '' AND (a.verified_count > 0 OR a.fallback_count > 0)) AS answer_texts,
+                           q.updated_at
+                    FROM openedu_v2_questions q
+                    JOIN openedu_v2_answers a
+                        ON a.test_key = q.test_key AND a.question_key = q.question_key
+                    WHERE q.test_key = $1
+                      AND q.question_type IN ('drag_table', 'matching_table')
+                    GROUP BY q.test_key, q.question_key, q.question_type, q.prompt, q.prompt_norm, q.completed_count, q.updated_at
+                    HAVING COALESCE(SUM(a.verified_count + a.fallback_count), 0) > 0
+                    ORDER BY COALESCE(SUM(a.verified_count), 0) DESC, q.completed_count DESC, q.updated_at DESC
+                    LIMIT 50
+                    """,
+                    test_key,
+                )
+
+                same_test_table_matches: dict[str, tuple[dict[str, Any], Any]] = {}
+                remaining_table_missing: list[dict[str, Any]] = []
+                for item in table_missing:
+                    best = self._pick_best_table_label_candidate(
+                        item,
+                        same_test_table_candidates,
+                        exclude_test_key=test_key,
+                        min_matched=2,
+                        min_coverage=0.5,
+                        allow_single_table_fallback=True,
+                    )
+                    if best is not None:
+                        same_test_table_matches[item['questionKey']] = (item, best)
+                    else:
+                        remaining_table_missing.append(item)
+
+                if same_test_table_matches:
+                    pairs = [(m['test_key'], m['question_key']) for _, m in same_test_table_matches.values()]
+                    stats_by_pair, order_by_pair = await self._fetch_v2_stats_for_pairs(conn, pairs)
+                    for qk, (item, matched) in same_test_table_matches.items():
+                        pair = (matched['test_key'], matched['question_key'])
+                        cand_entry = self._build_v2_stats_entry(
+                            int(matched['completed_count'] or 0),
+                            stats_by_pair.get(pair, []),
+                            order_by_pair.get(pair),
+                            match_source='fingerprint',
+                            question_type=str(self._row_get(matched, 'question_type', '') or item['questionType']),
+                            extra={
+                                'matchedQuestionKey': matched['question_key'],
+                                'matchedBy': 'table_label_fallback',
+                            },
+                        )
+                        if cand_entry['verifiedAnswers'] or cand_entry['fallbackAnswers']:
+                            result[qk] = cand_entry
+                        else:
+                            remaining_table_missing.append(item)
+
+                if remaining_table_missing:
+                    if any(not item['courseId'] for item in remaining_table_missing):
+                        await _get_default_course_id()
+                    course_table_missing = []
+                    for item in remaining_table_missing:
+                        cid = item['courseId'] or default_course_id
+                        if cid:
+                            course_table_missing.append({**item, 'courseId': cid})
+
+                    if course_table_missing:
+                        course_ids = list(dict.fromkeys(item['courseId'] for item in course_table_missing))
+                        course_table_candidates = await conn.fetch(
+                            """
+                            SELECT q.course_id,
+                                   q.test_key,
+                                   q.question_key,
+                                   q.question_type,
+                                   q.prompt,
+                                   q.prompt_norm,
+                                   q.completed_count,
+                                   COALESCE(SUM(a.verified_count), 0) AS verified_sum,
+                                   COALESCE(SUM(a.fallback_count), 0) AS fallback_sum,
+                                   ARRAY_AGG(a.answer_text ORDER BY a.verified_count DESC, a.fallback_count DESC, a.answer_key ASC)
+                                       FILTER (WHERE a.answer_text != '' AND (a.verified_count > 0 OR a.fallback_count > 0)) AS answer_texts,
+                                   q.updated_at
+                            FROM openedu_v2_questions q
+                            JOIN openedu_v2_answers a
+                                ON a.test_key = q.test_key AND a.question_key = q.question_key
+                            WHERE q.course_id = ANY($1::text[])
+                              AND q.question_type IN ('drag_table', 'matching_table')
+                            GROUP BY q.course_id, q.test_key, q.question_key, q.question_type, q.prompt, q.prompt_norm, q.completed_count, q.updated_at
+                            HAVING COALESCE(SUM(a.verified_count + a.fallback_count), 0) > 0
+                            ORDER BY COALESCE(SUM(a.verified_count), 0) DESC, q.completed_count DESC, q.updated_at DESC
+                            LIMIT 200
+                            """,
+                            course_ids,
+                        )
+                        table_cands_by_course: dict[str, list[Any]] = {}
+                        for cand in course_table_candidates:
+                            table_cands_by_course.setdefault(cand['course_id'], []).append(cand)
+
+                        course_table_matches: dict[str, tuple[dict[str, Any], Any]] = {}
+                        for item in course_table_missing:
+                            best = self._pick_best_table_label_candidate(
+                                item,
+                                table_cands_by_course.get(item['courseId'], []),
+                                exclude_test_key=test_key,
+                                min_matched=3,
+                                min_coverage=0.70,
+                                allow_single_table_fallback=False,
+                            )
+                            if best is not None:
+                                course_table_matches[item['questionKey']] = (item, best)
+
+                        if course_table_matches:
+                            pairs = [(m['test_key'], m['question_key']) for _, m in course_table_matches.values()]
+                            stats_by_pair, order_by_pair = await self._fetch_v2_stats_for_pairs(conn, pairs)
+                            for qk, (item, matched) in course_table_matches.items():
+                                pair = (matched['test_key'], matched['question_key'])
+                                cand_entry = self._build_v2_stats_entry(
+                                    int(matched['completed_count'] or 0),
+                                    stats_by_pair.get(pair, []),
+                                    order_by_pair.get(pair),
+                                    match_source='course_fallback',
+                                    question_type=str(self._row_get(matched, 'question_type', '') or item['questionType']),
+                                    extra={
+                                        'matchedQuestionKey': matched['question_key'],
+                                        'matchedTestKey': matched['test_key'],
+                                        'matchedBy': 'table_label_course_fallback',
+                                    },
+                                )
+                                if cand_entry['verifiedAnswers'] or cand_entry['fallbackAnswers']:
+                                    result[qk] = cand_entry
 
         return result
 
@@ -4038,9 +4637,23 @@ class Database:
             contradiction_summary = await conn.fetchrow(
                 """
                 SELECT COUNT(*) AS contradictory_answers,
-                       COUNT(DISTINCT (test_key, question_key)) AS contradictory_questions
-                FROM openedu_v2_answers
-                WHERE verified_count > 0 AND incorrect_count > 0
+                       COUNT(DISTINCT (a.test_key, a.question_key)) AS contradictory_questions,
+                       COUNT(*) FILTER (
+                           WHERE COALESCE(q.question_type, 'unknown') NOT IN ('multiple_choice', 'drag_table', 'matching_table', 'drag_order')
+                       ) AS real_contradictory_answers,
+                       COUNT(DISTINCT (a.test_key, a.question_key)) FILTER (
+                           WHERE COALESCE(q.question_type, 'unknown') NOT IN ('multiple_choice', 'drag_table', 'matching_table', 'drag_order')
+                       ) AS real_contradictory_questions,
+                       COUNT(*) FILTER (
+                           WHERE COALESCE(q.question_type, 'unknown') IN ('multiple_choice', 'drag_table', 'matching_table', 'drag_order')
+                       ) AS group_graded_artifact_answers,
+                       COUNT(DISTINCT (a.test_key, a.question_key)) FILTER (
+                           WHERE COALESCE(q.question_type, 'unknown') IN ('multiple_choice', 'drag_table', 'matching_table', 'drag_order')
+                       ) AS group_graded_artifact_questions
+                FROM openedu_v2_answers a
+                LEFT JOIN openedu_v2_questions q
+                    ON q.test_key = a.test_key AND q.question_key = a.question_key
+                WHERE a.verified_count > 0 AND a.incorrect_count > 0
                 """
             )
             contradiction_rows = await conn.fetch(
@@ -4058,6 +4671,27 @@ class Database:
                 LEFT JOIN openedu_v2_questions q
                     ON q.test_key = a.test_key AND q.question_key = a.question_key
                 WHERE a.verified_count > 0 AND a.incorrect_count > 0
+                ORDER BY (a.verified_count + a.incorrect_count) DESC
+                LIMIT 25
+                """
+            )
+            real_contradiction_rows = await conn.fetch(
+                """
+                SELECT a.test_key,
+                       a.question_key,
+                       COALESCE(q.course_id, '') AS course_id,
+                       COALESCE(q.question_type, 'unknown') AS question_type,
+                       LEFT(COALESCE(q.prompt, ''), 160) AS prompt_preview,
+                       a.answer_text,
+                       a.verified_count,
+                       a.incorrect_count,
+                       a.fallback_count
+                FROM openedu_v2_answers a
+                LEFT JOIN openedu_v2_questions q
+                    ON q.test_key = a.test_key AND q.question_key = a.question_key
+                WHERE a.verified_count > 0
+                  AND a.incorrect_count > 0
+                  AND COALESCE(q.question_type, 'unknown') NOT IN ('multiple_choice', 'drag_table', 'matching_table', 'drag_order')
                 ORDER BY (a.verified_count + a.incorrect_count) DESC
                 LIMIT 25
                 """
@@ -4196,9 +4830,14 @@ class Database:
             'quarantine_reasons': [_serialize_dates(r) for r in quarantine_rows],
             'dau_wau_daily': [_serialize_dates(r) for r in dau_wau_rows],
             'contradictions': {
-                'contradictory_answers': int(contradiction_summary['contradictory_answers'] or 0) if contradiction_summary else 0,
-                'contradictory_questions': int(contradiction_summary['contradictory_questions'] or 0) if contradiction_summary else 0,
+                'contradictory_answers': int(self._row_get(contradiction_summary, 'contradictory_answers', 0) or 0) if contradiction_summary else 0,
+                'contradictory_questions': int(self._row_get(contradiction_summary, 'contradictory_questions', 0) or 0) if contradiction_summary else 0,
+                'real_contradictory_answers': int(self._row_get(contradiction_summary, 'real_contradictory_answers', 0) or 0) if contradiction_summary else 0,
+                'real_contradictory_questions': int(self._row_get(contradiction_summary, 'real_contradictory_questions', 0) or 0) if contradiction_summary else 0,
+                'group_graded_artifact_answers': int(self._row_get(contradiction_summary, 'group_graded_artifact_answers', 0) or 0) if contradiction_summary else 0,
+                'group_graded_artifact_questions': int(self._row_get(contradiction_summary, 'group_graded_artifact_questions', 0) or 0) if contradiction_summary else 0,
                 'top_items': [dict(r) for r in contradiction_rows],
+                'real_top_items': [dict(r) for r in real_contradiction_rows],
             },
             'unknown_tasks': {
                 'new_count': int(unknown_by_status.get('new', 0)),
@@ -4459,7 +5098,8 @@ class Database:
                     """
                     SELECT id, test_key, question_key, course_id, vertical_id,
                            reason, prompt_preview, question_type,
-                           parser_version, parser_source, parse_confidence, created_at
+                           parser_version, parser_source, parse_confidence,
+                           payload, recovered_at, created_at
                     FROM openedu_v2_parse_reports
                     WHERE ($1 = '' OR reason = $1)
                     ORDER BY created_at DESC
@@ -4469,7 +5109,18 @@ class Database:
                     limit,
                     offset if clean_tab == 'parse_reports' else 0,
                 )
-                parse_reports = [dict(r) for r in report_rows]
+                parse_reports = []
+                for r in report_rows:
+                    item = dict(r)
+                    payload_obj = self._parse_json_obj(item.get('payload'))
+                    q_obj = payload_obj.get('question') if isinstance(payload_obj.get('question'), dict) else {}
+                    answers_list = q_obj.get('answers') if isinstance(q_obj.get('answers'), list) else []
+                    item['answers_count'] = len(answers_list)
+                    pretty = json.dumps(payload_obj, ensure_ascii=False, indent=2) if payload_obj else '{}'
+                    if len(pretty) > 6000:
+                        pretty = pretty[:6000] + '\n... (truncated)'
+                    item['payload_pretty'] = pretty
+                    parse_reports.append(item)
 
             kinds_rows = await conn.fetch(
                 "SELECT DISTINCT kind FROM client_logs ORDER BY kind ASC LIMIT 100"
@@ -4489,6 +5140,502 @@ class Database:
             'parse_reports_total': parse_reports_total,
             'available_kinds': [str(r['kind']) for r in kinds_rows if r['kind']],
             'available_reasons': [str(r['reason']) for r in reasons_rows if r['reason']],
+        }
+
+    async def recover_v2_quarantine(
+        self,
+        *,
+        dry_run: bool = True,
+        limit: int = 5000,
+        reasons: list[str] | None = None,
+        question_types: list[str] | None = None,
+    ) -> dict[str, Any]:
+        assert self.pool is not None
+        safe_limit = max(1, min(int(limit or 5000), 5000))
+        clean_reasons = [str(r).strip() for r in (reasons or []) if str(r or '').strip()]
+        clean_qtypes = [str(t).strip().lower() for t in (question_types or []) if str(t or '').strip()]
+
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT id, test_key, question_key, course_id, vertical_id,
+                       reason, prompt_preview, question_type,
+                       parser_version, parser_source, parse_confidence,
+                       payload, created_at
+                FROM openedu_v2_parse_reports
+                WHERE recovered_at IS NULL
+                  AND ($1::text[] = '{}' OR reason = ANY($1::text[]))
+                  AND ($2::text[] = '{}' OR question_type = ANY($2::text[]))
+                ORDER BY id ASC
+                LIMIT $3
+                """,
+                clean_reasons,
+                clean_qtypes,
+                safe_limit,
+            )
+
+            seen_dedup_keys: set[tuple[Any, ...]] = set()
+            recoverable_report_ids: list[int] = []
+            work_items: list[dict[str, Any]] = []
+            unique_questions: set[tuple[str, str]] = set()
+            by_question_type: dict[str, int] = {}
+            by_original_reason: dict[str, int] = {}
+            skipped_by_reason: dict[str, int] = {}
+            samples: list[dict[str, Any]] = []
+            duplicates_collapsed = 0
+            recovered_answers = 0
+            verified_answers = 0
+
+            for row in rows:
+                row_id = int(row['id'])
+                test_key = str(row['test_key'] or '').strip()
+                payload_obj = self._parse_json_obj(row['payload'])
+                raw_q = payload_obj.get('question')
+                client = payload_obj.get('client') if isinstance(payload_obj.get('client'), dict) else {}
+                if not test_key or not isinstance(raw_q, dict):
+                    skipped_by_reason['invalid_payload'] = skipped_by_reason.get('invalid_payload', 0) + 1
+                    continue
+
+                question = dict(raw_q)
+                question_key = str(question.get('questionKey') or row['question_key'] or '').strip()
+                if not question_key:
+                    skipped_by_reason['missing_question_key'] = skipped_by_reason.get('missing_question_key', 0) + 1
+                    continue
+                question['questionKey'] = question_key
+
+                course = dict(question.get('course') or {}) if isinstance(question.get('course'), dict) else {}
+                if not course.get('courseId') and row['course_id']:
+                    course['courseId'] = str(row['course_id'])
+                if not course.get('verticalId') and row['vertical_id']:
+                    course['verticalId'] = str(row['vertical_id'])
+                question['course'] = course
+
+                raw_answer_entries = self._dedupe_v2_answer_entries(
+                    question.get('answers') or [],
+                    self._pick_answer_text,
+                )
+                selected_or_correct = [
+                    entry for entry in raw_answer_entries
+                    if entry['selected'] or entry['correct']
+                ]
+                if not selected_or_correct:
+                    skipped_by_reason['no_selected_answers'] = skipped_by_reason.get('no_selected_answers', 0) + 1
+                    continue
+
+                completed_hint = bool(question.get('isCorrect') or question.get('verified'))
+                prepared_q = self._prepare_v2_question_for_storage(
+                    question,
+                    raw_answer_entries,
+                    completed=completed_hint,
+                )
+                question['prompt'] = prepared_q['prompt_raw']
+                question['questionType'] = prepared_q['question_type']
+
+                q_reason = self._v2_question_quarantine_reason(
+                    question,
+                    prepared_q['answer_texts'],
+                    prompt_synthesized=prepared_q['prompt_synthesized'],
+                    completed=completed_hint,
+                )
+                if q_reason:
+                    key = f'still_quarantined:{q_reason}'
+                    skipped_by_reason[key] = skipped_by_reason.get(key, 0) + 1
+                    continue
+
+                actor_raw = str(client.get('clientId') or client.get('sessionId') or '').strip() or 'quarantine_actor'
+                participant_key = f'qrec:{actor_raw[:64]}'
+                is_correct = bool(question.get('isCorrect'))
+                answer_sig = tuple(
+                    sorted(
+                        (entry['answer_key'], bool(entry['selected']), bool(entry['correct']))
+                        for entry in selected_or_correct
+                    )
+                )
+                dedup_key = (actor_raw, test_key, question_key, is_correct, answer_sig)
+                recoverable_report_ids.append(row_id)
+
+                orig_reason = str(row['reason'] or 'unknown')
+                by_original_reason[orig_reason] = by_original_reason.get(orig_reason, 0) + 1
+
+                if dedup_key in seen_dedup_keys:
+                    duplicates_collapsed += 1
+                    continue
+                seen_dedup_keys.add(dedup_key)
+
+                qtype = prepared_q['question_type']
+                by_question_type[qtype] = by_question_type.get(qtype, 0) + 1
+                unique_questions.add((test_key, question_key))
+                selected_cnt = sum(1 for e in raw_answer_entries if e['selected'])
+                verified_cnt = sum(1 for e in raw_answer_entries if is_correct and e['selected'] and e['correct'])
+                recovered_answers += selected_cnt
+                verified_answers += verified_cnt
+
+                work_items.append({
+                    'report_id': row_id,
+                    'test_key': test_key,
+                    'question_key': question_key,
+                    'participant_key': participant_key,
+                    'course': course,
+                    'client': client,
+                    'question': question,
+                    'raw_answer_entries': raw_answer_entries,
+                    'prepared_q': prepared_q,
+                })
+                if len(samples) < 5:
+                    samples.append({
+                        'report_id': row_id,
+                        'test_key': test_key,
+                        'question_key': question_key,
+                        'course_id': str(course.get('courseId') or ''),
+                        'original_reason': orig_reason,
+                        'question_type': qtype,
+                        'prompt': prepared_q['prompt_raw'],
+                        'prompt_synthesized': prepared_q['prompt_synthesized'],
+                        'is_correct': is_correct,
+                        'selected_answers_count': selected_cnt,
+                        'verified_answers_count': verified_cnt,
+                        'answers_preview': [e['answer_text'] for e in selected_or_correct[:4]],
+                    })
+
+            applied_questions = 0
+            applied_answers = 0
+            marked_reports = 0
+
+            if not dry_run and recoverable_report_ids:
+                work_items.sort(key=lambda item: (item['test_key'], item['question_key']))
+                async with conn.transaction():
+                    hierarchy_cache: dict[str, set[tuple[str, ...]]] = {
+                        'courses': set(),
+                        'chapters': set(),
+                        'sequentials': set(),
+                        'verticals': set(),
+                    }
+                    for item in work_items:
+                        test_key = item['test_key']
+                        question_key = item['question_key']
+                        participant_key = item['participant_key']
+                        course = item['course']
+                        client = item['client']
+                        question = item['question']
+                        raw_answer_entries = item['raw_answer_entries']
+                        prepared_q = item['prepared_q']
+                        question_type = prepared_q['question_type']
+                        answer_texts = prepared_q['answer_texts']
+                        prompt_raw = prepared_q['prompt_raw']
+                        prompt_norm = prepared_q['prompt_norm']
+                        prompt_synthesized = prepared_q['prompt_synthesized']
+
+                        if course.get('courseId'):
+                            await self._upsert_openedu_v2_hierarchy(
+                                conn,
+                                {'host': '', 'title': '', 'courseId': course.get('courseId', '')},
+                                course,
+                                cache=hierarchy_cache,
+                            )
+
+                        await conn.execute(
+                            "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+                            test_key,
+                            participant_key + '|' + question_key,
+                        )
+
+                        question_correct = bool(question.get('isCorrect'))
+                        is_group_graded = question_type in _WHOLE_GROUP_GRADED_TYPES
+                        selected_key_list = merge_key_order([
+                            entry['answer_key'] for entry in raw_answer_entries if entry['selected']
+                        ], [])
+                        current_verified_list = merge_key_order([
+                            entry['answer_key']
+                            for entry in raw_answer_entries
+                            if question_correct and entry['selected'] and entry['correct']
+                        ], [])
+                        current_incorrect_list = (
+                            []
+                            if is_group_graded
+                            else merge_key_order([
+                                entry['answer_key'] for entry in raw_answer_entries if entry['selected'] and entry['incorrect']
+                            ], [])
+                        )
+                        selected_keys = set(selected_key_list)
+                        current_verified = set(current_verified_list)
+                        current_incorrect = set(current_incorrect_list)
+
+                        previous_state = await conn.fetchrow(
+                            """
+                            SELECT selected_answer_keys, verified_answer_keys, incorrect_answer_keys, is_correct
+                            FROM openedu_v2_participant_question_state
+                            WHERE test_key = $1 AND participant_key = $2 AND question_key = $3
+                            """,
+                            test_key,
+                            participant_key,
+                            question_key,
+                        )
+                        prev_selected = set(previous_state['selected_answer_keys'] or []) if previous_state else set()
+                        prev_verified = set(previous_state['verified_answer_keys'] or []) if previous_state else set()
+                        prev_incorrect = set(previous_state['incorrect_answer_keys'] or []) if previous_state else set()
+                        prev_correct = bool(previous_state['is_correct']) if previous_state else False
+                        verified_key_list = merge_key_order(
+                            current_verified_list,
+                            list(previous_state['verified_answer_keys'] or []) if previous_state else [],
+                        )
+                        incorrect_key_list = merge_key_order(
+                            current_incorrect_list,
+                            list(previous_state['incorrect_answer_keys'] or []) if previous_state else [],
+                        )
+                        if prev_correct:
+                            question_correct = True
+                        completed_delta = 1 if question_correct and not prev_correct else 0
+
+                        await conn.execute(
+                            """
+                            INSERT INTO openedu_v2_questions
+                                (test_key, question_key, course_id, chapter_id, sequential_id, vertical_id, problem_id, prompt, prompt_norm,
+                                 question_type, question_fingerprint, extension_version, build_id, parser_version, parser_source, raw_type, parse_confidence, completed_count, updated_at)
+                            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, NOW())
+                            ON CONFLICT (test_key, question_key)
+                            DO UPDATE SET course_id = COALESCE(NULLIF(EXCLUDED.course_id, ''), openedu_v2_questions.course_id),
+                                          chapter_id = COALESCE(NULLIF(EXCLUDED.chapter_id, ''), openedu_v2_questions.chapter_id),
+                                          sequential_id = COALESCE(NULLIF(EXCLUDED.sequential_id, ''), openedu_v2_questions.sequential_id),
+                                          vertical_id = COALESCE(NULLIF(EXCLUDED.vertical_id, ''), openedu_v2_questions.vertical_id),
+                                          problem_id = COALESCE(NULLIF(EXCLUDED.problem_id, ''), openedu_v2_questions.problem_id),
+                                          prompt = CASE
+                                              WHEN $19::boolean AND openedu_v2_questions.prompt != '' THEN openedu_v2_questions.prompt
+                                              ELSE COALESCE(NULLIF(EXCLUDED.prompt, ''), openedu_v2_questions.prompt)
+                                          END,
+                                          prompt_norm = CASE
+                                              WHEN $19::boolean AND openedu_v2_questions.prompt_norm != '' THEN openedu_v2_questions.prompt_norm
+                                              ELSE COALESCE(NULLIF(EXCLUDED.prompt_norm, ''), openedu_v2_questions.prompt_norm)
+                                          END,
+                                          question_type = COALESCE(NULLIF(EXCLUDED.question_type, ''), openedu_v2_questions.question_type),
+                                          question_fingerprint = COALESCE(NULLIF(EXCLUDED.question_fingerprint, ''), openedu_v2_questions.question_fingerprint),
+                                          extension_version = COALESCE(NULLIF(EXCLUDED.extension_version, ''), openedu_v2_questions.extension_version),
+                                          build_id = COALESCE(NULLIF(EXCLUDED.build_id, ''), openedu_v2_questions.build_id),
+                                          parser_version = COALESCE(NULLIF(EXCLUDED.parser_version, ''), openedu_v2_questions.parser_version),
+                                          parser_source = COALESCE(NULLIF(EXCLUDED.parser_source, ''), openedu_v2_questions.parser_source),
+                                          raw_type = COALESCE(NULLIF(EXCLUDED.raw_type, ''), openedu_v2_questions.raw_type),
+                                          parse_confidence = GREATEST(openedu_v2_questions.parse_confidence, EXCLUDED.parse_confidence),
+                                          completed_count = openedu_v2_questions.completed_count + $18,
+                                          updated_at = NOW()
+                            """,
+                            test_key,
+                            question_key,
+                            str(course.get('courseId') or ''),
+                            str(course.get('chapterId') or ''),
+                            str(course.get('sequentialId') or ''),
+                            str(course.get('verticalId') or ''),
+                            str(course.get('problemId') or ''),
+                            prompt_raw,
+                            prompt_norm,
+                            question_type,
+                            str(question.get('questionFingerprint') or '') or compute_question_fingerprint(prompt_raw, answer_texts),
+                            str(client.get('extensionVersion') or ''),
+                            str(client.get('buildId') or ''),
+                            str(client.get('parserVersion') or ''),
+                            str(question.get('parserSource') or ''),
+                            str(question.get('rawType') or ''),
+                            float(question.get('parseConfidence') or 0),
+                            completed_delta,
+                            prompt_synthesized,
+                        )
+                        applied_questions += 1
+
+                        selected_increment_keys = selected_keys - prev_selected
+                        verified_increment_keys = current_verified - prev_verified
+                        incorrect_increment_keys = current_incorrect - prev_incorrect
+                        stored_selected_key_list = merge_key_order(
+                            selected_key_list,
+                            list(previous_state['selected_answer_keys'] or []) if previous_state else [],
+                        )
+
+                        for entry in raw_answer_entries:
+                            selected_inc = 1 if entry['answer_key'] in selected_increment_keys else 0
+                            verified_inc = 1 if entry['answer_key'] in verified_increment_keys else 0
+                            incorrect_inc = 1 if entry['answer_key'] in incorrect_increment_keys else 0
+                            if selected_inc == 0 and verified_inc == 0 and incorrect_inc == 0:
+                                continue
+                            await conn.execute(
+                                """
+                                INSERT INTO openedu_v2_answers
+                                    (test_key, question_key, answer_key, answer_text, answer_norm, answer_fingerprint,
+                                     extension_version, build_id, parser_version, verified_count, incorrect_count, fallback_count, updated_at)
+                                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+                                ON CONFLICT (test_key, question_key, answer_key)
+                                DO UPDATE SET answer_text = COALESCE(NULLIF(EXCLUDED.answer_text, ''), openedu_v2_answers.answer_text),
+                                              answer_norm = COALESCE(NULLIF(EXCLUDED.answer_norm, ''), openedu_v2_answers.answer_norm),
+                                              answer_fingerprint = COALESCE(NULLIF(EXCLUDED.answer_fingerprint, ''), openedu_v2_answers.answer_fingerprint),
+                                              extension_version = COALESCE(NULLIF(EXCLUDED.extension_version, ''), openedu_v2_answers.extension_version),
+                                              build_id = COALESCE(NULLIF(EXCLUDED.build_id, ''), openedu_v2_answers.build_id),
+                                              parser_version = COALESCE(NULLIF(EXCLUDED.parser_version, ''), openedu_v2_answers.parser_version),
+                                              verified_count = openedu_v2_answers.verified_count + EXCLUDED.verified_count,
+                                              incorrect_count = openedu_v2_answers.incorrect_count + EXCLUDED.incorrect_count,
+                                              fallback_count = openedu_v2_answers.fallback_count + EXCLUDED.fallback_count,
+                                              updated_at = NOW()
+                                """,
+                                test_key,
+                                question_key,
+                                entry['answer_key'],
+                                entry['answer_text'],
+                                entry['answer_norm'],
+                                entry['answer_fingerprint'],
+                                str(client.get('extensionVersion') or ''),
+                                str(client.get('buildId') or ''),
+                                str(client.get('parserVersion') or ''),
+                                verified_inc,
+                                incorrect_inc,
+                                selected_inc,
+                            )
+                            applied_answers += 1
+
+                        await conn.execute(
+                            """
+                            INSERT INTO openedu_v2_participant_question_state
+                                (test_key, participant_key, question_key, user_id, selected_answer_keys, verified_answer_keys,
+                                 incorrect_answer_keys, is_correct, extension_version, build_id, parser_version, updated_at)
+                            VALUES ($1, $2, $3, $4, $5::text[], $6::text[], $7::text[], $8, $9, $10, $11, NOW())
+                            ON CONFLICT (test_key, participant_key, question_key)
+                            DO UPDATE SET selected_answer_keys = EXCLUDED.selected_answer_keys,
+                                          verified_answer_keys = EXCLUDED.verified_answer_keys,
+                                          incorrect_answer_keys = EXCLUDED.incorrect_answer_keys,
+                                          is_correct = EXCLUDED.is_correct,
+                                          user_id = COALESCE(EXCLUDED.user_id, openedu_v2_participant_question_state.user_id),
+                                          extension_version = EXCLUDED.extension_version,
+                                          build_id = EXCLUDED.build_id,
+                                          parser_version = EXCLUDED.parser_version,
+                                          updated_at = NOW()
+                            """,
+                            test_key,
+                            participant_key,
+                            question_key,
+                            None,
+                            stored_selected_key_list,
+                            verified_key_list,
+                            incorrect_key_list,
+                            question_correct,
+                            str(client.get('extensionVersion') or ''),
+                            str(client.get('buildId') or ''),
+                            str(client.get('parserVersion') or ''),
+                        )
+
+                    res = await conn.execute(
+                        """
+                        UPDATE openedu_v2_parse_reports
+                        SET recovered_at = NOW()
+                        WHERE id = ANY($1::bigint[])
+                          AND recovered_at IS NULL
+                        """,
+                        recoverable_report_ids,
+                    )
+                    marked_reports = self._command_count(res) or len(recoverable_report_ids)
+
+        return {
+            'ok': True,
+            'dry_run': bool(dry_run),
+            'limit': safe_limit,
+            'scanned': len(rows),
+            'recoverable_reports': len(recoverable_report_ids),
+            'unique_recoverable_attempts': len(work_items),
+            'duplicates_collapsed': duplicates_collapsed,
+            'unique_questions': len(unique_questions),
+            'recovered_answers': recovered_answers,
+            'verified_answers': verified_answers,
+            'applied_questions': applied_questions,
+            'applied_answers': applied_answers,
+            'marked_reports': marked_reports,
+            'by_question_type': by_question_type,
+            'by_original_reason': by_original_reason,
+            'skipped': sum(skipped_by_reason.values()),
+            'skipped_by_reason': skipped_by_reason,
+            'samples': samples,
+        }
+
+    async def cleanup_v2_mc_contradictions(
+        self,
+        *,
+        dry_run: bool = True,
+        include_tables: bool = True,
+    ) -> dict[str, Any]:
+        assert self.pool is not None
+        target_types = (
+            ['multiple_choice', 'drag_table', 'matching_table', 'drag_order']
+            if include_tables
+            else ['multiple_choice']
+        )
+        async with self.pool.acquire() as conn:
+            summary_rows = await conn.fetch(
+                """
+                SELECT q.question_type,
+                       COUNT(*) AS answer_rows,
+                       COUNT(DISTINCT (a.test_key, a.question_key)) AS question_count
+                FROM openedu_v2_answers a
+                JOIN openedu_v2_questions q
+                    ON q.test_key = a.test_key AND q.question_key = a.question_key
+                WHERE q.question_type = ANY($1::text[])
+                  AND a.verified_count > 0
+                  AND a.incorrect_count > 0
+                GROUP BY q.question_type
+                ORDER BY answer_rows DESC
+                """,
+                target_types,
+            )
+            sample_rows = await conn.fetch(
+                """
+                SELECT a.test_key,
+                       a.question_key,
+                       q.course_id,
+                       q.question_type,
+                       LEFT(q.prompt, 120) AS prompt_preview,
+                       a.answer_text,
+                       a.verified_count,
+                       a.incorrect_count
+                FROM openedu_v2_answers a
+                JOIN openedu_v2_questions q
+                    ON q.test_key = a.test_key AND q.question_key = a.question_key
+                WHERE q.question_type = ANY($1::text[])
+                  AND a.verified_count > 0
+                  AND a.incorrect_count > 0
+                ORDER BY (a.verified_count + a.incorrect_count) DESC
+                LIMIT 5
+                """,
+                target_types,
+            )
+
+            by_question_type = {
+                str(r['question_type']): {
+                    'answer_rows': int(r['answer_rows'] or 0),
+                    'question_count': int(r['question_count'] or 0),
+                }
+                for r in summary_rows
+            }
+            candidate_answers = sum(v['answer_rows'] for v in by_question_type.values())
+            candidate_questions = sum(v['question_count'] for v in by_question_type.values())
+
+            updated_answers = 0
+            if not dry_run and candidate_answers > 0:
+                res = await conn.execute(
+                    """
+                    UPDATE openedu_v2_answers a
+                    SET incorrect_count = 0,
+                        updated_at = NOW()
+                    FROM openedu_v2_questions q
+                    WHERE q.test_key = a.test_key
+                      AND q.question_key = a.question_key
+                      AND q.question_type = ANY($1::text[])
+                      AND a.verified_count > 0
+                      AND a.incorrect_count > 0
+                    """,
+                    target_types,
+                )
+                updated_answers = self._command_count(res)
+
+        return {
+            'ok': True,
+            'dry_run': bool(dry_run),
+            'target_types': target_types,
+            'candidate_answers': candidate_answers,
+            'candidate_questions': candidate_questions,
+            'updated_answers': updated_answers,
+            'by_question_type': by_question_type,
+            'samples': [dict(r) for r in sample_rows],
         }
 
     async def get_admin_v2_courses_page(self, search: str = '', limit: int = 50, offset: int = 0) -> dict[str, Any]:

@@ -83,23 +83,50 @@
 </section>
 {% endif %}
 
+{% if op_notice is defined and op_notice %}
+<div class="panel" style="padding: 12px 16px; border-left: 4px solid #2563eb; margin-bottom: 16px;">
+    <strong>Результат операции:</strong> {{ op_notice }}
+</div>
+{% endif %}
+
 {% if data.tab in ['all', 'parse_reports'] %}
 <section class="panel">
-    <div class="panel-head"><h2>Карантин V2 (openedu_v2_parse_reports) <span class="text-muted">({{ data.parse_reports_total }})</span></h2></div>
+    <div class="panel-head" style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;">
+        <h2>Карантин V2 (openedu_v2_parse_reports) <span class="text-muted">({{ data.parse_reports_total }})</span></h2>
+        <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center;">
+            <form method="post" action="/admin/v2/quarantine/recover" style="display: inline-flex; gap: 6px; align-items: center;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="limit" value="5000">
+                <button type="submit" name="dry_run" value="true" class="btn btn-secondary">Dry-run recovery</button>
+                <button type="submit" name="dry_run" value="false" class="btn" onclick="return confirm('Восстановить подходящие записи из карантина в базу V2?');">Восстановить карантин</button>
+            </form>
+            <form method="post" action="/admin/v2/contradictions/cleanup-mc" style="display: inline-flex; gap: 6px; align-items: center;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="include_tables" value="true">
+                <button type="submit" name="dry_run" value="true" class="btn btn-secondary">Dry-run MC cleanup</button>
+                <button type="submit" name="dry_run" value="false" class="btn" onclick="return confirm('Обнулить ложный incorrect_count у verified ответов multiple_choice и таблиц?');">Очистить MC incorrect</button>
+            </form>
+        </div>
+    </div>
     <table>
         <thead>
             <tr>
                 <th>Время</th>
                 <th>Причина</th>
                 <th>Тип / Confidence</th>
-                <th>Курс</th>
-                <th>Промпт</th>
+                <th>Курс / Ключи</th>
+                <th>Промпт и Payload</th>
             </tr>
         </thead>
         <tbody>
         {% for rep in data.parse_reports %}
             <tr>
-                <td class="text-muted">{{ rep.created_at.strftime('%d.%m.%Y %H:%M:%S') if rep.created_at else '-' }}</td>
+                <td class="text-muted">
+                    {{ rep.created_at.strftime('%d.%m.%Y %H:%M:%S') if rep.created_at else '-' }}
+                    {% if rep.get('recovered_at') %}
+                        <div><span class="badge badge-blue">recovered</span></div>
+                    {% endif %}
+                </td>
                 <td><span class="badge badge-amber">{{ rep.reason }}</span></td>
                 <td>
                     <div>{{ rep.question_type }}</div>
@@ -111,8 +138,17 @@
                     {% else %}
                         <span class="text-muted">unmapped</span>
                     {% endif %}
+                    <div class="text-muted" style="font-size: 12px;">test={{ rep.test_key or '-' }} · q={{ rep.question_key or '-' }}</div>
                 </td>
-                <td class="cell-wrap">{{ rep.prompt_preview or '-' }}</td>
+                <td class="cell-wrap">
+                    <div>{{ rep.prompt_preview or '-' }}</div>
+                    {% if rep.get('payload_pretty') is not none %}
+                    <details style="margin-top: 6px;">
+                        <summary class="text-muted" style="cursor: pointer;">Payload (ответов: {{ rep.get('answers_count', 0) }})</summary>
+                        <pre style="max-height: 320px; overflow: auto; font-size: 12px; margin-top: 6px; padding: 8px; border-radius: 6px; background: rgba(128, 128, 128, 0.12); white-space: pre-wrap; word-break: break-word;">{{ rep.get('payload_pretty') }}</pre>
+                    </details>
+                    {% endif %}
+                </td>
             </tr>
         {% else %}
             <tr><td colspan="5" class="empty">Записей карантина не найдено.</td></tr>

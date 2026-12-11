@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     extension_required_version: str = Field(default='', alias='EXTENSION_REQUIRED_VERSION')
     extension_known_build_ids: str = Field(default='', alias='EXTENSION_KNOWN_BUILD_IDS')
     openedu_known_parser_versions: str = Field(default='', alias='OPENEDU_KNOWN_PARSER_VERSIONS')
-    v2_rate_limit_per_minute: int = Field(default=120, alias='V2_RATE_LIMIT_PER_MINUTE')
+    v2_rate_limit_per_minute: int = Field(default=240, alias='V2_RATE_LIMIT_PER_MINUTE')
     extension_events_rate_limit_per_minute: int = Field(default=60, alias='EXTENSION_EVENTS_RATE_LIMIT_PER_MINUTE')
     unknown_tasks_rate_limit_per_minute: int = Field(default=30, alias='UNKNOWN_TASKS_RATE_LIMIT_PER_MINUTE')
     apply_events_rate_limit_per_minute: int = Field(default=60, alias='APPLY_EVENTS_RATE_LIMIT_PER_MINUTE')

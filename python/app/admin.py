@@ -207,6 +207,23 @@ async def admin_overview(request: Request):
 
 # ── Logs & Quarantine ─────────────────────────────────────────────
 
+def _parse_bool_flag(value: str | bool | None, *, default: bool = True) -> bool:
+    if isinstance(value, bool):
+        return value
+    raw = str(value if value is not None else '').strip().lower()
+    if not raw:
+        return default
+    if raw in {'0', 'false', 'no', 'off'}:
+        return False
+    if raw in {'1', 'true', 'yes', 'on'}:
+        return True
+    return default
+
+
+def _split_csv_list(value: str) -> list[str]:
+    return [part.strip() for part in str(value or '').split(',') if part.strip()]
+
+
 @admin_router.get('/admin/logs', response_class=HTMLResponse)
 @admin_router.get('/api/admin/logs', response_class=HTMLResponse)
 async def admin_logs(
@@ -216,6 +233,7 @@ async def admin_logs(
     status_filter: str = '',
     status: str = '',
     reason: str = '',
+    op_notice: str = '',
     page: int = 1,
 ):
     _require_admin_or_login(request)
@@ -238,7 +256,77 @@ async def admin_logs(
             data=data,
             page=max(1, page),
             page_size=PAGE_SIZE,
+            op_notice=str(op_notice or '')[:400],
         ),
+    )
+
+
+@admin_router.post('/admin/v2/quarantine/recover')
+@admin_router.post('/api/admin/v2/quarantine/recover')
+async def admin_v2_quarantine_recover(
+    request: Request,
+    dry_run: str = Form('true'),
+    limit: int = Form(5000),
+    reasons: str = Form(''),
+    question_types: str = Form(''),
+    csrf_token: str = Form(..., alias=ADMIN_CSRF_FIELD),
+):
+    if _wants_json(request):
+        require_admin_session(request)
+    else:
+        _require_admin_or_login(request)
+    verify_admin_csrf(request, csrf_token)
+    is_dry_run = _parse_bool_flag(dry_run, default=True)
+    result = await database.recover_v2_quarantine(
+        dry_run=is_dry_run,
+        limit=max(1, min(int(limit or 5000), 5000)),
+        reasons=_split_csv_list(reasons) or None,
+        question_types=_split_csv_list(question_types) or None,
+    )
+    if _wants_json(request):
+        return JSONResponse(result)
+    mode_label = 'Dry-run карантина' if is_dry_run else 'Восстановление карантина'
+    notice = (
+        f"{mode_label}: просмотрено {result['scanned']}, "
+        f"подходят {result['recoverable_reports']} (уникальных попыток {result['unique_recoverable_attempts']}, "
+        f"дубликатов схлопнуто {result['duplicates_collapsed']}, вопросов {result['unique_questions']}, "
+        f"ответов {result['recovered_answers']}, проверенных {result['verified_answers']})"
+    )
+    return RedirectResponse(
+        url='/admin/logs?' + urlencode({'tab': 'parse_reports', 'op_notice': notice}),
+        status_code=303,
+    )
+
+
+@admin_router.post('/admin/v2/contradictions/cleanup-mc')
+@admin_router.post('/api/admin/v2/contradictions/cleanup-mc')
+async def admin_v2_contradictions_cleanup_mc(
+    request: Request,
+    dry_run: str = Form('true'),
+    include_tables: str = Form('true'),
+    csrf_token: str = Form(..., alias=ADMIN_CSRF_FIELD),
+):
+    if _wants_json(request):
+        require_admin_session(request)
+    else:
+        _require_admin_or_login(request)
+    verify_admin_csrf(request, csrf_token)
+    is_dry_run = _parse_bool_flag(dry_run, default=True)
+    inc_tables = _parse_bool_flag(include_tables, default=True)
+    result = await database.cleanup_v2_mc_contradictions(
+        dry_run=is_dry_run,
+        include_tables=inc_tables,
+    )
+    if _wants_json(request):
+        return JSONResponse(result)
+    mode_label = 'Dry-run очистки MC' if is_dry_run else 'Очистка ложных incorrect MC'
+    notice = (
+        f"{mode_label}: кандидатов {result['candidate_answers']} ответов в {result['candidate_questions']} вопросах"
+        + ('' if is_dry_run else f", очищено {result['updated_answers']}")
+    )
+    return RedirectResponse(
+        url='/admin/logs?' + urlencode({'tab': 'parse_reports', 'op_notice': notice}),
+        status_code=303,
     )
 
 
