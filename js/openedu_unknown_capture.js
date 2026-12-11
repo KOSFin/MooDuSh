@@ -1,7 +1,8 @@
 (function (root) {
     const seen = new Set(), queues = new Map(), cooldown = new Map(), inFlight = new Set(), attempts = new WeakMap();
     const scrub = value => String(value || '').replace(/[\w.+-]+@[\w.-]+\.[a-z]+/gi, '[email]').replace(/\+?\d[\d ()-]{8,}\d/g, '[number]').replace(/[a-f0-9]{16,}|\d{6,}/gi, '[id]').replace(/(?:token|csrf|session|bearer)[^\s]*/gi, '[secret]').slice(0, 120);
-    const OPENEDU_STATIC_HOST_RE = /(?:^|\.)(?:openedu\.ru|edx\.org)$/i;
+    const OPENEDU_ALLOWED_HOST_RE = /^(?:(?:[a-z0-9-]+\.)*openedu\.ru|(?:[a-z0-9-]+\.)+edx\.org)$/i;
+    const SAFE_LOCATOR_PART_RE = /^[a-z0-9][a-z0-9._-]{0,39}$/i;
     const SAFE_WIDGET_FILE_RE = /^[a-z0-9][a-z0-9._-]{0,63}\.(?:html?|js|svg)$/i;
     const SAFE_STATIC_MIDDLE_SEGMENTS = new Set([
         'courseware', 'v1', 'v2', 'widgets', 'jsinput', 'js', 'html',
@@ -11,6 +12,16 @@
     const HEX_ID_RE = /^[a-f0-9]{12,}$/i;
     const OPENEDU_ASSET_PATH_RE = /^\/(?:assets\/courseware\/v1\/[a-f0-9]+\/)?asset-v1:([a-z0-9._-]{1,40})\+([a-z0-9._-]{1,40})\+([a-z0-9._-]{1,40})\+type@asset\+block[@/]([^/]+)$/i;
     const OPENEDU_XBLOCK_PATH_RE = /^\/(?:courses\/course-v1:[a-z0-9._+-]+\/)?xblock\/block-v1:([a-z0-9._-]{1,40})\+([a-z0-9._-]{1,40})\+([a-z0-9._-]{1,40})\+type@([a-z0-9_-]{1,32})\+block@[^/]+(\/.*)?$/i;
+
+    function isAllowedOpenEduHost(hostname) {
+        const host = String(hostname || '').toLowerCase().replace(/\.$/, '');
+        return OPENEDU_ALLOWED_HOST_RE.test(host);
+    }
+
+    function isSafeLocatorPart(part) {
+        if (!part || part.includes('%') || part.includes('@') || part.includes('..')) return false;
+        return SAFE_LOCATOR_PART_RE.test(part);
+    }
 
     function isSafeWidgetFilename(name) {
         if (!name || name.includes('%') || name.includes('@') || name.includes('..')) return false;
@@ -32,13 +43,19 @@
         if (!/^https?:$/i.test(parsed.protocol)) return '';
 
         const origin = parsed.origin;
+
+        // 0. Hostname allowlist FIRST: any host outside openedu.ru / *.openedu.ru / *.edx.org strictly returns origin only
+        if (!isAllowedOpenEduHost(parsed.hostname)) {
+            return origin;
+        }
+
         const rawPath = parsed.pathname || '';
 
         // 1. Explicitly allowlisted OpenEdu asset-v1 widget paths
         const assetMatch = rawPath.match(OPENEDU_ASSET_PATH_RE);
         if (assetMatch) {
             const [, org, course, run, filename] = assetMatch;
-            if (isSafeWidgetFilename(filename)) {
+            if (isSafeLocatorPart(org) && isSafeLocatorPart(course) && isSafeLocatorPart(run) && isSafeWidgetFilename(filename)) {
                 return (origin + '/asset-v1:' + org + '+' + course + '+' + run + '+type@asset+block@' + filename).slice(0, 160);
             }
             return origin;
@@ -48,25 +65,26 @@
         const xblockMatch = rawPath.match(OPENEDU_XBLOCK_PATH_RE);
         if (xblockMatch) {
             const [, org, course, run, blockType, tail] = xblockMatch;
-            const hasHandler = /^\/handler(?:\/|$)/i.test(tail || '');
-            return (origin + '/xblock/block-v1:' + org + '+' + course + '+' + run + '+type@' + blockType + '+block@[id]' + (hasHandler ? '/handler' : '')).slice(0, 160);
+            if (isSafeLocatorPart(org) && isSafeLocatorPart(course) && isSafeLocatorPart(run)) {
+                const hasHandler = /^\/handler(?:\/|$)/i.test(tail || '');
+                return (origin + '/xblock/block-v1:' + org + '+' + course + '+' + run + '+type@' + blockType + '+block@[id]' + (hasHandler ? '/handler' : '')).slice(0, 160);
+            }
+            return origin;
         }
 
-        // 3. Explicitly allowlisted /static/... and /assets/... widget files on OpenEdu / edX hosts only
-        if (OPENEDU_STATIC_HOST_RE.test(parsed.hostname)) {
-            const segments = rawPath.split('/').filter(Boolean);
-            if (segments.length >= 2 && /^(?:static|assets)$/i.test(segments[0])) {
-                const filename = segments[segments.length - 1];
-                if (isSafeWidgetFilename(filename)) {
-                    const safeMiddle = segments.slice(1, -1).map((seg) => (
-                        SAFE_STATIC_MIDDLE_SEGMENTS.has(seg.toLowerCase()) ? seg.toLowerCase() : '[seg]'
-                    ));
-                    return (origin + '/' + segments[0].toLowerCase() + (safeMiddle.length ? '/' + safeMiddle.join('/') : '') + '/' + filename).slice(0, 160);
-                }
+        // 3. Explicitly allowlisted /static/... and /assets/... widget files on OpenEdu / edX hosts
+        const segments = rawPath.split('/').filter(Boolean);
+        if (segments.length >= 2 && /^(?:static|assets)$/i.test(segments[0])) {
+            const filename = segments[segments.length - 1];
+            if (isSafeWidgetFilename(filename)) {
+                const safeMiddle = segments.slice(1, -1).map((seg) => (
+                    SAFE_STATIC_MIDDLE_SEGMENTS.has(seg.toLowerCase()) ? seg.toLowerCase() : '[seg]'
+                ));
+                return (origin + '/' + segments[0].toLowerCase() + (safeMiddle.length ? '/' + safeMiddle.join('/') : '') + '/' + filename).slice(0, 160);
             }
         }
 
-        // 4. All other/external routes: strictly origin only (zero pathname/query/hash PII risk)
+        // 4. All other routes: strictly origin only (zero pathname/query/hash PII risk)
         return origin;
     }
 

@@ -826,14 +826,16 @@ test('maybeAutoApplyVerifiedAnswers stops retrying failed question with same sta
     }
 });
 
-test('openedu_unknown_capture uses strict allowlist for iframeSources: arbitrary external paths reduce to origin only', () => {
+test('openedu_unknown_capture uses strict host + path allowlist for iframeSources: non-allowlisted hosts always reduce to origin only', () => {
     const reproducers = [
         'https://cdn.example/embed/alice/widget',
         'https://cdn.example/embed/YWxpY2U/widget',
         'https://cdn.example/embed/c2VjcmV0/widget',
         'https://cdn.example/embed/alice%252540example.org/widget',
         'https://cdn.example/u/alice/private/AbCdEfGhIjKlMnOpQrStUvWxYz/widget',
-        'https://cdn.example/u/alice%40example.org/widget'
+        'https://cdn.example/u/alice%40example.org/widget',
+        'https://cdn.example/asset-v1:alice+c2VjcmV0+run+type@asset+block@widget.html',
+        'https://cdn.example/xblock/block-v1:alice+c2VjcmV0+run+type@problem+block@abc1234567890'
     ];
     for (const src of reproducers) {
         const dom = new JSDOM(`<div class="problems-wrapper"><div class="jsinput"><iframe src="${src}"></iframe></div></div>`, {
@@ -847,9 +849,34 @@ test('openedu_unknown_capture uses strict allowlist for iframeSources: arbitrary
             const snap = dom.window.ParamExtOpeneduUnknownCapture.buildSanitizedDomSnapshot(dom.window.document.querySelector('.problems-wrapper'));
             assert.deepEqual(Array.from(snap.structureSummary.iframeSources || []), ['https://cdn.example'], `failed strict origin-only allowlist for ${src}`);
             const serialized = JSON.stringify(snap);
-            for (const leaked of ['alice', 'YWxpY2U', 'c2VjcmV0', 'example.org', 'AbCdEfGhIjKlMnOpQrStUvWxYz', 'embed', '/u/']) {
+            for (const leaked of ['alice', 'YWxpY2U', 'c2VjcmV0', 'example.org', 'AbCdEfGhIjKlMnOpQrStUvWxYz', 'embed', '/u/', 'asset-v1', 'block-v1', 'widget.html', 'abc1234567890']) {
                 assert.ok(!serialized.includes(leaked), `snapshot must not leak "${leaked}" for ${src}`);
             }
+        } finally {
+            dom.window.close();
+        }
+    }
+
+    // Spoofed OpenEdu-like hosts and encoded/@ segments on allowed hosts must also reduce strictly to origin
+    const edgeCases = [
+        ['https://evil-openedu.ru/asset-v1:urfu+ITS+fall_2026+type@asset+block@widget.html', 'https://evil-openedu.ru'],
+        ['https://openedu.ru.cdn.example/xblock/block-v1:urfu+ITS+fall_2026+type@problem+block@1234567890abcdef', 'https://openedu.ru.cdn.example'],
+        ['https://courses.openedu.ru/asset-v1:alice@org+ITS+fall_2026+type@asset+block@widget.html', 'https://courses.openedu.ru'],
+        ['https://courses.openedu.ru/asset-v1:urfu+alice%40mail+fall_2026+type@asset+block@widget.html', 'https://courses.openedu.ru'],
+        ['https://courses.openedu.ru/asset-v1:urfu+ITS+fall_2026+type@asset+block@alice%40widget.html', 'https://courses.openedu.ru'],
+        ['https://courses.openedu.ru/xblock/block-v1:urfu+..+fall_2026+type@problem+block@1234567890abcdef', 'https://courses.openedu.ru']
+    ];
+    for (const [src, expectedOrigin] of edgeCases) {
+        const dom = new JSDOM(`<div class="problems-wrapper"><div class="jsinput"><iframe src="${src}"></iframe></div></div>`, {
+            url: 'https://courses.openedu.ru/course/unit',
+            runScripts: 'outside-only'
+        });
+        dom.window.TextEncoder = TextEncoder;
+        dom.window.eval(fs.readFileSync(require.resolve('../js/openedu_rules_client.js'), 'utf8'));
+        dom.window.eval(fs.readFileSync(require.resolve('../js/openedu_unknown_capture.js'), 'utf8'));
+        try {
+            const snap = dom.window.ParamExtOpeneduUnknownCapture.buildSanitizedDomSnapshot(dom.window.document.querySelector('.problems-wrapper'));
+            assert.deepEqual(Array.from(snap.structureSummary.iframeSources || []), [expectedOrigin], `failed strict edge case for ${src}`);
         } finally {
             dom.window.close();
         }
@@ -861,7 +888,7 @@ test('openedu_unknown_capture preserves allowlisted OpenEdu asset-v1, xblock/blo
         <div class="problems-wrapper">
             <div class="jsinput">
                 <iframe src="https://courses.openedu.ru/asset-v1:urfu+ITS+fall_2026+type@asset+block@sql_widget.html?token=secret#frag"></iframe>
-                <iframe src="https://courses.openedu.ru/xblock/block-v1:urfu+ITS+fall_2026+type@problem+block@69ef4e29da38c45dd48f9b0a90a2d277/handler/xmodule_handler/alice?token=1"></iframe>
+                <iframe src="https://courses.openedu.ru/xblock/block-v1:urfu+SoftSkills+fall_2026+type@problem+block@2137147f9af3491c8f1b0693ad416a84"></iframe>
                 <iframe src="https://cdn.openedu.ru/assets/courseware/v1/69ef4e29da38c45dd48f9b0a90a2d277/widget_sql.html?token=secret123&email=user@test.ru#state=1"></iframe>
                 <iframe src="https://urfu.example.org/tools/sim_4.html"></iframe>
                 <iframe src="about:blank"></iframe>
@@ -877,15 +904,35 @@ test('openedu_unknown_capture preserves allowlisted OpenEdu asset-v1, xblock/blo
         assert.equal(sources.length, 3, 'must cap iframeSources at 3 unique entries');
         assert.deepEqual(sources, [
             'https://courses.openedu.ru/asset-v1:urfu+ITS+fall_2026+type@asset+block@sql_widget.html',
-            'https://courses.openedu.ru/xblock/block-v1:urfu+ITS+fall_2026+type@problem+block@[id]/handler',
+            'https://courses.openedu.ru/xblock/block-v1:urfu+SoftSkills+fall_2026+type@problem+block@[id]',
             'https://cdn.openedu.ru/assets/courseware/v1/[seg]/widget_sql.html'
         ]);
         const serialized = JSON.stringify(snap);
-        for (const leaked of ['secret', '69ef4e29da38c45dd48f9b0a90a2d277', 'alice', 'user@test.ru', '#frag', '#state']) {
+        for (const leaked of ['secret', '2137147f9af3491c8f1b0693ad416a84', '69ef4e29da38c45dd48f9b0a90a2d277', 'user@test.ru', '#frag', '#state']) {
             assert.ok(!serialized.includes(leaked), `snapshot must not leak "${leaked}"`);
         }
     } finally {
         dom.window.close();
+    }
+
+    // Verify /handler suffix truncation on allowed OpenEdu xblock host too
+    const domHandler = new JSDOM(`
+        <div class="problems-wrapper">
+            <div class="jsinput">
+                <iframe src="https://courses.openedu.ru/xblock/block-v1:urfu+ITS+fall_2026+type@problem+block@69ef4e29da38c45dd48f9b0a90a2d277/handler/xmodule_handler/alice?token=1"></iframe>
+            </div>
+        </div>`, { url: 'https://courses.openedu.ru/course/unit', runScripts: 'outside-only' });
+    domHandler.window.TextEncoder = TextEncoder;
+    domHandler.window.eval(fs.readFileSync(require.resolve('../js/openedu_rules_client.js'), 'utf8'));
+    domHandler.window.eval(fs.readFileSync(require.resolve('../js/openedu_unknown_capture.js'), 'utf8'));
+    try {
+        const snap = domHandler.window.ParamExtOpeneduUnknownCapture.buildSanitizedDomSnapshot(domHandler.window.document.querySelector('.problems-wrapper'));
+        assert.deepEqual(Array.from(snap.structureSummary.iframeSources || []), [
+            'https://courses.openedu.ru/xblock/block-v1:urfu+ITS+fall_2026+type@problem+block@[id]/handler'
+        ]);
+        assert.ok(!JSON.stringify(snap).includes('alice'));
+    } finally {
+        domHandler.window.close();
     }
 });
 
