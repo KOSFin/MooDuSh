@@ -1,6 +1,111 @@
 (function (root) {
     const seen = new Set(), queues = new Map(), cooldown = new Map(), inFlight = new Set(), attempts = new WeakMap();
     const scrub = value => String(value || '').replace(/[\w.+-]+@[\w.-]+\.[a-z]+/gi, '[email]').replace(/\+?\d[\d ()-]{8,}\d/g, '[number]').replace(/[a-f0-9]{16,}|\d{6,}/gi, '[id]').replace(/(?:token|csrf|session|bearer)[^\s]*/gi, '[secret]').slice(0, 120);
+    const SENSITIVE_PATH_PREFIXES = new Set([
+        'u', 'user', 'users', 'student', 'students', 'profile', 'profiles',
+        'private', 'session', 'sessions', 'token', 'tokens', 'auth', 'oauth',
+        'attempt', 'attempts', 'submission', 'submissions', 'account', 'accounts',
+        'member', 'members', 'secret', 'secrets', 'key', 'keys'
+    ]);
+    const SAFE_STATIC_FILE_RE = /^[a-z0-9][a-z0-9_.-]{0,40}\.(?:html?|js|mjs|css|svg|png|jpe?g|gif|webp|json|wasm)$/i;
+    const JWT_RE = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const HEX_ID_RE = /^[a-f0-9]{12,}$/i;
+
+    function decodeSegmentSafely(segment) {
+        let current = String(segment || '');
+        for (let i = 0; i < 2; i += 1) {
+            try {
+                const next = decodeURIComponent(current);
+                if (next === current) break;
+                current = next;
+            } catch (_) {
+                break;
+            }
+        }
+        return current;
+    }
+
+    function isOpaqueTokenSegment(value) {
+        if (!value || value.length < 16) return false;
+        if (!/^[A-Za-z0-9_~.-]+=*$/.test(value)) return false;
+        const hasUpper = /[A-Z]/.test(value);
+        const hasLower = /[a-z]/.test(value);
+        const hasDigit = /\d/.test(value);
+        return (hasUpper && hasLower) || ((hasUpper || hasLower) && hasDigit) || value.length >= 24;
+    }
+
+    function sanitizeOpenEduLocatorSegment(decoded) {
+        const parts = decoded.split('+block@');
+        const head = parts[0].replace(/@/g, (m, offset, str) => {
+            const before = str.slice(Math.max(0, offset - 5), offset);
+            return /\btype$/i.test(before) ? '@' : '[redacted]';
+        }).replace(/[a-f0-9]{12,}|\d{6,}/gi, '[id]');
+        if (parts.length === 1) return head;
+        const tail = parts.slice(1).join('+block@');
+        let cleanTail = '[id]';
+        if (!tail.includes('@') && SAFE_STATIC_FILE_RE.test(tail)) {
+            const base = tail.replace(/\.[^.]+$/, '');
+            if (!UUID_RE.test(base) && !HEX_ID_RE.test(base) && !isOpaqueTokenSegment(base)) {
+                cleanTail = tail.replace(/[a-f0-9]{12,}|\d{6,}/gi, '[id]');
+            }
+        }
+        return head + '+block@' + cleanTail;
+    }
+
+    function sanitizeIframeSource(rawSrc, baseHref) {
+        if (!rawSrc) return '';
+        let parsed;
+        try {
+            parsed = new URL(rawSrc, baseHref || 'https://openedu.ru/');
+        } catch (_) {
+            return '';
+        }
+        if (!/^https?:$/i.test(parsed.protocol)) return '';
+        parsed.search = '';
+        parsed.hash = '';
+        const rawSegments = parsed.pathname.split('/');
+        const cleanSegments = [];
+        let prevLower = '';
+        for (let i = 0; i < rawSegments.length; i += 1) {
+            const raw = rawSegments[i];
+            if (!raw) {
+                cleanSegments.push('');
+                continue;
+            }
+            const decoded = decodeSegmentSafely(raw);
+            const lower = decoded.toLowerCase();
+            let out;
+            if (SENSITIVE_PATH_PREFIXES.has(prevLower)) {
+                out = '[redacted]';
+            } else if (/^(?:asset-v1|block-v1):/i.test(decoded) && !decoded.slice(decoded.indexOf(':') + 1).replace(/\+type@[a-z0-9_-]+/i, '').replace(/\+block@[^+]+/i, '').includes('@')) {
+                out = sanitizeOpenEduLocatorSegment(decoded);
+            } else if (decoded.includes('@')) {
+                out = '[redacted]';
+            } else if (JWT_RE.test(decoded) || UUID_RE.test(decoded) || HEX_ID_RE.test(decoded) || /^\d+$/.test(decoded)) {
+                out = '[id]';
+            } else if (SAFE_STATIC_FILE_RE.test(decoded)) {
+                const dotIdx = decoded.lastIndexOf('.');
+                const base = decoded.slice(0, dotIdx);
+                const ext = decoded.slice(dotIdx);
+                out = (UUID_RE.test(base) || HEX_ID_RE.test(base) || isOpaqueTokenSegment(base))
+                    ? ('[id]' + ext)
+                    : decoded.replace(/[a-f0-9]{12,}|\d{6,}/gi, '[id]');
+            } else if (isOpaqueTokenSegment(decoded)) {
+                out = '[id]';
+            } else {
+                out = decoded
+                    .replace(/\+?\d[\d ()-]{8,}\d/g, '[id]')
+                    .replace(/[a-f0-9]{12,}|\d{6,}/gi, '[id]')
+                    .replace(/(?:token|csrf|session|bearer|secret|password|apikey)[^\s/]*/gi, '[secret]');
+            }
+            cleanSegments.push(out);
+            prevLower = lower;
+        }
+        const safePath = cleanSegments.join('/');
+        return (parsed.origin + safePath).slice(0, 160);
+    }
+
     function buildSanitizedDomSnapshot(element, maxBytes = 24000) {
         const summary = { tagCounts: {}, inputTypes: {}, tableCount: 0, selectCount: 0, iframeCount: 0, canvasCount: 0, classesSample: [], dataAttrNames: [] };
         let count = 0;
@@ -18,20 +123,13 @@
             for (const name of ['table', 'select', 'iframe', 'canvas']) if (tag === name) summary[name + 'Count']++;
             if (tag === 'iframe') {
                 const rawSrc = el.getAttribute('src') || '';
-                if (rawSrc) {
-                    try {
-                        const baseHref = el.ownerDocument?.location?.href || root.location?.href || 'https://openedu.ru/';
-                        const parsed = new URL(rawSrc, baseHref);
-                        if (/^https?:$/i.test(parsed.protocol)) {
-                            parsed.search = '';
-                            parsed.hash = '';
-                            const sanitizedSrc = parsed.origin + scrub(parsed.pathname);
-                            if (!summary.iframeSources) summary.iframeSources = [];
-                            if (sanitizedSrc && !summary.iframeSources.includes(sanitizedSrc) && summary.iframeSources.length < 3) {
-                                summary.iframeSources.push(sanitizedSrc);
-                            }
-                        }
-                    } catch (_) {}
+                const baseHref = el.ownerDocument?.location?.href || root.location?.href || 'https://openedu.ru/';
+                const sanitizedSrc = sanitizeIframeSource(rawSrc, baseHref);
+                if (sanitizedSrc) {
+                    if (!summary.iframeSources) summary.iframeSources = [];
+                    if (!summary.iframeSources.includes(sanitizedSrc) && summary.iframeSources.length < 3) {
+                        summary.iframeSources.push(sanitizedSrc);
+                    }
                 }
             }
             if (tag === 'table') { node.rows = el.rows?.length || 0; node.columns = Math.max(0, ...Array.from(el.rows || []).map(r => r.cells.length)); }

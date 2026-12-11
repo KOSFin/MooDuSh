@@ -13,19 +13,23 @@
     const STATUS_ONLY_WRAPPER_SELECTOR = '.correct, .incorrect, .partially-correct, .unanswered, .capa_inputtype, .textline, .inputtype';
     const PROMPT_EXCLUDED_TABLE_CONTENT_SELECTOR = [
         '.problemVersion',
+        '.adv-app[data-type="MatchingTableVueApp"] .answers',
+        '.adv-app[data-initial-data] .answers',
+        '.adv-app[data-type="MatchingTableVueApp"] table.matching-table td',
+        '.adv-app[data-type="MatchingTableVueApp"] table.matching-table th',
+        '.adv-app[data-initial-data] table.matching-table td',
+        '.adv-app[data-initial-data] table.matching-table th',
+        '.matching_table .conf-all-answers',
+        '.matching_table .conf-item',
+        '.matching_table table.conf-table td',
+        '.matching_table table.conf-table th',
         '.allAnswers',
+        '#allAnswers',
         '.dragAnswer',
-        '.conf-all-answers',
-        '.conf-item',
-        '.answers',
         'table.drag-table td',
         'table.drag-table th',
         'table.answerPlaceStudent td',
-        'table.answerPlaceStudent th',
-        'table.conf-table td',
-        'table.conf-table th',
-        'table.matching-table td',
-        'table.matching-table th'
+        'table.answerPlaceStudent th'
     ].join(', ');
     const MULTI_INPUT_GROUP_SELECTOR = '.multi-inputs-group';
     const OPTION_LABEL_SELECTOR = 'label.response-label, label.field-label, .choicegroup label[for], label[for], label';
@@ -5699,26 +5703,25 @@
         return getMatchingAnswerMoveElement(byText);
     }
 
-    function syncMatchingTableVisualAnswers(matchingData, targets, mode) {
+    function syncMatchingTableVisualAnswers(matchingData, targets, mode, isSinglePerCell) {
         if (!matchingData?.app || !Array.isArray(targets) || targets.length === 0) {
             return false;
         }
 
-        if (mode === 'set-all') {
-            const bank = matchingData.app.querySelector('.conf-all-answers, .answers');
-            if (bank instanceof HTMLElement) {
-                const targetByAnswerId = new Map(targets.map((t) => [String(t.answerId || ''), String(t.cellId || '')]));
-                matchingData.app.querySelectorAll('table td[id] .conf-item[id], table td[id] .answer[id], table td[id] [data-problem-type="answer"][id]').forEach((item) => {
-                    if (!(item instanceof HTMLElement)) {
-                        return;
-                    }
-                    const currentCell = item.closest('td[id]');
-                    const expectedCellId = targetByAnswerId.get(String(item.id || ''));
-                    if (!expectedCellId || (currentCell && currentCell.id !== expectedCellId)) {
-                        bank.appendChild(item);
-                    }
-                });
-            }
+        const bank = matchingData.app.querySelector('.conf-all-answers, .answers');
+        const itemSelector = '.conf-item[id], .answer[id], [data-problem-type="answer"][id]';
+        if (mode === 'set-all' && bank instanceof HTMLElement) {
+            const targetByAnswerId = new Map(targets.map((t) => [String(t.answerId || ''), String(t.cellId || '')]));
+            matchingData.app.querySelectorAll('table td[id] .conf-item[id], table td[id] .answer[id], table td[id] [data-problem-type="answer"][id]').forEach((item) => {
+                if (!(item instanceof HTMLElement)) {
+                    return;
+                }
+                const currentCell = item.closest('td[id]');
+                const expectedCellId = targetByAnswerId.get(String(item.id || ''));
+                if (!expectedCellId || (currentCell && currentCell.id !== expectedCellId)) {
+                    bank.appendChild(item);
+                }
+            });
         }
 
         let movedCount = 0;
@@ -5727,6 +5730,13 @@
             const answerElement = findMatchingTableAnswerElement(matchingData, target);
             if (!(cell instanceof HTMLElement) || !(answerElement instanceof HTMLElement)) {
                 return;
+            }
+            if (isSinglePerCell && bank instanceof HTMLElement) {
+                Array.from(cell.querySelectorAll(itemSelector)).forEach((existing) => {
+                    if (existing instanceof HTMLElement && existing !== answerElement) {
+                        bank.appendChild(existing);
+                    }
+                });
             }
             if (cell.contains(answerElement)) {
                 movedCount += 1;
@@ -5862,6 +5872,10 @@
                     : (typeof answerIds === 'string' && answerIds.trim() ? [answerIds.trim()] : [])
             ]));
         targets.forEach((target) => {
+            if (isSingleStringFormat) {
+                nextAnswer[target.cellId] = [target.answerId];
+                return;
+            }
             if (!Array.isArray(nextAnswer[target.cellId])) {
                 nextAnswer[target.cellId] = [];
             }
@@ -5880,7 +5894,7 @@
         matchingData.input.dispatchEvent(new Event('input', { bubbles: true }));
         matchingData.input.dispatchEvent(new Event('change', { bubbles: true }));
         matchingData.input.dispatchEvent(new Event('blur', { bubbles: true }));
-        const visualSynced = syncMatchingTableVisualAnswers(matchingData, targets, mode);
+        const visualSynced = syncMatchingTableVisualAnswers(matchingData, targets, mode, isSingleStringFormat);
         const persisted = parseOpenEduDataLiteral(matchingData.input.value || '')?.answer || {};
         const persistedHas = (cellId, answerId) => {
             const val = persisted[cellId];

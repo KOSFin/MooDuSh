@@ -94,13 +94,31 @@
         return text;
     }
 
+    function isJsonStructuredText(value) {
+        const trimmed = String(value || '').trim();
+        if (!trimmed) {
+            return false;
+        }
+        const isBraced = trimmed.startsWith('{') && trimmed.endsWith('}');
+        const isBracketed = trimmed.startsWith('[') && trimmed.endsWith(']');
+        if (!isBraced && !isBracketed) {
+            return false;
+        }
+        try {
+            const parsed = JSON.parse(trimmed);
+            return parsed !== null && typeof parsed === 'object';
+        } catch (_) {
+            return false;
+        }
+    }
+
     function unwrapTexCommandArguments(value, allowLeadingBrace) {
         let text = String(value || '');
         const trimmed = text.trim();
         if (!trimmed) {
             return text;
         }
-        if (!allowLeadingBrace && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
+        if (isJsonStructuredText(trimmed)) {
             return text;
         }
         if (!allowLeadingBrace && !/[\\$^_]/.test(text)) {
@@ -124,7 +142,7 @@
         if (!trimmed) {
             return '';
         }
-        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        if (isJsonStructuredText(trimmed)) {
             return collapseWhitespace(raw);
         }
         const hadTexMarkers = /[\\$^_]/.test(raw);
@@ -869,6 +887,7 @@
         compactAnswers, queryAnswers, preflightQuestions,
         collapseWhitespace,
         normalizeText,
+        isJsonStructuredText,
         normalizeTexMathText,
         normalizeFingerprintText,
         sanitizeQuestionPrompt,

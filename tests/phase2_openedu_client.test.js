@@ -406,21 +406,62 @@ test('Single text_input inside status wrapper .partially-correct (66600a71) reso
 // 3. [P1] UrFU Matching Tables (JSON guard, bounded root, .matching_table, MatchingTableVueApp)
 // ============================================================================
 
-test('normalizeTexMathText and sanitizeAnswerText preserve JSON braces and non-LaTeX braces', () => {
+test('normalizeTexMathText uses strict JSON.parse guard so real TeX starting with { or [ still normalizes', () => {
     const jsonArr = '{"answer":{"a1":["b1"],"a2":["b2"]}}';
-    const jsonStr = '{"answer":{"id_iZTpCzKR":"id_o52b6E0u","id_nCrbWFJk":"id_90htPO8x"}}';
+    const jsonStr = '{"answer":{"id_a":"id_b"}}';
+    const jsonStrLong = '{"answer":{"id_iZTpCzKR":"id_o52b6E0u","id_nCrbWFJk":"id_90htPO8x"}}';
     const jsonList = '["alpha","beta"]';
     const plainBraces = 'Множество {1, 2, 3}';
+
+    assert.equal(openeduShared.isJsonStructuredText(jsonArr), true);
+    assert.equal(openeduShared.isJsonStructuredText(jsonStr), true);
+    assert.equal(openeduShared.isJsonStructuredText('[\\alpha, \\beta]'), false);
+    assert.equal(openeduShared.isJsonStructuredText('{\\frac{1}{2}}'), false);
 
     assert.equal(openeduShared.normalizeTexMathText(jsonArr), jsonArr);
     assert.equal(openeduShared.sanitizeAnswerText(jsonArr), jsonArr);
     assert.equal(openeduShared.normalizeTexMathText(jsonStr), jsonStr);
+    assert.equal(openeduShared.normalizeTexMathText(jsonStrLong), jsonStrLong);
     assert.equal(openeduShared.normalizeTexMathText(jsonList), jsonList);
     assert.equal(openeduShared.normalizeTexMathText(plainBraces), plainBraces);
 
-    // Real LaTeX still unwraps properly
+    // Real LaTeX starting with [ or { MUST still be normalized (parity with Python)
+    assert.equal(openeduShared.normalizeTexMathText('[\\alpha, \\beta]'), '[α, β]');
+    assert.equal(openeduShared.normalizeTexMathText('{\\frac{1}{2}}'), '\\frac12');
+    assert.equal(openeduShared.normalizeTexMathText('{\\Delta x}'), 'Δ x');
     assert.equal(openeduShared.normalizeTexMathText('\\(x = 1\\text{ м}\\)'), 'x = 1 м');
     assert.equal(openeduShared.normalizeTexMathText('\\(\\Delta x\\)'), 'Δ x');
+});
+
+test('promptTextOf and parseQuestions preserve prompts inside ordinary .answers tabular containers', () => {
+    const html = `
+        <div class="problem">
+            <div class="answers">
+                <table>
+                    <tr>
+                        <th>Настоящий текст вопроса строки</th>
+                        <td>
+                            <input type="radio" name="q" id="r">
+                            <label for="r">Да</label>
+                        </td>
+                    </tr>
+                </table>
+            </div>
+        </div>`;
+
+    const p = loadOpeneduPage(html);
+    try {
+        const th = p.w.document.querySelector('th');
+        assert.equal(p.api.promptTextOf(th), 'Настоящий текст вопроса строки');
+        const qs = p.api.parseQuestions();
+        assert.ok(qs.length >= 1);
+        assert.ok(
+            qs.every((q) => q.prompt === 'Настоящий текст вопроса строки'),
+            `expected every parsed question prompt to preserve row text, got ${JSON.stringify(qs.map((q) => q.prompt))}`
+        );
+    } finally {
+        p.dom.window.close();
+    }
 });
 
 test('buildMatchingTablePairs supports 1-to-1 string values in MatchingTableVueApp', () => {
@@ -632,6 +673,18 @@ test('MatchingTableVueApp without data-initial-data (fdbe1db3) parses from DOM, 
         });
         assert.equal(p.api.areAnswersAppliedToQuestion(q, answers), true);
 
+        // In 1-to-1 mode, applying a different card to an occupied cell even in 'add' mode must evict old card back to bank
+        const swapOk = p.api.applyAnswersToQuestion(q, [{ answerText: 'Инициация / Артефакт: Акт приемки' }], 'add');
+        assert.equal(swapOk, true);
+        const cell1 = p.w.document.getElementById('id_iZTpCzKR');
+        const bank = p.w.document.querySelector('.answers');
+        assert.equal(cell1.querySelectorAll('.answer[id]').length, 1);
+        assert.ok(cell1.contains(p.w.document.getElementById('id_o52b6E0u')));
+        assert.ok(bank.contains(p.w.document.getElementById('id_fbYzSayN')), 'old conflicting card must return to bank in 1-to-1 add mode');
+        assert.equal(JSON.parse(p.w.document.getElementById('input_fdb_2_1').value).answer.id_iZTpCzKR, 'id_o52b6E0u');
+
+        // Re-apply original answers cleanly and verify key/prompt stability
+        assert.equal(p.api.applyAnswersToQuestion(q, answers, 'set-all'), true);
         const reparsed = p.api.parseQuestions();
         assert.equal(reparsed.length, 1);
         assert.equal(reparsed[0].prompt, q.prompt);
@@ -767,14 +820,13 @@ test('maybeAutoApplyVerifiedAnswers stops retrying failed question with same sta
     }
 });
 
-test('openedu_unknown_capture logs sanitized iframeSources (origin + pathname, max 3, no query/hash/PII)', () => {
+test('openedu_unknown_capture redacts PII, URL-encoded emails, and opaque tokens in iframeSources while keeping OpenEdu asset paths', () => {
     const dom = new JSDOM(`
         <div class="problems-wrapper">
             <div class="jsinput">
-                <iframe src="https://cdn.openedu.ru/assets/courseware/v1/69ef4e29da38c45dd48f9b0a90a2d277/widget_sql.html?token=secret123&email=user@test.ru#state=1"></iframe>
-                <iframe src="https://cdn.openedu.ru/assets/courseware/v1/69ef4e29da38c45dd48f9b0a90a2d277/widget_sql.html?token=other"></iframe>
-                <iframe src="/static/widgets/graph_tool.html?session=xyz#top"></iframe>
-                <iframe src="https://urfu.example.org/tools/sim_3.html"></iframe>
+                <iframe src="https://cdn.example/u/alice/private/AbCdEfGhIjKlMnOpQrStUvWxYz/widget"></iframe>
+                <iframe src="https://cdn.example/u/alice%40example.org/widget"></iframe>
+                <iframe src="https://courses.openedu.ru/asset-v1:urfu+ITS+fall_2026+type@asset+block@sql_widget.html?token=secret#frag"></iframe>
                 <iframe src="https://urfu.example.org/tools/sim_4.html"></iframe>
                 <iframe src="about:blank"></iframe>
             </div>
@@ -785,19 +837,42 @@ test('openedu_unknown_capture logs sanitized iframeSources (origin + pathname, m
 
     try {
         const snap = dom.window.ParamExtOpeneduUnknownCapture.buildSanitizedDomSnapshot(dom.window.document.querySelector('.problems-wrapper'));
-        const sources = snap.structureSummary.iframeSources;
-        assert.ok(Array.isArray(sources));
+        const sources = Array.from(snap.structureSummary.iframeSources || []);
         assert.equal(sources.length, 3, 'must cap iframeSources at 3 unique entries');
-        assert.deepEqual(Array.from(sources), [
-            'https://cdn.openedu.ru/assets/courseware/v1/[id]/widget_sql.html',
-            'https://courses.openedu.ru/static/widgets/graph_tool.html',
-            'https://urfu.example.org/tools/sim_3.html'
+        assert.deepEqual(sources, [
+            'https://cdn.example/u/[redacted]/private/[redacted]/widget',
+            'https://cdn.example/u/[redacted]/widget',
+            'https://courses.openedu.ru/asset-v1:urfu+ITS+fall_2026+type@asset+block@sql_widget.html'
         ]);
         const serialized = JSON.stringify(snap);
-        assert.ok(!serialized.includes('secret123'));
-        assert.ok(!serialized.includes('user@test.ru'));
-        assert.ok(!serialized.includes('#state'));
-        assert.ok(!serialized.includes('69ef4e29da38c45dd48f9b0a90a2d277'));
+        for (const leaked of ['alice', 'example.org', 'AbCdEfGhIjKlMnOpQrStUvWxYz', 'secret', '#frag']) {
+            assert.ok(!serialized.includes(leaked), `iframeSources must not leak "${leaked}"`);
+        }
+    } finally {
+        dom.window.close();
+    }
+});
+
+test('openedu_unknown_capture redacts standalone JWTs, bare emails, and hex hashes in iframeSources', () => {
+    const dom = new JSDOM(`
+        <div class="problems-wrapper">
+            <div class="jsinput">
+                <iframe src="https://cdn.openedu.ru/assets/courseware/v1/69ef4e29da38c45dd48f9b0a90a2d277/widget_sql.html?token=secret123&email=user@test.ru#state=1"></iframe>
+                <iframe src="https://cdn.example/embed/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c/app.html"></iframe>
+                <iframe src="https://cdn.example/files/bob@corp.org/tool.html"></iframe>
+            </div>
+        </div>`, { url: 'https://courses.openedu.ru/course/unit', runScripts: 'outside-only' });
+    dom.window.TextEncoder = TextEncoder;
+    dom.window.eval(fs.readFileSync(require.resolve('../js/openedu_rules_client.js'), 'utf8'));
+    dom.window.eval(fs.readFileSync(require.resolve('../js/openedu_unknown_capture.js'), 'utf8'));
+
+    try {
+        const snap = dom.window.ParamExtOpeneduUnknownCapture.buildSanitizedDomSnapshot(dom.window.document.querySelector('.problems-wrapper'));
+        assert.deepEqual(Array.from(snap.structureSummary.iframeSources || []), [
+            'https://cdn.openedu.ru/assets/courseware/v1/[id]/widget_sql.html',
+            'https://cdn.example/embed/[id]/app.html',
+            'https://cdn.example/files/[redacted]/tool.html'
+        ]);
     } finally {
         dom.window.close();
     }
