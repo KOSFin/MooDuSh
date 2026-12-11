@@ -94,8 +94,18 @@
         return text;
     }
 
-    function unwrapTexCommandArguments(value) {
+    function unwrapTexCommandArguments(value, allowLeadingBrace) {
         let text = String(value || '');
+        const trimmed = text.trim();
+        if (!trimmed) {
+            return text;
+        }
+        if (!allowLeadingBrace && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
+            return text;
+        }
+        if (!allowLeadingBrace && !/[\\$^_]/.test(text)) {
+            return text;
+        }
         for (let i = 0; i < 4; i += 1) {
             const next = text
                 .replace(/\\(?:text|mathrm|mathbf|mathit|mathsf|textrm)\s*\{([^{}]*)\}/g, '$1')
@@ -109,15 +119,150 @@
     }
 
     function normalizeTexMathText(value) {
-        let text = stripTexDelimiters(value);
-        text = unwrapTexCommandArguments(text);
+        const raw = String(value || '');
+        const trimmed = raw.trim();
+        if (!trimmed) {
+            return '';
+        }
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+            return collapseWhitespace(raw);
+        }
+        const hadTexMarkers = /[\\$^_]/.test(raw);
+        let text = stripTexDelimiters(raw);
+        text = unwrapTexCommandArguments(text, hadTexMarkers);
+        if (hadTexMarkers) {
+            text = text
+                .replace(/\\[,;:! ]/g, ' ')
+                .replace(/\\([A-Za-z]+)\b/g, (match, command) => TEX_COMMANDS[command] || command)
+                .replace(/\\([{}()[\],.;:+\-*/=])/g, '$1');
+        }
         text = text
-            .replace(/\\[,;:! ]/g, ' ')
-            .replace(/\\([A-Za-z]+)\b/g, (match, command) => TEX_COMMANDS[command] || command)
-            .replace(/\\([{}()[\],.;:+\-*/=])/g, '$1')
             .replace(/\s+([)\],.;:])/g, '$1')
             .replace(/([([])\s+/g, '$1');
         return collapseWhitespace(text);
+    }
+
+    const MATH_WRAPPER_SELECTOR = '.MathJax_SVG, .MathJax_SVG_Display, .MathJax, .MathJax_Display, .MathJax_CHTML, .MathJax_Preview, .MJX_Assistive_MathML';
+    const MATH_CONTAINER_SELECTOR = 'mjx-container, .katex, .MathJax_SVG_Display, .MathJax_Display, .MathJax_SVG, .MathJax, .MathJax_CHTML';
+
+    function isMathJaxSvgNode(node) {
+        if (!node || typeof node.tagName !== 'string' || node.tagName.toLowerCase() !== 'svg') {
+            return false;
+        }
+        if (node.classList && node.classList.contains('mjx-svg-math')) {
+            return true;
+        }
+        return Boolean(typeof node.closest === 'function' && node.closest(MATH_CONTAINER_SELECTOR));
+    }
+
+    function extractMathFormulaFromWrapper(wrapper) {
+        if (!wrapper || typeof wrapper.querySelector !== 'function') {
+            return '';
+        }
+        const annotation = wrapper.querySelector('annotation[encoding="application/x-tex"]');
+        if (annotation && collapseWhitespace(annotation.textContent || '')) {
+            return normalizeTexMathText('\\(' + collapseWhitespace(annotation.textContent || '') + '\\)');
+        }
+        const assistive = wrapper.querySelector('.MJX_Assistive_MathML, mjx-assistive-mml, .katex-mathml');
+        if (assistive) {
+            const innerAnnotation = assistive.querySelector('annotation[encoding="application/x-tex"]');
+            if (innerAnnotation && collapseWhitespace(innerAnnotation.textContent || '')) {
+                return normalizeTexMathText('\\(' + collapseWhitespace(innerAnnotation.textContent || '') + '\\)');
+            }
+            const assistiveText = collapseWhitespace(assistive.textContent || '');
+            if (assistiveText) {
+                return assistiveText;
+            }
+        }
+        const ariaHolder = wrapper.getAttribute('aria-label')
+            ? wrapper
+            : wrapper.querySelector('.MathJax_SVG[aria-label], [aria-label]');
+        const ariaLabel = collapseWhitespace(ariaHolder?.getAttribute?.('aria-label') || '');
+        if (ariaLabel) {
+            return ariaLabel;
+        }
+        return '';
+    }
+
+    function hasExtractableMathText(svgNode) {
+        if (!isMathJaxSvgNode(svgNode)) {
+            return false;
+        }
+        const wrapper = typeof svgNode.closest === 'function'
+            ? svgNode.closest(MATH_CONTAINER_SELECTOR)
+            : null;
+        if (!wrapper) {
+            return Boolean(collapseWhitespace(svgNode.getAttribute?.('aria-label') || ''));
+        }
+        if (extractMathFormulaFromWrapper(wrapper)) {
+            return true;
+        }
+        let sibling = wrapper.nextElementSibling;
+        while (sibling && sibling.matches && sibling.matches('.MathJax_Preview, .MJX_Assistive_MathML')) {
+            sibling = sibling.nextElementSibling;
+        }
+        if (sibling && sibling.tagName && sibling.tagName.toLowerCase() === 'script' && /^math\/tex\b/i.test(sibling.getAttribute('type') || '')) {
+            return Boolean(normalizeTexMathText(sibling.textContent || ''));
+        }
+        return false;
+    }
+
+    function replaceMathNodesWithText(clone) {
+        if (!clone || typeof clone.querySelectorAll !== 'function') {
+            return;
+        }
+        const doc = clone.ownerDocument || (typeof document !== 'undefined' ? document : null);
+        if (!doc || typeof doc.createTextNode !== 'function') {
+            return;
+        }
+
+        const mathScripts = Array.from(clone.querySelectorAll('script')).filter((script) =>
+            /^math\/tex\b/i.test(script.getAttribute('type') || '')
+        );
+        mathScripts.forEach((script) => {
+            if (!script.parentNode) {
+                return;
+            }
+            const rawTex = collapseWhitespace(script.textContent || '');
+            const tex = rawTex ? normalizeTexMathText('\\(' + rawTex + '\\)') : '';
+            let prev = script.previousElementSibling;
+            while (prev && typeof prev.matches === 'function' && prev.matches(MATH_WRAPPER_SELECTOR)) {
+                const toRemove = prev;
+                prev = prev.previousElementSibling;
+                toRemove.remove();
+            }
+            const scriptId = String(script.getAttribute('id') || '').trim();
+            if (scriptId) {
+                const frameId = scriptId + '-Frame';
+                Array.from(clone.querySelectorAll('[id]')).forEach((el) => {
+                    if (el.getAttribute('id') === frameId && el.parentNode) {
+                        el.remove();
+                    }
+                });
+            }
+            if (tex) {
+                script.replaceWith(doc.createTextNode(tex));
+            } else {
+                script.remove();
+            }
+        });
+
+        Array.from(clone.querySelectorAll(MATH_CONTAINER_SELECTOR)).forEach((wrapper) => {
+            if (!wrapper.parentNode) {
+                return;
+            }
+            const formula = extractMathFormulaFromWrapper(wrapper);
+            if (!formula) {
+                return;
+            }
+            let prev = wrapper.previousElementSibling;
+            while (prev && typeof prev.matches === 'function' && prev.matches('.MathJax_Preview')) {
+                const toRemove = prev;
+                prev = prev.previousElementSibling;
+                toRemove.remove();
+            }
+            wrapper.replaceWith(doc.createTextNode(formula));
+        });
     }
 
     function normalizeText(value) {
@@ -347,7 +492,16 @@
 
     function deriveOptionAnswerText(payload) {
         const text = sanitizeAnswerText(payload?.text || '');
+        const mediaDescriptors = Array.isArray(payload?.mediaDescriptors) ? payload.mediaDescriptors : [];
         if (text) {
+            if (payload?.includeMediaWithText && mediaDescriptors.length > 0) {
+                const imgDescriptors = mediaDescriptors.filter((item) => normalizeText(item?.kind || item?.tag || '') === 'img');
+                const chosen = imgDescriptors.length > 0 ? imgDescriptors : mediaDescriptors;
+                const mediaSuffix = chosen.map((item, index) => buildMediaToken(item, index)).filter(Boolean).join(' + ');
+                if (mediaSuffix) {
+                    return collapseWhitespace(text + ' ' + mediaSuffix);
+                }
+            }
             return text;
         }
 
@@ -356,7 +510,6 @@
             return labelled;
         }
 
-        const mediaDescriptors = Array.isArray(payload?.mediaDescriptors) ? payload.mediaDescriptors : [];
         if (mediaDescriptors.length > 0) {
             return mediaDescriptors.map((item, index) => buildMediaToken(item, index)).join(' + ');
         }
@@ -551,7 +704,10 @@
 
         const pairs = [];
         Object.keys(cellLabels).forEach((cellId) => {
-            const selectedIdsRaw = Array.isArray(selectedMap[cellId]) ? selectedMap[cellId] : [];
+            const rawVal = selectedMap[cellId];
+            const selectedIdsRaw = Array.isArray(rawVal)
+                ? rawVal
+                : (typeof rawVal === 'string' && rawVal.trim() ? [rawVal.trim()] : []);
             const selectedIds = selectedIdsRaw.map((item) => collapseWhitespace(item)).filter(Boolean);
             selectedIds.forEach((answerId) => {
                 const answerTitle = answerById[answerId] || answerId;
@@ -673,7 +829,7 @@
         const unique = compactAnswers(options).filter(o => o.inputType !== 'text');
         if (unique.length <= (root.ParamExtOpeneduRules?.get().limits.maxAnswersPerQuestion || 80)) return unique.map(o => o.answerText);
         // Matching candidates are represented by their unique cells and titles, not M*N pairs.
-        if (unique.every(o => ['matching-table', 'drag-matching-table', 'select'].includes(o.inputType))) {
+        if (unique.every(o => ['matching-table', 'drag-matching-table', 'drag-table', 'drag-order', 'select'].includes(o.inputType))) {
             return [...new Set(unique.flatMap(o => o.answerAliases?.length ? o.answerAliases : [o.answerText]))];
         }
         return unique.map(o => o.answerText);
@@ -718,7 +874,11 @@
         sanitizeQuestionPrompt,
         sanitizeAnswerText,
         normalizeMediaSource,
+        buildMediaToken,
         deriveOptionAnswerText,
+        isMathJaxSvgNode,
+        hasExtractableMathText,
+        replaceMathNodesWithText,
         buildQuestionFingerprint,
         buildStableQuestionKeyBase,
         matchesQuestionReference,

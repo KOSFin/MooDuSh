@@ -9,7 +9,8 @@
     const CSS_SELECTOR_RE = /(^|\s)[.#][a-z_-][\w-]*(?:[.#][a-z_-][\w-]*)?(?=\s|[,{:.#])/i;
     const OPENEDU_CSS_MARKER_RE = /\b(?:answerPlaceStudent|allAnswers|loadingspinner|ui-sortable|btn-brand|submit-attempt-container|problem-action-buttons-wrapper)\b/i;
 
-    const shared = root.ParamExtOpeneduShared || {};
+    const shared = root.ParamExtOpeneduShared
+        || ((typeof module !== 'undefined' && typeof require === 'function') ? require('./openedu_shared.js') : {});
 
     function collapseWhitespace(value) {
         if (typeof shared.collapseWhitespace === 'function') {
@@ -177,11 +178,43 @@
         return parseDocumentTree(doc, { sourceUrl });
     }
 
+    function replaceMathNodesInClone(clone) {
+        if (typeof shared.replaceMathNodesWithText === 'function') {
+            shared.replaceMathNodesWithText(clone);
+            return;
+        }
+        if (!clone || typeof clone.querySelectorAll !== 'function') {
+            return;
+        }
+        const doc = clone.ownerDocument || (typeof document !== 'undefined' ? document : null);
+        if (!doc || typeof doc.createTextNode !== 'function') {
+            return;
+        }
+        Array.from(clone.querySelectorAll('script')).forEach((script) => {
+            if (!/^math\/tex\b/i.test(script.getAttribute('type') || '') || !script.parentNode) {
+                return;
+            }
+            const tex = collapseWhitespace(script.textContent || '');
+            let prev = script.previousElementSibling;
+            while (prev && prev.matches && prev.matches('.MathJax_SVG, .MathJax_SVG_Display, .MathJax, .MathJax_Display, .MathJax_CHTML, .MathJax_Preview, .MJX_Assistive_MathML')) {
+                const toRemove = prev;
+                prev = prev.previousElementSibling;
+                toRemove.remove();
+            }
+            if (tex) {
+                script.replaceWith(doc.createTextNode(tex));
+            } else {
+                script.remove();
+            }
+        });
+    }
+
     function textOf(node) {
         if (!node) {
             return '';
         }
         const clone = node.cloneNode(true);
+        replaceMathNodesInClone(clone);
         clone.querySelectorAll('script, style, noscript, template, link, meta, button, [hidden], [aria-hidden="true"], [data-moodush-extension], [data-moodush-openedu-debug], .moodush-openedu-debug-label, .moodush-openedu-inline-menu, .moodush-openedu-inline-popover, .moodush-openedu-wand-toggle, .moodush-openedu-stick, .MathJax_Preview, .MJX_Assistive_MathML, mjx-assistive-mml').forEach((item) => item.remove());
         return collapseWhitespace(clone.textContent || '');
     }
@@ -193,7 +226,8 @@
             const clean = src.split('?')[0].split('/').filter(Boolean).pop() || hashText(src);
             return 'img:' + clean;
         }
-        const svg = node.querySelector('svg');
+        const svgs = Array.from(node.querySelectorAll('svg'));
+        const svg = svgs.find((candidate) => !(typeof shared.hasExtractableMathText === 'function' && shared.hasExtractableMathText(candidate)));
         if (svg) {
             return 'svg:' + hashText(svg.outerHTML || textOf(svg));
         }
@@ -596,6 +630,7 @@
         }
 
         const clone = block.cloneNode(true);
+        replaceMathNodesInClone(clone);
         clone.querySelectorAll('input[type="text"], textarea, select').forEach((node) => {
             node.replaceWith((clone.ownerDocument || document).createTextNode(' ____ '));
         });

@@ -8,7 +8,25 @@
     const WAND_VISIBILITY_KEY = 'paramExtOpeneduWandsHidden';
     const QUESTION_INPUT_SELECTOR = 'input[type="radio"], input[type="checkbox"], input[type="text"], input[type="hidden"], select, textarea.answer, textarea[name="answer"]';
     const QUESTION_ROOT_SELECTOR = '[data-problem-id], .problem, .xblock-student_view-problem, .problems-wrapper, .wrapper-problem-response, fieldset, [role="group"], .choicegroup, [id^="problem_"]';
-    const QUESTION_GROUP_SELECTOR = 'fieldset, .question, .subquestion, .problem-question, .wrapper-problem-response, .choicegroup, .answers, .options, .response, .answer';
+    const QUESTION_GROUP_SELECTOR = 'fieldset, .question, .subquestion, .problem-question, .wrapper-problem-response, .choicegroup, .answers, .options, .response, .answer, .inputtype.option-input, .inline[role="group"]';
+    const PROBLEM_BOUNDARY_SELECTOR = '.problem, .problems-wrapper, .xblock-student_view-problem, [data-problem-id]';
+    const STATUS_ONLY_WRAPPER_SELECTOR = '.correct, .incorrect, .partially-correct, .unanswered, .capa_inputtype, .textline, .inputtype';
+    const PROMPT_EXCLUDED_TABLE_CONTENT_SELECTOR = [
+        '.problemVersion',
+        '.allAnswers',
+        '.dragAnswer',
+        '.conf-all-answers',
+        '.conf-item',
+        '.answers',
+        'table.drag-table td',
+        'table.drag-table th',
+        'table.answerPlaceStudent td',
+        'table.answerPlaceStudent th',
+        'table.conf-table td',
+        'table.conf-table th',
+        'table.matching-table td',
+        'table.matching-table th'
+    ].join(', ');
     const MULTI_INPUT_GROUP_SELECTOR = '.multi-inputs-group';
     const OPTION_LABEL_SELECTOR = 'label.response-label, label.field-label, .choicegroup label[for], label[for], label';
     const PARAMEXT_WIDGET_SELECTOR = [
@@ -117,6 +135,8 @@
     let lastBackendIssueAt = 0;
     let lastBackendIssueSignature = '';
     let lastAttemptPayloadHash = '';
+    const failedApplyQuestionKeys = new Set();
+    const failedApplyContextByQuestionKey = new Map();
     let lastAttemptPushAt = 0;
     let lastNetworkSyncAt = 0;
     let lastStatsQuerySignature = '';
@@ -562,6 +582,9 @@
 
         if (node instanceof Element) {
             const clone = node.cloneNode(true);
+            if (typeof openeduShared.replaceMathNodesWithText === 'function') {
+                openeduShared.replaceMathNodesWithText(clone);
+            }
             clone.querySelectorAll([
                 PARAMEXT_WIDGET_SELECTOR,
                 'script',
@@ -611,6 +634,9 @@
             }
 
             const tag = mediaNode.tagName.toLowerCase();
+            if (tag === 'svg' && typeof openeduShared.hasExtractableMathText === 'function' && openeduShared.hasExtractableMathText(mediaNode)) {
+                return;
+            }
             const label = collapseWhitespace(
                 mediaNode.getAttribute('alt')
                 || mediaNode.getAttribute('title')
@@ -649,6 +675,22 @@
     }
 
     function promptTextOf(node) {
+        if (node instanceof Element) {
+            if (
+                node.matches(PROMPT_EXCLUDED_TABLE_CONTENT_SELECTOR)
+                || Boolean(node.closest(PROMPT_EXCLUDED_TABLE_CONTENT_SELECTOR))
+            ) {
+                return '';
+            }
+            const clone = node.cloneNode(true);
+            clone.querySelectorAll(PROMPT_EXCLUDED_TABLE_CONTENT_SELECTOR).forEach((item) => item.remove());
+            const text = textOf(clone);
+            const tokens = collectPromptMediaTokens(clone);
+            if (!text && tokens.length === 0) {
+                return '';
+            }
+            return collapseWhitespace([text, ...tokens].filter(Boolean).join(' '));
+        }
         const text = textOf(node);
         const tokens = collectPromptMediaTokens(node);
         if (!text && tokens.length === 0) {
@@ -1829,10 +1871,23 @@
         if (root.matches('table.drag-table, table.answerPlaceStudent') || root.querySelector('table.drag-table, table.answerPlaceStudent .dragAnswer, .dragAnswer')) {
             return true;
         }
+        if (
+            root.matches('.matching_table, .adv-app[data-type="MatchingTableVueApp"]')
+            || root.querySelector('.matching_table table.conf-table, .adv-app[data-type="MatchingTableVueApp"] table.matching-table')
+        ) {
+            return true;
+        }
 
         const controlCount = root.querySelectorAll(QUESTION_INPUT_SELECTOR).length;
         if (controlCount === 0) {
             return false;
+        }
+
+        if (root.matches('.wrapper-problem-response, [role="group"], .inputtype.option-input') && root.querySelector('select')) {
+            return true;
+        }
+        if (root.matches('.wrapper-problem-response') && root.querySelector('input[type="text"], textarea') && root.querySelector('p, label, legend')) {
+            return true;
         }
 
         if (root.matches('table') || root.querySelector('table')) {
@@ -1857,23 +1912,25 @@
         if (!(control instanceof HTMLInputElement)) {
             return null;
         }
-        if (!looksLikeMatchingTableAnswerValue(control.value || '')) {
+        const hasMatchingValue = looksLikeMatchingTableAnswerValue(control.value || '');
+        const boundary = control.closest(PROBLEM_BOUNDARY_SELECTOR);
+        const boundaryHasApp = boundary instanceof HTMLElement && Boolean(findMatchingTableAppInSubtree(boundary));
+        if (!hasMatchingValue && !boundaryHasApp) {
             return null;
         }
 
         let current = control.parentElement;
-        while (current && current !== current.ownerDocument.documentElement) {
-            if (
-                current instanceof HTMLElement
-                && getMatchingTableApp(current)
-            ) {
+        while (current && current !== current.ownerDocument.documentElement && current !== current.ownerDocument.body) {
+            if (current instanceof HTMLElement && findMatchingTableAppInSubtree(current)) {
                 return current;
+            }
+            if (current instanceof HTMLElement && current.matches(PROBLEM_BOUNDARY_SELECTOR)) {
+                break;
             }
             current = current.parentElement;
         }
 
-        const container = control.closest('[data-problem-id], .problem, .xblock-student_view-problem, .problems-wrapper');
-        return container instanceof HTMLElement ? container : null;
+        return boundary instanceof HTMLElement && (hasMatchingValue || boundaryHasApp) ? boundary : null;
     }
 
     function findTableQuestionRoot(control) {
@@ -1974,6 +2031,17 @@
             }
 
             const tag = mediaNode.tagName.toLowerCase();
+            if (tag === 'svg' && typeof openeduShared.hasExtractableMathText === 'function' && openeduShared.hasExtractableMathText(mediaNode)) {
+                return;
+            }
+            if (tag === 'img') {
+                if (mediaNode.closest('.status, .status-icon, .indicator-container')) {
+                    return;
+                }
+                if (mediaNode.getAttribute('role') === 'presentation' && !collapseWhitespace(mediaNode.getAttribute('alt') || '')) {
+                    return;
+                }
+            }
             const source = collapseWhitespace(
                 mediaNode.getAttribute('src')
                 || mediaNode.getAttribute('srcset')
@@ -2219,13 +2287,39 @@
         return left.localeCompare(right);
     }
 
-    function getMatchingTableApp(root) {
-        if (!(root instanceof HTMLElement)) {
+    function isLegacyMatchingTableNode(node) {
+        if (!(node instanceof HTMLElement)) {
+            return false;
+        }
+        return node.matches('.matching_table')
+            && Boolean(node.querySelector('table.conf-table td.conf-answers-place[id]'))
+            && Boolean(node.querySelector('.conf-item.conf-draggable[id], .conf-item[id]'));
+    }
+
+    function isDomMatchingTableVueApp(node) {
+        if (!(node instanceof HTMLElement)) {
+            return false;
+        }
+        const isMatchingApp = node.matches('.adv-app[data-type="MatchingTableVueApp"]')
+            || (node.matches('.adv-app') && Boolean(node.querySelector('table.matching-table')));
+        if (!isMatchingApp) {
+            return false;
+        }
+        return Boolean(node.querySelector('table.matching-table td[id^="id_"], table.matching-table td.conf-answers-place[id]'))
+            && Boolean(node.querySelector('.answers .answer[id], td[id] .answer[id], [data-problem-type="answer"][id]'));
+    }
+
+    function findMatchingTableAppInSubtree(scope) {
+        if (!(scope instanceof HTMLElement)) {
             return null;
         }
 
-        const apps = root.querySelectorAll('.adv-app[data-initial-data]');
-        for (const app of apps) {
+        const candidates = [];
+        if (scope.matches('.adv-app[data-initial-data]')) {
+            candidates.push(scope);
+        }
+        scope.querySelectorAll('.adv-app[data-initial-data]').forEach((el) => candidates.push(el));
+        for (const app of candidates) {
             if (!(app instanceof HTMLElement)) {
                 continue;
             }
@@ -2240,34 +2334,167 @@
             }
         }
 
-        const container = root.closest('[data-problem-id], .problem, .xblock-student_view-problem, .problems-wrapper');
-        if (container instanceof HTMLElement && container !== root) {
-            const scopedApps = container.querySelectorAll('.adv-app[data-initial-data]');
-            for (const scopedApp of scopedApps) {
-                if (!(scopedApp instanceof HTMLElement)) {
-                    continue;
-                }
-                const initialData = parseOpenEduDataLiteral(scopedApp.getAttribute('data-initial-data') || '');
-                if (
-                    initialData
-                    && typeof initialData === 'object'
-                    && Array.isArray(initialData.table)
-                    && Array.isArray(initialData.answers)
-                ) {
-                    return scopedApp;
-                }
+        const vueCandidates = [];
+        if (isDomMatchingTableVueApp(scope)) {
+            vueCandidates.push(scope);
+        }
+        scope.querySelectorAll('.adv-app[data-type="MatchingTableVueApp"], .adv-app').forEach((el) => {
+            if (isDomMatchingTableVueApp(el)) {
+                vueCandidates.push(el);
             }
+        });
+        if (vueCandidates.length > 0) {
+            return vueCandidates[0];
+        }
+
+        if (isLegacyMatchingTableNode(scope)) {
+            return scope;
+        }
+        const legacy = Array.from(scope.querySelectorAll('.matching_table')).find((el) => isLegacyMatchingTableNode(el));
+        return legacy instanceof HTMLElement ? legacy : null;
+    }
+
+    function getMatchingTableApp(root) {
+        if (!(root instanceof HTMLElement)) {
+            return null;
+        }
+
+        const direct = findMatchingTableAppInSubtree(root);
+        if (direct) {
+            return direct;
+        }
+
+        const container = root.closest(PROBLEM_BOUNDARY_SELECTOR);
+        if (container instanceof HTMLElement && container !== root) {
+            return findMatchingTableAppInSubtree(container);
         }
 
         return null;
+    }
+
+    function extractMatchingTableInitialDataFromDom(app) {
+        if (!(app instanceof HTMLElement)) {
+            return null;
+        }
+
+        const isLegacy = isLegacyMatchingTableNode(app);
+        const tableEl = isLegacy
+            ? app.querySelector('table.conf-table')
+            : app.querySelector('table.matching-table');
+        if (!(tableEl instanceof HTMLTableElement)) {
+            return null;
+        }
+
+        const table = [];
+        Array.from(tableEl.rows || []).forEach((tr) => {
+            const row = [];
+            Array.from(tr.cells || []).forEach((cell) => {
+                const cellId = String(cell.id || '').trim();
+                const isDropCell = isLegacy
+                    ? (Boolean(cellId) && cell.matches('td.conf-answers-place[id]'))
+                    : (Boolean(cellId) && (cellId.startsWith('id_') || cell.classList.contains('conf-answers-place') || cell.classList.contains('input-place') || cell.getAttribute('data-problem-type') === 'answers'));
+                if (isDropCell) {
+                    row.push({ isFixed: false, id: cellId });
+                } else {
+                    const clone = cell.cloneNode(true);
+                    clone.querySelectorAll('.conf-item, .answer[id], [data-problem-type="answer"]').forEach((n) => n.remove());
+                    const labelText = textOf(clone);
+                    row.push({ isFixed: true, value: labelText ? [labelText] : [] });
+                }
+            });
+            if (row.length > 0) {
+                table.push(row);
+            }
+        });
+
+        const answerSelector = isLegacy
+            ? '.conf-item.conf-draggable[id], .conf-item[id]'
+            : '.answers .answer[id], td[id] .answer[id], [data-problem-type="answer"][id]';
+        const answers = [];
+        const seenAnswerIds = new Set();
+        app.querySelectorAll(answerSelector).forEach((el) => {
+            if (!(el instanceof HTMLElement)) {
+                return;
+            }
+            const id = String(el.id || '').trim();
+            if (!id || seenAnswerIds.has(id)) {
+                return;
+            }
+            seenAnswerIds.add(id);
+            const title = typeof openeduShared.normalizeMatchingText === 'function'
+                ? openeduShared.normalizeMatchingText(textOf(el))
+                : textOf(el);
+            if (title) {
+                answers.push({ id, title });
+            }
+        });
+
+        if (table.length === 0 || answers.length === 0) {
+            return null;
+        }
+
+        let bodyPrompt = '';
+        const promptNodes = Array.from(app.querySelectorAll('p')).filter((p) =>
+            !p.closest('table, .answers, .conf-all-answers, #matching_table_input, .problemVersion, .rightAnswerContainer, .solution-span, header')
+        );
+        for (const p of promptNodes) {
+            const candidate = normalizePromptCandidateText(textOf(p));
+            if (candidate) {
+                bodyPrompt = candidate;
+                break;
+            }
+        }
+
+        return {
+            table,
+            answers,
+            content: bodyPrompt ? { body: bodyPrompt } : {},
+            _domExtracted: true,
+            _isLegacy: isLegacy
+        };
+    }
+
+    function getMatchingTableDomAnswerMap(app) {
+        if (!(app instanceof HTMLElement)) {
+            return {};
+        }
+        const isLegacy = isLegacyMatchingTableNode(app);
+        const cellSelector = isLegacy
+            ? 'table.conf-table td.conf-answers-place[id]'
+            : 'table.matching-table td[id^="id_"], table.matching-table td.conf-answers-place[id]';
+        const itemSelector = isLegacy
+            ? '.conf-item.conf-draggable[id], .conf-item[id]'
+            : '.answer[id], [data-problem-type="answer"][id]';
+        const answerMap = {};
+        app.querySelectorAll(cellSelector).forEach((cell) => {
+            const cellId = String(cell.id || '').trim();
+            if (!cellId) {
+                return;
+            }
+            const ids = Array.from(cell.querySelectorAll(itemSelector))
+                .map((item) => String(item.id || '').trim())
+                .filter(Boolean);
+            if (ids.length > 0) {
+                answerMap[cellId] = ids;
+            }
+        });
+        return answerMap;
     }
 
     function getMatchingTableInput(root) {
         if (!(root instanceof HTMLElement)) {
             return null;
         }
-        if (!getMatchingTableApp(root)) {
+        const app = getMatchingTableApp(root);
+        if (!app) {
             return null;
+        }
+
+        if (isLegacyMatchingTableNode(app)) {
+            const legacyInput = app.querySelector('#matching_table_input input[type="text"], #matching_table_input input[type="hidden"]');
+            if (legacyInput instanceof HTMLInputElement) {
+                return legacyInput;
+            }
         }
 
         const textInputs = root.querySelectorAll('input[type="text"], input[type="hidden"]');
@@ -2282,7 +2509,7 @@
         }
 
         const doc = root.ownerDocument || document;
-        const container = root.closest('[data-problem-id], .problem, .xblock-student_view-problem, .problems-wrapper');
+        const container = root.closest(PROBLEM_BOUNDARY_SELECTOR);
         const scope = container instanceof HTMLElement ? container : doc;
         const docInputs = scope.querySelectorAll('input[type="text"], input[type="hidden"]');
         for (const input of docInputs) {
@@ -2322,7 +2549,10 @@
             return null;
         }
 
-        const initialData = parseOpenEduDataLiteral(app.getAttribute('data-initial-data') || '');
+        let initialData = parseOpenEduDataLiteral(app.getAttribute('data-initial-data') || '');
+        if (!initialData || typeof initialData !== 'object' || !Array.isArray(initialData.table) || !Array.isArray(initialData.answers)) {
+            initialData = extractMatchingTableInitialDataFromDom(app);
+        }
         if (!initialData || typeof initialData !== 'object') {
             return null;
         }
@@ -2332,7 +2562,7 @@
             return null;
         }
 
-        return { app, input, initialData };
+        return { app, input, initialData, isLegacy: isLegacyMatchingTableNode(app) };
     }
 
     function buildMatchingTableOptions(root) {
@@ -2346,9 +2576,14 @@
             {},
             true,
         );
+        const rawInputVal = matchingData.input.value || '';
+        const parsedInputVal = parseOpenEduDataLiteral(rawInputVal);
+        const effectiveAnswerSource = (parsedInputVal && typeof parsedInputVal === 'object' && parsedInputVal.answer && typeof parsedInputVal.answer === 'object' && Object.keys(parsedInputVal.answer).length > 0)
+            ? parsedInputVal
+            : { answer: getMatchingTableDomAnswerMap(matchingData.app) };
         const selectedPairs = openeduShared.buildMatchingTablePairs(
             matchingData.initialData,
-            matchingData.input.value || '',
+            effectiveAnswerSource,
             true,
         );
         const selectedKeys = new Set(selectedPairs
@@ -2384,7 +2619,7 @@
                 groupKey: inputName ? ('matching:' + inputName) : 'matching',
                 groupPath: '',
                 inputPath,
-                inputType: 'matching-table',
+                inputType: matchingData.isLegacy ? 'drag-table' : 'matching-table',
                 matchingCellId: cellId,
                 matchingAnswerId: answerId
             });
@@ -2573,6 +2808,18 @@
                 }
                 seen.add(root);
                 result.push(root);
+            });
+
+            doc.querySelectorAll('.matching_table table.conf-table, .adv-app[data-type="MatchingTableVueApp"]').forEach((node) => {
+                const container = node.closest(PROBLEM_BOUNDARY_SELECTOR) || node.closest('.matching_table, .adv-app');
+                if (!(container instanceof HTMLElement) || seen.has(container)) {
+                    return;
+                }
+                if (!getMatchingTableData(container)) {
+                    return;
+                }
+                seen.add(container);
+                result.push(container);
             });
 
             const controls = doc.querySelectorAll(QUESTION_INPUT_SELECTOR);
@@ -2871,6 +3118,9 @@
         }
 
         const clone = cell.cloneNode(true);
+        if (typeof openeduShared.replaceMathNodesWithText === 'function') {
+            openeduShared.replaceMathNodesWithText(clone);
+        }
         clone.querySelectorAll(
             PARAMEXT_WIDGET_SELECTOR
             + ', script, style, noscript, template, link, meta'
@@ -3376,6 +3626,9 @@
         while (cursor && cursor !== root) {
             let previous = cursor.previousElementSibling;
             while (previous) {
+                if (previous.matches(QUESTION_INPUT_SELECTOR) || Boolean(previous.querySelector(QUESTION_INPUT_SELECTOR))) {
+                    break;
+                }
                 const direct = withPendingMedia(promptTextOf(previous));
                 if (direct && direct.length >= 8) {
                     return direct;
@@ -3406,6 +3659,7 @@
             return root;
         }
 
+        let bestMatch = null;
         let current = input.parentElement;
         while (current && current !== root) {
             const allInputs = current.querySelectorAll(QUESTION_INPUT_SELECTOR).length;
@@ -3413,25 +3667,35 @@
                 current = current.parentElement;
                 continue;
             }
+            if (allInputs > expectedCount) {
+                break;
+            }
 
+            const isStatusOnly = current.matches(STATUS_ONLY_WRAPPER_SELECTOR);
             if (inputName) {
                 const scopedSameName = current.querySelectorAll(
                     'input[name="' + escapeSelector(inputName) + '"]'
                     + ', select[name="' + escapeSelector(inputName) + '"]'
                 ).length;
                 if (scopedSameName === expectedCount) {
-                    return current;
+                    if (!isStatusOnly || !bestMatch) {
+                        bestMatch = current;
+                    }
+                    current = current.parentElement;
+                    continue;
                 }
             }
 
             if (allInputs === expectedCount) {
-                return current;
+                if (!isStatusOnly || !bestMatch) {
+                    bestMatch = current;
+                }
             }
 
             current = current.parentElement;
         }
 
-        return root;
+        return bestMatch || root;
     }
 
     function getAnswerOptions(root) {
@@ -3531,6 +3795,7 @@
 
         const labels = root.querySelectorAll(OPTION_LABEL_SELECTOR);
 
+        const labelOptionsStartIndex = options.length;
         labels.forEach((label, idx) => {
             const inputId = label.getAttribute('for') || '';
             const input = inputId
@@ -3549,6 +3814,7 @@
             const groupContainer = getInputGroupContainer(root, input);
             const groupPath = groupContainer && groupContainer !== root ? buildElementPath(root, groupContainer) : '';
             const inputName = input instanceof HTMLInputElement ? String(input.name || '').trim() : '';
+            const inputPath = input instanceof HTMLInputElement ? buildElementPath(root, input) : '';
             const groupKey = groupPath
                 ? ('c:' + groupPath)
                 : (inputName ? ('n:' + inputName) : ('i:' + String(idx)));
@@ -3563,7 +3829,7 @@
             if (!input && isGenericQuestionInstructionText(answerText)) return;
             const answerAliases = getOptionAnswerAliases(label, input, mediaDescriptors, answerText);
 
-            const dedupeKey = groupKey + '|' + (inputId || answerText);
+            const dedupeKey = groupKey + '|' + (inputId || inputPath || answerText);
             if (usedKeys.has(dedupeKey)) {
                 return;
             }
@@ -3581,10 +3847,69 @@
                 inputName,
                 groupKey,
                 groupPath,
-                inputPath: input instanceof HTMLInputElement ? buildElementPath(root, input) : '',
-                inputType: input instanceof HTMLInputElement ? (input.type || 'radio') : 'label'
+                inputPath,
+                inputType: input instanceof HTMLInputElement ? (input.type || 'radio') : 'label',
+                _mediaDescriptors: mediaDescriptors,
+                _optionIndex: idx,
+                _inputNode: input instanceof HTMLInputElement ? input : null
             });
         });
+
+        // Disambiguate mixed text + <img> options only when multiple options in
+        // the same group share identical visible text (preserving unique text keys).
+        const labelOptionsByGroup = new Map();
+        for (let i = labelOptionsStartIndex; i < options.length; i += 1) {
+            const option = options[i];
+            if (!labelOptionsByGroup.has(option.groupKey)) {
+                labelOptionsByGroup.set(option.groupKey, []);
+            }
+            labelOptionsByGroup.get(option.groupKey).push(option);
+        }
+        labelOptionsByGroup.forEach((groupOpts) => {
+            const byNormText = new Map();
+            groupOpts.forEach((opt) => {
+                const norm = normalizeText(opt.answerText);
+                if (!byNormText.has(norm)) byNormText.set(norm, []);
+                byNormText.get(norm).push(opt);
+            });
+            byNormText.forEach((colliding) => {
+                if (colliding.length < 2) {
+                    return;
+                }
+                const withMedia = colliding.filter((opt) => Array.isArray(opt._mediaDescriptors) && opt._mediaDescriptors.some((d) => normalizeText(d?.kind || '') === 'img'));
+                if (withMedia.length === 0) {
+                    return;
+                }
+                const derivedTexts = colliding.map((opt) => {
+                    if (!Array.isArray(opt._mediaDescriptors) || opt._mediaDescriptors.length === 0) {
+                        return opt.answerText;
+                    }
+                    return typeof openeduShared.deriveOptionAnswerText === 'function'
+                        ? openeduShared.deriveOptionAnswerText({
+                            text: opt.answerText,
+                            mediaDescriptors: opt._mediaDescriptors,
+                            includeMediaWithText: true
+                        })
+                        : opt.answerText;
+                });
+                const uniqueDerived = new Set(derivedTexts.map((t) => normalizeText(t)));
+                if (uniqueDerived.size <= 1) {
+                    return;
+                }
+                colliding.forEach((opt, ci) => {
+                    const nextText = derivedTexts[ci];
+                    if (nextText && nextText !== opt.answerText) {
+                        opt.answerText = nextText;
+                        opt.answerKey = buildAnswerKey(nextText, opt._inputNode, opt._optionIndex);
+                    }
+                });
+            });
+        });
+        for (let i = labelOptionsStartIndex; i < options.length; i += 1) {
+            delete options[i]._mediaDescriptors;
+            delete options[i]._optionIndex;
+            delete options[i]._inputNode;
+        }
 
         // Text inputs: each input produces one option with the typed value.
         const textInputs = root.querySelectorAll('input[type="text"]');
@@ -4029,6 +4354,8 @@
         lastRenderedQuestions = [];
         contentFallbackBlockedUntil = 0;
         contentFallbackBlockedReason = '';
+        failedApplyQuestionKeys.clear();
+        failedApplyContextByQuestionKey.clear();
     }
 
     function getNodeDepth(node) {
@@ -4185,11 +4512,14 @@
                     ? (getElementByPath(root, first.groupPath) || root)
                     : root;
                 if (groupRoot === root && groups.length > 1) {
+                    const expectedInputCount = first?.inputType === 'select'
+                        ? Math.max(1, new Set(groupOptions.map((o) => o.inputPath || o.inputName || o.inputId).filter(Boolean)).size)
+                        : groupOptions.length;
                     groupRoot = resolveGroupRootByInput(
                         root,
                         first?.inputPath || '',
                         first?.inputName || '',
-                        groupOptions.length,
+                        expectedInputCount,
                     );
                 }
                 const promptAnchor = getElementByPath(root, first?.inputPath || first?.dragAnswerPath || first?.dragCellPath || '')
@@ -4197,7 +4527,13 @@
                 const promptAnswerTexts = groupOptions
                     .map((option) => sanitizeAnswerText(option.answerText))
                     .filter(Boolean);
-                const nearPrompt = findPromptBeforeNode(root, promptAnchor);
+                let nearPrompt = findPromptBeforeNode(root, promptAnchor);
+                if (!nearPrompt && groupRoot.matches('.wrapper-problem-response, .inline[role="group"], .inputtype.option-input')) {
+                    const outerScope = groupRoot.closest(PROBLEM_BOUNDARY_SELECTOR) || groupRoot.parentElement;
+                    if (outerScope instanceof HTMLElement && outerScope !== groupRoot) {
+                        nearPrompt = findPromptBeforeNode(outerScope, groupRoot);
+                    }
+                }
                 const contextualNearPrompt = nearPrompt ? mergePromptWithAdjacentContext(root, nearPrompt) : '';
                 const prompt = sanitizeQuestionPromptText(
                     (getMatchingTableData(groupRoot) ? getMatchingTablePrompt(groupRoot) : '')
@@ -4357,36 +4693,49 @@
 
     async function pushAttemptSnapshot(questions) {
         const context = getCourseContext();
+        const mappedQuestions = questions.map((question) => {
+            const answerTexts = question.options.map((option) => sanitizeAnswerText(option.answerText));
+            const prompt = sanitizeQuestionPromptText(question.prompt, answerTexts);
+            const answers = openeduShared.compactAnswers(question.options, true).map((option) => ({
+                answerKey: option.answerKey,
+                answerText: sanitizeAnswerText(option.answerText),
+                selected: option.selected,
+                correct: option.correct,
+                incorrect: option.incorrect,
+                inputType: option.inputType || '',
+                answerFingerprint: hash(sanitizeAnswerText(option.answerText) || option.answerKey)
+            }));
+            return {
+                questionKey: question.questionKey,
+                prompt,
+                questionType: question.questionType || 'unknown',
+                questionFingerprint: question.questionFingerprint || '',
+                parserSource: question.parserSource || 'live_dom',
+                parseConfidence: Number(question.parseConfidence || 0),
+                rawType: question.rawType || '',
+                course: resolveCourseRefForQuestion(question),
+                verified: question.hasVerifiedAnswer,
+                isCorrect: question.correct,
+                answers
+            };
+        }).filter((item) => {
+            const isTableType = ['drag_table', 'drag_order', 'matching_table'].includes(item.questionType);
+            if (isTableType && item.answers.length === 0 && !item.verified && !item.isCorrect) {
+                return false;
+            }
+            return true;
+        });
+
+        if (mappedQuestions.length === 0) {
+            return { ok: true, status: 204, skippedEmpty: true, data: { statsByQuestion: {} }, isolated: [] };
+        }
+
         const payload = {
             source: 'extension',
             context,
             client: getClientMeta(),
             completed: isWholePageCompleted(questions),
-            questions: questions.map((question) => {
-                const answerTexts = question.options.map((option) => sanitizeAnswerText(option.answerText));
-                const prompt = sanitizeQuestionPromptText(question.prompt, answerTexts);
-                return {
-                    questionKey: question.questionKey,
-                    prompt,
-                    questionType: question.questionType || 'unknown',
-                    questionFingerprint: question.questionFingerprint || '',
-                    parserSource: question.parserSource || 'live_dom',
-                    parseConfidence: Number(question.parseConfidence || 0),
-                    rawType: question.rawType || '',
-                    course: resolveCourseRefForQuestion(question),
-                    verified: question.hasVerifiedAnswer,
-                    isCorrect: question.correct,
-                    answers: openeduShared.compactAnswers(question.options, true).map((option) => ({
-                        answerKey: option.answerKey,
-                        answerText: sanitizeAnswerText(option.answerText),
-                        selected: option.selected,
-                        correct: option.correct,
-                        incorrect: option.incorrect,
-                        inputType: option.inputType || '',
-                        answerFingerprint: hash(sanitizeAnswerText(option.answerText) || option.answerKey)
-                    }))
-                };
-            })
+            questions: mappedQuestions
         };
 
         debugSync('push_attempt_snapshot_payload', {
@@ -4899,7 +5248,7 @@
     }
 
     function resolveTargetOptions(options, targetAnswers) {
-        const clean = value => normalizeText(String(value || '').replace(/[«»“”"']/g, ''));
+        const clean = value => normalizeText(sanitizeAnswerText(value).replace(/[«»“”"']/g, ''));
         const targets = Array.isArray(targetAnswers) ? targetAnswers : [];
         const resolved = [];
         const seen = new Set();
@@ -5243,13 +5592,16 @@
         if (!(answerElement instanceof HTMLElement)) {
             return null;
         }
+        if (answerElement.matches('.conf-item, .answer[id], [data-problem-type="answer"]')) {
+            return answerElement;
+        }
 
         let current = answerElement;
         while (current.parentElement && current.parentElement instanceof HTMLElement) {
             const parent = current.parentElement;
             const parentText = normalizeMatchingTargetKey(textOf(parent));
             const currentText = normalizeMatchingTargetKey(textOf(current));
-            if (parentText !== currentText || parent.matches('td, th, tr, table, tbody, .adv-app')) {
+            if (parentText !== currentText || parent.matches('td, th, tr, table, tbody, .adv-app, .matching_table, .conf-all-answers, .answers')) {
                 break;
             }
             current = parent;
@@ -5294,12 +5646,6 @@
             return null;
         }
 
-        const cellInfo = getMatchingCellInfo(matchingData.initialData, target?.cellId);
-        const renderedCell = findMatchingRenderedCellByModelPosition(matchingData, cellInfo);
-        if (renderedCell instanceof HTMLElement) {
-            return renderedCell;
-        }
-
         const direct = findMatchingElementById(app, target?.cellId, [
             'data-id',
             'data-cell-id',
@@ -5308,6 +5654,12 @@
         ]);
         if (direct instanceof HTMLElement) {
             return direct;
+        }
+
+        const cellInfo = getMatchingCellInfo(matchingData.initialData, target?.cellId);
+        const renderedCell = findMatchingRenderedCellByModelPosition(matchingData, cellInfo);
+        if (renderedCell instanceof HTMLElement) {
+            return renderedCell;
         }
 
         const rowText = cellInfo?.rowFixedText || String(target?.cellLabel || '').split('/')[0] || '';
@@ -5347,9 +5699,26 @@
         return getMatchingAnswerMoveElement(byText);
     }
 
-    function syncMatchingTableVisualAnswers(matchingData, targets) {
+    function syncMatchingTableVisualAnswers(matchingData, targets, mode) {
         if (!matchingData?.app || !Array.isArray(targets) || targets.length === 0) {
             return false;
+        }
+
+        if (mode === 'set-all') {
+            const bank = matchingData.app.querySelector('.conf-all-answers, .answers');
+            if (bank instanceof HTMLElement) {
+                const targetByAnswerId = new Map(targets.map((t) => [String(t.answerId || ''), String(t.cellId || '')]));
+                matchingData.app.querySelectorAll('table td[id] .conf-item[id], table td[id] .answer[id], table td[id] [data-problem-type="answer"][id]').forEach((item) => {
+                    if (!(item instanceof HTMLElement)) {
+                        return;
+                    }
+                    const currentCell = item.closest('td[id]');
+                    const expectedCellId = targetByAnswerId.get(String(item.id || ''));
+                    if (!expectedCellId || (currentCell && currentCell.id !== expectedCellId)) {
+                        bank.appendChild(item);
+                    }
+                });
+            }
         }
 
         let movedCount = 0;
@@ -5411,15 +5780,20 @@
 
         const resolved = [];
         const seenTargets = new Set();
+        const usedCells = new Set();
         (Array.isArray(answers) ? answers : []).forEach((answer) => {
             const rawKey = String(answer?.answerKey || '').trim();
             const rawText = String(answer?.answerText || answer || '').trim();
             const textKey = normalizeMatchingTargetKey(rawText);
             const keyedMatch = byKey.get(rawKey);
             const pairText = answer?.cellLabel && answer?.answerTitle ? normalizeMatchingTargetKey(answer.cellLabel + ': ' + answer.answerTitle) : textKey;
+            const textCandidates = byText.get(pairText) || [];
+            const textMatch = textCandidates.find(item => !seenTargets.has(item.cellId + '|' + item.answerId) && !usedCells.has(item.cellId))
+                || textCandidates.find(item => !seenTargets.has(item.cellId + '|' + item.answerId))
+                || byAnswerTitle.get(textKey);
             const match = keyedMatch && (!rawText || matchingTargetMatchesImportedText(keyedMatch, rawText))
                 ? keyedMatch
-                : ((byText.get(pairText) || []).find(item => !seenTargets.has(item.cellId + '|' + item.answerId)) || byAnswerTitle.get(textKey));
+                : textMatch;
             if (!match) {
                 return;
             }
@@ -5428,6 +5802,7 @@
                 return;
             }
             seenTargets.add(targetKey);
+            usedCells.add(match.cellId);
             resolved.push(match);
         });
 
@@ -5471,11 +5846,20 @@
 
         const current = parseOpenEduDataLiteral(matchingData.input.value || '') || {};
         const currentAnswer = current?.answer && typeof current.answer === 'object' ? current.answer : {};
+        const currentValues = Object.values(currentAnswer);
+        const hasStringValue = currentValues.some((v) => typeof v === 'string');
+        const hasArrayValue = currentValues.some((v) => Array.isArray(v));
+        const isSingleStringFormat = hasStringValue
+            ? !hasArrayValue
+            : (matchingData.initialData?.isMulti === false || matchingData.initialData?.settings?.is_multi === false);
+
         const nextAnswer = mode === 'set-all'
             ? {}
             : Object.fromEntries(Object.entries(currentAnswer).map(([cellId, answerIds]) => [
                 cellId,
-                Array.isArray(answerIds) ? [...answerIds] : []
+                Array.isArray(answerIds)
+                    ? [...answerIds]
+                    : (typeof answerIds === 'string' && answerIds.trim() ? [answerIds.trim()] : [])
             ]));
         targets.forEach((target) => {
             if (!Array.isArray(nextAnswer[target.cellId])) {
@@ -5486,18 +5870,28 @@
             }
         });
 
-        setNativeInputValue(matchingData.input, JSON.stringify({ answer: nextAnswer }));
+        const canSerializeAsString = isSingleStringFormat
+            && Object.values(nextAnswer).every((ids) => Array.isArray(ids) && ids.length <= 1);
+        const serializedAnswer = canSerializeAsString
+            ? Object.fromEntries(Object.entries(nextAnswer).map(([cellId, ids]) => [cellId, ids[0] || '']))
+            : nextAnswer;
+
+        setNativeInputValue(matchingData.input, JSON.stringify({ answer: serializedAnswer }));
         matchingData.input.dispatchEvent(new Event('input', { bubbles: true }));
         matchingData.input.dispatchEvent(new Event('change', { bubbles: true }));
         matchingData.input.dispatchEvent(new Event('blur', { bubbles: true }));
-        const visualSynced = syncMatchingTableVisualAnswers(matchingData, targets);
+        const visualSynced = syncMatchingTableVisualAnswers(matchingData, targets, mode);
         const persisted = parseOpenEduDataLiteral(matchingData.input.value || '')?.answer || {};
-        question.applyResult = { applied: targets.filter(t => persisted[t.cellId]?.includes(t.answerId)).length, total: Math.max(targets.length, requestedTargetCount) };
+        const persistedHas = (cellId, answerId) => {
+            const val = persisted[cellId];
+            return Array.isArray(val) ? val.includes(answerId) : String(val || '').trim() === answerId;
+        };
+        question.applyResult = { applied: targets.filter(t => persistedHas(t.cellId, t.answerId)).length, total: Math.max(targets.length, requestedTargetCount) };
         notifyQuestionAnswerChanged(block, matchingData.input);
         highlightQuestionBlock(block);
         debugSync('apply_answers_success', {
             questionKey: question?.questionKey || '',
-            mode: 'matching-table',
+            mode: matchingData.isLegacy ? 'legacy-matching-table' : 'matching-table',
             visualSynced,
             selected: targets.map((item) => ({
                 answerText: item.answerText,
@@ -5714,7 +6108,14 @@
             notifyQuestionAnswerChanged(block, select);
         });
 
-        question.applyResult = { applied: appliedCount, total: Math.max(targetsBySelect.size, block.querySelectorAll('select').length) };
+        const questionSelectKeys = new Set(
+            (Array.isArray(question?.options) ? question.options : [])
+                .filter((o) => o && o.inputType === 'select')
+                .map((o) => o.inputPath || o.inputName || o.inputId)
+                .filter(Boolean)
+        );
+        const totalSelects = questionSelectKeys.size || targetsBySelect.size;
+        question.applyResult = { applied: appliedCount, total: Math.max(targetsBySelect.size, totalSelects) };
         if (appliedCount !== question.applyResult.total) {
             debugSync('apply_answers_failed', {
                 reason: 'select_option_not_found',
@@ -5736,7 +6137,6 @@
         return true;
     }
 
-    const failedApplyQuestionKeys = new Set();
     function applyAnswersToQuestion(question, answers, mode) {
         let ok = false;
         question.applyResult = { applied: 0, total: Math.max(1, (Array.isArray(answers) ? answers : [answers]).length) };
@@ -5750,8 +6150,12 @@
                 appliedCount: result.applied, totalCount: result.total
             }, settings?.backend?.openedu);
             if (typeof failedApplyQuestionKeys !== 'undefined') {
-                if (status === 'full') failedApplyQuestionKeys.delete(question.questionKey);
-                else failedApplyQuestionKeys.add(question.questionKey);
+                if (status === 'full') {
+                    failedApplyQuestionKeys.delete(question.questionKey);
+                    if (typeof failedApplyContextByQuestionKey !== 'undefined') failedApplyContextByQuestionKey.delete(question.questionKey);
+                } else {
+                    failedApplyQuestionKeys.add(question.questionKey);
+                }
             }
             if (status !== 'full') {
                 const block = locateQuestionBlock(question);
@@ -6496,7 +6900,10 @@
         const current = parseOpenEduDataLiteral(matchingData.input.value || '') || {};
         const currentAnswer = current?.answer && typeof current.answer === 'object' ? current.answer : {};
         return targets.every((target) => {
-            const selected = Array.isArray(currentAnswer[target.cellId]) ? currentAnswer[target.cellId] : [];
+            const rawVal = currentAnswer[target.cellId];
+            const selected = Array.isArray(rawVal)
+                ? rawVal
+                : (typeof rawVal === 'string' && rawVal.trim() ? [rawVal.trim()] : []);
             return selected.includes(target.answerId);
         });
     }
@@ -6671,6 +7078,36 @@
         return areChoiceAnswersApplied(block, answers);
     }
 
+    function areAllQuestionControlsDisabled(block, question) {
+        if (!(block instanceof HTMLElement)) {
+            return false;
+        }
+        const matchingData = getMatchingTableData(block);
+        if (matchingData?.input instanceof HTMLInputElement) {
+            return Boolean(matchingData.input.disabled);
+        }
+        const dragData = getDragMatchingTableData(block);
+        if (dragData?.textarea instanceof HTMLTextAreaElement) {
+            return Boolean(dragData.textarea.disabled);
+        }
+        const controls = Array.from(block.querySelectorAll('input[type="radio"], input[type="checkbox"], input[type="text"], input[type="number"], select, textarea'));
+        return controls.length > 0 && controls.every((ctrl) => Boolean(ctrl.disabled));
+    }
+
+    function buildAutoApplyContextSignature(question, stats, answerCandidates, block) {
+        return {
+            statsSignature: JSON.stringify({
+                matchSource: String(stats?.matchSource || ''),
+                candidates: (Array.isArray(answerCandidates) ? answerCandidates : []).map((item) => (
+                    String(item?.answerKey || '') + '|' + String(item?.answerText || item || '')
+                ))
+            }),
+            block,
+            pageHref: String(window.location?.href || ''),
+            optionCount: Array.isArray(question?.options) ? question.options.length : 0
+        };
+    }
+
     function maybeAutoApplyVerifiedAnswers(questions, statsByQuestion) {
         if (!isOpeneduAutoInsertMode()) {
             return { appliedCount: 0, readyCount: 0, knownCount: 0 };
@@ -6696,6 +7133,26 @@
                 return;
             }
 
+            if (areAllQuestionControlsDisabled(block, question)) {
+                return;
+            }
+
+            const autoApplyContext = buildAutoApplyContextSignature(question, stats, answerCandidates, block);
+            if (failedApplyQuestionKeys.has(question.questionKey)) {
+                const prev = failedApplyContextByQuestionKey.get(question.questionKey);
+                if (
+                    prev
+                    && prev.statsSignature === autoApplyContext.statsSignature
+                    && prev.block === autoApplyContext.block
+                    && prev.pageHref === autoApplyContext.pageHref
+                    && prev.optionCount === autoApplyContext.optionCount
+                ) {
+                    return;
+                }
+                failedApplyQuestionKeys.delete(question.questionKey);
+                failedApplyContextByQuestionKey.delete(question.questionKey);
+            }
+
             knownCount += 1;
             const isMulti = questionAllowsMultipleAnswers(block);
             const payload = isMulti
@@ -6710,9 +7167,13 @@
 
             const applied = requestApplyAnswers(question, payload, mode, 'auto', statsByQuestion[question.questionKey]?.matchSource || 'local');
             if (applied) {
+                failedApplyQuestionKeys.delete(question.questionKey);
+                failedApplyContextByQuestionKey.delete(question.questionKey);
                 appliedCount += 1;
                 readyCount += 1;
             } else {
+                failedApplyQuestionKeys.add(question.questionKey);
+                failedApplyContextByQuestionKey.set(question.questionKey, autoApplyContext);
                 maybeLogBackendIssue('openedu_auto_apply_failed', {
                     questionKey: question.questionKey,
                     mode,
@@ -7178,6 +7639,9 @@
             || (option.inputName && control.name === option.inputName)));
         if (!targets.length) return null;
         const clone = scope.cloneNode(true);
+        if (typeof openeduShared.replaceMathNodesWithText === 'function') {
+            openeduShared.replaceMathNodesWithText(clone);
+        }
         const markers = [];
         [...clone.querySelectorAll(selector)].forEach((control, index) => {
             const marker = (targets.includes(controls[index]) ? 'ANSWER ' : 'BLANK ') + (index + 1);
@@ -8499,9 +8963,11 @@
                     pushResult = await pushAttemptSnapshot(questions);
                     if (pushResult.ok) {
                         lastAttemptPayloadHash = attemptFingerprint;
-                        lastAttemptPushAt = Date.now();
-                        lastNetworkSyncAt = lastAttemptPushAt;
-                        didPushUpdate = true;
+                        if (!pushResult.skippedEmpty) {
+                            lastAttemptPushAt = Date.now();
+                            lastNetworkSyncAt = lastAttemptPushAt;
+                            didPushUpdate = true;
+                        }
                         clearSyncBlock();
                     }
                 } else if (attemptFingerprint !== lastAttemptPayloadHash && pushCooldownActive) {

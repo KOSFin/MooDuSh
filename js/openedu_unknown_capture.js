@@ -16,6 +16,24 @@
             if (node.class && summary.classesSample.length < 20) summary.classesSample.push(node.class);
             if (tag === 'input') summary.inputTypes[node.type || 'text'] = (summary.inputTypes[node.type || 'text'] || 0) + 1;
             for (const name of ['table', 'select', 'iframe', 'canvas']) if (tag === name) summary[name + 'Count']++;
+            if (tag === 'iframe') {
+                const rawSrc = el.getAttribute('src') || '';
+                if (rawSrc) {
+                    try {
+                        const baseHref = el.ownerDocument?.location?.href || root.location?.href || 'https://openedu.ru/';
+                        const parsed = new URL(rawSrc, baseHref);
+                        if (/^https?:$/i.test(parsed.protocol)) {
+                            parsed.search = '';
+                            parsed.hash = '';
+                            const sanitizedSrc = parsed.origin + scrub(parsed.pathname);
+                            if (!summary.iframeSources) summary.iframeSources = [];
+                            if (sanitizedSrc && !summary.iframeSources.includes(sanitizedSrc) && summary.iframeSources.length < 3) {
+                                summary.iframeSources.push(sanitizedSrc);
+                            }
+                        }
+                    } catch (_) {}
+                }
+            }
             if (tag === 'table') { node.rows = el.rows?.length || 0; node.columns = Math.max(0, ...Array.from(el.rows || []).map(r => r.cells.length)); }
             node.children = Array.from(el.children).map(c => visit(c, depth + 1)).filter(Boolean);
             return node;
