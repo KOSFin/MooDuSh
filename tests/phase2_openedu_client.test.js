@@ -673,15 +673,21 @@ test('MatchingTableVueApp without data-initial-data (fdbe1db3) parses from DOM, 
         });
         assert.equal(p.api.areAnswersAppliedToQuestion(q, answers), true);
 
-        // In 1-to-1 mode, applying a different card to an occupied cell even in 'add' mode must evict old card back to bank
+        // In 1-to-1 mode, moving a unique card from another cell (id_nCrbWFJk -> id_iZTpCzKR) in 'add' mode
+        // must evict the old card to bank AND remove the moved card from its previous cell in JSON (100% JSON/DOM parity)
         const swapOk = p.api.applyAnswersToQuestion(q, [{ answerText: 'Инициация / Артефакт: Акт приемки' }], 'add');
         assert.equal(swapOk, true);
         const cell1 = p.w.document.getElementById('id_iZTpCzKR');
+        const cell2 = p.w.document.getElementById('id_nCrbWFJk');
         const bank = p.w.document.querySelector('.answers');
         assert.equal(cell1.querySelectorAll('.answer[id]').length, 1);
+        assert.equal(cell2.querySelectorAll('.answer[id]').length, 0, 'source cell must be empty in DOM after card moves');
         assert.ok(cell1.contains(p.w.document.getElementById('id_o52b6E0u')));
         assert.ok(bank.contains(p.w.document.getElementById('id_fbYzSayN')), 'old conflicting card must return to bank in 1-to-1 add mode');
-        assert.equal(JSON.parse(p.w.document.getElementById('input_fdb_2_1').value).answer.id_iZTpCzKR, 'id_o52b6E0u');
+        const swappedAnswer = JSON.parse(p.w.document.getElementById('input_fdb_2_1').value).answer;
+        assert.deepEqual(swappedAnswer, { id_iZTpCzKR: 'id_o52b6E0u' });
+        assert.equal(Object.prototype.hasOwnProperty.call(swappedAnswer, 'id_nCrbWFJk'), false, 'moved card must not remain in old cell in JSON');
+        assert.equal(new Set(Object.values(swappedAnswer)).size, Object.values(swappedAnswer).length, 'no duplicate answerId across cells');
 
         // Re-apply original answers cleanly and verify key/prompt stability
         assert.equal(p.api.applyAnswersToQuestion(q, answers, 'set-all'), true);
@@ -820,13 +826,43 @@ test('maybeAutoApplyVerifiedAnswers stops retrying failed question with same sta
     }
 });
 
-test('openedu_unknown_capture redacts PII, URL-encoded emails, and opaque tokens in iframeSources while keeping OpenEdu asset paths', () => {
+test('openedu_unknown_capture uses strict allowlist for iframeSources: arbitrary external paths reduce to origin only', () => {
+    const reproducers = [
+        'https://cdn.example/embed/alice/widget',
+        'https://cdn.example/embed/YWxpY2U/widget',
+        'https://cdn.example/embed/c2VjcmV0/widget',
+        'https://cdn.example/embed/alice%252540example.org/widget',
+        'https://cdn.example/u/alice/private/AbCdEfGhIjKlMnOpQrStUvWxYz/widget',
+        'https://cdn.example/u/alice%40example.org/widget'
+    ];
+    for (const src of reproducers) {
+        const dom = new JSDOM(`<div class="problems-wrapper"><div class="jsinput"><iframe src="${src}"></iframe></div></div>`, {
+            url: 'https://courses.openedu.ru/course/unit',
+            runScripts: 'outside-only'
+        });
+        dom.window.TextEncoder = TextEncoder;
+        dom.window.eval(fs.readFileSync(require.resolve('../js/openedu_rules_client.js'), 'utf8'));
+        dom.window.eval(fs.readFileSync(require.resolve('../js/openedu_unknown_capture.js'), 'utf8'));
+        try {
+            const snap = dom.window.ParamExtOpeneduUnknownCapture.buildSanitizedDomSnapshot(dom.window.document.querySelector('.problems-wrapper'));
+            assert.deepEqual(Array.from(snap.structureSummary.iframeSources || []), ['https://cdn.example'], `failed strict origin-only allowlist for ${src}`);
+            const serialized = JSON.stringify(snap);
+            for (const leaked of ['alice', 'YWxpY2U', 'c2VjcmV0', 'example.org', 'AbCdEfGhIjKlMnOpQrStUvWxYz', 'embed', '/u/']) {
+                assert.ok(!serialized.includes(leaked), `snapshot must not leak "${leaked}" for ${src}`);
+            }
+        } finally {
+            dom.window.close();
+        }
+    }
+});
+
+test('openedu_unknown_capture preserves allowlisted OpenEdu asset-v1, xblock/block-v1, and OpenEdu static/assets widget paths', () => {
     const dom = new JSDOM(`
         <div class="problems-wrapper">
             <div class="jsinput">
-                <iframe src="https://cdn.example/u/alice/private/AbCdEfGhIjKlMnOpQrStUvWxYz/widget"></iframe>
-                <iframe src="https://cdn.example/u/alice%40example.org/widget"></iframe>
                 <iframe src="https://courses.openedu.ru/asset-v1:urfu+ITS+fall_2026+type@asset+block@sql_widget.html?token=secret#frag"></iframe>
+                <iframe src="https://courses.openedu.ru/xblock/block-v1:urfu+ITS+fall_2026+type@problem+block@69ef4e29da38c45dd48f9b0a90a2d277/handler/xmodule_handler/alice?token=1"></iframe>
+                <iframe src="https://cdn.openedu.ru/assets/courseware/v1/69ef4e29da38c45dd48f9b0a90a2d277/widget_sql.html?token=secret123&email=user@test.ru#state=1"></iframe>
                 <iframe src="https://urfu.example.org/tools/sim_4.html"></iframe>
                 <iframe src="about:blank"></iframe>
             </div>
@@ -840,39 +876,14 @@ test('openedu_unknown_capture redacts PII, URL-encoded emails, and opaque tokens
         const sources = Array.from(snap.structureSummary.iframeSources || []);
         assert.equal(sources.length, 3, 'must cap iframeSources at 3 unique entries');
         assert.deepEqual(sources, [
-            'https://cdn.example/u/[redacted]/private/[redacted]/widget',
-            'https://cdn.example/u/[redacted]/widget',
-            'https://courses.openedu.ru/asset-v1:urfu+ITS+fall_2026+type@asset+block@sql_widget.html'
+            'https://courses.openedu.ru/asset-v1:urfu+ITS+fall_2026+type@asset+block@sql_widget.html',
+            'https://courses.openedu.ru/xblock/block-v1:urfu+ITS+fall_2026+type@problem+block@[id]/handler',
+            'https://cdn.openedu.ru/assets/courseware/v1/[seg]/widget_sql.html'
         ]);
         const serialized = JSON.stringify(snap);
-        for (const leaked of ['alice', 'example.org', 'AbCdEfGhIjKlMnOpQrStUvWxYz', 'secret', '#frag']) {
-            assert.ok(!serialized.includes(leaked), `iframeSources must not leak "${leaked}"`);
+        for (const leaked of ['secret', '69ef4e29da38c45dd48f9b0a90a2d277', 'alice', 'user@test.ru', '#frag', '#state']) {
+            assert.ok(!serialized.includes(leaked), `snapshot must not leak "${leaked}"`);
         }
-    } finally {
-        dom.window.close();
-    }
-});
-
-test('openedu_unknown_capture redacts standalone JWTs, bare emails, and hex hashes in iframeSources', () => {
-    const dom = new JSDOM(`
-        <div class="problems-wrapper">
-            <div class="jsinput">
-                <iframe src="https://cdn.openedu.ru/assets/courseware/v1/69ef4e29da38c45dd48f9b0a90a2d277/widget_sql.html?token=secret123&email=user@test.ru#state=1"></iframe>
-                <iframe src="https://cdn.example/embed/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c/app.html"></iframe>
-                <iframe src="https://cdn.example/files/bob@corp.org/tool.html"></iframe>
-            </div>
-        </div>`, { url: 'https://courses.openedu.ru/course/unit', runScripts: 'outside-only' });
-    dom.window.TextEncoder = TextEncoder;
-    dom.window.eval(fs.readFileSync(require.resolve('../js/openedu_rules_client.js'), 'utf8'));
-    dom.window.eval(fs.readFileSync(require.resolve('../js/openedu_unknown_capture.js'), 'utf8'));
-
-    try {
-        const snap = dom.window.ParamExtOpeneduUnknownCapture.buildSanitizedDomSnapshot(dom.window.document.querySelector('.problems-wrapper'));
-        assert.deepEqual(Array.from(snap.structureSummary.iframeSources || []), [
-            'https://cdn.openedu.ru/assets/courseware/v1/[id]/widget_sql.html',
-            'https://cdn.example/embed/[id]/app.html',
-            'https://cdn.example/files/[redacted]/tool.html'
-        ]);
     } finally {
         dom.window.close();
     }

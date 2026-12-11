@@ -5871,7 +5871,22 @@
                     ? [...answerIds]
                     : (typeof answerIds === 'string' && answerIds.trim() ? [answerIds.trim()] : [])
             ]));
+        const targetAnswerCounts = new Map();
+        targets.forEach((t) => targetAnswerCounts.set(t.answerId, (targetAnswerCounts.get(t.answerId) || 0) + 1));
         targets.forEach((target) => {
+            if (isSingleStringFormat || (targetAnswerCounts.get(target.answerId) || 0) === 1) {
+                Object.keys(nextAnswer).forEach((otherCellId) => {
+                    if (otherCellId === target.cellId || !Array.isArray(nextAnswer[otherCellId])) {
+                        return;
+                    }
+                    const filtered = nextAnswer[otherCellId].filter((id) => id !== target.answerId);
+                    if (filtered.length === 0) {
+                        delete nextAnswer[otherCellId];
+                    } else {
+                        nextAnswer[otherCellId] = filtered;
+                    }
+                });
+            }
             if (isSingleStringFormat) {
                 nextAnswer[target.cellId] = [target.answerId];
                 return;

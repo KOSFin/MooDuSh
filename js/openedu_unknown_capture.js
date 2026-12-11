@@ -1,56 +1,24 @@
 (function (root) {
     const seen = new Set(), queues = new Map(), cooldown = new Map(), inFlight = new Set(), attempts = new WeakMap();
     const scrub = value => String(value || '').replace(/[\w.+-]+@[\w.-]+\.[a-z]+/gi, '[email]').replace(/\+?\d[\d ()-]{8,}\d/g, '[number]').replace(/[a-f0-9]{16,}|\d{6,}/gi, '[id]').replace(/(?:token|csrf|session|bearer)[^\s]*/gi, '[secret]').slice(0, 120);
-    const SENSITIVE_PATH_PREFIXES = new Set([
-        'u', 'user', 'users', 'student', 'students', 'profile', 'profiles',
-        'private', 'session', 'sessions', 'token', 'tokens', 'auth', 'oauth',
-        'attempt', 'attempts', 'submission', 'submissions', 'account', 'accounts',
-        'member', 'members', 'secret', 'secrets', 'key', 'keys'
+    const OPENEDU_STATIC_HOST_RE = /(?:^|\.)(?:openedu\.ru|edx\.org)$/i;
+    const SAFE_WIDGET_FILE_RE = /^[a-z0-9][a-z0-9._-]{0,63}\.(?:html?|js|svg)$/i;
+    const SAFE_STATIC_MIDDLE_SEGMENTS = new Set([
+        'courseware', 'v1', 'v2', 'widgets', 'jsinput', 'js', 'html',
+        'xblock', 'common', 'studio', 'lms', 'tools', 'sim', 'static', 'assets'
     ]);
-    const SAFE_STATIC_FILE_RE = /^[a-z0-9][a-z0-9_.-]{0,40}\.(?:html?|js|mjs|css|svg|png|jpe?g|gif|webp|json|wasm)$/i;
-    const JWT_RE = /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
     const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const HEX_ID_RE = /^[a-f0-9]{12,}$/i;
+    const OPENEDU_ASSET_PATH_RE = /^\/(?:assets\/courseware\/v1\/[a-f0-9]+\/)?asset-v1:([a-z0-9._-]{1,40})\+([a-z0-9._-]{1,40})\+([a-z0-9._-]{1,40})\+type@asset\+block[@/]([^/]+)$/i;
+    const OPENEDU_XBLOCK_PATH_RE = /^\/(?:courses\/course-v1:[a-z0-9._+-]+\/)?xblock\/block-v1:([a-z0-9._-]{1,40})\+([a-z0-9._-]{1,40})\+([a-z0-9._-]{1,40})\+type@([a-z0-9_-]{1,32})\+block@[^/]+(\/.*)?$/i;
 
-    function decodeSegmentSafely(segment) {
-        let current = String(segment || '');
-        for (let i = 0; i < 2; i += 1) {
-            try {
-                const next = decodeURIComponent(current);
-                if (next === current) break;
-                current = next;
-            } catch (_) {
-                break;
-            }
-        }
-        return current;
-    }
-
-    function isOpaqueTokenSegment(value) {
-        if (!value || value.length < 16) return false;
-        if (!/^[A-Za-z0-9_~.-]+=*$/.test(value)) return false;
-        const hasUpper = /[A-Z]/.test(value);
-        const hasLower = /[a-z]/.test(value);
-        const hasDigit = /\d/.test(value);
-        return (hasUpper && hasLower) || ((hasUpper || hasLower) && hasDigit) || value.length >= 24;
-    }
-
-    function sanitizeOpenEduLocatorSegment(decoded) {
-        const parts = decoded.split('+block@');
-        const head = parts[0].replace(/@/g, (m, offset, str) => {
-            const before = str.slice(Math.max(0, offset - 5), offset);
-            return /\btype$/i.test(before) ? '@' : '[redacted]';
-        }).replace(/[a-f0-9]{12,}|\d{6,}/gi, '[id]');
-        if (parts.length === 1) return head;
-        const tail = parts.slice(1).join('+block@');
-        let cleanTail = '[id]';
-        if (!tail.includes('@') && SAFE_STATIC_FILE_RE.test(tail)) {
-            const base = tail.replace(/\.[^.]+$/, '');
-            if (!UUID_RE.test(base) && !HEX_ID_RE.test(base) && !isOpaqueTokenSegment(base)) {
-                cleanTail = tail.replace(/[a-f0-9]{12,}|\d{6,}/gi, '[id]');
-            }
-        }
-        return head + '+block@' + cleanTail;
+    function isSafeWidgetFilename(name) {
+        if (!name || name.includes('%') || name.includes('@') || name.includes('..')) return false;
+        if (!SAFE_WIDGET_FILE_RE.test(name)) return false;
+        const base = name.slice(0, name.lastIndexOf('.'));
+        if (UUID_RE.test(base) || HEX_ID_RE.test(base)) return false;
+        if (base.length >= 16 && /[A-Z]/.test(base) && /[a-z]/.test(base)) return false;
+        return true;
     }
 
     function sanitizeIframeSource(rawSrc, baseHref) {
@@ -62,48 +30,44 @@
             return '';
         }
         if (!/^https?:$/i.test(parsed.protocol)) return '';
-        parsed.search = '';
-        parsed.hash = '';
-        const rawSegments = parsed.pathname.split('/');
-        const cleanSegments = [];
-        let prevLower = '';
-        for (let i = 0; i < rawSegments.length; i += 1) {
-            const raw = rawSegments[i];
-            if (!raw) {
-                cleanSegments.push('');
-                continue;
+
+        const origin = parsed.origin;
+        const rawPath = parsed.pathname || '';
+
+        // 1. Explicitly allowlisted OpenEdu asset-v1 widget paths
+        const assetMatch = rawPath.match(OPENEDU_ASSET_PATH_RE);
+        if (assetMatch) {
+            const [, org, course, run, filename] = assetMatch;
+            if (isSafeWidgetFilename(filename)) {
+                return (origin + '/asset-v1:' + org + '+' + course + '+' + run + '+type@asset+block@' + filename).slice(0, 160);
             }
-            const decoded = decodeSegmentSafely(raw);
-            const lower = decoded.toLowerCase();
-            let out;
-            if (SENSITIVE_PATH_PREFIXES.has(prevLower)) {
-                out = '[redacted]';
-            } else if (/^(?:asset-v1|block-v1):/i.test(decoded) && !decoded.slice(decoded.indexOf(':') + 1).replace(/\+type@[a-z0-9_-]+/i, '').replace(/\+block@[^+]+/i, '').includes('@')) {
-                out = sanitizeOpenEduLocatorSegment(decoded);
-            } else if (decoded.includes('@')) {
-                out = '[redacted]';
-            } else if (JWT_RE.test(decoded) || UUID_RE.test(decoded) || HEX_ID_RE.test(decoded) || /^\d+$/.test(decoded)) {
-                out = '[id]';
-            } else if (SAFE_STATIC_FILE_RE.test(decoded)) {
-                const dotIdx = decoded.lastIndexOf('.');
-                const base = decoded.slice(0, dotIdx);
-                const ext = decoded.slice(dotIdx);
-                out = (UUID_RE.test(base) || HEX_ID_RE.test(base) || isOpaqueTokenSegment(base))
-                    ? ('[id]' + ext)
-                    : decoded.replace(/[a-f0-9]{12,}|\d{6,}/gi, '[id]');
-            } else if (isOpaqueTokenSegment(decoded)) {
-                out = '[id]';
-            } else {
-                out = decoded
-                    .replace(/\+?\d[\d ()-]{8,}\d/g, '[id]')
-                    .replace(/[a-f0-9]{12,}|\d{6,}/gi, '[id]')
-                    .replace(/(?:token|csrf|session|bearer|secret|password|apikey)[^\s/]*/gi, '[secret]');
-            }
-            cleanSegments.push(out);
-            prevLower = lower;
+            return origin;
         }
-        const safePath = cleanSegments.join('/');
-        return (parsed.origin + safePath).slice(0, 160);
+
+        // 2. Explicitly allowlisted OpenEdu xblock/block-v1 paths (block ID always replaced with [id])
+        const xblockMatch = rawPath.match(OPENEDU_XBLOCK_PATH_RE);
+        if (xblockMatch) {
+            const [, org, course, run, blockType, tail] = xblockMatch;
+            const hasHandler = /^\/handler(?:\/|$)/i.test(tail || '');
+            return (origin + '/xblock/block-v1:' + org + '+' + course + '+' + run + '+type@' + blockType + '+block@[id]' + (hasHandler ? '/handler' : '')).slice(0, 160);
+        }
+
+        // 3. Explicitly allowlisted /static/... and /assets/... widget files on OpenEdu / edX hosts only
+        if (OPENEDU_STATIC_HOST_RE.test(parsed.hostname)) {
+            const segments = rawPath.split('/').filter(Boolean);
+            if (segments.length >= 2 && /^(?:static|assets)$/i.test(segments[0])) {
+                const filename = segments[segments.length - 1];
+                if (isSafeWidgetFilename(filename)) {
+                    const safeMiddle = segments.slice(1, -1).map((seg) => (
+                        SAFE_STATIC_MIDDLE_SEGMENTS.has(seg.toLowerCase()) ? seg.toLowerCase() : '[seg]'
+                    ));
+                    return (origin + '/' + segments[0].toLowerCase() + (safeMiddle.length ? '/' + safeMiddle.join('/') : '') + '/' + filename).slice(0, 160);
+                }
+            }
+        }
+
+        // 4. All other/external routes: strictly origin only (zero pathname/query/hash PII risk)
+        return origin;
     }
 
     function buildSanitizedDomSnapshot(element, maxBytes = 24000) {
