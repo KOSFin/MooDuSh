@@ -175,7 +175,7 @@
             structureHash: snapshot.structureHash, platform: 'openedu', courseId: config.courseId || '',
             verticalId: config.verticalId || '', testKey: config.testKey || '', blockType: scrub(el.getAttribute('data-block-type') || ''),
             reason, parserVersion: root.ParamExtBuildConfig?.parserVersion || '',
-            extensionVersion: root.chrome?.runtime?.getManifest?.().version || '3.2.0',
+            extensionVersion: root.chrome?.runtime?.getManifest?.().version || '3.2.1',
             sampleUrl: (() => { try { const url = new URL(root.location.href); url.search = ''; url.hash = ''; return url.origin + scrub(url.pathname); } catch (_) { return ''; } })(),
             promptPreview: '', sanitizedDom: JSON.stringify(snapshot.tree), structureSummary: snapshot.structureSummary
         }, config);

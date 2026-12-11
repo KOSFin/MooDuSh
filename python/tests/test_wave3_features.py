@@ -574,32 +574,33 @@ async def test_get_admin_metrics_includes_apply_metrics_and_unknown_tasks_summar
     assert metrics['apply_metrics']['by_match_source'][0]['match_source'] == 'exact'
 
 
-# ── 4. Version 3.2.0 & Backward Compatibility ────────────────────
+# ── 4. Version 3.2.1 & Backward Compatibility ────────────────────
 
 
-def test_version_3_2_0_defaults_and_3_1_1_backward_compat(monkeypatch):
+def test_version_3_2_1_defaults_and_backward_compat(monkeypatch):
     monkeypatch.setattr(settings, 'extension_project_version', '')
-    monkeypatch.setattr(settings, 'extension_latest_version', '3.2.0')
+    monkeypatch.setattr(settings, 'extension_latest_version', '3.2.1')
     monkeypatch.setattr(settings, 'extension_required_version', '')
 
     client = TestClient(create_app(app_env='development'))
     ver = client.get('/v2/version')
     assert ver.status_code == 200
-    assert ver.json()['latestVersion'] == '3.2.0'
-    assert ver.json()['projectVersion'] == '3.2.0'
+    assert ver.json()['latestVersion'] == '3.2.1'
+    assert ver.json()['projectVersion'] == '3.2.1'
 
-    upd_old = client.get('/v2/update?version=3.1.1')
-    assert upd_old.status_code == 200
-    assert upd_old.json()['latestVersion'] == '3.2.0'
-    assert upd_old.json()['updateRequired'] is True
+    for old_ver in ('3.1.1', '3.2.0'):
+        upd_old = client.get(f'/v2/update?version={old_ver}')
+        assert upd_old.status_code == 200
+        assert upd_old.json()['latestVersion'] == '3.2.1'
+        assert upd_old.json()['updateRequired'] is True
 
-    upd_cur = client.get('/v2/update?version=3.2.0')
+    upd_cur = client.get('/v2/update?version=3.2.1')
     assert upd_cur.status_code == 200
     assert upd_cur.json()['updateRequired'] is False
 
     repo_root = Path(__file__).resolve().parents[2]
-    assert '3.2.0' in (repo_root / 'docker-compose.yml').read_text(encoding='utf-8')
-    assert '3.2.0' in (repo_root / 'env.example').read_text(encoding='utf-8')
+    assert '3.2.1' in (repo_root / 'docker-compose.yml').read_text(encoding='utf-8')
+    assert '3.2.1' in (repo_root / 'env.example').read_text(encoding='utf-8')
 
 
 # ── 5. All 13 Jinja Templates Render Strictly Without UndefinedError ──
