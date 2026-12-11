@@ -28,7 +28,7 @@ class FakeConnection:
         self.fetchvaled: list[tuple[str, tuple[Any, ...]]] = []
         self._handler = handler
 
-    def transaction(self) -> FakeTransaction:
+    def transaction(self, **kwargs) -> FakeTransaction:
         return FakeTransaction()
 
     async def execute(self, sql: str, *args: Any) -> str:

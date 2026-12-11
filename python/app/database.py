@@ -296,7 +296,7 @@ def fallback_answers_compatible(item: dict[str, Any], entry: dict[str, Any]) -> 
     if kind == 'select':
         def option(value):
             return normalize_answer_text(value.split(':', 1)[-1])
-        options = options | {option(a) for a in options}
+        options = options | {opt for a in item['answersRaw'] if (opt := option(a))}
         hits = sum(normalize_answer_text(a['answerText']) in options or option(a['answerText']) in options for a in answers)
         return hits >= max(1, (len(answers) + 1) // 2)
     if kind == 'single_choice':
@@ -313,8 +313,14 @@ def collapse_whitespace(value: Any) -> str:
 
 def normalize_tex_math_text(value: Any) -> str:
     text = html.unescape(str(value or ''))
-    if text.strip().startswith(('{', '[')) or '{"answer"' in text or '":' in text:
-        return text.strip()
+    stripped = text.strip()
+    if (stripped.startswith('{') and stripped.endswith('}')) or (stripped.startswith('[') and stripped.endswith(']')):
+        try:
+            json.loads(stripped)
+        except (ValueError, TypeError):
+            pass
+        else:
+            return stripped
     has_tex = any(marker in text for marker in ('\\', '$', '^', '_'))
     for _ in range(3):
         next_text = re.sub(r'\\\(([\s\S]*?)\\\)', r'\1', text)
@@ -335,7 +341,7 @@ def normalize_tex_math_text(value: Any) -> str:
 
     text = re.sub(r'\\[,;:! ]', ' ', text)
     text = re.sub(
-        r'\\([A-Za-z]+)',
+        r'\\([A-Za-z]+)\b',
         lambda match: _TEX_COMMANDS.get(match.group(1), match.group(1)),
         text,
     )
@@ -785,8 +791,8 @@ class Database:
             max_size=settings.database_max_connections,
             # PostgreSQL enforces 12s normally; allow explicit 60s maintenance overrides.
             command_timeout=65,
-            server_settings={"lock_timeout": "3000", "statement_timeout": "12000",
-                             "idle_in_transaction_session_timeout": "15000"},
+            server_settings={"lock_timeout": "3000ms", "statement_timeout": "12000ms",
+                             "idle_in_transaction_session_timeout": "15000ms"},
         )
         await self._init_schema()
 
@@ -810,461 +816,482 @@ class Database:
             logger.warning('Database healthcheck failed: %s', exc)
             return False
 
+    async def _execute_schema_step(self, conn, sql: str, *args) -> None:
+        # Schema SQL contains only ordinary SQL string literals. Split outside quotes:
+        # each DDL commits immediately, releasing table locks before the next step.
+        for statement in re.split(r";(?=(?:[^']*'[^']*')*[^']*$)", sql):
+            statement = statement.strip()
+            if not statement:
+                continue
+            column = re.match(r'ALTER TABLE (\w+) ADD COLUMN IF NOT EXISTS (\w+)', statement, re.I)
+            if column and await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2)",
+                column.group(1), column.group(2),
+            ):
+                continue
+            await conn.execute(statement, *args)
+
     async def _init_schema(self) -> None:
         assert self.pool is not None
-        async with self.pool.acquire() as conn, conn.transaction():
-            await conn.execute(
-                """
-                SET LOCAL statement_timeout = '60000';
-                CREATE TABLE IF NOT EXISTS users (
-                    id BIGSERIAL PRIMARY KEY,
-                    telegram_id BIGINT UNIQUE NOT NULL,
-                    telegram_username TEXT NOT NULL DEFAULT '',
-                    telegram_first_name TEXT NOT NULL DEFAULT '',
-                    api_token TEXT UNIQUE NOT NULL,
-                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    last_active_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
+        async with self.pool.acquire() as conn:
+            await conn.execute("SET statement_timeout = '60000ms'")
+            try:
+                await self._execute_schema_step(conn,
+                    """
+                    CREATE TABLE IF NOT EXISTS users (
+                        id BIGSERIAL PRIMARY KEY,
+                        telegram_id BIGINT UNIQUE NOT NULL,
+                        telegram_username TEXT NOT NULL DEFAULT '',
+                        telegram_first_name TEXT NOT NULL DEFAULT '',
+                        api_token TEXT UNIQUE NOT NULL,
+                        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        last_active_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
 
-                CREATE TABLE IF NOT EXISTS openedu_tests (
-                    test_key TEXT PRIMARY KEY,
-                    host TEXT NOT NULL,
-                    path TEXT NOT NULL,
-                    title TEXT NOT NULL DEFAULT '',
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
+                    CREATE TABLE IF NOT EXISTS openedu_tests (
+                        test_key TEXT PRIMARY KEY,
+                        host TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        title TEXT NOT NULL DEFAULT '',
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
 
-                CREATE TABLE IF NOT EXISTS openedu_questions (
-                    test_key TEXT NOT NULL,
-                    question_key TEXT NOT NULL,
-                    prompt TEXT NOT NULL DEFAULT '',
-                    completed_count BIGINT NOT NULL DEFAULT 0,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (test_key, question_key)
-                );
+                    CREATE TABLE IF NOT EXISTS openedu_questions (
+                        test_key TEXT NOT NULL,
+                        question_key TEXT NOT NULL,
+                        prompt TEXT NOT NULL DEFAULT '',
+                        completed_count BIGINT NOT NULL DEFAULT 0,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (test_key, question_key)
+                    );
 
-                CREATE TABLE IF NOT EXISTS openedu_answer_stats (
-                    test_key TEXT NOT NULL,
-                    question_key TEXT NOT NULL,
-                    answer_key TEXT NOT NULL,
-                    answer_text TEXT NOT NULL,
-                    verified_count BIGINT NOT NULL DEFAULT 0,
-                    incorrect_count BIGINT NOT NULL DEFAULT 0,
-                    fallback_count BIGINT NOT NULL DEFAULT 0,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (test_key, question_key, answer_key)
-                );
+                    CREATE TABLE IF NOT EXISTS openedu_answer_stats (
+                        test_key TEXT NOT NULL,
+                        question_key TEXT NOT NULL,
+                        answer_key TEXT NOT NULL,
+                        answer_text TEXT NOT NULL,
+                        verified_count BIGINT NOT NULL DEFAULT 0,
+                        incorrect_count BIGINT NOT NULL DEFAULT 0,
+                        fallback_count BIGINT NOT NULL DEFAULT 0,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (test_key, question_key, answer_key)
+                    );
 
-                CREATE TABLE IF NOT EXISTS openedu_participant_question_state (
-                    test_key TEXT NOT NULL,
-                    participant_key TEXT NOT NULL,
-                    question_key TEXT NOT NULL,
-                    selected_answer_keys TEXT[] NOT NULL DEFAULT '{}',
-                    verified_answer_keys TEXT[] NOT NULL DEFAULT '{}',
-                    incorrect_answer_keys TEXT[] NOT NULL DEFAULT '{}',
-                    is_correct BOOLEAN NOT NULL DEFAULT FALSE,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (test_key, participant_key, question_key)
-                );
+                    CREATE TABLE IF NOT EXISTS openedu_participant_question_state (
+                        test_key TEXT NOT NULL,
+                        participant_key TEXT NOT NULL,
+                        question_key TEXT NOT NULL,
+                        selected_answer_keys TEXT[] NOT NULL DEFAULT '{}',
+                        verified_answer_keys TEXT[] NOT NULL DEFAULT '{}',
+                        incorrect_answer_keys TEXT[] NOT NULL DEFAULT '{}',
+                        is_correct BOOLEAN NOT NULL DEFAULT FALSE,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (test_key, participant_key, question_key)
+                    );
 
-                CREATE TABLE IF NOT EXISTS openedu_attempts (
-                    id BIGSERIAL PRIMARY KEY,
-                    test_key TEXT NOT NULL,
-                    completed BOOLEAN NOT NULL DEFAULT FALSE,
-                    source TEXT NOT NULL DEFAULT 'extension',
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
+                    CREATE TABLE IF NOT EXISTS openedu_attempts (
+                        id BIGSERIAL PRIMARY KEY,
+                        test_key TEXT NOT NULL,
+                        completed BOOLEAN NOT NULL DEFAULT FALSE,
+                        source TEXT NOT NULL DEFAULT 'extension',
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
 
-                CREATE TABLE IF NOT EXISTS extension_logs (
-                    id BIGSERIAL PRIMARY KEY,
-                    kind TEXT NOT NULL,
-                    payload JSONB NOT NULL,
-                    system JSONB NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
+                    CREATE TABLE IF NOT EXISTS extension_logs (
+                        id BIGSERIAL PRIMARY KEY,
+                        kind TEXT NOT NULL,
+                        payload JSONB NOT NULL,
+                        system JSONB NOT NULL,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
 
-                CREATE INDEX IF NOT EXISTS idx_openedu_attempts_test_key ON openedu_attempts (test_key);
-                CREATE INDEX IF NOT EXISTS idx_openedu_questions_test_key ON openedu_questions (test_key);
-                CREATE INDEX IF NOT EXISTS idx_openedu_stats_test_key ON openedu_answer_stats (test_key);
-                CREATE INDEX IF NOT EXISTS idx_openedu_participant_state_test_key ON openedu_participant_question_state (test_key);
-                CREATE INDEX IF NOT EXISTS idx_extension_logs_kind ON extension_logs (kind);
-                """
-            )
+                    CREATE INDEX IF NOT EXISTS idx_openedu_attempts_test_key ON openedu_attempts (test_key);
+                    CREATE INDEX IF NOT EXISTS idx_openedu_questions_test_key ON openedu_questions (test_key);
+                    CREATE INDEX IF NOT EXISTS idx_openedu_stats_test_key ON openedu_answer_stats (test_key);
+                    CREATE INDEX IF NOT EXISTS idx_openedu_participant_state_test_key ON openedu_participant_question_state (test_key);
+                    CREATE INDEX IF NOT EXISTS idx_extension_logs_kind ON extension_logs (kind);
+                    """
+                )
 
-            # Schema evolution — add columns / indexes that may not exist yet.
-            for stmt in [
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS latest_extension_version TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS latest_build_id TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS latest_parser_version TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS latest_client_platform TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS latest_client_id TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS latest_client_seen_at TIMESTAMPTZ DEFAULT NULL",
-                "ALTER TABLE openedu_attempts ADD COLUMN IF NOT EXISTS fingerprint TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE openedu_attempts ADD COLUMN IF NOT EXISTS user_id BIGINT DEFAULT NULL",
-                "ALTER TABLE openedu_participant_question_state ADD COLUMN IF NOT EXISTS user_id BIGINT DEFAULT NULL",
-                "ALTER TABLE openedu_questions ADD COLUMN IF NOT EXISTS prompt_norm TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE openedu_questions ADD COLUMN IF NOT EXISTS question_fingerprint TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE openedu_answer_stats ADD COLUMN IF NOT EXISTS answer_norm TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE openedu_answer_stats ADD COLUMN IF NOT EXISTS incorrect_count BIGINT NOT NULL DEFAULT 0",
-                "ALTER TABLE openedu_participant_question_state ADD COLUMN IF NOT EXISTS incorrect_answer_keys TEXT[] NOT NULL DEFAULT '{}'",
-            ]:
-                await conn.execute(stmt)
+                # Schema evolution — add columns / indexes that may not exist yet.
+                for stmt in [
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS latest_extension_version TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS latest_build_id TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS latest_parser_version TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS latest_client_platform TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS latest_client_id TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS latest_client_seen_at TIMESTAMPTZ DEFAULT NULL",
+                    "ALTER TABLE openedu_attempts ADD COLUMN IF NOT EXISTS fingerprint TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE openedu_attempts ADD COLUMN IF NOT EXISTS user_id BIGINT DEFAULT NULL",
+                    "ALTER TABLE openedu_participant_question_state ADD COLUMN IF NOT EXISTS user_id BIGINT DEFAULT NULL",
+                    "ALTER TABLE openedu_questions ADD COLUMN IF NOT EXISTS prompt_norm TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE openedu_questions ADD COLUMN IF NOT EXISTS question_fingerprint TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE openedu_answer_stats ADD COLUMN IF NOT EXISTS answer_norm TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE openedu_answer_stats ADD COLUMN IF NOT EXISTS incorrect_count BIGINT NOT NULL DEFAULT 0",
+                    "ALTER TABLE openedu_participant_question_state ADD COLUMN IF NOT EXISTS incorrect_answer_keys TEXT[] NOT NULL DEFAULT '{}'",
+                ]:
+                    await self._execute_schema_step(conn, stmt)
 
-            await conn.execute(
-                """
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_openedu_attempts_fingerprint
-                    ON openedu_attempts (fingerprint) WHERE fingerprint != ''
-                """
-            )
-            await conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_openedu_questions_prompt_norm
-                    ON openedu_questions (test_key, prompt_norm) WHERE prompt_norm != ''
-                """
-            )
-            await conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_openedu_questions_fingerprint
-                    ON openedu_questions (test_key, question_fingerprint) WHERE question_fingerprint != ''
-                """
-            )
-            await conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_openedu_stats_answer_norm
-                    ON openedu_answer_stats (test_key, question_key, answer_norm) WHERE answer_norm != ''
-                """
-            )
+                await self._execute_schema_step(conn,
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_openedu_attempts_fingerprint
+                        ON openedu_attempts (fingerprint) WHERE fingerprint != ''
+                    """
+                )
+                await self._execute_schema_step(conn,
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_openedu_questions_prompt_norm
+                        ON openedu_questions (test_key, prompt_norm) WHERE prompt_norm != ''
+                    """
+                )
+                await self._execute_schema_step(conn,
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_openedu_questions_fingerprint
+                        ON openedu_questions (test_key, question_fingerprint) WHERE question_fingerprint != ''
+                    """
+                )
+                await self._execute_schema_step(conn,
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_openedu_stats_answer_norm
+                        ON openedu_answer_stats (test_key, question_key, answer_norm) WHERE answer_norm != ''
+                    """
+                )
 
-            await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS openedu_v2_courses (
-                    course_id TEXT PRIMARY KEY,
-                    host TEXT NOT NULL DEFAULT '',
-                    title TEXT NOT NULL DEFAULT '',
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
+                await self._execute_schema_step(conn,
+                    """
+                    CREATE TABLE IF NOT EXISTS openedu_v2_courses (
+                        course_id TEXT PRIMARY KEY,
+                        host TEXT NOT NULL DEFAULT '',
+                        title TEXT NOT NULL DEFAULT '',
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
 
-                CREATE TABLE IF NOT EXISTS openedu_v2_chapters (
-                    course_id TEXT NOT NULL,
-                    chapter_id TEXT NOT NULL,
-                    title TEXT NOT NULL DEFAULT '',
-                    order_index INTEGER NOT NULL DEFAULT 0,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (course_id, chapter_id)
-                );
+                    CREATE TABLE IF NOT EXISTS openedu_v2_chapters (
+                        course_id TEXT NOT NULL,
+                        chapter_id TEXT NOT NULL,
+                        title TEXT NOT NULL DEFAULT '',
+                        order_index INTEGER NOT NULL DEFAULT 0,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (course_id, chapter_id)
+                    );
 
-                CREATE TABLE IF NOT EXISTS openedu_v2_sequentials (
-                    course_id TEXT NOT NULL,
-                    chapter_id TEXT NOT NULL DEFAULT '',
-                    sequential_id TEXT NOT NULL,
-                    title TEXT NOT NULL DEFAULT '',
-                    order_index INTEGER NOT NULL DEFAULT 0,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (course_id, sequential_id)
-                );
+                    CREATE TABLE IF NOT EXISTS openedu_v2_sequentials (
+                        course_id TEXT NOT NULL,
+                        chapter_id TEXT NOT NULL DEFAULT '',
+                        sequential_id TEXT NOT NULL,
+                        title TEXT NOT NULL DEFAULT '',
+                        order_index INTEGER NOT NULL DEFAULT 0,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (course_id, sequential_id)
+                    );
 
-                CREATE TABLE IF NOT EXISTS openedu_v2_verticals (
-                    course_id TEXT NOT NULL,
-                    chapter_id TEXT NOT NULL DEFAULT '',
-                    sequential_id TEXT NOT NULL DEFAULT '',
-                    vertical_id TEXT NOT NULL,
-                    title TEXT NOT NULL DEFAULT '',
-                    order_index INTEGER NOT NULL DEFAULT 0,
-                    graded BOOLEAN NOT NULL DEFAULT FALSE,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (course_id, vertical_id)
-                );
+                    CREATE TABLE IF NOT EXISTS openedu_v2_verticals (
+                        course_id TEXT NOT NULL,
+                        chapter_id TEXT NOT NULL DEFAULT '',
+                        sequential_id TEXT NOT NULL DEFAULT '',
+                        vertical_id TEXT NOT NULL,
+                        title TEXT NOT NULL DEFAULT '',
+                        order_index INTEGER NOT NULL DEFAULT 0,
+                        graded BOOLEAN NOT NULL DEFAULT FALSE,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (course_id, vertical_id)
+                    );
 
-                CREATE TABLE IF NOT EXISTS openedu_v2_tests (
-                    test_key TEXT PRIMARY KEY,
-                    host TEXT NOT NULL,
-                    path TEXT NOT NULL,
-                    title TEXT NOT NULL DEFAULT '',
-                    course_id TEXT NOT NULL DEFAULT '',
-                    chapter_id TEXT NOT NULL DEFAULT '',
-                    sequential_id TEXT NOT NULL DEFAULT '',
-                    vertical_id TEXT NOT NULL DEFAULT '',
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
+                    CREATE TABLE IF NOT EXISTS openedu_v2_tests (
+                        test_key TEXT PRIMARY KEY,
+                        host TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        title TEXT NOT NULL DEFAULT '',
+                        course_id TEXT NOT NULL DEFAULT '',
+                        chapter_id TEXT NOT NULL DEFAULT '',
+                        sequential_id TEXT NOT NULL DEFAULT '',
+                        vertical_id TEXT NOT NULL DEFAULT '',
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
 
-                CREATE TABLE IF NOT EXISTS openedu_v2_frames (
-                    frame_key TEXT PRIMARY KEY,
-                    test_key TEXT NOT NULL DEFAULT '',
-                    course_id TEXT NOT NULL DEFAULT '',
-                    chapter_id TEXT NOT NULL DEFAULT '',
-                    sequential_id TEXT NOT NULL DEFAULT '',
-                    vertical_id TEXT NOT NULL DEFAULT '',
-                    problem_id TEXT NOT NULL DEFAULT '',
-                    frame_url TEXT NOT NULL DEFAULT '',
-                    parser_version TEXT NOT NULL DEFAULT '',
-                    parser_source TEXT NOT NULL DEFAULT '',
-                    question_count INTEGER NOT NULL DEFAULT 0,
-                    parse_confidence DOUBLE PRECISION NOT NULL DEFAULT 0,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
+                    CREATE TABLE IF NOT EXISTS openedu_v2_frames (
+                        frame_key TEXT PRIMARY KEY,
+                        test_key TEXT NOT NULL DEFAULT '',
+                        course_id TEXT NOT NULL DEFAULT '',
+                        chapter_id TEXT NOT NULL DEFAULT '',
+                        sequential_id TEXT NOT NULL DEFAULT '',
+                        vertical_id TEXT NOT NULL DEFAULT '',
+                        problem_id TEXT NOT NULL DEFAULT '',
+                        frame_url TEXT NOT NULL DEFAULT '',
+                        parser_version TEXT NOT NULL DEFAULT '',
+                        parser_source TEXT NOT NULL DEFAULT '',
+                        question_count INTEGER NOT NULL DEFAULT 0,
+                        parse_confidence DOUBLE PRECISION NOT NULL DEFAULT 0,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
 
-                CREATE TABLE IF NOT EXISTS openedu_v2_questions (
-                    test_key TEXT NOT NULL,
-                    question_key TEXT NOT NULL,
-                    course_id TEXT NOT NULL DEFAULT '',
-                    chapter_id TEXT NOT NULL DEFAULT '',
-                    sequential_id TEXT NOT NULL DEFAULT '',
-                    vertical_id TEXT NOT NULL DEFAULT '',
-                    problem_id TEXT NOT NULL DEFAULT '',
-                    prompt TEXT NOT NULL DEFAULT '',
-                    prompt_norm TEXT NOT NULL DEFAULT '',
-                    question_type TEXT NOT NULL DEFAULT 'unknown',
-                    question_fingerprint TEXT NOT NULL DEFAULT '',
-                    extension_version TEXT NOT NULL DEFAULT '',
-                    build_id TEXT NOT NULL DEFAULT '',
-                    parser_version TEXT NOT NULL DEFAULT '',
-                    parser_source TEXT NOT NULL DEFAULT '',
-                    raw_type TEXT NOT NULL DEFAULT '',
-                    parse_confidence DOUBLE PRECISION NOT NULL DEFAULT 0,
-                    completed_count BIGINT NOT NULL DEFAULT 0,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (test_key, question_key)
-                );
+                    CREATE TABLE IF NOT EXISTS openedu_v2_questions (
+                        test_key TEXT NOT NULL,
+                        question_key TEXT NOT NULL,
+                        course_id TEXT NOT NULL DEFAULT '',
+                        chapter_id TEXT NOT NULL DEFAULT '',
+                        sequential_id TEXT NOT NULL DEFAULT '',
+                        vertical_id TEXT NOT NULL DEFAULT '',
+                        problem_id TEXT NOT NULL DEFAULT '',
+                        prompt TEXT NOT NULL DEFAULT '',
+                        prompt_norm TEXT NOT NULL DEFAULT '',
+                        question_type TEXT NOT NULL DEFAULT 'unknown',
+                        question_fingerprint TEXT NOT NULL DEFAULT '',
+                        extension_version TEXT NOT NULL DEFAULT '',
+                        build_id TEXT NOT NULL DEFAULT '',
+                        parser_version TEXT NOT NULL DEFAULT '',
+                        parser_source TEXT NOT NULL DEFAULT '',
+                        raw_type TEXT NOT NULL DEFAULT '',
+                        parse_confidence DOUBLE PRECISION NOT NULL DEFAULT 0,
+                        completed_count BIGINT NOT NULL DEFAULT 0,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (test_key, question_key)
+                    );
 
-                CREATE TABLE IF NOT EXISTS openedu_v2_answers (
-                    test_key TEXT NOT NULL,
-                    question_key TEXT NOT NULL,
-                    answer_key TEXT NOT NULL,
-                    answer_text TEXT NOT NULL DEFAULT '',
-                    answer_norm TEXT NOT NULL DEFAULT '',
-                    answer_fingerprint TEXT NOT NULL DEFAULT '',
-                    extension_version TEXT NOT NULL DEFAULT '',
-                    build_id TEXT NOT NULL DEFAULT '',
-                    parser_version TEXT NOT NULL DEFAULT '',
-                    verified_count BIGINT NOT NULL DEFAULT 0,
-                    incorrect_count BIGINT NOT NULL DEFAULT 0,
-                    fallback_count BIGINT NOT NULL DEFAULT 0,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (test_key, question_key, answer_key)
-                );
+                    CREATE TABLE IF NOT EXISTS openedu_v2_answers (
+                        test_key TEXT NOT NULL,
+                        question_key TEXT NOT NULL,
+                        answer_key TEXT NOT NULL,
+                        answer_text TEXT NOT NULL DEFAULT '',
+                        answer_norm TEXT NOT NULL DEFAULT '',
+                        answer_fingerprint TEXT NOT NULL DEFAULT '',
+                        extension_version TEXT NOT NULL DEFAULT '',
+                        build_id TEXT NOT NULL DEFAULT '',
+                        parser_version TEXT NOT NULL DEFAULT '',
+                        verified_count BIGINT NOT NULL DEFAULT 0,
+                        incorrect_count BIGINT NOT NULL DEFAULT 0,
+                        fallback_count BIGINT NOT NULL DEFAULT 0,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (test_key, question_key, answer_key)
+                    );
 
-                CREATE TABLE IF NOT EXISTS openedu_v2_participant_question_state (
-                    test_key TEXT NOT NULL,
-                    participant_key TEXT NOT NULL,
-                    question_key TEXT NOT NULL,
-                    user_id BIGINT DEFAULT NULL,
-                    selected_answer_keys TEXT[] NOT NULL DEFAULT '{}',
-                    verified_answer_keys TEXT[] NOT NULL DEFAULT '{}',
-                    incorrect_answer_keys TEXT[] NOT NULL DEFAULT '{}',
-                    is_correct BOOLEAN NOT NULL DEFAULT FALSE,
-                    extension_version TEXT NOT NULL DEFAULT '',
-                    build_id TEXT NOT NULL DEFAULT '',
-                    parser_version TEXT NOT NULL DEFAULT '',
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (test_key, participant_key, question_key)
-                );
+                    CREATE TABLE IF NOT EXISTS openedu_v2_participant_question_state (
+                        test_key TEXT NOT NULL,
+                        participant_key TEXT NOT NULL,
+                        question_key TEXT NOT NULL,
+                        user_id BIGINT DEFAULT NULL,
+                        selected_answer_keys TEXT[] NOT NULL DEFAULT '{}',
+                        verified_answer_keys TEXT[] NOT NULL DEFAULT '{}',
+                        incorrect_answer_keys TEXT[] NOT NULL DEFAULT '{}',
+                        is_correct BOOLEAN NOT NULL DEFAULT FALSE,
+                        extension_version TEXT NOT NULL DEFAULT '',
+                        build_id TEXT NOT NULL DEFAULT '',
+                        parser_version TEXT NOT NULL DEFAULT '',
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (test_key, participant_key, question_key)
+                    );
 
-                CREATE TABLE IF NOT EXISTS openedu_v2_attempts (
-                    id BIGSERIAL PRIMARY KEY,
-                    test_key TEXT NOT NULL,
-                    user_id BIGINT DEFAULT NULL,
-                    completed BOOLEAN NOT NULL DEFAULT FALSE,
-                    source TEXT NOT NULL DEFAULT 'extension',
-                    fingerprint TEXT NOT NULL DEFAULT '',
-                    extension_version TEXT NOT NULL DEFAULT '',
-                    build_id TEXT NOT NULL DEFAULT '',
-                    parser_version TEXT NOT NULL DEFAULT '',
-                    platform TEXT NOT NULL DEFAULT 'openedu',
-                    client_id TEXT NOT NULL DEFAULT '',
-                    session_id TEXT NOT NULL DEFAULT '',
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
+                    CREATE TABLE IF NOT EXISTS openedu_v2_attempts (
+                        id BIGSERIAL PRIMARY KEY,
+                        test_key TEXT NOT NULL,
+                        user_id BIGINT DEFAULT NULL,
+                        completed BOOLEAN NOT NULL DEFAULT FALSE,
+                        source TEXT NOT NULL DEFAULT 'extension',
+                        fingerprint TEXT NOT NULL DEFAULT '',
+                        extension_version TEXT NOT NULL DEFAULT '',
+                        build_id TEXT NOT NULL DEFAULT '',
+                        parser_version TEXT NOT NULL DEFAULT '',
+                        platform TEXT NOT NULL DEFAULT 'openedu',
+                        client_id TEXT NOT NULL DEFAULT '',
+                        session_id TEXT NOT NULL DEFAULT '',
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
 
-                CREATE TABLE IF NOT EXISTS openedu_v2_parse_reports (
-                    id BIGSERIAL PRIMARY KEY,
-                    test_key TEXT NOT NULL DEFAULT '',
-                    question_key TEXT NOT NULL DEFAULT '',
-                    course_id TEXT NOT NULL DEFAULT '',
-                    vertical_id TEXT NOT NULL DEFAULT '',
-                    reason TEXT NOT NULL DEFAULT '',
-                    prompt_preview TEXT NOT NULL DEFAULT '',
-                    question_type TEXT NOT NULL DEFAULT 'unknown',
-                    parser_version TEXT NOT NULL DEFAULT '',
-                    parser_source TEXT NOT NULL DEFAULT '',
-                    parse_confidence DOUBLE PRECISION NOT NULL DEFAULT 0,
-                    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
+                    CREATE TABLE IF NOT EXISTS openedu_v2_parse_reports (
+                        id BIGSERIAL PRIMARY KEY,
+                        test_key TEXT NOT NULL DEFAULT '',
+                        question_key TEXT NOT NULL DEFAULT '',
+                        course_id TEXT NOT NULL DEFAULT '',
+                        vertical_id TEXT NOT NULL DEFAULT '',
+                        reason TEXT NOT NULL DEFAULT '',
+                        prompt_preview TEXT NOT NULL DEFAULT '',
+                        question_type TEXT NOT NULL DEFAULT 'unknown',
+                        parser_version TEXT NOT NULL DEFAULT '',
+                        parser_source TEXT NOT NULL DEFAULT '',
+                        parse_confidence DOUBLE PRECISION NOT NULL DEFAULT 0,
+                        payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
 
-                CREATE TABLE IF NOT EXISTS client_logs (
-                    id BIGSERIAL PRIMARY KEY,
-                    user_id BIGINT DEFAULT NULL,
-                    kind TEXT NOT NULL,
-                    severity TEXT NOT NULL DEFAULT 'error',
-                    platform TEXT NOT NULL DEFAULT '',
-                    extension_version TEXT NOT NULL DEFAULT '',
-                    build_id TEXT NOT NULL DEFAULT '',
-                    parser_version TEXT NOT NULL DEFAULT '',
-                    scope TEXT NOT NULL DEFAULT '',
-                    url TEXT NOT NULL DEFAULT '',
-                    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    system JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
+                    CREATE TABLE IF NOT EXISTS client_logs (
+                        id BIGSERIAL PRIMARY KEY,
+                        user_id BIGINT DEFAULT NULL,
+                        kind TEXT NOT NULL,
+                        severity TEXT NOT NULL DEFAULT 'error',
+                        platform TEXT NOT NULL DEFAULT '',
+                        extension_version TEXT NOT NULL DEFAULT '',
+                        build_id TEXT NOT NULL DEFAULT '',
+                        parser_version TEXT NOT NULL DEFAULT '',
+                        scope TEXT NOT NULL DEFAULT '',
+                        url TEXT NOT NULL DEFAULT '',
+                        payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+                        system JSONB NOT NULL DEFAULT '{}'::jsonb,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
 
-                CREATE TABLE IF NOT EXISTS extension_event_counters (
-                    event_date DATE NOT NULL DEFAULT CURRENT_DATE,
-                    event_name TEXT NOT NULL,
-                    extension_version TEXT NOT NULL DEFAULT '',
-                    build_id TEXT NOT NULL DEFAULT '',
-                    channel TEXT NOT NULL DEFAULT '',
-                    platform TEXT NOT NULL DEFAULT '',
-                    auth_mode TEXT NOT NULL DEFAULT '',
-                    count BIGINT NOT NULL DEFAULT 0,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (event_date, event_name, extension_version, build_id, channel, platform, auth_mode)
-                );
+                    CREATE TABLE IF NOT EXISTS extension_event_counters (
+                        event_date DATE NOT NULL DEFAULT CURRENT_DATE,
+                        event_name TEXT NOT NULL,
+                        extension_version TEXT NOT NULL DEFAULT '',
+                        build_id TEXT NOT NULL DEFAULT '',
+                        channel TEXT NOT NULL DEFAULT '',
+                        platform TEXT NOT NULL DEFAULT '',
+                        auth_mode TEXT NOT NULL DEFAULT '',
+                        count BIGINT NOT NULL DEFAULT 0,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (event_date, event_name, extension_version, build_id, channel, platform, auth_mode)
+                    );
 
-                CREATE TABLE IF NOT EXISTS openedu_v2_query_metrics_daily (
-                    metric_date DATE NOT NULL DEFAULT CURRENT_DATE,
-                    course_id TEXT NOT NULL DEFAULT '',
-                    question_type TEXT NOT NULL DEFAULT 'unknown',
-                    queries_total BIGINT NOT NULL DEFAULT 0,
-                    verified_hits BIGINT NOT NULL DEFAULT 0,
-                    fallback_hits BIGINT NOT NULL DEFAULT 0,
-                    incorrect_only_hits BIGINT NOT NULL DEFAULT 0,
-                    misses BIGINT NOT NULL DEFAULT 0,
-                    max_answers_len INTEGER NOT NULL DEFAULT 0,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (metric_date, course_id, question_type)
-                );
+                    CREATE TABLE IF NOT EXISTS openedu_v2_query_metrics_daily (
+                        metric_date DATE NOT NULL DEFAULT CURRENT_DATE,
+                        course_id TEXT NOT NULL DEFAULT '',
+                        question_type TEXT NOT NULL DEFAULT 'unknown',
+                        queries_total BIGINT NOT NULL DEFAULT 0,
+                        verified_hits BIGINT NOT NULL DEFAULT 0,
+                        fallback_hits BIGINT NOT NULL DEFAULT 0,
+                        incorrect_only_hits BIGINT NOT NULL DEFAULT 0,
+                        misses BIGINT NOT NULL DEFAULT 0,
+                        max_answers_len INTEGER NOT NULL DEFAULT 0,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (metric_date, course_id, question_type)
+                    );
 
-                CREATE TABLE IF NOT EXISTS user_daily_activity (
-                    activity_date DATE NOT NULL DEFAULT CURRENT_DATE,
-                    user_id BIGINT NOT NULL,
-                    queries_count BIGINT NOT NULL DEFAULT 0,
-                    attempts_count BIGINT NOT NULL DEFAULT 0,
-                    verified_contributions BIGINT NOT NULL DEFAULT 0,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (activity_date, user_id)
-                );
+                    CREATE TABLE IF NOT EXISTS user_daily_activity (
+                        activity_date DATE NOT NULL DEFAULT CURRENT_DATE,
+                        user_id BIGINT NOT NULL,
+                        queries_count BIGINT NOT NULL DEFAULT 0,
+                        attempts_count BIGINT NOT NULL DEFAULT 0,
+                        verified_contributions BIGINT NOT NULL DEFAULT 0,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (activity_date, user_id)
+                    );
 
-                CREATE TABLE IF NOT EXISTS api_error_metrics_daily (
-                    metric_date DATE NOT NULL DEFAULT CURRENT_DATE,
-                    endpoint TEXT NOT NULL DEFAULT '',
-                    status_code INTEGER NOT NULL,
-                    error_type TEXT NOT NULL DEFAULT '',
-                    count BIGINT NOT NULL DEFAULT 0,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (metric_date, endpoint, status_code, error_type)
-                );
+                    CREATE TABLE IF NOT EXISTS api_error_metrics_daily (
+                        metric_date DATE NOT NULL DEFAULT CURRENT_DATE,
+                        endpoint TEXT NOT NULL DEFAULT '',
+                        status_code INTEGER NOT NULL,
+                        error_type TEXT NOT NULL DEFAULT '',
+                        count BIGINT NOT NULL DEFAULT 0,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (metric_date, endpoint, status_code, error_type)
+                    );
 
-                CREATE TABLE IF NOT EXISTS openedu_v2_unknown_tasks (
-                    structure_hash TEXT PRIMARY KEY,
-                    platform TEXT NOT NULL DEFAULT 'openedu',
-                    course_id TEXT NOT NULL DEFAULT '',
-                    vertical_id TEXT NOT NULL DEFAULT '',
-                    test_key TEXT NOT NULL DEFAULT '',
-                    block_type TEXT NOT NULL DEFAULT '',
-                    reason TEXT NOT NULL DEFAULT 'unknown',
-                    parser_version TEXT NOT NULL DEFAULT '',
-                    extension_version TEXT NOT NULL DEFAULT '',
-                    sample_url TEXT NOT NULL DEFAULT '',
-                    prompt_preview TEXT NOT NULL DEFAULT '',
-                    sanitized_dom TEXT NOT NULL DEFAULT '',
-                    structure_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    occurrence_count INTEGER NOT NULL DEFAULT 1,
-                    status TEXT NOT NULL DEFAULT 'new',
-                    last_user_id INTEGER,
-                    first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
+                    CREATE TABLE IF NOT EXISTS openedu_v2_unknown_tasks (
+                        structure_hash TEXT PRIMARY KEY,
+                        platform TEXT NOT NULL DEFAULT 'openedu',
+                        course_id TEXT NOT NULL DEFAULT '',
+                        vertical_id TEXT NOT NULL DEFAULT '',
+                        test_key TEXT NOT NULL DEFAULT '',
+                        block_type TEXT NOT NULL DEFAULT '',
+                        reason TEXT NOT NULL DEFAULT 'unknown',
+                        parser_version TEXT NOT NULL DEFAULT '',
+                        extension_version TEXT NOT NULL DEFAULT '',
+                        sample_url TEXT NOT NULL DEFAULT '',
+                        prompt_preview TEXT NOT NULL DEFAULT '',
+                        sanitized_dom TEXT NOT NULL DEFAULT '',
+                        structure_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+                        occurrence_count INTEGER NOT NULL DEFAULT 1,
+                        status TEXT NOT NULL DEFAULT 'new',
+                        last_user_id INTEGER,
+                        first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
 
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_answers_contradictions ON openedu_v2_answers (test_key, question_key) WHERE verified_count > 0 AND incorrect_count > 0;
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_vertical_unmapped ON openedu_v2_questions (vertical_id) WHERE vertical_id != '' AND (course_id = '' OR chapter_id = '' OR sequential_id = '');
-                CREATE TABLE IF NOT EXISTS openedu_runtime_rules (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    rules_version INTEGER NOT NULL DEFAULT 1,
-                    rules_json JSONB NOT NULL,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    updated_by TEXT NOT NULL DEFAULT 'system'
-                );
 
-                CREATE TABLE IF NOT EXISTS openedu_v2_apply_metrics_daily (
-                    metric_date DATE NOT NULL DEFAULT CURRENT_DATE,
-                    course_id TEXT NOT NULL DEFAULT '',
-                    question_type TEXT NOT NULL DEFAULT 'unknown',
-                    match_source TEXT NOT NULL DEFAULT 'exact',
-                    apply_mode TEXT NOT NULL DEFAULT 'manual',
-                    attempts_count INTEGER NOT NULL DEFAULT 0,
-                    full_success_count INTEGER NOT NULL DEFAULT 0,
-                    partial_count INTEGER NOT NULL DEFAULT 0,
-                    failed_count INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (metric_date, course_id, question_type, match_source, apply_mode)
-                );
 
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_tests_course ON openedu_v2_tests (course_id, chapter_id, sequential_id, vertical_id);
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_course ON openedu_v2_questions (course_id, chapter_id, sequential_id, vertical_id);
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_fingerprint ON openedu_v2_questions (test_key, question_fingerprint) WHERE question_fingerprint != '';
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_course_fingerprint ON openedu_v2_questions (course_id, question_fingerprint) WHERE course_id != '' AND question_fingerprint != '';
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_test_prompt_norm ON openedu_v2_questions (test_key, md5(prompt_norm)) WHERE prompt_norm != '';
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_course_prompt_norm ON openedu_v2_questions (course_id, md5(prompt_norm)) WHERE course_id != '' AND prompt_norm != '';
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_test_type ON openedu_v2_questions (test_key, question_type);
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_course_type ON openedu_v2_questions (course_id, question_type) WHERE course_id != '';
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_answers_norm ON openedu_v2_answers (test_key, question_key, answer_norm) WHERE answer_norm != '';
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_attempts_test ON openedu_v2_attempts (test_key, created_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_attempts_user_created ON openedu_v2_attempts (user_id, created_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_attempts_created_at ON openedu_v2_attempts (created_at DESC);
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_openedu_v2_attempts_fingerprint ON openedu_v2_attempts (fingerprint) WHERE fingerprint != '';
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_participant_user_updated ON openedu_v2_participant_question_state (user_id, updated_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_participant_test_question_updated ON openedu_v2_participant_question_state (test_key, question_key, updated_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_courses_updated ON openedu_v2_courses (updated_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_parse_reports_course_created ON openedu_v2_parse_reports (course_id, created_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_parse_reports_created ON openedu_v2_parse_reports (created_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_parse_reports_reason ON openedu_v2_parse_reports (reason);
-                CREATE INDEX IF NOT EXISTS idx_openedu_participant_state_user_id ON openedu_participant_question_state (user_id);
-                CREATE INDEX IF NOT EXISTS idx_users_last_active_at ON users (last_active_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_client_logs_user_created ON client_logs (user_id, created_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_client_logs_kind_created ON client_logs (kind, created_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_client_logs_created_at ON client_logs (created_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_extension_event_counters_event_date ON extension_event_counters (event_name, event_date DESC);
-                CREATE INDEX IF NOT EXISTS idx_user_daily_activity_date ON user_daily_activity (activity_date DESC);
-                CREATE INDEX IF NOT EXISTS idx_api_error_metrics_date ON api_error_metrics_daily (metric_date DESC);
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_unknown_tasks_last_seen ON openedu_v2_unknown_tasks (last_seen_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_unknown_tasks_status ON openedu_v2_unknown_tasks (status);
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_unknown_tasks_reason ON openedu_v2_unknown_tasks (reason);
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_unknown_tasks_course_id ON openedu_v2_unknown_tasks (course_id);
-                CREATE INDEX IF NOT EXISTS idx_openedu_v2_apply_metrics_date ON openedu_v2_apply_metrics_daily (metric_date DESC);
-                """
-            )
+                    CREATE TABLE IF NOT EXISTS openedu_runtime_rules (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        rules_version INTEGER NOT NULL DEFAULT 1,
+                        rules_json JSONB NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_by TEXT NOT NULL DEFAULT 'system'
+                    );
 
-            await conn.execute(
-                """
-                INSERT INTO openedu_runtime_rules (id, rules_version, rules_json, updated_by)
-                VALUES (1, 1, $1::jsonb, 'system')
-                ON CONFLICT (id) DO NOTHING
-                """,
-                self._safe_json(get_default_runtime_rules()),
-            )
+                    CREATE TABLE IF NOT EXISTS openedu_v2_apply_metrics_daily (
+                        metric_date DATE NOT NULL DEFAULT CURRENT_DATE,
+                        course_id TEXT NOT NULL DEFAULT '',
+                        question_type TEXT NOT NULL DEFAULT 'unknown',
+                        match_source TEXT NOT NULL DEFAULT 'exact',
+                        apply_mode TEXT NOT NULL DEFAULT 'manual',
+                        attempts_count INTEGER NOT NULL DEFAULT 0,
+                        full_success_count INTEGER NOT NULL DEFAULT 0,
+                        partial_count INTEGER NOT NULL DEFAULT 0,
+                        failed_count INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (metric_date, course_id, question_type, match_source, apply_mode)
+                    );
 
-            for stmt in [
-                "ALTER TABLE openedu_v2_questions ADD COLUMN IF NOT EXISTS extension_version TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE openedu_v2_questions ADD COLUMN IF NOT EXISTS build_id TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE openedu_v2_questions ADD COLUMN IF NOT EXISTS parser_version TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE openedu_v2_answers ADD COLUMN IF NOT EXISTS extension_version TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE openedu_v2_answers ADD COLUMN IF NOT EXISTS build_id TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE openedu_v2_answers ADD COLUMN IF NOT EXISTS parser_version TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE openedu_v2_parse_reports ADD COLUMN IF NOT EXISTS recovered_at TIMESTAMPTZ DEFAULT NULL",
-                "CREATE INDEX IF NOT EXISTS idx_openedu_v2_parse_reports_unrecovered ON openedu_v2_parse_reports (reason, question_type, id) WHERE recovered_at IS NULL",
-            ]:
-                await conn.execute(stmt)
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_tests_course ON openedu_v2_tests (course_id, chapter_id, sequential_id, vertical_id);
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_course ON openedu_v2_questions (course_id, chapter_id, sequential_id, vertical_id);
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_fingerprint ON openedu_v2_questions (test_key, question_fingerprint) WHERE question_fingerprint != '';
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_course_fingerprint ON openedu_v2_questions (course_id, question_fingerprint) WHERE course_id != '' AND question_fingerprint != '';
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_test_prompt_norm ON openedu_v2_questions (test_key, md5(prompt_norm)) WHERE prompt_norm != '';
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_course_prompt_norm ON openedu_v2_questions (course_id, md5(prompt_norm)) WHERE course_id != '' AND prompt_norm != '';
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_test_type ON openedu_v2_questions (test_key, question_type);
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_questions_course_type ON openedu_v2_questions (course_id, question_type) WHERE course_id != '';
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_answers_norm ON openedu_v2_answers (test_key, question_key, answer_norm) WHERE answer_norm != '';
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_attempts_test ON openedu_v2_attempts (test_key, created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_attempts_user_created ON openedu_v2_attempts (user_id, created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_attempts_created_at ON openedu_v2_attempts (created_at DESC);
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_openedu_v2_attempts_fingerprint ON openedu_v2_attempts (fingerprint) WHERE fingerprint != '';
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_participant_user_updated ON openedu_v2_participant_question_state (user_id, updated_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_participant_test_question_updated ON openedu_v2_participant_question_state (test_key, question_key, updated_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_courses_updated ON openedu_v2_courses (updated_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_parse_reports_course_created ON openedu_v2_parse_reports (course_id, created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_parse_reports_created ON openedu_v2_parse_reports (created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_parse_reports_reason ON openedu_v2_parse_reports (reason);
+                    CREATE INDEX IF NOT EXISTS idx_openedu_participant_state_user_id ON openedu_participant_question_state (user_id);
+                    CREATE INDEX IF NOT EXISTS idx_users_last_active_at ON users (last_active_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_client_logs_user_created ON client_logs (user_id, created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_client_logs_kind_created ON client_logs (kind, created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_client_logs_created_at ON client_logs (created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_extension_event_counters_event_date ON extension_event_counters (event_name, event_date DESC);
+                    CREATE INDEX IF NOT EXISTS idx_user_daily_activity_date ON user_daily_activity (activity_date DESC);
+                    CREATE INDEX IF NOT EXISTS idx_api_error_metrics_date ON api_error_metrics_daily (metric_date DESC);
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_unknown_tasks_last_seen ON openedu_v2_unknown_tasks (last_seen_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_unknown_tasks_status ON openedu_v2_unknown_tasks (status);
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_unknown_tasks_reason ON openedu_v2_unknown_tasks (reason);
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_unknown_tasks_course_id ON openedu_v2_unknown_tasks (course_id);
+                    CREATE INDEX IF NOT EXISTS idx_openedu_v2_apply_metrics_date ON openedu_v2_apply_metrics_daily (metric_date DESC);
+                    """
+                )
+
+                await self._execute_schema_step(conn,
+                    """
+                    INSERT INTO openedu_runtime_rules (id, rules_version, rules_json, updated_by)
+                    VALUES (1, 1, $1::jsonb, 'system')
+                    ON CONFLICT (id) DO NOTHING
+                    """,
+                    self._safe_json(get_default_runtime_rules()),
+                )
+
+                for stmt in [
+                    "ALTER TABLE openedu_v2_questions ADD COLUMN IF NOT EXISTS extension_version TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE openedu_v2_questions ADD COLUMN IF NOT EXISTS build_id TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE openedu_v2_questions ADD COLUMN IF NOT EXISTS parser_version TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE openedu_v2_answers ADD COLUMN IF NOT EXISTS extension_version TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE openedu_v2_answers ADD COLUMN IF NOT EXISTS build_id TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE openedu_v2_answers ADD COLUMN IF NOT EXISTS parser_version TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE openedu_v2_parse_reports ADD COLUMN IF NOT EXISTS recovered_at TIMESTAMPTZ DEFAULT NULL",
+                    "CREATE INDEX IF NOT EXISTS idx_openedu_v2_parse_reports_unrecovered ON openedu_v2_parse_reports (reason, question_type, id) WHERE recovered_at IS NULL",
+                ]:
+                    await self._execute_schema_step(conn, stmt)
+
+                await conn.execute('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_openedu_v2_answers_contradictions ON openedu_v2_answers (test_key, question_key) WHERE verified_count > 0 AND incorrect_count > 0;')
+                await conn.execute("CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_openedu_v2_questions_vertical_unmapped ON openedu_v2_questions (vertical_id) WHERE vertical_id != '' AND (course_id = '' OR chapter_id = '' OR sequential_id = '');")
+            finally:
+                await conn.execute("RESET statement_timeout")
 
     async def _backfill_prompt_norms(self) -> None:
         assert self.pool is not None
         async with self.pool.acquire() as conn, conn.transaction():
-            await conn.execute("SET LOCAL lock_timeout = '1000'")
+            await conn.execute("SET LOCAL lock_timeout = '1000ms'")
             # Reset broken values left by the old SQL backfill (Cyrillic was
             # stripped, leaving whitespace-only strings like ' ').
             await conn.execute(
@@ -1297,7 +1324,7 @@ class Database:
     async def _backfill_question_fingerprints(self) -> None:
         assert self.pool is not None
         async with self.pool.acquire() as conn, conn.transaction():
-            await conn.execute("SET LOCAL lock_timeout = '1000'")
+            await conn.execute("SET LOCAL lock_timeout = '1000ms'")
             rows = await conn.fetch(
                 """
                 SELECT
@@ -1334,8 +1361,7 @@ class Database:
 
     async def _sanitize_openedu_questions(self, limit: int = 10000) -> int:
         assert self.pool is not None
-        async with self.pool.acquire() as conn, conn.transaction():
-            await conn.execute("SET LOCAL lock_timeout = '1000'")
+        async with self.pool.acquire() as conn:
             rows = await conn.fetch(
                 """
                 SELECT
@@ -1382,23 +1408,24 @@ class Database:
             if not updates:
                 return 0
 
-            await conn.executemany(
-                """
-                UPDATE openedu_questions
-                SET prompt = $1,
-                    prompt_norm = $2,
-                    question_fingerprint = $3,
-                    updated_at = NOW()
-                WHERE test_key = $4 AND question_key = $5
-                """,
-                updates,
-            )
+            async with conn.transaction():
+                await conn.execute("SET LOCAL lock_timeout = '1000ms'")
+                await conn.executemany(
+                    """
+                    UPDATE openedu_questions
+                    SET prompt = $1,
+                        prompt_norm = $2,
+                        question_fingerprint = $3,
+                        updated_at = NOW()
+                    WHERE test_key = $4 AND question_key = $5
+                    """,
+                    updates,
+                )
             return len(updates)
 
     async def _sanitize_openedu_answer_stats(self, limit: int = 10000) -> int:
         assert self.pool is not None
-        async with self.pool.acquire() as conn, conn.transaction():
-            await conn.execute("SET LOCAL lock_timeout = '1000'")
+        async with self.pool.acquire() as conn:
             rows = await conn.fetch(
                 """
                 SELECT test_key, question_key, answer_key, answer_text, answer_norm
@@ -1432,22 +1459,24 @@ class Database:
             if not updates:
                 return 0
 
-            await conn.executemany(
-                """
-                UPDATE openedu_answer_stats
-                SET answer_text = $1,
-                    answer_norm = $2,
-                    updated_at = NOW()
-                WHERE test_key = $3 AND question_key = $4 AND answer_key = $5
-                """,
-                updates,
-            )
+            async with conn.transaction():
+                await conn.execute("SET LOCAL lock_timeout = '1000ms'")
+                await conn.executemany(
+                    """
+                    UPDATE openedu_answer_stats
+                    SET answer_text = $1,
+                        answer_norm = $2,
+                        updated_at = NOW()
+                    WHERE test_key = $3 AND question_key = $4 AND answer_key = $5
+                    """,
+                    updates,
+                )
             return len(updates)
 
     async def _backfill_answer_norms(self) -> None:
         assert self.pool is not None
         async with self.pool.acquire() as conn, conn.transaction():
-            await conn.execute("SET LOCAL lock_timeout = '1000'")
+            await conn.execute("SET LOCAL lock_timeout = '1000ms'")
             rows = await conn.fetch(
                 """
                 SELECT test_key, question_key, answer_key, answer_text
@@ -1495,7 +1524,7 @@ class Database:
     async def _merge_duplicate_openedu_answers(self) -> None:
         assert self.pool is not None
         async with self.pool.acquire() as conn, conn.transaction():
-            await conn.execute("SET LOCAL lock_timeout = '1000'")
+            await conn.execute("SET LOCAL lock_timeout = '1000ms'")
             groups = await conn.fetch(
                 """
                 SELECT test_key, question_key, answer_norm, array_agg(answer_key ORDER BY answer_key) AS answer_keys
@@ -1615,7 +1644,7 @@ class Database:
         """Backfill V2 hierarchy on rows that were saved before course metadata arrived."""
         assert self.pool is not None
         async with self.pool.acquire() as conn, conn.transaction():
-            await conn.execute("SET LOCAL lock_timeout = '1000'")
+            await conn.execute("SET LOCAL lock_timeout = '1000ms'")
             await conn.execute(
                 """
                 UPDATE openedu_v2_tests t
@@ -1659,42 +1688,22 @@ class Database:
 
     async def cleanup_old_records(self) -> dict[str, int]:
         assert self.pool is not None
-        client_logs_days = max(1, int(settings.client_logs_retention_days or 30))
-        parse_reports_days = max(1, int(settings.parse_reports_retention_days or 30))
-        async with self.pool.acquire() as conn, conn.transaction():
-            await conn.execute("SET LOCAL lock_timeout = '1000'")
-            deleted_logs = self._command_count(
-                await conn.execute(
-                    """
-                    DELETE FROM client_logs
-                    WHERE id IN (SELECT id FROM client_logs WHERE created_at < NOW() - ($1::int * INTERVAL '1 day') LIMIT 5000)
-                    """,
-                    client_logs_days,
-                )
-            )
-            deleted_reports = self._command_count(
-                await conn.execute(
-                    """
-                    DELETE FROM openedu_v2_parse_reports
-                    WHERE id IN (SELECT id FROM openedu_v2_parse_reports WHERE created_at < NOW() - ($1::int * INTERVAL '1 day') LIMIT 5000)
-                    """,
-                    parse_reports_days,
-                )
-            )
-            deleted_unknown_ignored = self._command_count(
-                await conn.execute(
-                    """
-                    DELETE FROM openedu_v2_unknown_tasks
-                    WHERE id IN (SELECT id FROM openedu_v2_unknown_tasks WHERE status = 'ignored'
-                      AND last_seen_at < NOW() - INTERVAL '60 days' LIMIT 5000)
-                    """
-                )
-            )
-        return {
-            'client_logs': deleted_logs,
-            'parse_reports': deleted_reports,
-            'unknown_tasks_ignored': deleted_unknown_ignored,
-        }
+        counts = {'client_logs': 0, 'parse_reports': 0, 'unknown_tasks_ignored': 0}
+        operations = [
+            ('client_logs', "DELETE FROM client_logs WHERE id IN (SELECT id FROM client_logs WHERE created_at < NOW() - ($1::int * INTERVAL '1 day') LIMIT 5000)", (max(1, int(settings.client_logs_retention_days or 30)),)),
+            ('parse_reports', "DELETE FROM openedu_v2_parse_reports WHERE id IN (SELECT id FROM openedu_v2_parse_reports WHERE created_at < NOW() - ($1::int * INTERVAL '1 day') LIMIT 5000)", (max(1, int(settings.parse_reports_retention_days or 30)),)),
+            ('unknown_tasks_ignored', "DELETE FROM openedu_v2_unknown_tasks WHERE structure_hash IN (SELECT structure_hash FROM openedu_v2_unknown_tasks WHERE status = 'ignored' AND last_seen_at < NOW() - INTERVAL '60 days' LIMIT 5000)", ()),
+        ]
+        async with self.pool.acquire() as conn:
+            for name, sql, args in operations:
+                try:
+                    async with conn.transaction():
+                        await conn.execute("SET LOCAL lock_timeout = '1000ms'")
+                        count = self._command_count(await conn.execute(sql, *args))
+                    counts[name] = count
+                except asyncpg.LockNotAvailableError:
+                    logger.warning('Retention cleanup lock timeout: %s', name)
+        return counts
 
     async def run_repair_worker(self) -> None:
         interval = max(900, int(settings.database_repair_interval_seconds or 900))
@@ -1724,7 +1733,7 @@ class Database:
         """Collapse old OpenEdu rows that only differ by unstable question keys."""
         assert self.pool is not None
         async with self.pool.acquire() as conn, conn.transaction():
-            await conn.execute("SET LOCAL lock_timeout = '1000'")
+            await conn.execute("SET LOCAL lock_timeout = '1000ms'")
             groups = await conn.fetch(
                 """
                 SELECT test_key, array_agg(question_key ORDER BY question_key) AS question_keys
@@ -2574,11 +2583,19 @@ class Database:
                 INSERT INTO openedu_v2_courses (course_id, host, title, updated_at)
                 VALUES ($1, $2, $3, NOW())
                 ON CONFLICT (course_id)
-                DO UPDATE SET host = COALESCE(NULLIF(EXCLUDED.host, ''), openedu_v2_courses.host),
-                              title = COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_courses.title),
+                DO NOTHING
+                """,
+                course_id,
+                host,
+                course_title,
+            )
+            await conn.execute(
+                """
+                UPDATE openedu_v2_courses SET  host = COALESCE(NULLIF($2, ''), openedu_v2_courses.host),
+                              title = COALESCE(NULLIF($3, ''), openedu_v2_courses.title),
                               updated_at = NOW()
-                    WHERE openedu_v2_courses.host IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.host, ''), openedu_v2_courses.host) OR openedu_v2_courses.title IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_courses.title)
-                    """,
+                    WHERE course_id = $1 AND (openedu_v2_courses.host IS DISTINCT FROM COALESCE(NULLIF($2, ''), openedu_v2_courses.host) OR openedu_v2_courses.title IS DISTINCT FROM COALESCE(NULLIF($3, ''), openedu_v2_courses.title))
+                """,
                 course_id,
                 host,
                 course_title,
@@ -2596,9 +2613,17 @@ class Database:
                     INSERT INTO openedu_v2_chapters (course_id, chapter_id, title, updated_at)
                     VALUES ($1, $2, $3, NOW())
                     ON CONFLICT (course_id, chapter_id)
-                    DO UPDATE SET title = COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_chapters.title),
+                    DO NOTHING
+                    """,
+                    course_id,
+                    chapter_id,
+                    chapter_title,
+                )
+                await conn.execute(
+                    """
+                    UPDATE openedu_v2_chapters SET  title = COALESCE(NULLIF($3, ''), openedu_v2_chapters.title),
                                   updated_at = NOW()
-                    WHERE openedu_v2_chapters.title IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_chapters.title)
+                    WHERE course_id = $1 AND chapter_id = $2 AND (openedu_v2_chapters.title IS DISTINCT FROM COALESCE(NULLIF($3, ''), openedu_v2_chapters.title))
                     """,
                     course_id,
                     chapter_id,
@@ -2617,10 +2642,19 @@ class Database:
                     INSERT INTO openedu_v2_sequentials (course_id, chapter_id, sequential_id, title, updated_at)
                     VALUES ($1, $2, $3, $4, NOW())
                     ON CONFLICT (course_id, sequential_id)
-                    DO UPDATE SET chapter_id = COALESCE(NULLIF(EXCLUDED.chapter_id, ''), openedu_v2_sequentials.chapter_id),
-                                  title = COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_sequentials.title),
+                    DO NOTHING
+                    """,
+                    course_id,
+                    chapter_id,
+                    sequential_id,
+                    sequential_title,
+                )
+                await conn.execute(
+                    """
+                    UPDATE openedu_v2_sequentials SET  chapter_id = COALESCE(NULLIF($2, ''), openedu_v2_sequentials.chapter_id),
+                                  title = COALESCE(NULLIF($4, ''), openedu_v2_sequentials.title),
                                   updated_at = NOW()
-                    WHERE openedu_v2_sequentials.chapter_id IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.chapter_id, ''), openedu_v2_sequentials.chapter_id) OR openedu_v2_sequentials.title IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_sequentials.title)
+                    WHERE course_id = $1 AND sequential_id = $3 AND (openedu_v2_sequentials.chapter_id IS DISTINCT FROM COALESCE(NULLIF($2, ''), openedu_v2_sequentials.chapter_id) OR openedu_v2_sequentials.title IS DISTINCT FROM COALESCE(NULLIF($4, ''), openedu_v2_sequentials.title))
                     """,
                     course_id,
                     chapter_id,
@@ -2640,11 +2674,21 @@ class Database:
                     INSERT INTO openedu_v2_verticals (course_id, chapter_id, sequential_id, vertical_id, title, updated_at)
                     VALUES ($1, $2, $3, $4, $5, NOW())
                     ON CONFLICT (course_id, vertical_id)
-                    DO UPDATE SET chapter_id = COALESCE(NULLIF(EXCLUDED.chapter_id, ''), openedu_v2_verticals.chapter_id),
-                                  sequential_id = COALESCE(NULLIF(EXCLUDED.sequential_id, ''), openedu_v2_verticals.sequential_id),
-                                  title = COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_verticals.title),
+                    DO NOTHING
+                    """,
+                    course_id,
+                    chapter_id,
+                    sequential_id,
+                    vertical_id,
+                    vertical_title,
+                )
+                await conn.execute(
+                    """
+                    UPDATE openedu_v2_verticals SET  chapter_id = COALESCE(NULLIF($2, ''), openedu_v2_verticals.chapter_id),
+                                  sequential_id = COALESCE(NULLIF($3, ''), openedu_v2_verticals.sequential_id),
+                                  title = COALESCE(NULLIF($5, ''), openedu_v2_verticals.title),
                                   updated_at = NOW()
-                    WHERE openedu_v2_verticals.chapter_id IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.chapter_id, ''), openedu_v2_verticals.chapter_id) OR openedu_v2_verticals.sequential_id IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.sequential_id, ''), openedu_v2_verticals.sequential_id) OR openedu_v2_verticals.title IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_verticals.title)
+                    WHERE course_id = $1 AND vertical_id = $4 AND (openedu_v2_verticals.chapter_id IS DISTINCT FROM COALESCE(NULLIF($2, ''), openedu_v2_verticals.chapter_id) OR openedu_v2_verticals.sequential_id IS DISTINCT FROM COALESCE(NULLIF($3, ''), openedu_v2_verticals.sequential_id) OR openedu_v2_verticals.title IS DISTINCT FROM COALESCE(NULLIF($5, ''), openedu_v2_verticals.title))
                     """,
                     course_id,
                     chapter_id,
@@ -2681,6 +2725,58 @@ class Database:
         )
 
         async with self.pool.acquire() as conn:
+            if await conn.fetchrow("SELECT 1 FROM openedu_v2_attempts WHERE fingerprint = $1", fingerprint):
+                return {'accepted': 0, 'quarantined': 0, 'duplicate': 1}
+            hierarchy_cache: dict[str, set[tuple[str, ...]]] = {
+                'courses': set(),
+                'chapters': set(),
+                'sequentials': set(),
+                'verticals': set(),
+            }
+            first_course = (ordered_questions[0].get('course') if ordered_questions else {}) or {}
+            await self._upsert_openedu_v2_hierarchy(conn, context, first_course, cache=hierarchy_cache)
+            await conn.execute(
+                """
+                INSERT INTO openedu_v2_tests
+                    (test_key, host, path, title, course_id, chapter_id, sequential_id, vertical_id, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+                ON CONFLICT (test_key)
+                DO NOTHING
+                """,
+                context['testKey'],
+                context['host'],
+                context['path'],
+                context.get('title', ''),
+                first_course.get('courseId', ''),
+                first_course.get('chapterId', ''),
+                first_course.get('sequentialId', ''),
+                first_course.get('verticalId', ''),
+            )
+            await conn.execute(
+                """
+                UPDATE openedu_v2_tests SET  host = $2,
+                              path = $3,
+                              title = COALESCE(NULLIF($4, ''), openedu_v2_tests.title),
+                              course_id = COALESCE(NULLIF($5, ''), openedu_v2_tests.course_id),
+                              chapter_id = COALESCE(NULLIF($6, ''), openedu_v2_tests.chapter_id),
+                              sequential_id = COALESCE(NULLIF($7, ''), openedu_v2_tests.sequential_id),
+                              vertical_id = COALESCE(NULLIF($8, ''), openedu_v2_tests.vertical_id),
+                              updated_at = NOW()
+                WHERE test_key = $1 AND (openedu_v2_tests.host IS DISTINCT FROM $2 OR openedu_v2_tests.path IS DISTINCT FROM $3 OR openedu_v2_tests.title IS DISTINCT FROM COALESCE(NULLIF($4, ''), openedu_v2_tests.title) OR openedu_v2_tests.course_id IS DISTINCT FROM COALESCE(NULLIF($5, ''), openedu_v2_tests.course_id) OR openedu_v2_tests.chapter_id IS DISTINCT FROM COALESCE(NULLIF($6, ''), openedu_v2_tests.chapter_id) OR openedu_v2_tests.sequential_id IS DISTINCT FROM COALESCE(NULLIF($7, ''), openedu_v2_tests.sequential_id) OR openedu_v2_tests.vertical_id IS DISTINCT FROM COALESCE(NULLIF($8, ''), openedu_v2_tests.vertical_id))
+                """,
+                context['testKey'],
+                context['host'],
+                context['path'],
+                context.get('title', ''),
+                first_course.get('courseId', ''),
+                first_course.get('chapterId', ''),
+                first_course.get('sequentialId', ''),
+                first_course.get('verticalId', ''),
+            )
+
+            for question in ordered_questions:
+                await self._upsert_openedu_v2_hierarchy(conn, context, question.get('course') or {}, cache=hierarchy_cache)
+
             async with conn.transaction():
                 inserted_attempt = await conn.fetchval(
                     """
@@ -2705,47 +2801,12 @@ class Database:
                 if not inserted_attempt:
                     return {'accepted': 0, 'quarantined': 0, 'duplicate': 1}
 
-                hierarchy_cache: dict[str, set[tuple[str, ...]]] = {
-                    'courses': set(),
-                    'chapters': set(),
-                    'sequentials': set(),
-                    'verticals': set(),
-                }
-                first_course = (ordered_questions[0].get('course') if ordered_questions else {}) or {}
-                await self._upsert_openedu_v2_hierarchy(conn, context, first_course, cache=hierarchy_cache)
-                await conn.execute(
-                    """
-                    INSERT INTO openedu_v2_tests
-                        (test_key, host, path, title, course_id, chapter_id, sequential_id, vertical_id, updated_at)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
-                    ON CONFLICT (test_key)
-                    DO UPDATE SET host = EXCLUDED.host,
-                                  path = EXCLUDED.path,
-                                  title = COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_tests.title),
-                                  course_id = COALESCE(NULLIF(EXCLUDED.course_id, ''), openedu_v2_tests.course_id),
-                                  chapter_id = COALESCE(NULLIF(EXCLUDED.chapter_id, ''), openedu_v2_tests.chapter_id),
-                                  sequential_id = COALESCE(NULLIF(EXCLUDED.sequential_id, ''), openedu_v2_tests.sequential_id),
-                                  vertical_id = COALESCE(NULLIF(EXCLUDED.vertical_id, ''), openedu_v2_tests.vertical_id),
-                                  updated_at = NOW()
-                    WHERE openedu_v2_tests.host IS DISTINCT FROM EXCLUDED.host OR openedu_v2_tests.path IS DISTINCT FROM EXCLUDED.path OR openedu_v2_tests.title IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.title, ''), openedu_v2_tests.title) OR openedu_v2_tests.course_id IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.course_id, ''), openedu_v2_tests.course_id) OR openedu_v2_tests.chapter_id IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.chapter_id, ''), openedu_v2_tests.chapter_id) OR openedu_v2_tests.sequential_id IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.sequential_id, ''), openedu_v2_tests.sequential_id) OR openedu_v2_tests.vertical_id IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.vertical_id, ''), openedu_v2_tests.vertical_id)
-                    """,
-                    context['testKey'],
-                    context['host'],
-                    context['path'],
-                    context.get('title', ''),
-                    first_course.get('courseId', ''),
-                    first_course.get('chapterId', ''),
-                    first_course.get('sequentialId', ''),
-                    first_course.get('verticalId', ''),
-                )
-
                 for question in ordered_questions:
                     question_key = str(question.get('questionKey') or '').strip()
                     if not question_key:
                         continue
 
                     course = question.get('course') or {}
-                    await self._upsert_openedu_v2_hierarchy(conn, context, course, cache=hierarchy_cache)
                     answers = question.get('answers', [])
                     raw_answer_entries = self._dedupe_v2_answer_entries(answers, self._pick_answer_text)
                     prepared_q = self._prepare_v2_question_for_storage(
@@ -3422,6 +3483,9 @@ class Database:
                 server_fp = compute_question_fingerprint(cleaned_prompt or prompt_raw, answers_raw) if (cleaned_prompt or prompt_raw or answers_raw) else ''
                 fingerprints = [fp for fp in dict.fromkeys([client_fp, server_fp]) if fp]
                 prompt_norm = normalize_prompt(cleaned_prompt) if cleaned_prompt else ''
+                if is_generic_fallback_prompt(prompt_norm) and (qtype == 'text_input' or not answers_raw):
+                    fingerprints = []
+                    server_fp = ''
                 prompt_norm_lookup = prompt_norm if len(prompt_norm) >= 12 and not is_generic_fallback_prompt(prompt_norm) and qtype != 'unknown' else ''
                 if not fingerprints and not prompt_norm_lookup and not is_table_query:
                     continue
@@ -3526,8 +3590,7 @@ class Database:
                     still_missing.append(item)
 
             if fingerprint_matches:
-                pairs = [(m['test_key'], m['question_key']) for _, m in fingerprint_matches.values()]
-                stats_by_pair, order_by_pair = await self._fetch_v2_stats_for_pairs(conn, pairs)
+                stats_by_pair, order_by_pair = candidate_stats, candidate_orders
                 for qk, (item, matched) in fingerprint_matches.items():
                     pair = (matched['test_key'], matched['question_key'])
                     cand_entry = self._build_v2_stats_entry(
@@ -3590,9 +3653,9 @@ class Database:
                                    COALESCE(SUM(a.fallback_count), 0) AS fallback_sum,
                                    q.updated_at
                             FROM (
-                        SELECT * FROM openedu_v2_questions WHERE course_id = ANY($1::text[]) AND question_fingerprint != '' AND question_fingerprint = ANY($2::text[])
+                        SELECT * FROM openedu_v2_questions WHERE course_id = ANY($1::text[]) AND course_id != '' AND question_fingerprint != '' AND question_fingerprint = ANY($2::text[])
                         UNION ALL
-                        SELECT * FROM openedu_v2_questions WHERE course_id = ANY($1::text[]) AND prompt_norm != '' AND md5(prompt_norm) = ANY($4::text[]) AND prompt_norm = ANY($3::text[]) AND NOT (question_fingerprint != '' AND question_fingerprint = ANY($2::text[]))
+                        SELECT * FROM openedu_v2_questions WHERE course_id = ANY($1::text[]) AND course_id != '' AND prompt_norm != '' AND md5(prompt_norm) = ANY($4::text[]) AND prompt_norm = ANY($3::text[]) AND NOT (question_fingerprint != '' AND question_fingerprint = ANY($2::text[]))
                     ) q
                     JOIN openedu_v2_answers a ON a.test_key = q.test_key AND a.question_key = q.question_key
                             GROUP BY q.course_id, q.test_key, q.question_key, q.question_type, q.question_fingerprint, q.prompt_norm, q.completed_count, q.updated_at
@@ -3623,8 +3686,7 @@ class Database:
                             course_matches[item['questionKey']] = (item, best)
 
                     if course_matches:
-                        pairs = [(m['test_key'], m['question_key']) for _, m in course_matches.values()]
-                        stats_by_pair, order_by_pair = await self._fetch_v2_stats_for_pairs(conn, pairs)
+                        stats_by_pair, order_by_pair = candidate_stats, candidate_orders
                         resolved_qks: set[str] = set()
                         for qk, (item, matched) in course_matches.items():
                             pair = (matched['test_key'], matched['question_key'])
@@ -3740,7 +3802,7 @@ class Database:
                                    ARRAY_AGG(a.answer_text ORDER BY a.verified_count DESC, a.fallback_count DESC, a.answer_key ASC)
                                        FILTER (WHERE a.answer_text != '' AND (a.verified_count > 0 OR a.fallback_count > 0)) AS answer_texts,
                                    q.updated_at
-                            FROM (SELECT * FROM openedu_v2_questions WHERE course_id = ANY($1::text[]) AND completed_count > 0 AND question_type IN ('drag_table', 'matching_table', 'drag_order') ORDER BY completed_count DESC LIMIT 200) q
+                            FROM (SELECT * FROM openedu_v2_questions WHERE course_id = ANY($1::text[]) AND course_id != '' AND completed_count > 0 AND question_type IN ('drag_table', 'matching_table') ORDER BY completed_count DESC LIMIT 200) q
                             JOIN openedu_v2_answers a
                                 ON a.test_key = q.test_key AND a.question_key = q.question_key
                             WHERE q.course_id = ANY($1::text[])
@@ -5372,25 +5434,27 @@ class Database:
         clean_qtypes = [str(t).strip().lower() for t in (question_types or []) if str(t or '').strip()]
 
         async with self.pool.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT id, test_key, question_key, course_id, vertical_id,
-                       reason, prompt_preview, question_type,
-                       parser_version, parser_source, parse_confidence,
-                       payload, created_at
-                FROM openedu_v2_parse_reports
-                WHERE recovered_at IS NULL
-                  AND id > $1
-                  AND ($2::text[] = '{}' OR reason = ANY($2::text[]))
-                  AND ($3::text[] = '{}' OR question_type = ANY($3::text[]))
-                ORDER BY id ASC
-                LIMIT $4
-                """,
-                safe_after_id,
-                clean_reasons,
-                clean_qtypes,
-                safe_limit,
-            )
+            async with conn.transaction(readonly=True):
+                await conn.execute("SET LOCAL statement_timeout = '60000ms'")
+                rows = await conn.fetch(
+                    """
+                    SELECT id, test_key, question_key, course_id, vertical_id,
+                           reason, prompt_preview, question_type,
+                           parser_version, parser_source, parse_confidence,
+                           payload, created_at
+                    FROM openedu_v2_parse_reports
+                    WHERE recovered_at IS NULL
+                      AND id > $1
+                      AND ($2::text[] = '{}' OR reason = ANY($2::text[]))
+                      AND ($3::text[] = '{}' OR question_type = ANY($3::text[]))
+                    ORDER BY id ASC
+                    LIMIT $4
+                    """,
+                    safe_after_id,
+                    clean_reasons,
+                    clean_qtypes,
+                    safe_limit,
+                )
 
             max_seen_id = max((int(r['id']) for r in rows), default=safe_after_id)
             has_more = len(rows) == safe_limit
@@ -5538,14 +5602,21 @@ class Database:
 
             if not dry_run and recoverable_report_ids:
                 work_items.sort(key=lambda item: (item['test_key'], item['question_key']))
+                hierarchy_cache: dict[str, set[tuple[str, ...]]] = {
+                    'courses': set(),
+                    'chapters': set(),
+                    'sequentials': set(),
+                    'verticals': set(),
+                }
+                for item in work_items:
+                    course = item['course']
+                    if course.get('courseId'):
+                        await self._upsert_openedu_v2_hierarchy(
+                            conn, {'host': '', 'title': '', 'courseId': course['courseId']},
+                            course, cache=hierarchy_cache,
+                        )
                 async with conn.transaction():
-                    await conn.execute("SET LOCAL statement_timeout = '60000'")
-                    hierarchy_cache: dict[str, set[tuple[str, ...]]] = {
-                        'courses': set(),
-                        'chapters': set(),
-                        'sequentials': set(),
-                        'verticals': set(),
-                    }
+                    await conn.execute("SET LOCAL statement_timeout = '60000ms'")
                     for item in work_items:
                         test_key = item['test_key']
                         question_key = item['question_key']
@@ -5560,14 +5631,6 @@ class Database:
                         prompt_raw = prepared_q['prompt_raw']
                         prompt_norm = prepared_q['prompt_norm']
                         prompt_synthesized = prepared_q['prompt_synthesized']
-
-                        if course.get('courseId'):
-                            await self._upsert_openedu_v2_hierarchy(
-                                conn,
-                                {'host': '', 'title': '', 'courseId': course.get('courseId', '')},
-                                course,
-                                cache=hierarchy_cache,
-                            )
 
                         await conn.execute(
                             "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
@@ -5801,7 +5864,7 @@ class Database:
             else ['multiple_choice']
         )
         async with self.pool.acquire() as conn, conn.transaction():
-            await conn.execute("SET LOCAL statement_timeout = '60000'")
+            await conn.execute("SET LOCAL statement_timeout = '60000ms'")
             summary_rows = await conn.fetch(
                 """
                 SELECT q.question_type,

@@ -22,7 +22,7 @@ def test_json(text):
 
 
 def test_tex():
-    assert normalize_tex_math_text(r'\frac{1}{2}') == 'frac12'
+    assert normalize_tex_math_text(r'\frac{1}{2}') == r'\frac12'
     assert normalize_tex_math_text(r'\(A\)') == 'A'
     assert normalize_tex_math_text('set {a,b}') == 'set {a,b}'
 
@@ -79,11 +79,11 @@ def test_maintenance_and_lock_contracts():
         templates.env.get_template(name)
     source=(ROOT/'python/app/database.py').read_text()
     assert 'sorted(buckets.items())' in source
-    assert '"lock_timeout": "3000"' in source
-    assert '"statement_timeout": "12000"' in source
-    assert '"idle_in_transaction_session_timeout": "15000"' in source
-    assert "SET LOCAL statement_timeout = '60000'" in source
-    assert "SET LOCAL lock_timeout = '1000'" in source
+    assert '"lock_timeout": "3000ms"' in source
+    assert '"statement_timeout": "12000ms"' in source
+    assert '"idle_in_transaction_session_timeout": "15000ms"' in source
+    assert "SET LOCAL statement_timeout = '60000ms'" in source
+    assert "SET LOCAL lock_timeout = '1000ms'" in source
     assert "INTERVAL '60 seconds'" in source
     assert source.count('LIMIT 5000)') >= 3
     assert source.count('UNION ALL') >= 2
@@ -91,24 +91,24 @@ def test_maintenance_and_lock_contracts():
     start=source.index('    async def upsert_openedu_v2_attempt')
     end=source.index('    @staticmethod',start)
     attempt=source[start:end]
-    assert attempt.index('INSERT INTO openedu_v2_attempts') < attempt.index('await self._upsert_openedu_v2_hierarchy')
+    assert attempt.index('await self._upsert_openedu_v2_hierarchy') < attempt.index('INSERT INTO openedu_v2_attempts')
     assert "\n            await self._touch_user_client_meta" in attempt
     for table in ['courses','chapters','sequentials','verticals','tests']:
-        assert 'WHERE openedu_v2_'+table+'.' in source
+        assert 'UPDATE openedu_v2_'+table+' SET' in source
 
 
 @pytest.mark.asyncio
 async def test_duplicate_attempt_exits_before_hierarchy_or_user_write():
     from app.database import Database
     from conftest import FakeConnection, FakePool
-    conn=FakeConnection(lambda op, sql, args: 0 if op == 'fetchval' else None)
+    conn=FakeConnection(lambda op, sql, args: {'exists': 1} if op == 'fetchrow' else None)
     db=Database()
     db.pool=FakePool(conn)
     result=await db.upsert_openedu_v2_attempt({'context':{'testKey':'t','host':'h','path':'/'},'questions':[]})
     assert result['duplicate'] == 1
     assert not conn.executed
-    assert len(conn.fetchvaled) == 1
-    assert 'INSERT INTO openedu_v2_attempts' in conn.fetchvaled[0][0]
+    assert not conn.fetchvaled
+    assert 'SELECT 1 FROM openedu_v2_attempts' in conn.fetchrowed[0][0]
 
 
 @pytest.mark.asyncio
@@ -141,3 +141,132 @@ async def test_query_prompt_fallback_contract(prompt,stored_type,options,hit):
     if hit:
         assert result['new']['matchSource'] == 'fingerprint'
         assert result['new']['matchedBy'] == 'prompt_fallback'
+
+@pytest.mark.parametrize('stored', ['Вариант A', 'Другой лейбл: Вариант A'])
+def test_select_raw_label_suffix(stored):
+    assert fallback_answers_compatible(
+        {'questionType':'select','answersRaw':['Строка 1: Вариант A']},
+        {'verifiedAnswers':[{'answerText':stored}],'fallbackAnswers':[]})
+
+
+def test_structural_json_only_bypass():
+    assert normalize_tex_math_text(r'Термин "HTTP":   протокол \(x^{2}\)') == 'Термин "HTTP": протокол x^2'
+    assert normalize_tex_math_text(r'[\alpha, \beta]') == '[α, β]'
+    assert normalize_tex_math_text('{"answer":{"a1":["b1"]}}') == '{"answer":{"a1":["b1"]}}'
+
+
+@pytest.mark.asyncio
+async def test_retention_uses_real_pk_and_independent_transactions():
+    import asyncpg
+    from app.database import Database
+    from conftest import FakeConnection, FakePool
+    events=[]
+    class Tx:
+        async def __aenter__(self): events.append('begin')
+        async def __aexit__(self,*args): events.append('end')
+    class Conn(FakeConnection):
+        def transaction(self, **kwargs): return Tx()
+    def handler(op,sql,args):
+        if op == 'execute':
+            events.append(sql)
+            if 'DELETE FROM openedu_v2_parse_reports' in sql:
+                raise asyncpg.LockNotAvailableError('busy')
+            if 'DELETE' in sql: return 'DELETE 2'
+    conn=Conn(handler);db=Database();db.pool=FakePool(conn)
+    result=await db.cleanup_old_records()
+    assert result == {'client_logs':2,'parse_reports':0,'unknown_tasks_ignored':2}
+    assert events.count('begin') == events.count('end') == 3
+    unknown=next(x for x in events if 'DELETE FROM openedu_v2_unknown_tasks' in x)
+    assert 'WHERE structure_hash IN (SELECT structure_hash' in unknown
+    assert 'SELECT id' not in unknown
+    assert events.count("SET LOCAL lock_timeout = '1000ms'") == 3
+
+
+@pytest.mark.asyncio
+async def test_schema_autocommit_concurrent_indexes_and_timeout_reset():
+    from app.database import Database
+    from conftest import FakeConnection, FakePool
+    class Conn(FakeConnection):
+        def transaction(self, **kwargs): raise AssertionError('Schema must use autocommit')
+    conn=Conn();db=Database();db.pool=FakePool(conn)
+    await db._init_schema()
+    sql=[s for s,_ in conn.executed]
+    assert sql[0] == "SET statement_timeout = '60000ms'"
+    assert sql[-1] == 'RESET statement_timeout'
+    indexes=[s for s in sql if 'CONCURRENTLY' in s]
+    assert len(indexes) == 2
+    assert all(s.startswith('CREATE INDEX CONCURRENTLY IF NOT EXISTS') for s in indexes)
+    assert not any('ALTER TABLE' in s and 'ADD COLUMN' in s for s in sql)  # Existing columns skipped.
+    assert sql[-3:-1] == indexes
+
+
+@pytest.mark.asyncio
+async def test_generic_text_input_cannot_match_constant_fingerprint():
+    from app.database import Database
+    from conftest import FakeConnection, FakePool
+    conn=FakeConnection();db=Database();db.pool=FakePool(conn)
+    result=await db.query_openedu_v2_stats('t',['new'],questions=[{
+        'questionKey':'new','questionType':'text_input','prompt':'Учебное задание',
+        'questionFingerprint':'constant','answers':[]}])
+    assert not result['new']['verifiedAnswers']
+    assert not any('UNION ALL' in sql for sql,_ in conn.fetched)
+
+
+def test_review_sql_shapes():
+    source=(ROOT/'python/app/database.py').read_text()
+    attempt=source[source.index('    async def upsert_openedu_v2_attempt'):source.index('    @staticmethod',source.index('    async def upsert_openedu_v2_attempt'))]
+    assert attempt.index('SELECT 1 FROM openedu_v2_attempts') < attempt.index('await self._upsert_openedu_v2_hierarchy') < attempt.index('async with conn.transaction()')
+    for scope in ['WHERE course_id = ANY($1::text[]) AND course_id != \'\' AND']:
+        assert source.count(scope) == 3
+    query=source[source.index('    async def query_openedu_v2_stats'):source.index('    async def record_v2_query_metrics')]
+    assert query.count('_fetch_v2_stats_for_pairs(conn, pairs)') == 2  # Separate table-label stages only.
+    assert "completed_count > 0 AND question_type IN ('drag_table', 'matching_table')" in query
+    recovery=source[source.index('    async def recover_v2_quarantine'):source.index('    async def cleanup_v2_mc_contradictions')]
+    assert 'async with conn.transaction(readonly=True):\n                await conn.execute("SET LOCAL statement_timeout = \'60000ms\'")' in recovery
+    assert recovery.index('await self._upsert_openedu_v2_hierarchy') < recovery.index('async with conn.transaction():')
+
+
+@pytest.mark.asyncio
+async def test_schema_timeout_reset_after_failure():
+    from app.database import Database
+    from conftest import FakeConnection, FakePool
+    def handler(op,sql,args):
+        if op == 'execute' and 'CREATE TABLE' in sql:
+            raise RuntimeError('ddl failure')
+    conn=FakeConnection(handler);db=Database();db.pool=FakePool(conn)
+    with pytest.raises(RuntimeError,match='ddl failure'):
+        await db._init_schema()
+    assert conn.executed[-1][0] == 'RESET statement_timeout'
+
+
+@pytest.mark.asyncio
+async def test_recovery_readonly_timeout_transaction_closes_on_dry_run():
+    from app.database import Database
+    from conftest import FakeConnection, FakePool
+    events=[]
+    class Tx:
+        async def __aenter__(self): events.append('begin')
+        async def __aexit__(self,*args): events.append('end')
+    class Conn(FakeConnection):
+        def transaction(self, **kwargs):
+            assert kwargs == {'readonly':True}
+            return Tx()
+        async def execute(self,sql,*args):
+            events.append(sql)
+            return await super().execute(sql,*args)
+        async def fetch(self,sql,*args):
+            assert events[-1] == "SET LOCAL statement_timeout = '60000ms'"
+            assert 'FROM openedu_v2_parse_reports' in sql
+            events.append('select')
+            return []
+    db=Database();db.pool=FakePool(Conn())
+    await db.recover_v2_quarantine(dry_run=True)
+    assert events == ['begin',"SET LOCAL statement_timeout = '60000ms'",'select','end']
+
+
+def test_sanitizer_write_only_transactions():
+    source=(ROOT/'python/app/database.py').read_text()
+    for method in ['_sanitize_openedu_questions','_sanitize_openedu_answer_stats']:
+        start=source.index('    async def '+method)
+        snippet=source[start:source.index('\n    async def ',start+10)]
+        assert snippet.index('rows = await conn.fetch') < snippet.index('async with conn.transaction():') < snippet.index('await conn.executemany')
