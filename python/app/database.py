@@ -2685,7 +2685,7 @@ class Database:
                     )
                     if quarantine_reason:
                         quarantined += 1
-                        actor_hash = hashlib.sha256(actor_key.encode('utf-8')).hexdigest()[:32]
+                        actor_hash = hashlib.sha256(actor_key.encode('utf-8')).hexdigest()
                         await conn.execute(
                             """
                             INSERT INTO openedu_v2_parse_reports
@@ -3058,6 +3058,7 @@ class Database:
         min_coverage: float,
         allow_single_table_fallback: bool,
         total_table_queries_in_test: int = 1,
+        matched_question_keys_in_test: set[str] | frozenset[str] | None = None,
     ) -> Any | None:
         eligible = [
             cand for cand in (candidates or [])
@@ -3192,6 +3193,12 @@ class Database:
             and len(extract_table_label_units(answers_raw)) == 0
             and total_table_queries_in_test <= 1
         ):
+            used_keys = set(matched_question_keys_in_test or ())
+            if any(
+                cand['test_key'] == exclude_test_key and cand['question_key'] in used_keys
+                for _, _, cand in parsed_eligible
+            ):
+                return None
             if len(parsed_eligible) == 1:
                 return parsed_eligible[0][2]
             first_units, first_mappings, _ = parsed_eligible[0]
@@ -3294,17 +3301,17 @@ class Database:
                 return result
 
             # Identify missing questions (including 0-answer or incorrect-only exact rows) for fallback matching.
+            # Count ALL incoming table queries in this test_key before filtering out exact hits,
+            # and track already-matched question keys so blind single-table fallback cannot reuse them.
             missing_items: list[dict[str, Any]] = []
+            total_table_queries_in_test = 0
+            matched_same_test_question_keys: set[str] = set()
             for q in questions:
                 if not isinstance(q, dict):
                     continue
                 qk = str(q.get('questionKey') or '').strip()
                 if not qk or qk not in result:
                     continue
-                entry = result[qk]
-                if entry['verifiedAnswers'] or entry['fallbackAnswers']:
-                    continue
-                prompt_raw = str(q.get('prompt') or '')
                 answers_raw = [str(a) for a in (q.get('answers') or []) if a is not None]
                 qtype = (
                     str(q.get('questionType') or '').strip().lower()
@@ -3315,6 +3322,13 @@ class Database:
                     qtype in _TABLE_FALLBACK_TYPES
                     or (qtype == 'unknown' and len(extract_table_cell_labels(answers_raw)) >= 2)
                 )
+                if is_table_query:
+                    total_table_queries_in_test += 1
+                entry = result[qk]
+                if entry['verifiedAnswers'] or entry['fallbackAnswers']:
+                    matched_same_test_question_keys.add(qk)
+                    continue
+                prompt_raw = str(q.get('prompt') or '')
                 client_fp = str(q.get('questionFingerprint') or '').strip()
                 cleaned_prompt = (
                     sanitize_table_prompt(prompt_raw, answers_raw)
@@ -3430,6 +3444,8 @@ class Database:
                     )
                     if cand_entry['verifiedAnswers'] or cand_entry['fallbackAnswers'] or (cand_entry['incorrectAnswers'] and not item['hadExactIncorrect']):
                         result[qk] = cand_entry
+                        if matched['test_key'] == test_key:
+                            matched_same_test_question_keys.add(matched['question_key'])
                     else:
                         still_missing.append(item)
 
@@ -3559,7 +3575,6 @@ class Database:
 
                 same_test_table_matches: dict[str, tuple[dict[str, Any], Any]] = {}
                 remaining_table_missing: list[dict[str, Any]] = []
-                total_table_queries_in_test = len(table_missing)
                 for item in table_missing:
                     best = self._pick_best_table_label_candidate(
                         item,
@@ -3569,9 +3584,12 @@ class Database:
                         min_coverage=0.5,
                         allow_single_table_fallback=True,
                         total_table_queries_in_test=total_table_queries_in_test,
+                        matched_question_keys_in_test=matched_same_test_question_keys,
                     )
                     if best is not None:
                         same_test_table_matches[item['questionKey']] = (item, best)
+                        if best['test_key'] == test_key:
+                            matched_same_test_question_keys.add(best['question_key'])
                     else:
                         remaining_table_missing.append(item)
 
@@ -5357,7 +5375,7 @@ class Database:
                 else:
                     actor_source = 'legacy:anonymous'
                     legacy_anonymous_actor_rows += 1
-                actor_digest = hashlib.sha256(actor_source.encode('utf-8')).hexdigest()[:32]
+                actor_digest = hashlib.sha256(actor_source.encode('utf-8')).hexdigest()
                 participant_key = f'qrec:{actor_digest}'
                 is_correct = bool(question.get('isCorrect'))
                 answer_sig = tuple(

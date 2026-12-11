@@ -234,6 +234,11 @@ async def admin_logs(
     status: str = '',
     reason: str = '',
     op_notice: str = '',
+    recover_after_id: int = 0,
+    recover_next_cursor: int = 0,
+    recover_was_dry_run: int = 0,
+    recover_reasons: str = '',
+    recover_question_types: str = '',
     next_cursor: int = 0,
     page: int = 1,
 ):
@@ -248,6 +253,7 @@ async def admin_logs(
         limit=PAGE_SIZE,
         offset=offset,
     )
+    safe_next_cursor = max(0, int(recover_next_cursor or next_cursor or 0))
     return templates.TemplateResponse(
         request=request,
         name='admin_logs.html',
@@ -258,7 +264,12 @@ async def admin_logs(
             page=max(1, page),
             page_size=PAGE_SIZE,
             op_notice=str(op_notice or '')[:400],
-            next_cursor=max(0, int(next_cursor or 0)),
+            recover_after_id=max(0, int(recover_after_id or 0)),
+            recover_next_cursor=safe_next_cursor,
+            recover_was_dry_run=bool(int(recover_was_dry_run or 0)),
+            recover_reasons=str(recover_reasons or '').strip()[:200],
+            recover_question_types=str(recover_question_types or '').strip()[:200],
+            next_cursor=safe_next_cursor,
         ),
     )
 
@@ -318,12 +329,14 @@ async def admin_v2_quarantine_recover(request: Request):
     is_dry_run = _parse_bool_flag(raw_dry_run, default=True)
     safe_limit = _parse_int_param(raw_limit, default=5000, minimum=1, maximum=5000)
     safe_after_id = _parse_int_param(raw_after_id, default=0, minimum=0)
+    clean_reasons_list = _normalize_str_list(raw_reasons)
+    clean_qtypes_list = _normalize_str_list(raw_qtypes)
     result = await database.recover_v2_quarantine(
         dry_run=is_dry_run,
         limit=safe_limit,
         after_id=safe_after_id,
-        reasons=_normalize_str_list(raw_reasons) or None,
-        question_types=_normalize_str_list(raw_qtypes) or None,
+        reasons=clean_reasons_list or None,
+        question_types=clean_qtypes_list or None,
     )
     if wants_json:
         return JSONResponse(result)
@@ -339,9 +352,27 @@ async def admin_v2_quarantine_recover(request: Request):
         f"дубликатов схлопнуто {result['duplicates_collapsed']}, вопросов {result['unique_questions']}, "
         f"ответов {result['recovered_answers']}, проверенных {result['verified_answers']}){cursor_suffix}"
     )
-    redirect_params: dict[str, str | int] = {'tab': 'parse_reports', 'op_notice': notice}
-    if result.get('next_cursor') is not None:
-        redirect_params['next_cursor'] = int(result['next_cursor'])
+    redirect_params: dict[str, str | int] = {
+        'tab': 'parse_reports',
+        'op_notice': notice,
+        'recover_was_dry_run': 1 if is_dry_run else 0,
+    }
+    if is_dry_run:
+        # Keep the reviewed batch cursor on the Apply form so the reviewed batch is NOT skipped!
+        redirect_params['recover_after_id'] = safe_after_id
+        if result.get('next_cursor') is not None:
+            redirect_params['recover_next_cursor'] = int(result['next_cursor'])
+    else:
+        if result.get('next_cursor') is not None:
+            next_id = int(result['next_cursor'])
+            redirect_params['recover_after_id'] = next_id
+            redirect_params['recover_next_cursor'] = next_id
+        else:
+            redirect_params['recover_after_id'] = 0
+    if clean_reasons_list:
+        redirect_params['recover_reasons'] = ','.join(clean_reasons_list)
+    if clean_qtypes_list:
+        redirect_params['recover_question_types'] = ','.join(clean_qtypes_list)
     return RedirectResponse(
         url='/admin/logs?' + urlencode(redirect_params),
         status_code=303,

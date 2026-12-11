@@ -743,7 +743,8 @@ def test_admin_recovery_and_cleanup_routes_enforce_auth_and_csrf(monkeypatch):
     )
     assert r2.status_code == 303
     assert '/admin/logs?' in r2.headers['location']
-    assert 'next_cursor=500' in r2.headers['location']
+    assert 'recover_after_id=500' in r2.headers['location']
+    assert 'recover_next_cursor=500' in r2.headers['location']
     assert rec_calls[-1]['dry_run'] is False
 
     r3 = auth.post(
@@ -1225,6 +1226,7 @@ async def test_recover_v2_quarantine_full_client_id_digest_and_legacy_counter():
     assert res['unique_recoverable_attempts'] == 3
     assert res['legacy_anonymous_actor_rows'] == 1
     assert len(set(seen_pkeys)) == 3  # cid_1, cid_2, and legacy anonymous are ALL distinct!
+    assert all(pk.startswith('qrec:') and len(pk) == 5 + 64 for pk in seen_pkeys)
     assert verified_totals['m:c1:a1'] == 3
     assert verified_totals['m:c2:a2'] == 3
 
@@ -1279,4 +1281,181 @@ async def test_upsert_v2_quarantine_stores_actor_hash_in_payload():
     assert res['quarantined'] == 1
     assert len(saved_payloads) == 1
     assert isinstance(saved_payloads[0].get('actorHash'), str)
-    assert len(saved_payloads[0]['actorHash']) == 32
+    assert len(saved_payloads[0]['actorHash']) == 64
+
+
+# ── 14. Codex Re-Review P1: dry_run redirect keeps reviewed after_id; real apply advances cursor ──
+
+
+def test_admin_recovery_dry_run_redirect_keeps_reviewed_after_id_and_filters(monkeypatch):
+    cookies, csrf = _admin_cookies_and_csrf()
+
+    async def fake_recover(**kwargs):
+        return {
+            'ok': True, 'dry_run': kwargs['dry_run'], 'limit': kwargs['limit'],
+            'after_id': kwargs.get('after_id', 0), 'next_cursor': 5000, 'has_more': True,
+            'scanned': 5000, 'recoverable_reports': 120, 'unique_recoverable_attempts': 40,
+            'duplicates_collapsed': 80, 'legacy_anonymous_actor_rows': 0,
+            'unique_questions': 20, 'recovered_answers': 60, 'verified_answers': 50,
+            'applied_questions': 0 if kwargs['dry_run'] else 20,
+            'applied_answers': 0 if kwargs['dry_run'] else 60,
+            'marked_reports': 0 if kwargs['dry_run'] else 120,
+            'by_question_type': {'drag_table': 40}, 'by_original_reason': {'empty_prompt': 120},
+            'skipped': 4880, 'skipped_by_reason': {}, 'samples': [],
+        }
+
+    async def fake_logs_page(**kwargs):
+        return {
+            'tab': kwargs.get('tab', 'parse_reports'),
+            'kind': '', 'status_filter': '', 'reason': '',
+            'client_logs': [], 'client_logs_total': 0,
+            'parse_reports': [], 'parse_reports_total': 0,
+            'available_kinds': [], 'available_reasons': [],
+        }
+
+    monkeypatch.setattr(database, 'recover_v2_quarantine', fake_recover)
+    monkeypatch.setattr(database, 'get_admin_logs_page', fake_logs_page)
+    auth = TestClient(create_app(app_env='development'), cookies=cookies)
+
+    # 1. dry_run=true at after_id=0 with filters -> redirect MUST keep recover_after_id=0 for Apply!
+    r_dry = auth.post(
+        '/admin/v2/quarantine/recover',
+        data={
+            'dry_run': 'true',
+            'after_id': '0',
+            'reasons': 'empty_prompt',
+            'question_types': 'drag_table',
+            'csrf_token': csrf,
+        },
+        follow_redirects=False,
+    )
+    assert r_dry.status_code == 303
+    loc_dry = r_dry.headers['location']
+    assert 'recover_after_id=0' in loc_dry
+    assert 'recover_next_cursor=5000' in loc_dry
+    assert 'recover_was_dry_run=1' in loc_dry
+    assert 'recover_reasons=empty_prompt' in loc_dry
+    assert 'recover_question_types=drag_table' in loc_dry
+
+    page_dry = auth.get(loc_dry)
+    assert page_dry.status_code == 200
+    assert 'Применить просмотренный батч (after_id=0)' in page_dry.text
+    assert 'Просмотреть следующий батч dry-run (after_id=5000)' in page_dry.text
+    assert 'name="reasons" value="empty_prompt"' in page_dry.text
+    assert 'name="question_types" value="drag_table"' in page_dry.text
+    assert 'name="after_id" min="0" value="0"' in page_dry.text
+
+    # 2. dry_run=false at after_id=0 -> redirect advances recover_after_id to 5000!
+    r_apply = auth.post(
+        '/admin/v2/quarantine/recover',
+        data={'dry_run': 'false', 'after_id': '0', 'csrf_token': csrf},
+        follow_redirects=False,
+    )
+    assert r_apply.status_code == 303
+    loc_apply = r_apply.headers['location']
+    assert 'recover_after_id=5000' in loc_apply
+    assert 'recover_next_cursor=5000' in loc_apply
+    assert 'recover_was_dry_run=0' in loc_apply
+
+    page_apply = auth.get(loc_apply)
+    assert page_apply.status_code == 200
+    assert 'Следующий батч (after_id=5000)' in page_apply.text
+    assert 'name="after_id" min="0" value="5000"' in page_apply.text
+
+    # 3. StrictUndefined render check for both dry-run and applied modes
+    env = Environment(loader=FileSystemLoader(str(TEMPLATES_DIR)), autoescape=True, undefined=StrictUndefined)
+    tmpl = env.get_template('admin_logs.html')
+    base_ctx = {
+        'active_page': 'logs', 'csrf_token': 'tok', 'app_env': 'development',
+        'op_notice': 'Done', 'page': 1, 'page_size': 50,
+        'data': {
+            'tab': 'parse_reports', 'kind': '', 'status_filter': '', 'reason': '',
+            'client_logs': [], 'client_logs_total': 0,
+            'parse_reports': [], 'parse_reports_total': 0,
+            'available_kinds': [], 'available_reasons': [],
+        },
+    }
+    html_dry = tmpl.render(**base_ctx, recover_after_id=0, recover_next_cursor=5000, recover_was_dry_run=True, recover_reasons='empty_prompt', recover_question_types='drag_table')
+    assert 'Применить просмотренный батч (after_id=0)' in html_dry
+    html_applied = tmpl.render(**base_ctx, recover_after_id=5000, recover_next_cursor=5000, recover_was_dry_run=False, recover_reasons='', recover_question_types='')
+    assert 'Следующий батч (after_id=5000)' in html_applied
+
+
+# ── 15. Codex Re-Review P1: Multi-table test_key must NOT reuse exact-matched table via blind fallback ──
+
+
+@pytest.mark.asyncio
+async def test_query_openedu_v2_stats_second_generic_table_does_not_steal_first_exact_table_answers():
+    """If q_known matched via exact and q_other has generic prompt 'Задание 2' + empty answers in the same test_key, q_other MUST miss."""
+    def handler(op, sql, args):
+        _assert_sql_placeholders_match(sql, args)
+        if op == 'fetch' and 'SELECT question_key, completed_count, question_type FROM openedu_v2_questions' in sql:
+            return [{'question_key': 'q_known', 'completed_count': 10, 'question_type': 'drag_table'}]
+        if op == 'fetch' and 'FROM openedu_v2_answers' in sql and 'unnest' not in sql:
+            return [
+                {
+                    'question_key': 'q_known',
+                    'answer_key': 'm:c1:a1',
+                    'answer_text': 'Физические упражнения: бег',
+                    'verified_count': 10,
+                    'incorrect_count': 0,
+                    'fallback_count': 10,
+                },
+                {
+                    'question_key': 'q_known',
+                    'answer_key': 'm:c2:a2',
+                    'answer_text': 'Гигиенические факторы: сон',
+                    'verified_count': 10,
+                    'incorrect_count': 0,
+                    'fallback_count': 10,
+                },
+            ]
+        if op == 'fetch' and 'q.question_fingerprint = ANY' in sql:
+            return []
+        if op == 'fetch' and "q.question_type IN ('drag_table', 'matching_table')" in sql and 'WHERE q.test_key = $1' in sql:
+            return [
+                {
+                    'test_key': 't_multi_table',
+                    'question_key': 'q_known',
+                    'question_type': 'drag_table',
+                    'prompt': 'Задание 1',
+                    'prompt_norm': 'задание 1',
+                    'completed_count': 10,
+                    'verified_sum': 20,
+                    'fallback_sum': 20,
+                    'answer_texts': ['Физические упражнения: бег', 'Гигиенические факторы: сон'],
+                    'updated_at': None,
+                }
+            ]
+        return []
+
+    db = Database()
+    db.pool = FakePool(FakeConnection(handler))
+
+    stats = await db.query_openedu_v2_stats(
+        't_multi_table',
+        ['q_known', 'q_other'],
+        questions=[
+            {
+                'questionKey': 'q_known',
+                'prompt': 'Задание 1',
+                'answers': [],
+                'questionType': 'drag_table',
+                'course': {'courseId': 'course-v1:urfu+PhysCult+fall_2026'},
+            },
+            {
+                'questionKey': 'q_other',
+                'prompt': 'Задание 2',
+                'answers': [],
+                'questionType': 'drag_table',
+                'course': {'courseId': 'course-v1:urfu+PhysCult+fall_2026'},
+            },
+        ],
+    )
+
+    assert stats['q_known']['matchSource'] == 'exact'
+    assert len(stats['q_known']['verifiedAnswers']) == 2
+    # q_other MUST NOT steal q_known's answers!
+    assert stats['q_other']['verifiedAnswers'] == []
+    assert stats['q_other']['fallbackAnswers'] == []
+    assert 'matchSource' not in stats['q_other']

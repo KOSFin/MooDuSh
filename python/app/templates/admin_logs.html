@@ -83,16 +83,45 @@
 </section>
 {% endif %}
 
+{% set cur_after_id = recover_after_id if (recover_after_id is defined and recover_after_id) else 0 %}
+{% set cur_next_cursor = recover_next_cursor if (recover_next_cursor is defined and recover_next_cursor) else (next_cursor if (next_cursor is defined and next_cursor) else 0) %}
+{% set was_dry_run = recover_was_dry_run if (recover_was_dry_run is defined and recover_was_dry_run) else false %}
+{% set cur_reasons = recover_reasons if (recover_reasons is defined and recover_reasons) else '' %}
+{% set cur_qtypes = recover_question_types if (recover_question_types is defined and recover_question_types) else '' %}
+
 {% if op_notice is defined and op_notice %}
 <div class="panel" style="padding: 12px 16px; border-left: 4px solid #2563eb; margin-bottom: 16px;">
     <strong>Результат операции:</strong> {{ op_notice }}
-    {% if next_cursor is defined and next_cursor %}
+    {% if was_dry_run %}
+    <div style="display: inline-flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-left: 12px;">
+        <form method="post" action="/admin/v2/quarantine/recover" style="display: inline-flex; gap: 6px; align-items: center;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="limit" value="5000">
+            <input type="hidden" name="after_id" value="{{ cur_after_id }}">
+            {% if cur_reasons %}<input type="hidden" name="reasons" value="{{ cur_reasons }}">{% endif %}
+            {% if cur_qtypes %}<input type="hidden" name="question_types" value="{{ cur_qtypes }}">{% endif %}
+            <button type="submit" name="dry_run" value="false" class="btn" onclick="return confirm('Применить просмотренный батч с after_id={{ cur_after_id }}?');">Применить просмотренный батч (after_id={{ cur_after_id }})</button>
+        </form>
+        {% if cur_next_cursor %}
+        <form method="post" action="/admin/v2/quarantine/recover" style="display: inline-flex; gap: 6px; align-items: center;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="limit" value="5000">
+            <input type="hidden" name="after_id" value="{{ cur_next_cursor }}">
+            {% if cur_reasons %}<input type="hidden" name="reasons" value="{{ cur_reasons }}">{% endif %}
+            {% if cur_qtypes %}<input type="hidden" name="question_types" value="{{ cur_qtypes }}">{% endif %}
+            <button type="submit" name="dry_run" value="true" class="btn btn-secondary">Просмотреть следующий батч dry-run (after_id={{ cur_next_cursor }})</button>
+        </form>
+        {% endif %}
+    </div>
+    {% elif cur_next_cursor %}
     <form method="post" action="/admin/v2/quarantine/recover" style="display: inline-flex; gap: 6px; align-items: center; margin-left: 12px;">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="limit" value="5000">
-        <input type="hidden" name="after_id" value="{{ next_cursor }}">
-        <button type="submit" name="dry_run" value="true" class="btn btn-secondary">Следующий батч dry-run с after_id={{ next_cursor }}</button>
-        <button type="submit" name="dry_run" value="false" class="btn" onclick="return confirm('Продолжить восстановление следующего батча с after_id={{ next_cursor }}?');">Следующий батч с after_id={{ next_cursor }}</button>
+        <input type="hidden" name="after_id" value="{{ cur_next_cursor }}">
+        {% if cur_reasons %}<input type="hidden" name="reasons" value="{{ cur_reasons }}">{% endif %}
+        {% if cur_qtypes %}<input type="hidden" name="question_types" value="{{ cur_qtypes }}">{% endif %}
+        <button type="submit" name="dry_run" value="true" class="btn btn-secondary">Следующий батч dry-run (after_id={{ cur_next_cursor }})</button>
+        <button type="submit" name="dry_run" value="false" class="btn" onclick="return confirm('Продолжить восстановление следующего батча с after_id={{ cur_next_cursor }}?');">Следующий батч (after_id={{ cur_next_cursor }})</button>
     </form>
     {% endif %}
 </div>
@@ -106,8 +135,10 @@
             <form method="post" action="/admin/v2/quarantine/recover" style="display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="limit" value="5000">
+                {% if cur_reasons %}<input type="hidden" name="reasons" value="{{ cur_reasons }}">{% endif %}
+                {% if cur_qtypes %}<input type="hidden" name="question_types" value="{{ cur_qtypes }}">{% endif %}
                 <label class="text-muted" style="font-size: 12px;">after_id:
-                    <input type="number" name="after_id" min="0" value="{{ next_cursor if (next_cursor is defined and next_cursor) else 0 }}" class="search-input" style="width: 100px; padding: 4px 8px;">
+                    <input type="number" name="after_id" min="0" value="{{ cur_after_id }}" class="search-input" style="width: 100px; padding: 4px 8px;">
                 </label>
                 <button type="submit" name="dry_run" value="true" class="btn btn-secondary">Dry-run recovery</button>
                 <button type="submit" name="dry_run" value="false" class="btn" onclick="return confirm('Восстановить подходящие записи из карантина в базу V2?');">Восстановить карантин</button>
