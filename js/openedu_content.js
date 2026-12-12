@@ -571,7 +571,7 @@
             if (question) {
                 question.applyMode = event.data.applyMode === 'auto' ? 'auto' : 'manual';
                 question.matchSource = event.data.matchSource || 'local';
-                applyAnswersToQuestion(question, answers, mode);
+                Promise.resolve(applyAnswersToQuestion(question, answers, mode)).catch(() => false);
                 return;
             }
 
@@ -5004,7 +5004,7 @@
     ].join(', ');
 
     function cleanBoundedContextNodeText(node) {
-        if (!(node instanceof Element)) {
+        if (!(node instanceof Element) || node.matches(BOUNDED_CONTEXT_STRIP_SELECTOR)) {
             return '';
         }
         const clone = node.cloneNode(true);
@@ -5066,7 +5066,7 @@
                     ) {
                         break;
                     }
-                    if (!sibling.matches('.problem-progress, .action, .notification, .solution-span, script, style, button')) {
+                    if (!sibling.matches(BOUNDED_CONTEXT_STRIP_SELECTOR)) {
                         const rawTxt = cleanBoundedContextNodeText(sibling);
                         const txt = normalizePromptCandidateText(rawTxt) || normalizePromptLikeText(rawTxt);
                         if (txt && !isPromptNoiseText(txt) && !isGenericQuestionInstructionText(txt)) {
@@ -8589,6 +8589,19 @@
         };
     }
 
+    function handleApplyOutcome(result, onFailure) {
+        const finish = (applied) => {
+            if (!applied && typeof onFailure === 'function') {
+                onFailure();
+            }
+            return Boolean(applied);
+        };
+        if (result && typeof result.then === 'function') {
+            return result.then(finish, () => finish(false));
+        }
+        return finish(result);
+    }
+
     function maybeAutoApplyVerifiedAnswers(questions, statsByQuestion) {
         if (!isOpeneduAutoInsertMode()) {
             return { appliedCount: 0, readyCount: 0, knownCount: 0 };
@@ -8597,6 +8610,7 @@
         let appliedCount = 0;
         let readyCount = 0;
         let knownCount = 0;
+        const pendingPromises = [];
 
         (Array.isArray(questions) ? questions : []).forEach((question) => {
             if (!question || question.correct) {
@@ -8646,48 +8660,52 @@
                 return;
             }
 
+            const recordOutcome = (resolvedOk) => {
+                if (resolvedOk) {
+                    failedApplyQuestionKeys.delete(question.questionKey);
+                    failedApplyContextByQuestionKey.delete(question.questionKey);
+                    appliedCount += 1;
+                    readyCount += 1;
+                } else {
+                    failedApplyQuestionKeys.add(question.questionKey);
+                    failedApplyContextByQuestionKey.set(question.questionKey, autoApplyContext);
+                    maybeLogBackendIssue('openedu_auto_apply_failed', {
+                        questionKey: question.questionKey,
+                        mode,
+                        source: 'verified'
+                    });
+                }
+            };
+
             const applied = requestApplyAnswers(question, payload, mode, 'auto', statsByQuestion[question.questionKey]?.matchSource || 'local');
             if (applied && typeof applied.then === 'function') {
-                applied.then((resolvedOk) => {
-                    if (resolvedOk) {
-                        failedApplyQuestionKeys.delete(question.questionKey);
-                        failedApplyContextByQuestionKey.delete(question.questionKey);
-                    } else {
-                        failedApplyQuestionKeys.add(question.questionKey);
-                        failedApplyContextByQuestionKey.set(question.questionKey, autoApplyContext);
-                        maybeLogBackendIssue('openedu_auto_apply_failed', {
-                            questionKey: question.questionKey,
-                            mode,
-                            source: 'verified'
-                        });
-                    }
-                }).catch(() => {});
-            } else if (applied) {
-                failedApplyQuestionKeys.delete(question.questionKey);
-                failedApplyContextByQuestionKey.delete(question.questionKey);
-                appliedCount += 1;
-                readyCount += 1;
+                pendingPromises.push(
+                    applied.then(
+                        (resolvedOk) => recordOutcome(Boolean(resolvedOk)),
+                        () => recordOutcome(false)
+                    )
+                );
             } else {
-                failedApplyQuestionKeys.add(question.questionKey);
-                failedApplyContextByQuestionKey.set(question.questionKey, autoApplyContext);
-                maybeLogBackendIssue('openedu_auto_apply_failed', {
-                    questionKey: question.questionKey,
-                    mode,
-                    source: 'verified'
-                });
+                recordOutcome(Boolean(applied));
             }
         });
 
-        if (appliedCount > 0 || knownCount > 0) {
-            debugSync('auto_apply_verified_answers', {
-                appliedCount,
-                readyCount,
-                knownCount,
-                mode: settings?.openedu?.mode || ''
-            });
-        }
+        const finalizeSummary = () => {
+            if (appliedCount > 0 || knownCount > 0) {
+                debugSync('auto_apply_verified_answers', {
+                    appliedCount,
+                    readyCount,
+                    knownCount,
+                    mode: settings?.openedu?.mode || ''
+                });
+            }
+            return { appliedCount, readyCount, knownCount };
+        };
 
-        return { appliedCount, readyCount, knownCount };
+        if (pendingPromises.length > 0) {
+            return Promise.all(pendingPromises).then(() => finalizeSummary());
+        }
+        return finalizeSummary();
     }
 
     function maybeAutoSubmitSolvedQuestions(questions, statsByQuestion) {
@@ -8936,6 +8954,8 @@
         }
     }
 
+    let autoActionsRunId = 0;
+
     function runOpeneduAutoActions(questions, statsByQuestion) {
         const localQuestions = (Array.isArray(questions) ? questions : [])
             .filter((question) => question?.ownerDocument === document);
@@ -8943,47 +8963,70 @@
             return;
         }
 
-        const autoApply = maybeAutoApplyVerifiedAnswers(localQuestions, statsByQuestion);
-        if (autoApply.appliedCount > 0 && !isOpeneduAutoSolveMode()) {
+        const runId = ++autoActionsRunId;
+        const finishAutoActions = (autoApply) => {
+            if (runId !== autoActionsRunId) {
+                return;
+            }
+            const summary = autoApply && typeof autoApply === 'object'
+                ? autoApply
+                : { appliedCount: 0, readyCount: 0, knownCount: 0 };
+            if (summary.appliedCount > 0 && !isOpeneduAutoSolveMode()) {
+                setTimeout(() => {
+                    if (runId !== autoActionsRunId) {
+                        return;
+                    }
+                    quickRerender();
+                    const refreshedQuestions = parseQuestions()
+                        .filter((question) => question?.ownerDocument === document);
+                    if (refreshedQuestions.length > 0) {
+                        iframeQuestionsCache = refreshedQuestions;
+                    }
+                    const nextQuestions = refreshedQuestions.length > 0 ? refreshedQuestions : localQuestions;
+                    const nextStats = lastMergedStatsByQuestion || statsByQuestion;
+                    maybeAutoCheckInsertedAnswers(nextQuestions, nextStats);
+                    handleMissingAutoAnswers(nextQuestions, nextStats);
+                }, 250);
+                return;
+            }
+
+            if (!isOpeneduAutoSolveMode()) {
+                maybeAutoCheckInsertedAnswers(localQuestions, statsByQuestion);
+                handleMissingAutoAnswers(localQuestions, statsByQuestion);
+                return;
+            }
+
+            const submitDelay = summary.appliedCount > 0 ? 650 : 0;
             setTimeout(() => {
-                quickRerender();
-                const refreshedQuestions = parseQuestions()
+                if (runId !== autoActionsRunId) {
+                    return;
+                }
+                const refreshedQuestions = parseQuestions();
+                const refreshedLocalQuestions = refreshedQuestions
                     .filter((question) => question?.ownerDocument === document);
                 if (refreshedQuestions.length > 0) {
                     iframeQuestionsCache = refreshedQuestions;
                 }
-                const nextQuestions = refreshedQuestions.length > 0 ? refreshedQuestions : localQuestions;
-                const nextStats = lastMergedStatsByQuestion || statsByQuestion;
-                maybeAutoCheckInsertedAnswers(nextQuestions, nextStats);
-                handleMissingAutoAnswers(nextQuestions, nextStats);
-            }, 250);
-            return;
-        }
 
-        if (!isOpeneduAutoSolveMode()) {
-            maybeAutoCheckInsertedAnswers(localQuestions, statsByQuestion);
-            handleMissingAutoAnswers(localQuestions, statsByQuestion);
-            return;
-        }
+                maybeAutoSubmitSolvedQuestions(
+                    refreshedLocalQuestions.length > 0 ? refreshedLocalQuestions : localQuestions,
+                    lastMergedStatsByQuestion || statsByQuestion,
+                );
+                handleMissingAutoAnswers(
+                    refreshedLocalQuestions.length > 0 ? refreshedLocalQuestions : localQuestions,
+                    lastMergedStatsByQuestion || statsByQuestion,
+                );
+            }, submitDelay);
+        };
 
-        const submitDelay = autoApply.appliedCount > 0 ? 650 : 0;
-        setTimeout(() => {
-            const refreshedQuestions = parseQuestions();
-            const refreshedLocalQuestions = refreshedQuestions
-                .filter((question) => question?.ownerDocument === document);
-            if (refreshedQuestions.length > 0) {
-                iframeQuestionsCache = refreshedQuestions;
-            }
-
-            maybeAutoSubmitSolvedQuestions(
-                refreshedLocalQuestions.length > 0 ? refreshedLocalQuestions : localQuestions,
-                lastMergedStatsByQuestion || statsByQuestion,
+        const autoApply = maybeAutoApplyVerifiedAnswers(localQuestions, statsByQuestion);
+        if (autoApply && typeof autoApply.then === 'function') {
+            return autoApply.then(
+                (resolvedSummary) => finishAutoActions(resolvedSummary),
+                () => finishAutoActions({ appliedCount: 0, readyCount: 0, knownCount: 0 })
             );
-            handleMissingAutoAnswers(
-                refreshedLocalQuestions.length > 0 ? refreshedLocalQuestions : localQuestions,
-                lastMergedStatsByQuestion || statsByQuestion,
-            );
-        }, submitDelay);
+        }
+        finishAutoActions(autoApply);
     }
 
     function mergeAndSortAnswers(verifiedAnswers, incorrectAnswers, fallbackAnswers) {
@@ -9068,18 +9111,32 @@
                 delete question.applyResult;
                 const ok = requestApplyAnswers(question, [answer.original || answer], mode === 'add' ? 'add' : 'set-all');
                 if (ok && typeof ok.then === 'function') {
-                    return ok.then((resolvedOk) => ({
-                        ok: Boolean(resolvedOk),
-                        appliedCount: question.applyResult?.applied ?? (resolvedOk ? 1 : 0),
-                        totalCount: question.applyResult?.total ?? 1
-                    }));
+                    return ok.then(
+                        (resolvedOk) => ({
+                            ok: Boolean(resolvedOk),
+                            appliedCount: question.applyResult?.applied ?? (resolvedOk ? 1 : 0),
+                            totalCount: question.applyResult?.total ?? 1
+                        }),
+                        () => ({
+                            ok: false,
+                            appliedCount: 0,
+                            totalCount: question.applyResult?.total ?? 1
+                        })
+                    );
                 }
                 return {ok, appliedCount:question.applyResult?.applied ?? (ok ? 1 : 0), totalCount:question.applyResult?.total ?? 1};
             },
-            onApplyAll: () => shadowQuestions.forEach(q => {
-                const answers = getQuestionPresentationState(shadowStats[q.questionKey] || createEmptyStatsEntry()).verifiedAnswers;
-                if (answers.length) requestApplyAnswers(q, answers, 'set-all');
-            }),
+            onApplyAll: async () => {
+                const tasks = [];
+                for (const q of shadowQuestions) {
+                    const answers = getQuestionPresentationState(shadowStats[q.questionKey] || createEmptyStatsEntry()).verifiedAnswers;
+                    if (answers.length) {
+                        tasks.push(Promise.resolve(requestApplyAnswers(q, answers, 'set-all')).catch(() => false));
+                    }
+                }
+                const settled = await Promise.allSettled(tasks);
+                return settled.every((r) => r.status === 'fulfilled' && r.value === true);
+            },
             onRefresh: refreshShadowStick,
             onRetry: refreshShadowStick,
             onToggleWandsVisibility: hidden => setWandsHidden(hidden, true)
@@ -9318,14 +9375,13 @@
             applyVerified.addEventListener('click', () => {
                 const payload = isMulti ? verifiedAnswers : [verifiedAnswers[0]];
                 const mode = 'set-all';
-                const applied = requestApplyAnswers(question, payload, mode);
-                if (!applied) {
+                void handleApplyOutcome(requestApplyAnswers(question, payload, mode), () => {
                     maybeLogBackendIssue('openedu_apply_failed', {
                         questionKey: question.questionKey,
                         mode,
                         source: 'verified'
                     });
-                }
+                });
             });
             actionsHost.appendChild(applyVerified);
 
@@ -9340,14 +9396,13 @@
                 applyFallback.addEventListener('click', () => {
                     const payload = isMulti ? fallbackAnswers : [fallbackAnswers[0]];
                     const mode = 'set-all';
-                    const applied = requestApplyAnswers(question, payload, mode);
-                    if (!applied) {
+                    void handleApplyOutcome(requestApplyAnswers(question, payload, mode), () => {
                         maybeLogBackendIssue('openedu_apply_failed', {
                             questionKey: question.questionKey,
                             mode,
                             source: 'fallback'
                         });
-                    }
+                    });
                 });
                 actionsHost.appendChild(applyFallback);
             }
@@ -9383,14 +9438,13 @@
                         : (answer.incorrectCount > 0 ? (answer.answerText + ' ✕') : answer.answerText);
                     answerBtn.title = 'Вставить этот вариант';
                     answerBtn.addEventListener('click', () => {
-                        const applied = requestApplyAnswers(question, [answer], 'set-all');
-                        if (!applied) {
+                        void handleApplyOutcome(requestApplyAnswers(question, [answer], 'set-all'), () => {
                             maybeLogBackendIssue('openedu_apply_failed', {
                                 questionKey: question.questionKey,
                                 answerText: answer.answerText,
                                 answerKey: answer.answerKey || ''
                             });
-                        }
+                        });
                     });
                     
                     row.appendChild(answerBtn);
@@ -9665,25 +9719,31 @@
         return null;
     }
 
-    function applyImportedAnswers(items, rawJson) {
+    async function applyImportedAnswers(items, rawJson) {
         const entries = parseImportedAnswers(rawJson);
         let appliedCount = 0;
         let matchedCount = 0;
 
-        entries.forEach((entry) => {
+        for (const entry of entries) {
             const item = findImportedQuestionItem(items, entry);
             if (!item?.question) {
-                return;
+                continue;
             }
             const answers = normalizeImportedAnswerList(entry);
             if (answers.length === 0) {
-                return;
+                continue;
             }
             matchedCount += 1;
-            if (requestApplyAnswers(item.question, answers, 'set-all')) {
+            let applied = false;
+            try {
+                applied = Boolean(await Promise.resolve(requestApplyAnswers(item.question, answers, 'set-all')));
+            } catch (_) {
+                applied = false;
+            }
+            if (applied) {
                 appliedCount += 1;
             }
-        });
+        }
 
         return { entries: entries.length, matchedCount, appliedCount };
     }
@@ -9714,8 +9774,16 @@
         applyButton.type = 'button';
         applyButton.className = 'moodush-stick-tool moodush-stick-tool--primary';
         applyButton.textContent = 'Применить';
-        applyButton.addEventListener('click', () => {
-            const result = applyImportedAnswers(items, textarea.value);
+        applyButton.addEventListener('click', async () => {
+            applyButton.disabled = true;
+            applyButton.textContent = 'Применяю...';
+            let result = { entries: 0, matchedCount: 0, appliedCount: 0 };
+            try {
+                result = await applyImportedAnswers(items, textarea.value);
+            } catch (_) {
+                result = { entries: 0, matchedCount: 0, appliedCount: 0 };
+            }
+            applyButton.disabled = false;
             applyButton.textContent = 'Готово ' + String(result.appliedCount) + '/' + String(result.entries);
             setTimeout(() => {
                 if (panel.isConnected) {
@@ -9865,15 +9933,14 @@
                 ? (topAnswer.isVerified ? verifiedAnswers : selectedAnswers)
                 : [topAnswer];
             const mode = isMulti ? 'set-all' : 'add';
-            const applied = requestApplyAnswers(question, payload, mode);
-            if (!applied) {
+            void handleApplyOutcome(requestApplyAnswers(question, payload, mode), () => {
                 maybeLogBackendIssue('openedu_apply_failed', {
                     questionKey: question.questionKey,
                     answerText: topAnswer.answerText,
                     answerKey: topAnswer.answerKey || '',
                     mode
                 });
-            }
+            });
         });
         controls.appendChild(applyBtn);
         card.appendChild(controls);

@@ -642,6 +642,9 @@
         if (!node) {
             return '';
         }
+        if (node.nodeType === 1 && typeof node.matches === 'function' && node.matches(CONTEXT_STRIP_SELECTOR)) {
+            return '';
+        }
         const clone = node.cloneNode(true);
         replaceMathNodesInClone(clone);
         clone.querySelectorAll?.(CONTEXT_STRIP_SELECTOR).forEach((item) => item.remove());
@@ -747,10 +750,13 @@
         const chunks = [];
         let current = block.previousElementSibling;
         for (let i = 0; current && i < 5; i += 1, current = current.previousElementSibling) {
-            if (current.matches?.('.problem-progress, script, style')) {
+            if (current.matches?.('.wrapper-problem-response, ' + INPUT_SELECTOR) || current.querySelector?.('.wrapper-problem-response, ' + INPUT_SELECTOR)) {
+                break;
+            }
+            if (current.matches?.(CONTEXT_STRIP_SELECTOR)) {
                 continue;
             }
-            const text = cleanPromptText(textOf(current));
+            const text = cleanContextNodeText(current);
             if (text && !SYSTEM_TEXT_RE.test(text)) {
                 chunks.unshift(text);
             }
@@ -802,7 +808,7 @@
                     if (sibling.matches?.('.wrapper-problem-response, ' + INPUT_SELECTOR) || sibling.querySelector?.('.wrapper-problem-response, ' + INPUT_SELECTOR)) {
                         break;
                     }
-                    if (!sibling.matches?.('.problem-progress, .action, .notification, .solution-span, script, style, button')) {
+                    if (!sibling.matches?.(CONTEXT_STRIP_SELECTOR)) {
                         const txt = cleanContextNodeText(sibling);
                         if (txt && !SYSTEM_TEXT_RE.test(txt)) {
                             localBefore.unshift(txt);

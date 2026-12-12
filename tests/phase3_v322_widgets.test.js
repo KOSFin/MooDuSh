@@ -34,6 +34,7 @@ function loadOpeneduHarness(bodyHtml, options = {}) {
     const capturedUnknowns = [];
     const capturedApplyEvents = [];
     const scheduledCycles = [];
+    const capturedBackendIssues = [];
 
     const files = [
         'platform_settings',
@@ -71,6 +72,11 @@ function loadOpeneduHarness(bodyHtml, options = {}) {
                         return origScheduleCycle(force, source, opts);
                     }
                 };
+                const origLogIssue = maybeLogBackendIssue;
+                maybeLogBackendIssue = (kind, payload) => {
+                    window.__capturedBackendIssues.push({ kind, payload });
+                    return origLogIssue(kind, payload);
+                };
                 window.__test = {
                     parseQuestions,
                     isLoadingAdvApp,
@@ -79,21 +85,30 @@ function loadOpeneduHarness(bodyHtml, options = {}) {
                     applyMatchingTableAnswers,
                     applyVideoErrorsAppAnswers,
                     applyAnswersToQuestion,
+                    requestApplyAnswers,
+                    applyImportedAnswers,
+                    maybeAutoApplyVerifiedAnswers,
+                    runOpeneduAutoActions,
+                    renderInlineWands,
+                    buildQuestionCard,
                     areAnswersAppliedToQuestion,
                     installPageMonitors,
                     getVideoErrorsAppData,
-                    extractBoundedTextInputContext
+                    cleanBoundedContextNodeText,
+                    extractBoundedTextInputContext,
+                    setRequestApplyOverride: (fn) => { requestApplyAnswers = fn; }
                 };`
             );
         }
         w.__capturedUnknowns = capturedUnknowns;
         w.__capturedApplyEvents = capturedApplyEvents;
         w.__scheduledCycles = scheduledCycles;
+        w.__capturedBackendIssues = capturedBackendIssues;
         w.__suppressCycleRun = Boolean(options.suppressCycleRun);
         w.eval(code);
     }
 
-    return { dom, w, api: w.__test, capturedUnknowns, capturedApplyEvents, scheduledCycles };
+    return { dom, w, api: w.__test, capturedUnknowns, capturedApplyEvents, scheduledCycles, capturedBackendIssues };
 }
 
 function buildBdb2dd5cTableMarkup() {
@@ -977,5 +992,160 @@ test('P1-3 + P2-1 + P2-2: VideoErrorsApp handles async add (1->3), async remove 
         assert.equal(h.capturedApplyEvents.at(-1).failureReason, 'table_readback_mismatch');
     } finally {
         h.dom.window.close();
+    }
+});
+
+// ============================================================================
+// 7. Codex Round-2 P1-A / P1-B Regressions
+// ============================================================================
+
+test('P1-A: applyImportedAnswers awaits async VideoErrorsApp apply and returns appliedCount=0 for invalid payloads and 1 for valid async payload', async () => {
+    const h = loadOpeneduHarness(buildF1464295Html(), { suppressCycleRun: true });
+    try {
+        const app = h.w.document.querySelector('.adv-app[data-type="VideoErrorsApp"]');
+        const findBlock = app.querySelector('.video-errors-find-block');
+        const addBlock = app.querySelector('.add-error-block');
+        const addBtn = app.querySelector('.add-error-button');
+        const templateRow = app.querySelector('.video-error').cloneNode(true);
+        app.querySelectorAll('.video-error')[1].remove();
+        addBtn.addEventListener('click', () => {
+            Promise.resolve().then(() => {
+                findBlock.insertBefore(templateRow.cloneNode(true), addBlock);
+            });
+        });
+
+        const [q] = h.api.parseQuestions();
+
+        for (const badPayload of ['not json', '{}', '[1,2]']) {
+            const raw = JSON.stringify({
+                answers: [{ questionKey: q.questionKey, answers: [{ answerText: badPayload }] }]
+            });
+            const res = await h.api.applyImportedAnswers([{ question: q }], raw);
+            assert.equal(res.entries, 1);
+            assert.equal(res.matchedCount, 1);
+            assert.equal(res.appliedCount, 0, `invalid payload ${badPayload} must NOT report appliedCount=1`);
+        }
+
+        const validPayload = JSON.stringify([
+            { time: 12, type: 'Перебивание собеседника' },
+            { time: 45, type: 'Закрытая поза' }
+        ]);
+        const validRaw = JSON.stringify({
+            answers: [{ questionKey: q.questionKey, answers: [{ answerText: validPayload }] }]
+        });
+        const validRes = await h.api.applyImportedAnswers([{ question: q }], validRaw);
+        assert.equal(validRes.entries, 1);
+        assert.equal(validRes.matchedCount, 1);
+        assert.equal(validRes.appliedCount, 1);
+        assert.equal(app.querySelectorAll('.video-error').length, 2);
+        assert.equal(h.w.document.getElementById('input_f1464295_2_1').value, validPayload);
+    } finally {
+        h.dom.window.close();
+    }
+});
+
+test('P1-A: auto-apply summary and manual click handlers resolve VideoErrorsApp Promises accurately on false, rejection, and true without unhandled rejections', async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    const h = loadOpeneduHarness(buildF1464295Html(), { suppressCycleRun: true });
+    try {
+        const [q] = h.api.parseQuestions();
+        const validJson = JSON.stringify([
+            { time: 15, type: 'Перебивание собеседника' },
+            { time: 50, type: 'Закрытая поза' }
+        ]);
+
+        // 1. Auto-apply with invalid JSON -> Promise<false> -> appliedCount=0, readyCount=0, issue logged
+        h.capturedBackendIssues.length = 0;
+        const badAutoStats = {
+            [q.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: 'bad', answerText: 'not json', count: 5 }]
+            }
+        };
+        const badSummary = await h.api.maybeAutoApplyVerifiedAnswers([q], badAutoStats);
+        assert.equal(badSummary.appliedCount, 0);
+        assert.equal(badSummary.readyCount, 0);
+        assert.ok(h.capturedBackendIssues.some((e) => e.kind === 'openedu_auto_apply_failed'));
+
+        // 2. Auto-apply with valid JSON -> Promise<true> -> appliedCount=1, readyCount=1
+        h.capturedBackendIssues.length = 0;
+        const goodAutoStats = {
+            [q.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: 'ok', answerText: validJson, count: 10 }]
+            }
+        };
+        const goodSummary = await h.api.maybeAutoApplyVerifiedAnswers([q], goodAutoStats);
+        assert.equal(goodSummary.appliedCount, 1);
+        assert.equal(goodSummary.readyCount, 1);
+        assert.equal(h.capturedBackendIssues.length, 0);
+
+        // 3. Manual legacy inline & card click handlers on Promise<false> and Promise.reject
+        h.capturedBackendIssues.length = 0;
+        h.api.renderInlineWands(badAutoStats, [q]);
+        const inlineVerifiedBtn = h.w.document.querySelector('.moodush-openedu-inline-action');
+        assert.ok(inlineVerifiedBtn, 'inline apply button must be rendered');
+        inlineVerifiedBtn.click();
+        await new Promise((r) => setTimeout(r, 40));
+        assert.ok(h.capturedBackendIssues.some((e) => e.kind === 'openedu_apply_failed' && e.payload?.source === 'verified'));
+
+        // Legacy card handler with rejected Promise -> must catch cleanly and log openedu_apply_failed
+        h.capturedBackendIssues.length = 0;
+        h.api.setRequestApplyOverride(() => Promise.reject(new Error('simulated_async_failure')));
+        const card = h.api.buildQuestionCard(q, 0, badAutoStats[q.questionKey]);
+        card.querySelector('.moodush-apply-btn').click();
+        await new Promise((r) => setTimeout(r, 40));
+        assert.ok(h.capturedBackendIssues.some((e) => e.kind === 'openedu_apply_failed'));
+        assert.equal(unhandled.length, 0, 'no unhandled Promise rejections allowed');
+    } finally {
+        process.off('unhandledRejection', onUnhandled);
+        h.dom.window.close();
+    }
+});
+
+test('P1-B: Direct p.answer and textarea siblings before multi-blank wrapper-problem-response never leak into prompt or questionKey', () => {
+    const buildHtml = (secretText) => `
+        <div class="problems-wrapper" data-problem-id="p_direct_sibling_leak">
+            <div class="problem">
+                <p>Fill the fields correctly</p>
+                <p class="answer">${secretText}</p>
+                <textarea>STUDENT_DRAFT_${secretText}</textarea>
+                <div class="wrapper-problem-response" aria-label="Вопрос 1" role="group">
+                    <div class="capa_inputtype textline"><input type="text" name="input_x_2_1" id="input_x_2_1"></div>
+                </div>
+                <p>Second field</p>
+                <div class="wrapper-problem-response" aria-label="Вопрос 2" role="group">
+                    <div class="capa_inputtype textline"><input type="text" name="input_x_3_1" id="input_x_3_1"></div>
+                </div>
+            </div>
+        </div>`;
+
+    const hA = loadOpeneduHarness(buildHtml('SECRET_DIRECT_ANSWER_A'), { suppressCycleRun: true });
+    const hB = loadOpeneduHarness(buildHtml('SECRET_DIRECT_ANSWER_B'), { suppressCycleRun: true });
+    try {
+        assert.equal(hA.api.cleanBoundedContextNodeText(hA.w.document.querySelector('p.answer')), '');
+        assert.equal(hA.api.cleanBoundedContextNodeText(hA.w.document.querySelector('textarea')), '');
+
+        const contentA = hA.api.parseQuestions();
+        const contentB = hB.api.parseQuestions();
+        const parserA = openeduParser.parseDocument(hA.w.document);
+        const parserB = openeduParser.parseDocument(hB.w.document);
+
+        assert.equal(contentA.length, 2);
+        assert.equal(parserA.length, 2);
+
+        for (const q of [...contentA, ...parserA]) {
+            assert.ok(!q.prompt.includes('SECRET_DIRECT_ANSWER_A'), `leaked p.answer into prompt: ${q.prompt}`);
+            assert.ok(!q.prompt.includes('STUDENT_DRAFT_'), `leaked textarea into prompt: ${q.prompt}`);
+        }
+        // Keys must be completely invariant to changing direct p.answer / textarea text
+        assert.deepEqual(Array.from(contentA, (q) => q.questionKey), Array.from(contentB, (q) => q.questionKey));
+        assert.deepEqual(Array.from(parserA, (q) => q.questionKey), Array.from(parserB, (q) => q.questionKey));
+    } finally {
+        hA.dom.window.close();
+        hB.dom.window.close();
     }
 });
