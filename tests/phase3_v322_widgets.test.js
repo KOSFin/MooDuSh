@@ -8,7 +8,7 @@ const openeduParser = require('../js/openedu_parser.js');
 
 function loadOpeneduHarness(bodyHtml, options = {}) {
     const url = options.url || 'https://courses.openedu.ru/xblock/block-v1:urfu+SoftSkills+fall_2026+type@vertical+block@34ffff8460e14adc882b0dd8665f9733';
-    const extVersion = options.extensionVersion || '3.2.1';
+    const extVersion = options.extensionVersion || '3.2.2';
     const dom = new JSDOM('<!doctype html><html><body>' + bodyHtml + '</body></html>', {
         url,
         runScripts: 'outside-only'
@@ -475,7 +475,7 @@ test('MatchingTableVueApp (bdb2dd5c) applies foreign-ID fingerprint answers stri
         assert.equal(h.capturedUnknowns.filter((u) => u.reason === 'complex_table').length, 0);
         assert.equal(h.capturedApplyEvents.length, 1);
         assert.equal(h.capturedApplyEvents[0].status, 'full');
-        assert.equal(h.capturedApplyEvents[0].extensionVersion, '3.2.1');
+        assert.equal(h.capturedApplyEvents[0].extensionVersion, '3.2.2');
         assert.equal(h.capturedApplyEvents[0].failureReason, '');
     } finally {
         h.dom.window.close();
@@ -709,7 +709,7 @@ test('apply-events emits extensionVersion and normalized failureReason across fu
             </div>
         </div>`;
 
-    const h = loadOpeneduHarness(html, { suppressCycleRun: true, extensionVersion: '3.2.1' });
+    const h = loadOpeneduHarness(html, { suppressCycleRun: true, extensionVersion: '3.2.2' });
     try {
         const [q] = h.api.parseQuestions();
         q.matchSource = 'exact';
@@ -718,7 +718,7 @@ test('apply-events emits extensionVersion and normalized failureReason across fu
         // Disabled radio -> failureReason = disabled_controls, unknown capture = apply_failed (NOT complex_table!)
         const disabledOk = h.api.applyAnswersToQuestion(q, [{ answerText: 'Вариант Альфа' }], 'set-all');
         assert.equal(disabledOk, false);
-        assert.equal(h.capturedApplyEvents.at(-1).extensionVersion, '3.2.1');
+        assert.equal(h.capturedApplyEvents.at(-1).extensionVersion, '3.2.2');
         assert.equal(h.capturedApplyEvents.at(-1).status, 'failed');
         assert.equal(h.capturedApplyEvents.at(-1).failureReason, 'disabled_controls');
         assert.equal(h.capturedUnknowns.at(-1).reason, 'apply_failed');
@@ -726,7 +726,7 @@ test('apply-events emits extensionVersion and normalized failureReason across fu
         // Enabled radio -> status = full, failureReason = ''
         const fullOk = h.api.applyAnswersToQuestion(q, [{ answerText: 'Вариант Бета' }], 'set-all');
         assert.equal(fullOk, true);
-        assert.equal(h.capturedApplyEvents.at(-1).extensionVersion, '3.2.1');
+        assert.equal(h.capturedApplyEvents.at(-1).extensionVersion, '3.2.2');
         assert.equal(h.capturedApplyEvents.at(-1).status, 'full');
         assert.equal(h.capturedApplyEvents.at(-1).failureReason, '');
 

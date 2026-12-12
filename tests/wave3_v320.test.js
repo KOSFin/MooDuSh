@@ -5,7 +5,7 @@ const {JSDOM}=require('jsdom');
 function setup(){ const dom=new JSDOM('<body><table><tr><td><input type="text" value="secret@example.com"></td></tr></table><script>token=secret</script></body>',{runScripts:'outside-only',url:'https://courses.openedu.ru/test'});dom.window.TextEncoder=TextEncoder;for(const f of ['openedu_rules_client','openedu_unknown_capture'])dom.window.eval(fs.readFileSync('js/'+f+'.js','utf8'));return dom; }
 test('rules validate fallback, bounded limits and broken regex safely',()=>{const d=setup(),r=d.window.ParamExtOpeneduRules;assert.equal(r.validate(null).schemaVersion,1);const v=r.validate({schemaVersion:1,genericInstructionPatterns:['[','^choose'],uiNoisePhrases:['noise'],limits:{maxAnswersPerQuestion:5}});assert.equal(v.genericInstructionPatterns.length,1);assert.equal(v.limits.maxAnswersPerQuestion,5);d.window.close();});
 test('DOM snapshots omit answer values and scripts and retain table/control counts',()=>{const d=setup();const api=d.window.ParamExtOpeneduUnknownCapture;const a=api.buildSanitizedDomSnapshot(d.window.document.body);assert.equal(a.structureSummary.tableCount,1);assert.equal(a.structureSummary.inputTypes.text,1);assert.ok(!JSON.stringify(a).includes('secret'));assert.equal(a.structureHash,api.buildSanitizedDomSnapshot(d.window.document.body).structureHash);assert.ok(Buffer.byteLength(JSON.stringify(a))<24000);d.window.close();});
-test('popup has explicit bot onboarding and closed developer settings',()=>{const d=new JSDOM(fs.readFileSync('html/popup/popup_new.html','utf8'));assert.match(d.window.document.getElementById('setupDescription').textContent,/1\..*2\..*3\./);const drawer=d.window.document.querySelector('details.dev-drawer');assert.ok(!drawer.hasAttribute('open'));for(const id of ['backendApiBaseUrl','openeduDebugOverlay','reminders-auto-open'])assert.ok(drawer.querySelector('#'+id));assert.equal(require('../manifest.json').version,'3.2.1');d.window.close();});
+test('popup has explicit bot onboarding and closed developer settings',()=>{const d=new JSDOM(fs.readFileSync('html/popup/popup_new.html','utf8'));assert.match(d.window.document.getElementById('setupDescription').textContent,/1\..*2\..*3\./);const drawer=d.window.document.querySelector('details.dev-drawer');assert.ok(!drawer.hasAttribute('open'));for(const id of ['backendApiBaseUrl','openeduDebugOverlay','reminders-auto-open'])assert.ok(drawer.querySelector('#'+id));assert.equal(require('../manifest.json').version,'3.2.2');d.window.close();});
 test('rules cache uses conditional ETag and retains cached rules on 304',async()=>{const d=setup(),w=d.window;let cached;w.chrome={storage:{local:{get:async()=>({openeduRulesCache:cached}),set:async o=>{cached=o.openeduRulesCache;}}},runtime:{sendMessage:async m=>{if(cached){assert.equal(m.request.headers['If-None-Match'],'v1');return {status:304};}return {status:200,etag:'v1',json:{schemaVersion:1,rulesVersion:'test',limits:{maxQuestionsPerBatch:4}}};}}};await w.ParamExtOpeneduRules.refresh('https://test');await w.ParamExtOpeneduRules.refresh('https://test');assert.equal(w.ParamExtOpeneduRules.get().limits.maxQuestionsPerBatch,4);assert.equal(cached.etag,'v1');d.window.close();});
 function fragment(name){const source=fs.readFileSync('js/openedu_content.js','utf8');const start=source.indexOf('    function '+name+'(');return source.slice(start,source.indexOf('\n    }',start)+6);}
 test('unknown envelope, parse triggers, session dedup, flags and cooldowns',async()=>{
@@ -18,7 +18,7 @@ test('unknown envelope, parse triggers, session dedup, flags and cooldowns',asyn
   const api=w.ParamExtOpeneduUnknownCapture,el=w.document.body;
   enabled=false;api.capture(el,'unsupported_xblock',config);await api.flush('unknown-tasks',config);assert.equal(calls.length,0);
   enabled=true;api.inspectParsed(el,[],config);await api.flush('unknown-tasks',config);
-  assert.equal(calls.length,1);assert.equal(calls[0].events,undefined);assert.equal(calls[0].items[0].reason,'parse_failed');assert.ok(calls[0].items[0].sanitizedDom);assert.equal(calls[0].items[0].extensionVersion,'3.2.1');
+  assert.equal(calls.length,1);assert.equal(calls[0].events,undefined);assert.equal(calls[0].items[0].reason,'parse_failed');assert.ok(calls[0].items[0].sanitizedDom);assert.equal(calls[0].items[0].extensionVersion,'3.2.2');
   assert.equal(w.sessionStorage.length,status===429?0:1);
   // Re-evaluate the module to reset memory, while retaining sessionStorage.
   w.eval(fs.readFileSync('js/openedu_unknown_capture.js','utf8'));
@@ -81,7 +81,7 @@ test('matrix radio application respects independent groups and postconditions',(
 test('popup reads rule version and reset updates storage and visible status',async()=>{
  const html=fs.readFileSync('html/popup/popup_new.html','utf8');const d=new JSDOM(html,{runScripts:'outside-only',url:'https://extension.invalid/'}),w=d.window;
  let store={openeduRulesCache:{rulesVersion:'server-42'}},changeListener;
- w.chrome={runtime:{getManifest:()=>({version:'3.2.1'}),getURL:s=>s,sendMessage:async()=>({}),lastError:null},storage:{local:{get:(key,cb)=>{const value=typeof key==='string'?{[key]:store[key]}:store;cb?.(value);return Promise.resolve(value);},set:(o,cb)=>{Object.assign(store,o);cb?.();return Promise.resolve();},remove:async key=>{delete store[key];}},onChanged:{addListener:fn=>{changeListener=fn;}}},tabs:{query:(q,cb)=>cb([])}};
+ w.chrome={runtime:{getManifest:()=>({version:'3.2.2'}),getURL:s=>s,sendMessage:async()=>({}),lastError:null},storage:{local:{get:(key,cb)=>{const value=typeof key==='string'?{[key]:store[key]}:store;cb?.(value);return Promise.resolve(value);},set:(o,cb)=>{Object.assign(store,o);cb?.();return Promise.resolve();},remove:async key=>{delete store[key];}},onChanged:{addListener:fn=>{changeListener=fn;}}},tabs:{query:(q,cb)=>cb([])}};
  w.fetch=async()=>({ok:true,status:200,json:async()=>({stats:{}})});
  for(const name of ['build_config','platform_settings','openedu_rules_client'])w.eval(fs.readFileSync('js/'+name+'.js','utf8'));
  w.eval(fs.readFileSync('js/popup_new.js','utf8'));
@@ -100,14 +100,14 @@ test('popup reads rule version and reset updates storage and visible status',asy
 test('popup live-refreshes server rules version and dark-mode CSS tokens exist',async()=>{
  const html=fs.readFileSync('html/popup/popup_new.html','utf8');const d=new JSDOM(html,{runScripts:'outside-only',url:'https://extension.invalid/'}),w=d.window;
  let store={};
- w.chrome={runtime:{getManifest:()=>({version:'3.2.1'}),getURL:s=>s,sendMessage:async msg=>{if(msg?.type==='PARAMEXT_HTTP'&&String(msg.request?.url).includes('/v2/openedu/rules'))return {ok:true,status:200,etag:'"r1"',json:{rulesVersion:1,rules:{schemaVersion:1}}};return {};},lastError:null},storage:{local:{get:(key,cb)=>{const value=typeof key==='string'?{[key]:store[key]}:store;cb?.(value);return Promise.resolve(value);},set:(o,cb)=>{Object.assign(store,o);cb?.();return Promise.resolve();},remove:async key=>{delete store[key];}},onChanged:{addListener:()=>{}}},tabs:{query:(q,cb)=>cb([])}};
+ w.chrome={runtime:{getManifest:()=>({version:'3.2.2'}),getURL:s=>s,sendMessage:async msg=>{if(msg?.type==='PARAMEXT_HTTP'&&String(msg.request?.url).includes('/v2/openedu/rules'))return {ok:true,status:200,etag:'"r1"',json:{rulesVersion:1,rules:{schemaVersion:1}}};return {};},lastError:null},storage:{local:{get:(key,cb)=>{const value=typeof key==='string'?{[key]:store[key]}:store;cb?.(value);return Promise.resolve(value);},set:(o,cb)=>{Object.assign(store,o);cb?.();return Promise.resolve();},remove:async key=>{delete store[key];}},onChanged:{addListener:()=>{}}},tabs:{query:(q,cb)=>cb([])}};
  w.fetch=async()=>({ok:true,status:200,json:async()=>({stats:{}})});
  for(const name of ['build_config','platform_settings','openedu_rules_client','popup_new'])w.eval(fs.readFileSync('js/'+name+'.js','utf8'));
  await new Promise(resolve=>setTimeout(resolve,80));
  assert.equal(w.document.getElementById('rulesVersion').textContent,'Правила сервера v1');
  assert.equal(w.document.getElementById('openSetupBtn').textContent.trim(),'Токен?');
- assert.equal(require('../manifest.json').version,'3.2.1');
- assert.equal(require('../package.json').version,'3.2.1');
+ assert.equal(require('../manifest.json').version,'3.2.2');
+ assert.equal(require('../package.json').version,'3.2.2');
  const popupCss=fs.readFileSync('css/popup/popup_new.css','utf8');
  assert.match(popupCss,/@media\s*\(prefers-color-scheme:\s*dark\)/);
  for(const token of ['--btn-primary-bg','--btn-outline-text','--btn-secondary-text','--tab-bg','.btn-outline-dark','.btn-dark','.setup-steps'])assert.ok(popupCss.includes(token),'missing '+token);
