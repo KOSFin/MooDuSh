@@ -784,7 +784,7 @@ class Database:
             return
 
         try:
-            async with asyncio.timeout(1.0), conn.transaction():
+            async with conn.transaction():
                 await conn.execute(
                     """
                     UPDATE users
@@ -802,6 +802,7 @@ class Database:
                     parser_version,
                     platform,
                     client_id,
+                    timeout=1.0,
                 )
         except (asyncpg.exceptions.LockNotAvailableError, asyncpg.exceptions.QueryCanceledError, TimeoutError) as exc:
             self._skip_touch(exc)
@@ -1971,15 +1972,15 @@ class Database:
     async def touch_user_activity(self, user_id: int) -> None:
         assert self.pool is not None
         try:
-            async with asyncio.timeout(1.0):
-                async with self.pool.acquire() as conn:
-                    await conn.execute(
-                        """UPDATE users SET last_active_at = NOW()
-                        WHERE id IN (SELECT id FROM users WHERE id = $1
-                        AND (last_active_at IS NULL OR last_active_at < NOW() - INTERVAL '60 seconds')
-                        FOR UPDATE SKIP LOCKED)""", user_id, timeout=1.0)
+            async with self.pool.acquire(timeout=1.0) as conn:
+                await conn.execute(
+                    """UPDATE users SET last_active_at = NOW()
+                    WHERE id IN (SELECT id FROM users WHERE id = $1
+                    AND (last_active_at IS NULL OR last_active_at < NOW() - INTERVAL '60 seconds')
+                    FOR UPDATE SKIP LOCKED)""", user_id, timeout=1.0)
         except (asyncpg.exceptions.LockNotAvailableError, asyncpg.exceptions.QueryCanceledError, TimeoutError) as exc:
             self._skip_touch(exc)
+
 
     async def update_user_client_meta(self, user_id: int | None, client: dict[str, Any]) -> None:
         assert self.pool is not None
@@ -2416,7 +2417,7 @@ class Database:
                         selected_inc = 1 if answer_key in selected_increment_keys else 0
                         verified_inc = 1 if answer_key in verified_increment_keys else 0
                         incorrect_inc = 1 if answer_key in incorrect_increment_keys else 0
-                        if selected_inc == 0 and verified_inc == 0 and incorrect_inc == 0 and not (is_group_graded and entry['answer_key'] in prev_verified):
+                        if selected_inc == 0 and verified_inc == 0 and incorrect_inc == 0:
                             continue
                         await conn.execute(
                             """
@@ -3431,13 +3432,13 @@ class Database:
                     incoming_type_by_qk[qk_item] = qt_item
 
         async with self.pool.acquire() as conn:
-            with self._sql_timer("Stage A", questions=len(question_keys)):
+            with self._sql_timer("Stage A questions", questions=len(question_keys)):
                 question_rows = await conn.fetch(
                     "SELECT question_key, completed_count, question_type FROM openedu_v2_questions WHERE test_key = $1 AND question_key = ANY($2::text[])",
                     test_key,
                     question_keys,
                 )
-            with self._sql_timer("Stage A", questions=len(question_keys)):
+            with self._sql_timer("Stage A answers", questions=len(question_keys)):
                 stat_rows = await conn.fetch(
                     """
                     SELECT question_key, answer_key, answer_text, verified_count, incorrect_count, fallback_count
@@ -3448,7 +3449,7 @@ class Database:
                     test_key,
                     question_keys,
                 )
-            with self._sql_timer("Stage A", questions=len(question_keys)):
+            with self._sql_timer("Stage A state", questions=len(question_keys)):
                 order_rows = await conn.fetch(
                     """
                     SELECT question_key, verified_answer_keys
@@ -3578,9 +3579,9 @@ class Database:
                                COALESCE(SUM(a.fallback_count), 0) AS fallback_sum,
                                q.updated_at
                         FROM (
-                            (SELECT * FROM openedu_v2_questions WHERE test_key = $1 AND question_fingerprint != '' AND question_fingerprint = ANY($2::text[]) ORDER BY completed_count DESC LIMIT 250)
+                            (SELECT * FROM openedu_v2_questions WHERE test_key = $1 AND question_fingerprint != '' AND question_fingerprint = ANY($2::text[]) ORDER BY completed_count DESC, updated_at DESC LIMIT 250)
                             UNION ALL
-                            (SELECT * FROM openedu_v2_questions WHERE test_key = $1 AND prompt_norm != '' AND md5(prompt_norm) = ANY($4::text[]) AND prompt_norm = ANY($3::text[]) AND NOT (question_fingerprint != '' AND question_fingerprint = ANY($2::text[])) ORDER BY completed_count DESC LIMIT 250)
+                            (SELECT * FROM openedu_v2_questions WHERE test_key = $1 AND prompt_norm != '' AND md5(prompt_norm) = ANY($4::text[]) AND prompt_norm = ANY($3::text[]) AND NOT (question_fingerprint != '' AND question_fingerprint = ANY($2::text[])) ORDER BY completed_count DESC, updated_at DESC LIMIT 250)
                         ) q
                         JOIN openedu_v2_answers a ON a.test_key = q.test_key AND a.question_key = q.question_key
                         GROUP BY q.test_key, q.question_key, q.question_type, q.question_fingerprint, q.prompt_norm, q.completed_count, q.updated_at
@@ -3722,9 +3723,10 @@ class Database:
                                 rem_prompts,
                                 [hashlib.md5(p.encode()).hexdigest() for p in rem_prompts],
                             )
-                    more_stats, more_orders = await self._fetch_v2_stats_for_pairs(
-                        conn, [(c['test_key'], c['question_key']) for c in course_candidates]
-                    )
+                    with self._sql_timer("Stage B course_candidates", candidates=len(course_candidates)):
+                        more_stats, more_orders = await self._fetch_v2_stats_for_pairs(
+                            conn, [(c['test_key'], c['question_key']) for c in course_candidates]
+                        )
                     candidate_stats.update(more_stats)
                     candidate_orders.update(more_orders)
                     candidates_by_course: dict[str, list[Any]] = {}
@@ -4124,9 +4126,9 @@ class Database:
             return {'accepted': 0}
 
         async with self.pool.acquire() as conn:
+            if client:
+                await self._touch_user_client_meta(conn, user_id, client)
             async with conn.transaction():
-                if client:
-                    await self._touch_user_client_meta(conn, user_id, client)
                 for rec in prepared:
                     await conn.execute(
                         """
@@ -4311,9 +4313,9 @@ class Database:
             return {'accepted': 0}
 
         async with self.pool.acquire() as conn:
+            if client:
+                await self._touch_user_client_meta(conn, user_id, client)
             async with conn.transaction():
-                if client:
-                    await self._touch_user_client_meta(conn, user_id, client)
                 for (course_id, question_type, match_source, apply_mode), counts in sorted(buckets.items()):
                     await conn.execute(
                         """
@@ -5078,10 +5080,10 @@ class Database:
                 COALESCE(SUM(events_count) FILTER (WHERE status = 'failed'), 0) AS failed_count
                 FROM openedu_v2_apply_diagnostics_daily
                 WHERE metric_date >= CURRENT_DATE - INTERVAL '30 days'
-                GROUP BY extension_version ORDER BY attempts_count DESC""")
+                GROUP BY extension_version ORDER BY attempts_count DESC LIMIT 50""")
             apply_failure_rows = await conn.fetch(
                 """SELECT extension_version, question_type, match_source, status, failure_reason,
-                SUM(events_count) AS events_count FROM openedu_v2_apply_diagnostics_daily
+                SUM(events_count)::bigint AS events_count FROM openedu_v2_apply_diagnostics_daily
                 WHERE status != 'full' AND metric_date >= CURRENT_DATE - INTERVAL '30 days'
                 GROUP BY extension_version, question_type, match_source, status, failure_reason
                 ORDER BY events_count DESC LIMIT 20""")
@@ -5211,7 +5213,7 @@ class Database:
                 'by_match_source': apply_by_source,
                 'by_type_and_source': apply_by_type_source,
                 'by_extension_version': [_enrich_apply_rates(r) for r in apply_version_rows],
-                'top_failure_reasons': [dict(r) for r in apply_failure_rows],
+                'top_failure_reasons': [dict(r, events_count=int(r['events_count'])) for r in apply_failure_rows],
             },
         }
 

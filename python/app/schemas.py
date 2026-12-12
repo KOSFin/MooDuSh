@@ -279,6 +279,11 @@ class ApplyEventIn(BaseModel):
     extensionVersion: str = Field(default='', max_length=32)
     failureReason: str = Field(default='', max_length=64)
 
+    @field_validator('extensionVersion', mode='before')
+    @classmethod
+    def normalize_extension_version(cls, value: Any) -> str:
+        return str(value or '').strip()[:32]
+
     @field_validator('failureReason', mode='before')
     @classmethod
     def normalize_failure_reason(cls, value: Any) -> str:

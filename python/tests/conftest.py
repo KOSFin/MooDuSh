@@ -31,7 +31,7 @@ class FakeConnection:
     def transaction(self, **kwargs) -> FakeTransaction:
         return FakeTransaction()
 
-    async def execute(self, sql: str, *args: Any) -> str:
+    async def execute(self, sql: str, *args: Any, timeout: float | None = None) -> str:
         self.executed.append((sql, args))
         if self._handler:
             res = self._handler('execute', sql, args)
@@ -69,7 +69,7 @@ class FakePool:
         self.conn = conn
 
     @asynccontextmanager
-    async def acquire(self):
+    async def acquire(self, *, timeout=None):
         yield self.conn
 
     async def close(self):
