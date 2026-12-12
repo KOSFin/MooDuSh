@@ -36,7 +36,7 @@ test('apply wrapper reports real partial counters, source and manual/auto envelo
  const context=vm.createContext({settings:{backend:{openedu:config}},ParamExtOpeneduUnknownCapture:w.ParamExtOpeneduUnknownCapture,locateQuestionBlock:()=>null,applyAnswersToQuestionInternal:q=>{q.applyResult={applied:2,total:3};return false;}});
  vm.runInContext(fragment('applyAnswersToQuestion'),context);
  context.applyAnswersToQuestion({applyMode:mode,matchSource:'course_fallback'},['a','b','c'],'set-all');await w.ParamExtOpeneduUnknownCapture.flush('apply-events',config);
- assert.equal(calls[0].items,undefined);assert.deepEqual(calls[0].events[0],{courseId:'',questionType:'unknown',matchSource:'course_fallback',applyMode:mode,status:'partial',appliedCount:2,totalCount:3});d.window.close();
+ assert.equal(calls[0].items,undefined);assert.deepEqual(calls[0].events[0],{courseId:'',questionType:'unknown',matchSource:'course_fallback',applyMode:mode,status:'partial',appliedCount:2,totalCount:3,extensionVersion:'',failureReason:'partial_apply'});d.window.close();
  }
 });
 test('matching duplicate titles retain row and original ids and verify persisted postconditions',()=>{

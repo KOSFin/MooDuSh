@@ -844,7 +844,7 @@
     }
 
     function queryAnswers(options) {
-        const unique = compactAnswers(options).filter(o => o.inputType !== 'text');
+        const unique = compactAnswers(options).filter(o => o.inputType !== 'text' && o.inputType !== 'video-errors');
         if (unique.length <= (root.ParamExtOpeneduRules?.get().limits.maxAnswersPerQuestion || 80)) return unique.map(o => o.answerText);
         // Matching candidates are represented by their unique cells and titles, not M*N pairs.
         if (unique.every(o => ['matching-table', 'drag-matching-table', 'drag-table', 'drag-order', 'select'].includes(o.inputType))) {

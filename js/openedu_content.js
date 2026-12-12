@@ -849,11 +849,19 @@
         }
     }
 
+    function getExtensionVersion() {
+        try {
+            return String(chrome.runtime?.getManifest?.()?.version || '').trim();
+        } catch (_) {
+            return '';
+        }
+    }
+
     function getClientMeta() {
         const buildConfig = window.ParamExtBuildConfig || {};
         return {
             platform: 'openedu',
-            extensionVersion: chrome.runtime?.getManifest?.().version || 'unknown',
+            extensionVersion: getExtensionVersion() || 'unknown',
             buildId: String(buildConfig.buildId || 'local-dev'),
             parserVersion: OPENEDU_PARSER_VERSION,
             clientId: getClientId(),
@@ -1106,12 +1114,13 @@
 
     function enrichQuestionForV2(question) {
         const answers = Array.isArray(question?.options) ? question.options : [];
+        const isFreeTextOption = (option) => option.inputType === 'text' || option.inputType === 'video-errors';
         const stableAnswers = answers
-            .filter((option) => option.inputType !== 'text')
+            .filter((option) => !isFreeTextOption(option))
             .map((option) => sanitizeAnswerText(option.answerText))
             .filter(Boolean);
         const prompt = sanitizeQuestionPromptText(question?.prompt || '', stableAnswers);
-        const hasText = answers.some((option) => option.inputType === 'text');
+        const hasText = answers.some((option) => isFreeTextOption(option));
         const hasCheckbox = answers.some((option) => option.inputType === 'checkbox');
         const hasRadio = answers.some((option) => option.inputType === 'radio');
         const hasDragTable = answers.some((option) => option.inputType === 'drag-table' || option.inputType === 'matching-table');
@@ -1876,8 +1885,8 @@
             return true;
         }
         if (
-            root.matches('.matching_table, .adv-app[data-type="MatchingTableVueApp"]')
-            || root.querySelector('.matching_table table.conf-table, .adv-app[data-type="MatchingTableVueApp"] table.matching-table')
+            root.matches('.matching_table, .adv-app[data-type="MatchingTableVueApp"], .adv-app[data-type="VideoErrorsApp"]')
+            || root.querySelector('.matching_table table.conf-table, .adv-app[data-type="MatchingTableVueApp"] table.matching-table, .adv-app[data-type="VideoErrorsApp"] .video-errors-find-block, .adv-app[data-type="VideoErrorsApp"] .video-error')
         ) {
             return true;
         }
@@ -1988,6 +1997,11 @@
         const matchingTableRoot = findMatchingTableProblemRoot(control);
         if (matchingTableRoot) {
             return matchingTableRoot;
+        }
+
+        const videoErrorsRoot = findVideoErrorsProblemRoot(control);
+        if (videoErrorsRoot) {
+            return videoErrorsRoot;
         }
 
         const tableRoot = findTableQuestionRoot(control);
@@ -2298,6 +2312,346 @@
         return node.matches('.matching_table')
             && Boolean(node.querySelector('table.conf-table td.conf-answers-place[id]'))
             && Boolean(node.querySelector('.conf-item.conf-draggable[id], .conf-item[id]'));
+    }
+
+    const ADV_APP_LOADING_SPINNER_SELECTOR = '.loadingspinner, .initial-load-spinner';
+    const ADV_APP_RESYNC_DELAYS_MS = [450, 1000, 2000, 3500, 5000];
+    let advAppResyncTimer = 0;
+    let advAppResyncAttempts = 0;
+
+    function hasVisibleLoadingSpinner(scope) {
+        if (!(scope instanceof Element)) {
+            return false;
+        }
+        return Array.from(scope.querySelectorAll(ADV_APP_LOADING_SPINNER_SELECTOR)).some((spinner) => (
+            spinner instanceof Element
+            && !spinner.hidden
+            && !spinner.classList.contains('is-hidden')
+            && spinner.getAttribute('aria-hidden') !== 'true'
+        ));
+    }
+
+    function isDomVideoErrorsApp(node) {
+        if (!(node instanceof HTMLElement)) {
+            return false;
+        }
+        if (!node.matches('.adv-app[data-type="VideoErrorsApp"]')) {
+            return false;
+        }
+        if (hasVisibleLoadingSpinner(node)) {
+            return false;
+        }
+        return Boolean(node.querySelector('.video-error, .video-errors-find-block, .add-error-button, .error-time-input, video'));
+    }
+
+    function isLoadingAdvAppElement(app) {
+        if (!(app instanceof Element) || !app.matches('.adv-app')) {
+            return false;
+        }
+        if (hasVisibleLoadingSpinner(app)) {
+            return true;
+        }
+        const dataType = String(app.getAttribute('data-type') || '').trim();
+        if (dataType === 'MatchingTableVueApp') {
+            if (isDomMatchingTableVueApp(app)) {
+                return false;
+            }
+            const initialData = parseOpenEduDataLiteral(app.getAttribute('data-initial-data') || '');
+            return !(initialData && typeof initialData === 'object' && Array.isArray(initialData.table) && Array.isArray(initialData.answers));
+        }
+        if (dataType === 'VideoErrorsApp') {
+            return !isDomVideoErrorsApp(app);
+        }
+        return false;
+    }
+
+    function isLoadingAdvApp(node) {
+        if (!(node instanceof Element)) {
+            return false;
+        }
+        if (node.matches('.adv-app')) {
+            return isLoadingAdvAppElement(node);
+        }
+        if (Array.from(node.querySelectorAll('.adv-app')).some((app) => isLoadingAdvAppElement(app))) {
+            return true;
+        }
+        const ownApp = node.closest('.adv-app');
+        if (ownApp instanceof Element && isLoadingAdvAppElement(ownApp)) {
+            return true;
+        }
+        const isBackingTextOnly = (
+            node.matches('input[type="text"], textarea, .capa_inputtype, .wrapper-problem-response')
+            && !node.querySelector('input[type="radio"], input[type="checkbox"], select')
+        );
+        if (isBackingTextOnly) {
+            const boundary = node.closest('.problem') || node.closest(PROBLEM_BOUNDARY_SELECTOR);
+            if (boundary instanceof Element && boundary !== node && Array.from(boundary.querySelectorAll('.adv-app')).some((app) => isLoadingAdvAppElement(app))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function hasAnyLoadingAdvApp() {
+        const docs = getSearchDocuments();
+        for (const doc of docs) {
+            const apps = doc.querySelectorAll?.('.adv-app') || [];
+            for (const app of apps) {
+                if (isLoadingAdvAppElement(app)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    function scheduleAdvAppResync(source) {
+        if (cyclesStopped || advAppResyncTimer) {
+            return;
+        }
+        if (!hasAnyLoadingAdvApp()) {
+            advAppResyncAttempts = 0;
+            return;
+        }
+        if (advAppResyncAttempts >= ADV_APP_RESYNC_DELAYS_MS.length) {
+            return;
+        }
+        const delayMs = ADV_APP_RESYNC_DELAYS_MS[advAppResyncAttempts];
+        advAppResyncAttempts += 1;
+        advAppResyncTimer = setTimeout(() => {
+            advAppResyncTimer = 0;
+            if (cyclesStopped) {
+                return;
+            }
+            if (!hasAnyLoadingAdvApp()) {
+                advAppResyncAttempts = 0;
+                scheduleCycle(true, source || 'adv-app-mounted', { allowNetwork: true });
+                return;
+            }
+            scheduleCycle(true, 'adv-app-poll', { allowNetwork: true });
+            scheduleAdvAppResync(source);
+        }, delayMs);
+    }
+
+    function findVideoErrorsAppInSubtree(scope) {
+        if (!(scope instanceof HTMLElement)) {
+            return null;
+        }
+        if (isDomVideoErrorsApp(scope)) {
+            return scope;
+        }
+        const found = Array.from(scope.querySelectorAll('.adv-app[data-type="VideoErrorsApp"]'))
+            .find((el) => isDomVideoErrorsApp(el));
+        return found instanceof HTMLElement ? found : null;
+    }
+
+    function getVideoErrorsAppInput(root, app) {
+        const container = app?.closest?.(PROBLEM_BOUNDARY_SELECTOR) || root?.closest?.(PROBLEM_BOUNDARY_SELECTOR) || root;
+        if (!(container instanceof HTMLElement)) {
+            return null;
+        }
+        const candidates = Array.from(container.querySelectorAll('.wrapper-problem-response .capa_inputtype input[type="text"], .capa_inputtype.textline input[type="text"], input[type="text"], textarea'));
+        for (const input of candidates) {
+            if (!(input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement)) {
+                continue;
+            }
+            if (app && app.contains(input)) {
+                continue;
+            }
+            const name = normalizeText(input.name || '');
+            const id = normalizeText(input.id || '');
+            if (name === 'problem_id' || id === 'problem_id') {
+                continue;
+            }
+            return input;
+        }
+        return null;
+    }
+
+    function getVideoErrorsAppData(root) {
+        if (!(root instanceof HTMLElement)) {
+            return null;
+        }
+        let app = findVideoErrorsAppInSubtree(root);
+        if (!app) {
+            const container = root.closest(PROBLEM_BOUNDARY_SELECTOR);
+            if (container instanceof HTMLElement && container !== root) {
+                app = findVideoErrorsAppInSubtree(container);
+            }
+        }
+        if (!app) {
+            return null;
+        }
+        const container = app.closest(PROBLEM_BOUNDARY_SELECTOR) || root;
+        const input = getVideoErrorsAppInput(container, app);
+        return { app, input, container };
+    }
+
+    function findVideoErrorsProblemRoot(control) {
+        if (!(control instanceof Element)) {
+            return null;
+        }
+        const ownApp = control.closest('.adv-app[data-type="VideoErrorsApp"]');
+        if (ownApp instanceof HTMLElement) {
+            const container = ownApp.closest(PROBLEM_BOUNDARY_SELECTOR) || ownApp;
+            return isDomVideoErrorsApp(ownApp) ? container : null;
+        }
+        if (control instanceof HTMLInputElement && control.type === 'text') {
+            const boundary = control.closest(PROBLEM_BOUNDARY_SELECTOR);
+            if (boundary instanceof HTMLElement && findVideoErrorsAppInSubtree(boundary)) {
+                return boundary;
+            }
+        }
+        return null;
+    }
+
+    function parseVideoErrorsPayloadEntries(raw) {
+        const parsed = typeof raw === 'string' ? parseOpenEduDataLiteral(raw) : raw;
+        if (!parsed || typeof parsed !== 'object') {
+            return [];
+        }
+        let list = null;
+        if (Array.isArray(parsed)) {
+            list = parsed;
+        } else if (Array.isArray(parsed.answer)) {
+            list = parsed.answer;
+        } else if (Array.isArray(parsed.errors)) {
+            list = parsed.errors;
+        } else if (Array.isArray(parsed.items)) {
+            list = parsed.items;
+        } else if (parsed.answer && typeof parsed.answer === 'object' && Array.isArray(parsed.answer.errors)) {
+            list = parsed.answer.errors;
+        } else if ('time' in parsed || 'type' in parsed || 'category' in parsed || 'errorType' in parsed) {
+            list = [parsed];
+        }
+        if (!Array.isArray(list)) {
+            return [];
+        }
+        return list
+            .filter((item) => item && typeof item === 'object')
+            .map((item) => ({
+                time: item.time ?? item.timestamp ?? item.seconds ?? item.sec ?? null,
+                type: item.type ?? item.category ?? item.errorType ?? item.error_type ?? item.error ?? item.value ?? item.label ?? ''
+            }))
+            .filter((entry) => entry.time !== null || String(entry.type || '').trim() !== '');
+    }
+
+    function extractVideoErrorsDomEntries(app) {
+        if (!(app instanceof HTMLElement)) {
+            return [];
+        }
+        const rows = Array.from(app.querySelectorAll('.video-error'));
+        const entries = [];
+        rows.forEach((row) => {
+            const range = row.querySelector('input[type="range"].error-time-input, input[type="range"]');
+            const select = row.querySelector('.type-error select, select');
+            const selectedOption = select instanceof HTMLSelectElement
+                ? Array.from(select.options || []).find((opt) => opt.selected && !isSelectPlaceholderOption(opt))
+                : null;
+            const categoryText = selectedOption ? (getSelectOptionAnswerText(selectedOption) || collapseWhitespace(selectedOption.value || '')) : '';
+            if (!categoryText) {
+                return;
+            }
+            const rawTime = range instanceof HTMLInputElement ? String(range.value || '').trim() : '';
+            const numericTime = rawTime !== '' && Number.isFinite(Number(rawTime)) ? Number(rawTime) : rawTime;
+            entries.push({
+                time: numericTime,
+                type: categoryText
+            });
+        });
+        return entries;
+    }
+
+    function buildVideoErrorsAppOptions(root) {
+        const videoData = getVideoErrorsAppData(root);
+        if (!videoData) {
+            return [];
+        }
+        const rawInputVal = String(videoData.input?.value || '').trim();
+        let answerText = rawInputVal;
+        if (!answerText) {
+            const domEntries = extractVideoErrorsDomEntries(videoData.app);
+            if (domEntries.length > 0) {
+                answerText = JSON.stringify(domEntries);
+            }
+        }
+        const input = videoData.input;
+        const inputId = input?.id || '';
+        const inputName = String(input?.name || '').trim();
+        const markedState = input ? getOptionMarkedState(null, input) : null;
+        const hasIncorrectDomRow = Boolean(videoData.app.querySelector('.video-error.incorrect'));
+        const isCorrect = markedState === true || isQuestionCorrect(root);
+        const isIncorrect = markedState === false || (!isCorrect && hasIncorrectDomRow && answerText.length > 0);
+        return [{
+            answerKey: buildAnswerKey(answerText, input, 0),
+            answerText,
+            selected: answerText.length > 0,
+            correct: isCorrect,
+            incorrect: isIncorrect,
+            answerAliases: [],
+            inputId,
+            inputName,
+            groupKey: inputName ? ('video-errors:' + inputName) : 'video-errors',
+            groupPath: '',
+            inputPath: input ? buildElementPath(root, input) : '',
+            inputType: 'video-errors'
+        }];
+    }
+
+    function getVideoErrorsAppPrompt(root) {
+        const videoData = getVideoErrorsAppData(root);
+        if (!videoData) {
+            return '';
+        }
+        const scope = videoData.container || root;
+        const clone = scope.cloneNode(true);
+        if (!(clone instanceof HTMLElement)) {
+            return '';
+        }
+        clone.querySelectorAll([
+            '.video-errors-find-block',
+            '.video-error',
+            '.add-error-block',
+            '.rightAnswerContainer',
+            '.problemVersion',
+            '.wrapper-problem-response',
+            '.action',
+            '.notification',
+            '.solution-span',
+            '.problem-progress',
+            'video',
+            'select',
+            'input',
+            'button',
+            'script',
+            'style'
+        ].join(',')).forEach((node) => node.remove());
+
+        const sourceVideo = clone.querySelector('.video-errors-source-video');
+        if (sourceVideo instanceof HTMLElement) {
+            const paragraphs = Array.from(sourceVideo.querySelectorAll('p'))
+                .map((p) => normalizePromptCandidateText(promptTextOf(p)))
+                .filter(Boolean);
+            if (paragraphs.length > 0) {
+                return mergePromptWithAdjacentContext(root, collapseWhitespace(paragraphs.join(' ')));
+            }
+        }
+
+        const direct = getFirstPromptCandidate(clone, [
+            '.problem-group-label',
+            'legend',
+            '.problem-header',
+            '.problem-title',
+            '.question-title',
+            'h2, h3, h4',
+            'p'
+        ]);
+        if (direct) {
+            return mergePromptWithAdjacentContext(root, direct);
+        }
+
+        const adj = getAdjacentOpeneduContextPrompt(root);
+        return adj || '';
     }
 
     function isDomMatchingTableVueApp(node) {
@@ -2819,7 +3173,25 @@
                 if (!(container instanceof HTMLElement) || seen.has(container)) {
                     return;
                 }
+                if (isLoadingAdvApp(container)) {
+                    return;
+                }
                 if (!getMatchingTableData(container)) {
+                    return;
+                }
+                seen.add(container);
+                result.push(container);
+            });
+
+            doc.querySelectorAll('.adv-app[data-type="VideoErrorsApp"]').forEach((node) => {
+                const container = node.closest(PROBLEM_BOUNDARY_SELECTOR) || node;
+                if (!(container instanceof HTMLElement) || seen.has(container)) {
+                    return;
+                }
+                if (isLoadingAdvApp(container)) {
+                    return;
+                }
+                if (!getVideoErrorsAppData(container)) {
                     return;
                 }
                 seen.add(container);
@@ -2831,9 +3203,15 @@
                 if (!isQuestionControl(control)) {
                     return;
                 }
+                if (isLoadingAdvApp(control)) {
+                    return;
+                }
 
                 const root = findQuestionRoot(control);
                 if (!(root instanceof HTMLElement) || seen.has(root)) {
+                    return;
+                }
+                if (isLoadingAdvApp(root)) {
                     return;
                 }
 
@@ -3703,6 +4081,9 @@
     }
 
     function getAnswerOptions(root) {
+        if (isLoadingAdvApp(root)) {
+            return [];
+        }
         const options = [];
         const matchingOptions = buildMatchingTableOptions(root);
         if (matchingOptions.length > 0) {
@@ -3712,6 +4093,11 @@
         const dragMatchingOptions = buildDragMatchingTableOptions(root);
         if (dragMatchingOptions.length > 0) {
             return dragMatchingOptions;
+        }
+
+        const videoErrorsOptions = buildVideoErrorsAppOptions(root);
+        if (videoErrorsOptions.length > 0) {
+            return videoErrorsOptions;
         }
 
         const usedKeys = new Set();
@@ -4482,6 +4868,291 @@
         return rawQuestions;
     }
 
+    function extractTextInputTrailingText(block) {
+        if (!(block instanceof HTMLElement) || block.closest('.inline-input-task')) {
+            return '';
+        }
+        const parts = [];
+        block.querySelectorAll('.trailing_text').forEach((node) => {
+            if (!(node instanceof Element)) {
+                return;
+            }
+            if (node.hidden || node.classList.contains('is-hidden') || node.getAttribute('aria-hidden') === 'true') {
+                return;
+            }
+            const candidate = normalizePromptCandidateText(textOf(node)) || normalizePromptLikeText(textOf(node));
+            if (candidate && !isPromptNoiseText(candidate) && !isGenericQuestionInstructionText(candidate)) {
+                parts.push(candidate);
+            }
+        });
+        return collapseWhitespace(parts.join(' '));
+    }
+
+    function extractBoundedTextInputContext(block, groupOptions) {
+        if (!(block instanceof HTMLElement) || block.closest('.inline-input-task')) {
+            return { localText: '', trailingText: '', stemText: '', marker: '', slotMarker: '' };
+        }
+        const trailingText = extractTextInputTrailingText(block);
+        const problemScope = block.closest('.problem') || block.closest(PROBLEM_BOUNDARY_SELECTOR);
+        const localBefore = [];
+        const localAfter = [];
+
+        let cursor = block;
+        while (cursor && cursor !== problemScope && cursor.parentElement) {
+            const parent = cursor.parentElement;
+            let sibling = cursor.previousSibling;
+            let steps = 0;
+            while (sibling && steps < 8) {
+                steps += 1;
+                if (sibling.nodeType === Node.TEXT_NODE) {
+                    const txt = normalizePromptLikeText(sibling.textContent || '');
+                    if (txt && !isPromptNoiseText(txt) && !isGenericQuestionInstructionText(txt)) {
+                        localBefore.unshift(txt);
+                    }
+                } else if (sibling instanceof Element) {
+                    if (
+                        sibling.matches('.wrapper-problem-response, ' + QUESTION_INPUT_SELECTOR)
+                        || Boolean(sibling.querySelector('.wrapper-problem-response, ' + QUESTION_INPUT_SELECTOR))
+                    ) {
+                        break;
+                    }
+                    if (!sibling.matches('.problem-progress, .action, .notification, .solution-span, script, style, button')) {
+                        const txt = normalizePromptCandidateText(promptTextOf(sibling)) || normalizePromptLikeText(promptTextOf(sibling));
+                        if (txt && !isPromptNoiseText(txt) && !isGenericQuestionInstructionText(txt)) {
+                            localBefore.unshift(txt);
+                            if (sibling.matches('p, li, div, h1, h2, h3, h4, blockquote')) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                sibling = sibling.previousSibling;
+            }
+            if (localBefore.length > 0) {
+                break;
+            }
+            if (!parent.matches('p, li, td, th, span, div') || parent === problemScope) {
+                break;
+            }
+            cursor = parent;
+        }
+
+        if (localBefore.length === 0) {
+            const cell = block.closest('td, th');
+            if (cell instanceof HTMLTableCellElement && cell.previousElementSibling instanceof HTMLTableCellElement) {
+                const cellText = normalizePromptCandidateText(promptTextOf(cell.previousElementSibling));
+                if (cellText) {
+                    localBefore.push(cellText);
+                }
+            }
+        }
+
+        let nextSib = block.nextSibling;
+        let nextSteps = 0;
+        while (nextSib && nextSteps < 4) {
+            nextSteps += 1;
+            if (nextSib.nodeType === Node.TEXT_NODE) {
+                const txt = normalizePromptLikeText(nextSib.textContent || '');
+                if (txt && !isPromptNoiseText(txt) && !isGenericQuestionInstructionText(txt)) {
+                    localAfter.push(txt);
+                }
+            } else if (nextSib instanceof Element) {
+                if (
+                    nextSib.matches('.wrapper-problem-response, .action, .notification, .solution-span, ' + QUESTION_INPUT_SELECTOR)
+                    || Boolean(nextSib.querySelector('.wrapper-problem-response, ' + QUESTION_INPUT_SELECTOR))
+                ) {
+                    break;
+                }
+                if (nextSib.matches('span, small, em, strong, b, i')) {
+                    const txt = normalizePromptCandidateText(promptTextOf(nextSib));
+                    if (txt) {
+                        localAfter.push(txt);
+                    }
+                } else {
+                    break;
+                }
+            }
+            nextSib = nextSib.nextSibling;
+        }
+
+        const localParts = [...localBefore];
+        if (trailingText && !localParts.some((p) => normalizeText(p).includes(normalizeText(trailingText)))) {
+            localParts.push(trailingText);
+        }
+        const afterJoined = collapseWhitespace(localAfter.join(' '));
+        if (afterJoined && !localParts.some((p) => normalizeText(p).includes(normalizeText(afterJoined)))) {
+            localParts.push(afterJoined);
+        }
+        const localText = collapseWhitespace(localParts.join(' '));
+
+        let stemText = '';
+        if (problemScope instanceof HTMLElement) {
+            const firstControl = problemScope.querySelector('.wrapper-problem-response, ' + QUESTION_INPUT_SELECTOR);
+            const candidates = Array.from(problemScope.querySelectorAll('p, blockquote, .problem-group-label, legend, .problem-header, h2, h3, h4'));
+            for (const candidate of candidates) {
+                if (!(candidate instanceof Element)) {
+                    continue;
+                }
+                if (candidate.closest('.wrapper-problem-response, .capa_inputtype, .action, .notification, .solution-span, p.answer, .answer')) {
+                    continue;
+                }
+                if (firstControl && (candidate.compareDocumentPosition(firstControl) & Node.DOCUMENT_POSITION_FOLLOWING) === 0) {
+                    continue;
+                }
+                const txt = normalizePromptCandidateText(promptTextOf(candidate));
+                if (txt && txt.length >= 4) {
+                    stemText = txt;
+                    break;
+                }
+            }
+            if (!stemText) {
+                const wrapper = problemScope.closest('[data-problem-id], .problems-wrapper, .xblock-student_view-problem');
+                if (wrapper instanceof HTMLElement) {
+                    stemText = getFirstPromptCandidate(wrapper, ['.problem-header', '.problem-title', '.question-title', 'h2, h3, h4']);
+                }
+            }
+        }
+
+        const responseEl = block.matches('.wrapper-problem-response') ? block : block.closest('.wrapper-problem-response');
+        const ariaLabel = collapseWhitespace(responseEl?.getAttribute?.('aria-label') || block.getAttribute('aria-label') || '');
+        const firstOpt = Array.isArray(groupOptions) ? groupOptions[0] : null;
+        const inputToken = String(firstOpt?.inputName || firstOpt?.inputId || '').trim();
+        const slotMatch = inputToken.match(/_(\d+_\d+)$/);
+        const slotMarker = slotMatch ? ('Поле ' + slotMatch[1]) : '';
+        const marker = ariaLabel || slotMarker;
+
+        return { localText, trailingText, stemText, marker, slotMarker };
+    }
+
+    function disambiguateMultiBlankTextQuestions(rawQuestions) {
+        const byProblem = new Map();
+        rawQuestions.forEach((item) => {
+            if (!item._isPureTextGroup || item._hasInlinePrompt || item._hasMultiPrompt) {
+                return;
+            }
+            const scope = item._textProblemScope || item.root;
+            if (!byProblem.has(scope)) {
+                byProblem.set(scope, []);
+            }
+            byProblem.get(scope).push(item);
+        });
+
+        byProblem.forEach((items) => {
+            const rebuildItemPrompt = (item, nextPrompt) => {
+                const cleanNext = sanitizeQuestionPromptText(nextPrompt, item._promptAnswerTexts || []);
+                if (!cleanNext || cleanNext === item.prompt) {
+                    return;
+                }
+                item.prompt = cleanNext;
+                item.signature = buildQuestionSignature(
+                    item.sourcePath,
+                    cleanNext,
+                    item.options,
+                    item._locationBucket || 0,
+                    item._groupId || ''
+                );
+                item.questionKeyBase = buildStableQuestionKeyBase({
+                    sourcePath: item.sourcePath,
+                    prompt: normalizeQuestionOptionText(cleanNext) || cleanNext,
+                    answerTexts: [],
+                    choiceCount: item.options.length,
+                    textInputCount: item.options.length,
+                    allowsMultipleAnswers: item.allowsMultipleAnswers
+                });
+            };
+
+            if (items.length === 1) {
+                const single = items[0];
+                if (!single.prompt || single.prompt.length < 4) {
+                    const ctx = single._textBlankCtx || {};
+                    const parts = [];
+                    if (ctx.stemText) parts.push(ctx.stemText);
+                    if (ctx.localText && !parts.some((p) => normalizeText(p).includes(normalizeText(ctx.localText)))) {
+                        parts.push(ctx.localText);
+                    }
+                    const rescued = collapseWhitespace(parts.join(' — '));
+                    if (rescued) {
+                        rebuildItemPrompt(single, rescued);
+                    }
+                }
+                return;
+            }
+
+            const initialCounts = new Map();
+            items.forEach((item) => {
+                const norm = normalizeText(item.prompt || '');
+                initialCounts.set(norm, (initialCounts.get(norm) || 0) + 1);
+            });
+
+            const candidatePrompts = items.map((item) => {
+                const ctx = item._textBlankCtx || {};
+                const current = String(item.prompt || '').trim();
+                const currentNorm = normalizeText(current);
+                const stemNorm = normalizeText(ctx.stemText || '');
+                const trailingNorm = normalizeText(ctx.trailingText || '');
+                const localNorm = normalizeText(ctx.localText || '');
+                const needsEnrich = !current
+                    || current.length < 4
+                    || (initialCounts.get(currentNorm) || 0) > 1
+                    || (Boolean(stemNorm) && currentNorm === stemNorm)
+                    || (Boolean(trailingNorm) && !currentNorm.includes(trailingNorm))
+                    || (Boolean(localNorm) && !currentNorm.includes(localNorm));
+                if (!needsEnrich) {
+                    return current;
+                }
+                const parts = [];
+                const cleanPart = (val) => collapseWhitespace(String(val || '').replace(/^[\s—–\-:]+/, ''));
+                const pushPart = (val) => {
+                    const cleaned = cleanPart(val);
+                    if (!cleaned) return;
+                    const normVal = normalizeText(cleaned);
+                    if (!normVal) return;
+                    if (parts.some((p) => normalizeText(p).includes(normVal))) return;
+                    if (parts.length === 1 && normVal.includes(normalizeText(parts[0]))) {
+                        parts[0] = cleaned;
+                        return;
+                    }
+                    parts.push(cleaned);
+                };
+                const base = ctx.stemText || (current.length >= 4 ? current : '');
+                pushPart(base);
+                if (current.length >= 4) {
+                    pushPart(current);
+                }
+                pushPart(ctx.localText);
+                return collapseWhitespace(parts.join(' — ')) || current;
+            });
+
+            const afterCounts = new Map();
+            candidatePrompts.forEach((prompt) => {
+                const norm = normalizeText(prompt || '');
+                afterCounts.set(norm, (afterCounts.get(norm) || 0) + 1);
+            });
+
+            const usedFinalNorms = new Set();
+            items.forEach((item, idx) => {
+                let nextPrompt = candidatePrompts[idx] || '';
+                const norm = normalizeText(nextPrompt);
+                const ctx = item._textBlankCtx || {};
+                if (nextPrompt && ((afterCounts.get(norm) || 0) > 1 || usedFinalNorms.has(norm))) {
+                    let suffix = ctx.marker || ctx.slotMarker || ('Поле ' + String(idx + 1));
+                    let disambiguated = collapseWhitespace(nextPrompt + ' [' + suffix + ']');
+                    if (usedFinalNorms.has(normalizeText(disambiguated)) && ctx.slotMarker && ctx.slotMarker !== suffix) {
+                        disambiguated = collapseWhitespace(nextPrompt + ' [' + ctx.slotMarker + ']');
+                    }
+                    if (usedFinalNorms.has(normalizeText(disambiguated))) {
+                        disambiguated = collapseWhitespace(nextPrompt + ' [Поле ' + String(idx + 1) + ']');
+                    }
+                    nextPrompt = disambiguated;
+                }
+                if (nextPrompt) {
+                    usedFinalNorms.add(normalizeText(nextPrompt));
+                    rebuildItemPrompt(item, nextPrompt);
+                }
+            });
+        });
+    }
+
     function parseQuestions() {
         const blocks = getQuestionBlocks();
 
@@ -4539,10 +5210,16 @@
                     }
                 }
                 const contextualNearPrompt = nearPrompt ? mergePromptWithAdjacentContext(root, nearPrompt) : '';
+                const inlineInputPrompt = getInlineInputPrompt(groupRoot, groupOptions);
+                const multiInputPrompt = getMultiInputPrompt(groupRoot);
+                const videoErrorsPrompt = getVideoErrorsAppData(groupRoot) ? getVideoErrorsAppPrompt(groupRoot) : '';
+                const isVideoErrorsGroup = groupOptions.length > 0 && groupOptions.every((option) => option.inputType === 'video-errors');
+                const isPureTextGroup = groupOptions.length > 0 && groupOptions.every((option) => option.inputType === 'text');
                 const prompt = sanitizeQuestionPromptText(
                     (getMatchingTableData(groupRoot) ? getMatchingTablePrompt(groupRoot) : '')
-                        || getInlineInputPrompt(groupRoot, groupOptions)
-                        || getMultiInputPrompt(groupRoot)
+                        || videoErrorsPrompt
+                        || inlineInputPrompt
+                        || multiInputPrompt
                         || contextualNearPrompt
                         || getQuestionPrompt(groupRoot)
                         || fallbackPrompt,
@@ -4555,11 +5232,12 @@
                 const nodeSize = groupRoot.querySelectorAll('*').length;
                 const nodeDepth = getNodeDepth(groupRoot);
                 const allowsMultipleAnswers = questionAllowsMultipleAnswers(groupRoot);
+                const isFreeTextOption = (option) => option.inputType === 'text' || option.inputType === 'video-errors';
                 const stableAnswerTexts = groupOptions
-                    .filter((option) => option.inputType !== 'text')
+                    .filter((option) => !isFreeTextOption(option))
                     .map((option) => sanitizeAnswerText(normalizeQuestionOptionText(option.answerText) || String(option.answerText || '').trim()))
                     .filter(Boolean);
-                const textInputCount = groupOptions.filter((option) => option.inputType === 'text').length;
+                const textInputCount = groupOptions.filter((option) => isFreeTextOption(option)).length;
                 const questionKeyBase = buildStableQuestionKeyBase({
                     sourcePath,
                     prompt: normalizeQuestionOptionText(prompt) || prompt,
@@ -4598,10 +5276,21 @@
                     nodeSize,
                     nodeDepth,
                     sourcePath,
-                    orderIndex: (idx * 100) + groupIndex
+                    orderIndex: (idx * 100) + groupIndex,
+                    rawType: isVideoErrorsGroup ? 'video_errors_app' : '',
+                    _isPureTextGroup: isPureTextGroup,
+                    _hasInlinePrompt: Boolean(inlineInputPrompt),
+                    _hasMultiPrompt: Boolean(multiInputPrompt),
+                    _textProblemScope: isPureTextGroup ? (groupRoot.closest('.problem') || groupRoot.closest(PROBLEM_BOUNDARY_SELECTOR) || root) : null,
+                    _textBlankCtx: isPureTextGroup && !inlineInputPrompt ? extractBoundedTextInputContext(groupRoot, groupOptions) : null,
+                    _promptAnswerTexts: promptAnswerTexts,
+                    _locationBucket: locationBucket,
+                    _groupId: groupId
                 });
             });
         });
+
+        disambiguateMultiBlankTextQuestions(rawQuestions);
 
         const dedupedBySignature = new Map();
         const unsupportedByDocument = new Map();
@@ -4661,12 +5350,16 @@
                 hasVerifiedAnswer: item.hasVerifiedAnswer,
                 fromVirtualContent: Boolean(item.fromVirtualContent),
                 sourcePath: item.sourcePath,
-                orderIndex: item.orderIndex
+                orderIndex: item.orderIndex,
+                rawType: item.rawType || ''
             };
             question.courseId = getCourseRefForQuestion(question).courseId;
             return Object.assign(question, enrichQuestionForV2(question));
         });
         for (const container of document.querySelectorAll('.problems-wrapper, [data-problem-id]')) {
+            if (isLoadingAdvApp(container)) {
+                continue;
+            }
             globalThis.ParamExtOpeneduUnknownCapture?.inspectParsed(container, parsedQuestions.filter(q => container === q.root || container.contains(q.root)), settings?.backend?.openedu);
         }
         return parsedQuestions;
@@ -5750,17 +6443,31 @@
         return movedCount > 0;
     }
 
-    function resolveMatchingTargets(block, answers) {
+    function resolveMatchingTargets(block, answers, options) {
         const matchingData = getMatchingTableData(block);
         if (!matchingData || typeof openeduShared.buildMatchingTablePairs !== 'function') {
-            return [];
+            const empty = [];
+            empty.failureReason = 'missing_input';
+            return empty;
         }
+
+        const matchSource = String(options?.matchSource || '').trim().toLowerCase();
+        const strictTextOnly = Boolean(options?.strictTextOnly)
+            || matchSource === 'fingerprint'
+            || matchSource === 'course_fallback';
+        const normLoose = (val) => String(normalizeMatchingTargetKey(val) || '')
+            .replace(/[.,;!?…—–-]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
 
         const candidates = openeduShared.buildMatchingTablePairs(matchingData.initialData, {}, true);
         const byKey = new Map();
         const byText = new Map();
+        const byTextLoose = new Map();
+        const byRowLoose = new Map();
         const byAnswerTitle = new Map();
         const duplicateAnswerTitles = new Set();
+        const uniqueCellIds = new Set();
 
         candidates.forEach((candidate) => {
             const cellId = String(candidate.cellId || '').trim();
@@ -5770,13 +6477,39 @@
                 return;
             }
 
+            uniqueCellIds.add(cellId);
             const item = { cellId, answerId, answerText };
             item.answerTitle = String(candidate.answerTitle || '').trim();
             item.cellLabel = String(candidate.cellLabel || '').trim();
             byKey.set('match:' + cellId + ':' + answerId, item);
+
             const textKey = normalizeMatchingTargetKey(answerText);
             if (!byText.has(textKey)) byText.set(textKey, []);
             byText.get(textKey).push(item);
+
+            const pairKey = item.cellLabel && item.answerTitle
+                ? normalizeMatchingTargetKey(item.cellLabel + ': ' + item.answerTitle)
+                : textKey;
+            if (pairKey && pairKey !== textKey) {
+                if (!byText.has(pairKey)) byText.set(pairKey, []);
+                byText.get(pairKey).push(item);
+            }
+
+            const loosePairKey = normLoose(item.cellLabel && item.answerTitle ? (item.cellLabel + ': ' + item.answerTitle) : answerText);
+            if (loosePairKey) {
+                if (!byTextLoose.has(loosePairKey)) byTextLoose.set(loosePairKey, []);
+                byTextLoose.get(loosePairKey).push(item);
+            }
+
+            if (item.cellLabel && item.cellLabel.includes(' / ') && item.answerTitle) {
+                const rowOnly = item.cellLabel.split(' / ')[0].trim();
+                const rowLooseKey = normLoose(rowOnly + ': ' + item.answerTitle);
+                if (rowLooseKey) {
+                    if (!byRowLoose.has(rowLooseKey)) byRowLoose.set(rowLooseKey, []);
+                    byRowLoose.get(rowLooseKey).push(item);
+                }
+            }
+
             const answerTitleKey = normalizeMatchingTargetKey(item.answerTitle);
             if (answerTitleKey) {
                 if (byAnswerTitle.has(answerTitleKey)) {
@@ -5788,16 +6521,81 @@
         });
         duplicateAnswerTitles.forEach((key) => byAnswerTitle.delete(key));
 
+        const answerList = Array.isArray(answers) ? answers : [];
+        const requestedPairCounts = new Map();
+        answerList.forEach((answer) => {
+            const rawText = String(answer?.answerText || (typeof answer === 'string' ? answer : '') || '').trim();
+            const explicitPair = answer?.cellLabel && answer?.answerTitle
+                ? (String(answer.cellLabel).trim() + ': ' + String(answer.answerTitle).trim())
+                : rawText;
+            const looseKey = normLoose(explicitPair);
+            if (looseKey) {
+                requestedPairCounts.set(looseKey, (requestedPairCounts.get(looseKey) || 0) + 1);
+            }
+        });
+        const remainingPairCounts = new Map(requestedPairCounts);
+
         const resolved = [];
         const seenTargets = new Set();
         const usedCells = new Set();
-        (Array.isArray(answers) ? answers : []).forEach((answer) => {
+        let ambiguousCount = 0;
+
+        answerList.forEach((answer) => {
             const rawKey = String(answer?.answerKey || '').trim();
-            const rawText = String(answer?.answerText || answer || '').trim();
+            const rawText = String(answer?.answerText || (typeof answer === 'string' ? answer : '') || '').trim();
+            const hasExplicitPair = Boolean(answer?.cellLabel && answer?.answerTitle);
+            const pairSource = hasExplicitPair
+                ? (String(answer.cellLabel).trim() + ': ' + String(answer.answerTitle).trim())
+                : rawText;
             const textKey = normalizeMatchingTargetKey(rawText);
+            const pairKey = normalizeMatchingTargetKey(pairSource);
+            const loosePairKey = normLoose(pairSource);
+            const remainingForPair = loosePairKey ? (remainingPairCounts.get(loosePairKey) || 1) : 1;
+            if (loosePairKey && remainingPairCounts.has(loosePairKey)) {
+                remainingPairCounts.set(loosePairKey, Math.max(0, remainingForPair - 1));
+            }
+
+            if (strictTextOnly) {
+                if (!pairKey && !loosePairKey) {
+                    return;
+                }
+                const rawCandidates = (byText.get(pairKey) || []).length > 0
+                    ? (byText.get(pairKey) || [])
+                    : ((byTextLoose.get(loosePairKey) || []).length > 0
+                        ? (byTextLoose.get(loosePairKey) || [])
+                        : (byRowLoose.get(loosePairKey) || []));
+                const available = rawCandidates.filter((item) => !seenTargets.has(item.cellId + '|' + item.answerId));
+
+                if (available.length === 0) {
+                    // If only answerTitle matches without cellLabel on a multi-cell table, treat as ambiguous instead of guessing.
+                    const titleOnlyKey = normalizeMatchingTargetKey(answer?.answerTitle || rawText);
+                    if (titleOnlyKey && uniqueCellIds.size > 1 && (byAnswerTitle.has(titleOnlyKey) || duplicateAnswerTitles.has(titleOnlyKey))) {
+                        ambiguousCount += 1;
+                    }
+                    return;
+                }
+
+                const unusedCellAvailable = available.filter((item) => !usedCells.has(item.cellId));
+                const pool = unusedCellAvailable.length > 0 ? unusedCellAvailable : available;
+                if (pool.length > 1 && pool.length > remainingForPair) {
+                    ambiguousCount += 1;
+                    return;
+                }
+
+                const match = pool[0];
+                const targetKey = match.cellId + '|' + match.answerId;
+                seenTargets.add(targetKey);
+                usedCells.add(match.cellId);
+                resolved.push(match);
+                return;
+            }
+
             const keyedMatch = byKey.get(rawKey);
-            const pairText = answer?.cellLabel && answer?.answerTitle ? normalizeMatchingTargetKey(answer.cellLabel + ': ' + answer.answerTitle) : textKey;
-            const textCandidates = byText.get(pairText) || [];
+            const textCandidates = (byText.get(pairKey) || []).length > 0
+                ? (byText.get(pairKey) || [])
+                : ((byTextLoose.get(loosePairKey) || []).length > 0
+                    ? (byTextLoose.get(loosePairKey) || [])
+                    : (byRowLoose.get(loosePairKey) || []));
             const textMatch = textCandidates.find(item => !seenTargets.has(item.cellId + '|' + item.answerId) && !usedCells.has(item.cellId))
                 || textCandidates.find(item => !seenTargets.has(item.cellId + '|' + item.answerId))
                 || byAnswerTitle.get(textKey);
@@ -5816,6 +6614,10 @@
             resolved.push(match);
         });
 
+        resolved.ambiguousCount = ambiguousCount;
+        resolved.failureReason = ambiguousCount > 0
+            ? 'table_mapping_ambiguous'
+            : (resolved.length === 0 ? 'no_targets_matched' : '');
         return resolved;
     }
 
@@ -5823,7 +6625,7 @@
         return (Array.isArray(answers) ? answers : [])
             .filter((answer) => {
                 if (answer && typeof answer === 'object') {
-                    return String(answer.answerKey || answer.answerText || answer.text || answer.value || '').trim();
+                    return String(answer.answerKey || answer.answerText || answer.answerTitle || answer.cellLabel || answer.text || answer.value || '').trim();
                 }
                 return String(answer || '').trim();
             }).length;
@@ -5831,20 +6633,51 @@
 
     function applyMatchingTableAnswers(block, question, answers, mode) {
         const matchingData = getMatchingTableData(block);
-        if (!matchingData) {
+        if (!matchingData || !matchingData.input) {
+            question.applyResult = { applied: 0, total: Math.max(1, countImportedAnswerTargets(answers)), failureReason: 'missing_input' };
+            return false;
+        }
+        if (matchingData.input.disabled) {
+            question.applyResult = { applied: 0, total: Math.max(1, countImportedAnswerTargets(answers)), failureReason: 'disabled_controls' };
             return false;
         }
 
-        const targets = resolveMatchingTargets(block, answers);
+        const requestedTargetCount = countImportedAnswerTargets(answers);
+        const targets = resolveMatchingTargets(block, answers, { matchSource: question?.matchSource || '' });
+        if (targets.failureReason === 'table_mapping_ambiguous') {
+            question.applyResult = {
+                applied: 0,
+                total: Math.max(1, requestedTargetCount),
+                failureReason: 'table_mapping_ambiguous'
+            };
+            debugSync('apply_answers_failed', {
+                reason: 'table_mapping_ambiguous',
+                questionKey: question?.questionKey || '',
+                matchSource: question?.matchSource || '',
+                requestedTargetCount,
+                resolvedTargetCount: targets.length,
+                ambiguousCount: targets.ambiguousCount || 0
+            });
+            return false;
+        }
         if (targets.length === 0) {
+            question.applyResult = {
+                applied: 0,
+                total: Math.max(1, requestedTargetCount),
+                failureReason: 'no_targets_matched'
+            };
             debugSync('apply_answers_failed', {
                 reason: 'matching_targets_not_resolved',
                 questionKey: question?.questionKey || ''
             });
             return false;
         }
-        const requestedTargetCount = countImportedAnswerTargets(answers);
         if (mode === 'set-all' && requestedTargetCount > targets.length) {
+            question.applyResult = {
+                applied: 0,
+                total: requestedTargetCount,
+                failureReason: 'no_targets_matched'
+            };
             debugSync('apply_answers_failed', {
                 reason: 'matching_targets_partially_resolved',
                 questionKey: question?.questionKey || '',
@@ -5910,15 +6743,41 @@
         matchingData.input.dispatchEvent(new Event('change', { bubbles: true }));
         matchingData.input.dispatchEvent(new Event('blur', { bubbles: true }));
         const visualSynced = syncMatchingTableVisualAnswers(matchingData, targets, mode, isSingleStringFormat);
-        const persisted = parseOpenEduDataLiteral(matchingData.input.value || '')?.answer || {};
+        const persistedParsed = parseOpenEduDataLiteral(matchingData.input.value || '');
+        const persisted = persistedParsed && typeof persistedParsed === 'object' && persistedParsed.answer && typeof persistedParsed.answer === 'object'
+            ? persistedParsed.answer
+            : {};
         const persistedHas = (cellId, answerId) => {
             const val = persisted[cellId];
             return Array.isArray(val) ? val.includes(answerId) : String(val || '').trim() === answerId;
         };
-        question.applyResult = { applied: targets.filter(t => persistedHas(t.cellId, t.answerId)).length, total: Math.max(targets.length, requestedTargetCount) };
+        const persistedApplied = targets.filter(t => persistedHas(t.cellId, t.answerId)).length;
+        const expectedTotal = Math.max(targets.length, requestedTargetCount);
+        const expectedPairsByCell = new Map();
+        targets.forEach((t) => {
+            if (!expectedPairsByCell.has(t.cellId)) expectedPairsByCell.set(t.cellId, new Set());
+            expectedPairsByCell.get(t.cellId).add(t.answerId);
+        });
+        const hasUnexpectedPersisted = mode === 'set-all' && Object.entries(persisted).some(([cellId, rawVal]) => {
+            const vals = Array.isArray(rawVal) ? rawVal.filter(Boolean) : (String(rawVal || '').trim() ? [String(rawVal).trim()] : []);
+            if (vals.length === 0) return false;
+            const expectedSet = expectedPairsByCell.get(cellId);
+            if (!expectedSet) return true;
+            return vals.some((id) => !expectedSet.has(id));
+        });
+        const readbackMismatch = persistedApplied < targets.length || hasUnexpectedPersisted;
+        const failureReason = readbackMismatch
+            ? 'table_readback_mismatch'
+            : (persistedApplied < expectedTotal ? 'partial_apply' : '');
+        question.applyResult = {
+            applied: readbackMismatch && hasUnexpectedPersisted ? Math.min(persistedApplied, Math.max(0, expectedTotal - 1)) : persistedApplied,
+            total: expectedTotal,
+            failureReason
+        };
         notifyQuestionAnswerChanged(block, matchingData.input);
         highlightQuestionBlock(block);
-        debugSync('apply_answers_success', {
+        debugSync(readbackMismatch ? 'apply_answers_failed' : 'apply_answers_success', {
+            reason: failureReason || undefined,
             questionKey: question?.questionKey || '',
             mode: matchingData.isLegacy ? 'legacy-matching-table' : 'matching-table',
             visualSynced,
@@ -5927,7 +6786,7 @@
                 answerKey: 'match:' + item.cellId + ':' + item.answerId
             }))
         });
-        return question.applyResult.applied === question.applyResult.total;
+        return !readbackMismatch && question.applyResult.applied === question.applyResult.total;
     }
 
     function updateDragMatchingTextarea(dragData) {
@@ -5974,6 +6833,7 @@
 
         const targets = resolveDragMatchingTargets(block, answers);
         if (targets.length === 0) {
+            question.applyResult = { applied: 0, total: Math.max(1, countImportedAnswerTargets(answers)), failureReason: 'no_targets_matched' };
             debugSync('apply_answers_failed', {
                 reason: 'drag_matching_targets_not_resolved',
                 questionKey: question?.questionKey || ''
@@ -6025,7 +6885,12 @@
 
         updateDragMatchingTextarea(dragData);
         const persisted = parseOpenEduDataLiteral(dragData.textarea?.value || '')?.answer || {};
-        question.applyResult = { applied: targets.filter(t => persisted[t.cellId]?.includes(t.answerId) && dragData.container.querySelector('#' + escapeSelector(t.cellId))?.contains(dragData.container.querySelector('#' + escapeSelector(t.answerId)))).length, total: Math.max(targets.length, countImportedAnswerTargets(answers)) };
+        const dragApplied = targets.filter(t => persisted[t.cellId]?.includes(t.answerId) && dragData.container.querySelector('#' + escapeSelector(t.cellId))?.contains(dragData.container.querySelector('#' + escapeSelector(t.answerId)))).length;
+        const dragTotal = Math.max(targets.length, countImportedAnswerTargets(answers));
+        const dragFailureReason = dragApplied < targets.length
+            ? 'table_readback_mismatch'
+            : (dragApplied < dragTotal ? 'partial_apply' : '');
+        question.applyResult = { applied: dragApplied, total: dragTotal, failureReason: dragFailureReason };
         highlightQuestionBlock(block);
         debugSync('apply_answers_success', {
             questionKey: question?.questionKey || '',
@@ -6051,6 +6916,7 @@
             ? orderedTargets
             : directTargets;
         if (targets.length === 0) {
+            question.applyResult = { applied: 0, total: Math.max(1, requestedCount), failureReason: 'no_targets_matched' };
             debugSync('apply_answers_failed', {
                 reason: 'select_targets_not_resolved',
                 questionKey: question?.questionKey || ''
@@ -6072,6 +6938,7 @@
         });
 
         if (targetsBySelect.size === 0) {
+            question.applyResult = { applied: 0, total: Math.max(1, requestedCount), failureReason: 'missing_input' };
             debugSync('apply_answers_failed', {
                 reason: 'select_not_found',
                 questionKey: question?.questionKey || ''
@@ -6080,7 +6947,12 @@
         }
 
         let appliedCount = 0;
+        let disabledSelects = 0;
         targetsBySelect.forEach((selectTargets, select) => {
+            if (select.disabled) {
+                disabledSelects += 1;
+                return;
+            }
             const targetValues = new Set();
             const targetTexts = new Set();
             selectTargets.forEach((target) => {
@@ -6144,7 +7016,13 @@
                 .filter(Boolean)
         );
         const totalSelects = questionSelectKeys.size || targetsBySelect.size;
-        question.applyResult = { applied: appliedCount, total: Math.max(targetsBySelect.size, totalSelects) };
+        const expectedSelects = Math.max(targetsBySelect.size, totalSelects);
+        const selectFailureReason = appliedCount === expectedSelects
+            ? ''
+            : (appliedCount > 0
+                ? 'partial_apply'
+                : (disabledSelects > 0 && disabledSelects === targetsBySelect.size ? 'disabled_controls' : 'no_targets_matched'));
+        question.applyResult = { applied: appliedCount, total: expectedSelects, failureReason: selectFailureReason };
         if (appliedCount !== question.applyResult.total) {
             debugSync('apply_answers_failed', {
                 reason: 'select_option_not_found',
@@ -6166,17 +7044,205 @@
         return true;
     }
 
+    function applyVideoErrorsAppAnswers(block, question, answers, mode) {
+        const videoData = getVideoErrorsAppData(block);
+        if (!videoData) {
+            question.applyResult = { applied: 0, total: 1, failureReason: 'unsupported_widget' };
+            return false;
+        }
+        if (!(videoData.input instanceof HTMLInputElement || videoData.input instanceof HTMLTextAreaElement)) {
+            question.applyResult = { applied: 0, total: 1, failureReason: 'missing_input' };
+            return false;
+        }
+        if (videoData.input.disabled) {
+            question.applyResult = { applied: 0, total: 1, failureReason: 'disabled_controls' };
+            return false;
+        }
+
+        const requested = Array.isArray(answers) ? answers : [answers];
+        let rawPayload = '';
+        for (const item of requested) {
+            if (item && typeof item === 'object' && 'answerText' in item) {
+                const candidate = String(item.answerText ?? '').trim();
+                if (candidate) {
+                    rawPayload = candidate;
+                    break;
+                }
+            } else if (item && typeof item === 'object' && ('time' in item || 'type' in item || 'category' in item)) {
+                rawPayload = JSON.stringify(requested);
+                break;
+            } else {
+                const candidate = String(item ?? '').trim();
+                if (candidate) {
+                    rawPayload = candidate;
+                    break;
+                }
+            }
+        }
+        if (!rawPayload) {
+            question.applyResult = { applied: 0, total: 1, failureReason: 'no_targets_matched' };
+            return false;
+        }
+
+        const entries = parseVideoErrorsPayloadEntries(rawPayload);
+        const serializedValue = rawPayload;
+
+        setNativeInputValue(videoData.input, serializedValue);
+        videoData.input.dispatchEvent(new Event('input', { bubbles: true }));
+        videoData.input.dispatchEvent(new Event('change', { bubbles: true }));
+        videoData.input.dispatchEvent(new Event('blur', { bubbles: true }));
+
+        let syncedEntries = 0;
+        let domRows = Array.from(videoData.app.querySelectorAll('.video-error'));
+        if (entries.length > 0) {
+            const addBtn = videoData.app.querySelector('.add-error-button');
+            if (addBtn instanceof HTMLElement && domRows.length < entries.length) {
+                const toAdd = Math.min(20, entries.length - domRows.length);
+                for (let i = 0; i < toAdd; i += 1) {
+                    const beforeCount = domRows.length;
+                    addBtn.click();
+                    domRows = Array.from(videoData.app.querySelectorAll('.video-error'));
+                    if (domRows.length <= beforeCount) {
+                        break;
+                    }
+                }
+            }
+            if (mode === 'set-all' && domRows.length > entries.length) {
+                const toRemove = Math.min(20, domRows.length - entries.length);
+                for (let i = 0; i < toRemove; i += 1) {
+                    const extraRow = domRows[domRows.length - 1];
+                    const removeBtn = extraRow?.querySelector?.('.remove-button');
+                    if (!(removeBtn instanceof HTMLElement)) {
+                        break;
+                    }
+                    const beforeCount = domRows.length;
+                    removeBtn.click();
+                    domRows = Array.from(videoData.app.querySelectorAll('.video-error'));
+                    if (domRows.length >= beforeCount) {
+                        break;
+                    }
+                }
+            }
+
+            if (domRows.length > 0) {
+                const pairCount = Math.min(entries.length, domRows.length);
+                for (let i = 0; i < pairCount; i += 1) {
+                    const entry = entries[i];
+                    const row = domRows[i];
+                    const range = row.querySelector('input[type="range"].error-time-input, input[type="range"]');
+                    const select = row.querySelector('.type-error select, select');
+
+                    let rangeOk = true;
+                    if (entry.time !== null && entry.time !== undefined && String(entry.time).trim() !== '' && range instanceof HTMLInputElement) {
+                        if (range.disabled) {
+                            rangeOk = false;
+                        } else {
+                            setNativeInputValue(range, String(entry.time));
+                            range.dispatchEvent(new Event('input', { bubbles: true }));
+                            range.dispatchEvent(new Event('change', { bubbles: true }));
+                            range.dispatchEvent(new Event('blur', { bubbles: true }));
+                            rangeOk = String(range.value) === String(entry.time) || Number(range.value) === Number(entry.time);
+                        }
+                    }
+
+                    let selectOk = true;
+                    const expectedType = normalizeText(entry.type || '');
+                    if (expectedType && select instanceof HTMLSelectElement) {
+                        if (select.disabled) {
+                            selectOk = false;
+                        } else {
+                            const optionNodes = Array.from(select.options || []).filter((o) => o instanceof HTMLOptionElement && !isSelectPlaceholderOption(o));
+                            const matchedOption = optionNodes.find((o) => (
+                                normalizeText(o.value || '') === expectedType
+                                || normalizeText(getSelectOptionAnswerText(o)) === expectedType
+                            )) || null;
+                            if (!matchedOption) {
+                                selectOk = false;
+                            } else {
+                                select.value = matchedOption.value;
+                                matchedOption.selected = true;
+                                select.dispatchEvent(new Event('input', { bubbles: true }));
+                                select.dispatchEvent(new Event('change', { bubbles: true }));
+                                select.dispatchEvent(new Event('blur', { bubbles: true }));
+                                selectOk = matchedOption.selected || select.value === matchedOption.value;
+                            }
+                        }
+                    }
+
+                    if (rangeOk && selectOk) {
+                        syncedEntries += 1;
+                    }
+                }
+            }
+        }
+
+        // Re-ensure backing input retained the serialized payload if no Vue listener rewrote it.
+        if (!String(videoData.input.value || '').trim()) {
+            setNativeInputValue(videoData.input, serializedValue);
+            videoData.input.dispatchEvent(new Event('input', { bubbles: true }));
+            videoData.input.dispatchEvent(new Event('change', { bubbles: true }));
+            videoData.input.dispatchEvent(new Event('blur', { bubbles: true }));
+        }
+
+        const inputPersisted = String(videoData.input.value || '').trim().length > 0;
+        notifyQuestionAnswerChanged(block, videoData.input);
+
+        if (entries.length > 0 && domRows.length > 0) {
+            const applied = inputPersisted ? syncedEntries : 0;
+            const total = entries.length;
+            const failureReason = applied === total
+                ? ''
+                : (applied > 0 ? 'partial_apply' : 'no_targets_matched');
+            question.applyResult = { applied, total, failureReason };
+            if (applied === total) {
+                highlightQuestionBlock(block);
+            }
+            return applied === total;
+        }
+
+        const applied = inputPersisted && videoData.input.value.trim() === serializedValue ? 1 : 0;
+        question.applyResult = {
+            applied,
+            total: 1,
+            failureReason: applied === 1 ? '' : 'no_targets_matched'
+        };
+        if (applied === 1) {
+            highlightQuestionBlock(block);
+        }
+        return applied === 1;
+    }
+
     function applyAnswersToQuestion(question, answers, mode) {
         let ok = false;
-        question.applyResult = { applied: 0, total: Math.max(1, (Array.isArray(answers) ? answers : [answers]).length) };
+        question.applyResult = { applied: 0, total: Math.max(1, (Array.isArray(answers) ? answers : [answers]).length), failureReason: '' };
         try { ok = applyAnswersToQuestionInternal(question, answers, mode); return ok; }
         finally {
             const result = question.applyResult;
             const status = result.applied >= result.total && ok ? 'full' : result.applied ? 'partial' : 'failed';
+            const allowedReasons = new Set([
+                'no_targets_matched',
+                'partial_apply',
+                'disabled_controls',
+                'table_mapping_ambiguous',
+                'table_readback_mismatch',
+                'missing_input',
+                'unsupported_widget'
+            ]);
+            const rawReason = String(result.failureReason || '').trim().toLowerCase();
+            const failureReason = status === 'full'
+                ? ''
+                : (allowedReasons.has(rawReason)
+                    ? rawReason
+                    : (status === 'partial' ? 'partial_apply' : 'no_targets_matched'));
+            const extensionVersion = (typeof getExtensionVersion === 'function'
+                ? getExtensionVersion()
+                : String(globalThis.chrome?.runtime?.getManifest?.()?.version || '')).trim();
+            const questionType = question.questionType || question.type || 'unknown';
             globalThis.ParamExtOpeneduUnknownCapture?.enqueue('apply-events', {
-                courseId: question.courseId || '', questionType: question.questionType || question.type || 'unknown',
+                courseId: question.courseId || '', questionType,
                 matchSource: ['exact', 'fingerprint', 'course_fallback', 'local'].includes(question.matchSource) ? question.matchSource : 'local', applyMode: question.applyMode === 'auto' ? 'auto' : 'manual', status,
-                appliedCount: result.applied, totalCount: result.total
+                appliedCount: result.applied, totalCount: result.total,
+                extensionVersion, failureReason
             }, settings?.backend?.openedu);
             if (typeof failedApplyQuestionKeys !== 'undefined') {
                 if (status === 'full') {
@@ -6188,7 +7254,9 @@
             }
             if (status !== 'full') {
                 const block = locateQuestionBlock(question);
-                globalThis.ParamExtOpeneduUnknownCapture?.capture(block, block?.querySelector('table') ? 'complex_table' : 'apply_failed', settings?.backend?.openedu);
+                const isRealTable = ['drag_table', 'drag_order', 'matching_table'].includes(questionType)
+                    || Boolean(block?.querySelector?.('table.matching-table, table.conf-table, table.drag-table, table.answerPlaceStudent, table input, table select'));
+                globalThis.ParamExtOpeneduUnknownCapture?.capture(block, isRealTable ? 'complex_table' : 'apply_failed', settings?.backend?.openedu);
             }
         }
     }
@@ -6196,6 +7264,7 @@
     function applyAnswersToQuestionInternal(question, answers, mode) {
         const block = locateQuestionBlock(question);
         if (!block) {
+            question.applyResult = { applied: 0, total: Math.max(1, (Array.isArray(answers) ? answers : [answers]).length), failureReason: 'missing_input' };
             debugSync('apply_answers_failed', {
                 reason: 'question_block_not_found',
                 questionKey: question?.questionKey || ''
@@ -6211,6 +7280,10 @@
             return applyDragMatchingTableAnswers(block, question, answers, mode);
         }
 
+        if (typeof getVideoErrorsAppData === 'function' && getVideoErrorsAppData(block)) {
+            return applyVideoErrorsAppAnswers(block, question, answers, mode);
+        }
+
         const hasSelectOption = Array.isArray(question?.options)
             && question.options.some(option => option.inputType === 'select');
         if (hasSelectOption) return applySelectAnswers(block, question, answers, mode);
@@ -6219,10 +7292,17 @@
         if (textInputs.length) {
             const requested = Array.isArray(answers) ? answers : [answers];
             let applied = 0;
+            let disabledCount = 0;
+            let nonEmptyRequested = 0;
             textInputs.forEach((input, index) => {
                 const target = requested[index];
                 const value = String(target?.answerText ?? target ?? '').trim();
                 if (!value) return;
+                nonEmptyRequested += 1;
+                if (input.disabled || input.readOnly) {
+                    disabledCount += 1;
+                    return;
+                }
                 setNativeInputValue(input, value);
                 input.dispatchEvent(new Event('input', { bubbles: true }));
                 input.dispatchEvent(new Event('change', { bubbles: true }));
@@ -6230,7 +7310,12 @@
                 notifyQuestionAnswerChanged(block, input);
                 if (input.value === value) applied++;
             });
-            question.applyResult = { applied, total: textInputs.length };
+            const textFailureReason = applied === textInputs.length
+                ? ''
+                : (applied > 0
+                    ? 'partial_apply'
+                    : (disabledCount > 0 && disabledCount === nonEmptyRequested ? 'disabled_controls' : 'no_targets_matched'));
+            question.applyResult = { applied, total: textInputs.length, failureReason: textFailureReason };
             debugSync('apply_text_result', question.applyResult);
             return applied === textInputs.length;
         }
@@ -6238,6 +7323,7 @@
         const options = getAnswerOptions(block);
         const targets = resolveTargetOptions(options, answers);
         if (targets.length === 0) {
+            question.applyResult = { applied: 0, total: Math.max(1, countImportedAnswerTargets(answers)), failureReason: 'no_targets_matched' };
             debugSync('apply_answers_failed', {
                 reason: 'target_answers_not_resolved',
                 questionKey: question?.questionKey || '',
@@ -6257,13 +7343,22 @@
                 if (!input.disabled && !input.checked) input.click();
                 for (const event of ['input', 'change', 'blur']) input.dispatchEvent(new Event(event, { bubbles: true }));
             }
-            question.applyResult = { applied: inputs.filter(i => i.checked).length, total: Math.max(radioGroups.size, countImportedAnswerTargets(answers)) };
+            const applied = inputs.filter(i => i.checked).length;
+            const total = Math.max(radioGroups.size, countImportedAnswerTargets(answers));
+            const anyDisabledUnchecked = inputs.some(i => i.disabled && !i.checked);
+            const failureReason = applied === total
+                ? ''
+                : (inputs.length === 0
+                    ? 'missing_input'
+                    : (applied === 0 && anyDisabledUnchecked ? 'disabled_controls' : (applied > 0 ? 'partial_apply' : 'no_targets_matched')));
+            question.applyResult = { applied, total, failureReason };
             notifyQuestionAnswerChanged(block, inputs[0] || null);
             return question.applyResult.applied === question.applyResult.total;
         }
         if (!multi) {
             const input = findInputForOption(block, targets[0]);
             if (!(input instanceof HTMLInputElement)) {
+                question.applyResult = { applied: 0, total: 1, failureReason: 'missing_input' };
                 debugSync('apply_answers_failed', {
                     reason: 'input_not_found_single',
                     questionKey: question?.questionKey || '',
@@ -6277,9 +7372,14 @@
 
             if (!input.disabled && !input.checked) input.click();
             input.dispatchEvent(new Event('input', { bubbles: true }));
-            question.applyResult = { applied: Number(input.checked), total: 1 };
+            const applied = Number(input.checked);
+            question.applyResult = {
+                applied,
+                total: 1,
+                failureReason: applied === 1 ? '' : (input.disabled ? 'disabled_controls' : 'no_targets_matched')
+            };
             input.dispatchEvent(new Event('change', { bubbles: true }));
-                input.dispatchEvent(new Event('blur', { bubbles: true }));
+            input.dispatchEvent(new Event('blur', { bubbles: true }));
             notifyQuestionAnswerChanged(block, input);
             highlightQuestionBlock(block);
             debugSync('apply_answers_success', {
@@ -6302,6 +7402,7 @@
         });
 
         if (selectedInputs.size === 0) {
+            question.applyResult = { applied: 0, total: Math.max(1, targets.length), failureReason: 'missing_input' };
             debugSync('apply_answers_failed', {
                 reason: 'no_checkbox_inputs_resolved',
                 questionKey: question?.questionKey || ''
@@ -6323,7 +7424,18 @@
             });
         }
 
-        question.applyResult = { applied: [...selectedInputs].filter(i => i.checked).length, total: Math.max(targets.length, countImportedAnswerTargets(answers)) };
+        const checkboxApplied = [...selectedInputs].filter(i => i.checked).length;
+        const checkboxTotal = Math.max(targets.length, countImportedAnswerTargets(answers));
+        const anyDisabledCheckbox = [...selectedInputs].some(i => i.disabled && !i.checked);
+        question.applyResult = {
+            applied: checkboxApplied,
+            total: checkboxTotal,
+            failureReason: checkboxApplied === checkboxTotal
+                ? ''
+                : (checkboxApplied === 0 && anyDisabledCheckbox
+                    ? 'disabled_controls'
+                    : (checkboxApplied > 0 ? 'partial_apply' : 'no_targets_matched'))
+        };
         for (const input of selectedInputs) { input.dispatchEvent(new Event('input', { bubbles: true })); input.dispatchEvent(new Event('change', { bubbles: true })); input.dispatchEvent(new Event('blur', { bubbles: true })); }
         notifyQuestionAnswerChanged(block, selectedInputs.values().next().value || null);
         highlightQuestionBlock(block);
@@ -6915,14 +8027,14 @@
         }, 550);
     }
 
-    function areMatchingAnswersApplied(block, answers) {
+    function areMatchingAnswersApplied(block, answers, question) {
         const matchingData = getMatchingTableData(block);
         if (!matchingData) {
             return false;
         }
 
-        const targets = resolveMatchingTargets(block, answers);
-        if (targets.length === 0) {
+        const targets = resolveMatchingTargets(block, answers, { matchSource: question?.matchSource || '' });
+        if (targets.length === 0 || targets.failureReason === 'table_mapping_ambiguous') {
             return false;
         }
 
@@ -6935,6 +8047,19 @@
                 : (typeof rawVal === 'string' && rawVal.trim() ? [rawVal.trim()] : []);
             return selected.includes(target.answerId);
         });
+    }
+
+    function areVideoErrorsAnswersApplied(block, answers) {
+        const videoData = getVideoErrorsAppData(block);
+        if (!videoData || !(videoData.input instanceof HTMLInputElement || videoData.input instanceof HTMLTextAreaElement)) {
+            return false;
+        }
+        const requested = Array.isArray(answers) ? answers : [answers];
+        const expected = String(requested[0]?.answerText ?? requested[0] ?? '').trim();
+        if (!expected) {
+            return false;
+        }
+        return videoData.input.value.trim() === expected;
     }
 
     function resolveDragMatchingTargets(block, answers) {
@@ -7089,11 +8214,15 @@
         }
 
         if (getMatchingTableData(block)) {
-            return areMatchingAnswersApplied(block, answers);
+            return areMatchingAnswersApplied(block, answers, question);
         }
 
         if (getDragMatchingTableData(block)) {
             return areDragMatchingAnswersApplied(block, answers);
+        }
+
+        if (getVideoErrorsAppData(block)) {
+            return areVideoErrorsAnswersApplied(block, answers);
         }
 
         if (block.querySelector('select') instanceof HTMLSelectElement) {
@@ -7118,6 +8247,10 @@
         const dragData = getDragMatchingTableData(block);
         if (dragData?.textarea instanceof HTMLTextAreaElement) {
             return Boolean(dragData.textarea.disabled);
+        }
+        const videoData = getVideoErrorsAppData(block);
+        if (videoData?.input instanceof HTMLInputElement || videoData?.input instanceof HTMLTextAreaElement) {
+            return Boolean(videoData.input.disabled);
         }
         const controls = Array.from(block.querySelectorAll('input[type="radio"], input[type="checkbox"], input[type="text"], input[type="number"], select, textarea'));
         return controls.length > 0 && controls.every((ctrl) => Boolean(ctrl.disabled));
@@ -8766,6 +9899,13 @@
                 questions: summarizeQuestionsForDebug(questions)
             });
 
+            const hasLoadingWidgets = hasAnyLoadingAdvApp();
+            if (hasLoadingWidgets) {
+                scheduleAdvAppResync('adv-app-mounted');
+            } else {
+                advAppResyncAttempts = 0;
+            }
+
             if (questions.length === 0) {
                 const retainRenderedAnswers = typeof openeduShared.shouldRetainRenderedAnswers === 'function'
                     ? openeduShared.shouldRetainRenderedAnswers({
@@ -8780,10 +9920,11 @@
 
                 debugSync('cycle_no_questions', {
                     retainRenderedAnswers,
+                    hasLoadingWidgets,
                     usingTopIframeCache: Boolean(isTopFrame && topFrameIframeQuestions && topFrameIframeQuestions.length > 0)
                 });
 
-                if (isTopFrame && !hasTopFrameIframeQuestions()) {
+                if (isTopFrame && !hasTopFrameIframeQuestions() && !hasLoadingWidgets) {
                     refreshActiveSequenceTabForEmptySection('cycle-no-questions');
                 }
 
@@ -9524,8 +10665,48 @@
             return Boolean(node.querySelector(selector));
         };
 
+        const isAdvAppMountMutation = (mutation) => {
+            if (!mutation) {
+                return false;
+            }
+            const target = mutation.target;
+            const inAdvApp = target instanceof Element && Boolean(target.closest('.adv-app'));
+            if (mutation.type === 'childList') {
+                const spinnerRemoved = Array.from(mutation.removedNodes || []).some((node) => (
+                    node instanceof Element
+                    && (node.matches(ADV_APP_LOADING_SPINNER_SELECTOR) || Boolean(node.querySelector(ADV_APP_LOADING_SPINNER_SELECTOR)))
+                ));
+                const widgetMounted = Array.from(mutation.addedNodes || []).some((node) => (
+                    node instanceof Element
+                    && (
+                        node.matches('table.matching-table, .video-error, .video-errors-find-block, .adv-app')
+                        || Boolean(node.querySelector('table.matching-table, .video-error, .video-errors-find-block'))
+                    )
+                ));
+                if (spinnerRemoved || widgetMounted) {
+                    return true;
+                }
+                if (inAdvApp && (mutation.addedNodes.length > 0 || mutation.removedNodes.length > 0)) {
+                    const app = target.closest('.adv-app');
+                    if (app && !isLoadingAdvAppElement(app)) {
+                        return true;
+                    }
+                }
+            }
+            if (mutation.type === 'attributes' && target instanceof Element && target.matches(ADV_APP_LOADING_SPINNER_SELECTOR)) {
+                return true;
+            }
+            return false;
+        };
+
         const observer = new MutationObserver((mutations) => {
             for (const mutation of mutations) {
+                if (isAdvAppMountMutation(mutation)) {
+                    advAppResyncAttempts = 0;
+                    scheduleCycle(true, 'adv-app-mounted', { allowNetwork: true });
+                    return;
+                }
+
                 if (mutation.type === 'attributes') {
                     const node = mutation.target;
                     if (node instanceof Element && node.matches('.status, .message, .feedback, .choicegroup, .response-label, .sequence-navigation-tabs button, [data-problem-id]')) {

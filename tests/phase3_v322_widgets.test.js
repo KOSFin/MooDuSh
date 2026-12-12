@@ -1,0 +1,714 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { JSDOM } = require('jsdom');
+
+const openeduShared = require('../js/openedu_shared.js');
+const openeduParser = require('../js/openedu_parser.js');
+
+function loadOpeneduHarness(bodyHtml, options = {}) {
+    const url = options.url || 'https://courses.openedu.ru/xblock/block-v1:urfu+SoftSkills+fall_2026+type@vertical+block@34ffff8460e14adc882b0dd8665f9733';
+    const extVersion = options.extensionVersion || '3.2.1';
+    const dom = new JSDOM('<!doctype html><html><body>' + bodyHtml + '</body></html>', {
+        url,
+        runScripts: 'outside-only'
+    });
+    const w = dom.window;
+    w.TextEncoder = TextEncoder;
+    w.chrome = {
+        runtime: {
+            getManifest: () => ({ version: extVersion }),
+            onMessage: { addListener() {} },
+            sendMessage: async () => ({ ok: true, status: 200, json: {} })
+        },
+        storage: {
+            local: {
+                get: (_k, cb) => { cb?.({}); return Promise.resolve({}); },
+                set: (_o, cb) => { cb?.(); return Promise.resolve(); }
+            },
+            onChanged: { addListener() {} }
+        }
+    };
+    w.HTMLElement.prototype.getBoundingClientRect = () => ({ width: 800, height: 30, top: 0, left: 0 });
+
+    const capturedUnknowns = [];
+    const capturedApplyEvents = [];
+    const scheduledCycles = [];
+
+    const files = [
+        'platform_settings',
+        'openedu_rules_client',
+        'openedu_shared',
+        'openedu_course_api',
+        'openedu_parser',
+        'openedu_unknown_capture',
+        'openedu_content'
+    ];
+
+    for (const file of files) {
+        let code = fs.readFileSync(require.resolve('../js/' + file + '.js'), 'utf8');
+        if (file === 'openedu_content') {
+            code = code.replace(
+                '    boot();',
+                `settings = window.ParamExtSettings.normalizeSettings({
+                    backend: { openedu: { apiBaseUrl: 'https://paramext.ruka.me', apiToken: 'test-token' } },
+                    openedu: { mode: 'assist' }
+                });
+                const origCapture = globalThis.ParamExtOpeneduUnknownCapture.capture;
+                const origEnqueue = globalThis.ParamExtOpeneduUnknownCapture.enqueue;
+                globalThis.ParamExtOpeneduUnknownCapture.capture = (el, reason, cfg) => {
+                    window.__capturedUnknowns.push({ el, reason });
+                    return origCapture(el, reason, cfg);
+                };
+                globalThis.ParamExtOpeneduUnknownCapture.enqueue = (endpoint, entry, cfg) => {
+                    if (endpoint === 'apply-events') window.__capturedApplyEvents.push(entry);
+                    return origEnqueue(endpoint, entry, cfg);
+                };
+                const origScheduleCycle = scheduleCycle;
+                scheduleCycle = (force, source, opts) => {
+                    window.__scheduledCycles.push({ force: Boolean(force), source, allowNetwork: opts?.allowNetwork !== false });
+                    if (!window.__suppressCycleRun) {
+                        return origScheduleCycle(force, source, opts);
+                    }
+                };
+                window.__test = {
+                    parseQuestions,
+                    isLoadingAdvApp,
+                    hasAnyLoadingAdvApp,
+                    resolveMatchingTargets,
+                    applyMatchingTableAnswers,
+                    applyVideoErrorsAppAnswers,
+                    applyAnswersToQuestion,
+                    areAnswersAppliedToQuestion,
+                    installPageMonitors,
+                    getVideoErrorsAppData,
+                    extractBoundedTextInputContext
+                };`
+            );
+        }
+        w.__capturedUnknowns = capturedUnknowns;
+        w.__capturedApplyEvents = capturedApplyEvents;
+        w.__scheduledCycles = scheduledCycles;
+        w.__suppressCycleRun = Boolean(options.suppressCycleRun);
+        w.eval(code);
+    }
+
+    return { dom, w, api: w.__test, capturedUnknowns, capturedApplyEvents, scheduledCycles };
+}
+
+function buildBdb2dd5cTableMarkup() {
+    return `
+        <div>
+            <p>Соотнесите навыки с их примерами.</p>
+            <table class="matching-table">
+                <tbody>
+                    <tr>
+                        <td class="conf-text conf-header bg-grey-1"><div class="answer"><p class="text-cyan-7 center"><strong>Категория</strong></p></div></td>
+                        <td class="conf-text conf-header bg-grey-1"><div class="answer"><p class="text-cyan-7 center"><strong>Примеры</strong></p></div></td>
+                    </tr>
+                    <tr>
+                        <td class="conf-text conf-header bg-grey-1 w20"><div class="answer"><p class="center">Гибкие навыки</p></div></td>
+                        <td id="id_iZTpCzKR" class="conf-answers-place conf-inputable input-place"></td>
+                    </tr>
+                    <tr>
+                        <td class="conf-text conf-header bg-grey-1 w20"><div class="answer"><p class="center">Жёсткие навыки</p></div></td>
+                        <td id="id_nCrbWFJk" class="conf-answers-place conf-inputable input-place"></td>
+                    </tr>
+                </tbody>
+            </table>
+            <div class="bg-white shadow-1">
+                <header><div><p><strong>Варианты ответов</strong></p></div></header>
+                <div class="answers bg-white h50">
+                    <div id="id_fbYzSayN" class="answer bg-grey-1 shadow-1 mathjax-container"><p><strong>Коммуникация</strong></p></div>
+                    <div id="id_o52b6E0u" class="answer bg-grey-1 shadow-1 mathjax-container"><p><strong>Программирование на Python</strong></p></div>
+                    <div id="id_90htPO8x" class="answer bg-grey-1 shadow-1 mathjax-container"><p><strong>Работа в команде</strong></p></div>
+                    <div id="id_ZOsI9WCG" class="answer bg-grey-1 shadow-1 mathjax-container"><p><strong>Знание SQL</strong></p></div>
+                    <div id="id_coVykFNL" class="answer bg-grey-1 shadow-1 mathjax-container"><p><strong>Тайм-менеджмент</strong></p></div>
+                    <div id="id_nzb98C6m" class="answer bg-grey-1 shadow-1 mathjax-container"><p><strong>Анализ данных в Excel</strong></p></div>
+                </div>
+            </div>
+        </div>
+        <div class="rightAnswerContainer"></div>
+        <div class="problemVersion"><p></p></div>
+    `;
+}
+
+// ============================================================================
+// 1. [P1] MatchingTableVueApp / VideoErrorsApp loadingspinner mount race
+// ============================================================================
+
+test('MatchingTableVueApp with loadingspinner skips backing text_input, emits zero low_confidence/parse_failed, and mounts into drag_table on mutation', async () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="block-v1:urfu+SoftSkills+fall_2026+type@problem+block@95f6320a">
+            <div class="problem">
+                <div>
+                    <div class="adv-app" data-type="MatchingTableVueApp"><span class="loadingspinner"></span></div>
+                    <div>
+                        <div class="wrapper-problem-response" aria-label="Вопрос 1" role="group">
+                            <div id="inputtype_95f6320a_2_1" class=" capa_inputtype  textline">
+                                <div class="unanswered ">
+                                    <input type="text" name="input_95f6320a_2_1" id="input_95f6320a_2_1" value="">
+                                    <span class="trailing_text" id="trailing_text_95f6320a_2_1"></span>
+                                    <span class="status unanswered" id="status_95f6320a_2_1"><span class="sr">нет ответа</span><span class="status-icon"></span></span>
+                                    <p id="answer_95f6320a_2_1" class="answer"></p>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="solution-span"><span id="solution_95f6320a_solution_1"></span></div>
+                </div>
+            </div>
+        </div>`;
+
+    const h = loadOpeneduHarness(html, { suppressCycleRun: true });
+    try {
+        const wrapper = h.w.document.querySelector('.problems-wrapper');
+        const advApp = h.w.document.querySelector('.adv-app');
+        assert.equal(h.api.isLoadingAdvApp(wrapper), true);
+        assert.equal(h.api.hasAnyLoadingAdvApp(), true);
+        assert.equal(openeduParser.isLoadingAdvApp(wrapper), true);
+
+        const whileLoading = h.api.parseQuestions();
+        assert.equal(whileLoading.length, 0, 'loading MatchingTableVueApp must not emit garbage text_input');
+        assert.equal(h.capturedUnknowns.length, 0, 'loading MatchingTableVueApp must not trigger low_confidence or parse_failed');
+
+        const standaloneWhileLoading = openeduParser.parseDocumentTree(h.w.document);
+        assert.equal(standaloneWhileLoading.length, 0, 'openedu_parser.js must also skip loading MatchingTableVueApp');
+
+        // Install MutationObserver and simulate Vue finishing mount (replacing spinner with table.matching-table)
+        h.api.installPageMonitors();
+        advApp.innerHTML = buildBdb2dd5cTableMarkup();
+
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        assert.ok(
+            h.scheduledCycles.some((c) => c.source === 'adv-app-mounted' && c.force === true && c.allowNetwork === true),
+            'MutationObserver must schedule forced network resync when loadingspinner is replaced by table.matching-table'
+        );
+
+        assert.equal(h.api.isLoadingAdvApp(wrapper), false);
+        assert.equal(h.api.hasAnyLoadingAdvApp(), false);
+
+        const afterMount = h.api.parseQuestions();
+        assert.equal(afterMount.length, 1);
+        assert.equal(afterMount[0].questionType, 'drag_table');
+        assert.equal(afterMount[0].options.length, 12, '2 drop cells x 6 cards = 12 candidate pairs');
+        assert.ok(afterMount[0].parseConfidence >= 0.85);
+        assert.equal(h.capturedUnknowns.length, 0);
+    } finally {
+        h.dom.window.close();
+    }
+});
+
+test('Empty unmounted MatchingTableVueApp and loading VideoErrorsApp with initial-load-spinner do not emit low_confidence', () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p_empty_vue">
+            <div class="problem">
+                <div class="adv-app" data-type="MatchingTableVueApp"></div>
+                <div class="wrapper-problem-response"><div class="capa_inputtype textline"><input type="text" name="input_e_2_1"></div></div>
+            </div>
+        </div>
+        <div class="problems-wrapper" data-problem-id="p_loading_video">
+            <div class="problem">
+                <div class="adv-app" data-type="VideoErrorsApp"><span class="initial-load-spinner"></span></div>
+                <div class="wrapper-problem-response"><div class="capa_inputtype textline"><input type="text" name="input_v_2_1"></div></div>
+            </div>
+        </div>`;
+
+    const h = loadOpeneduHarness(html, { suppressCycleRun: true });
+    try {
+        assert.equal(h.api.parseQuestions().length, 0);
+        assert.equal(h.capturedUnknowns.length, 0);
+        assert.equal(openeduParser.parseDocumentTree(h.w.document).length, 0);
+    } finally {
+        h.dom.window.close();
+    }
+});
+
+// ============================================================================
+// 2. [P1] Multi-blank text_input without local prompt & single-blank stability
+// ============================================================================
+
+test('Multi-blank SoftSkills text_input with 4 wrapper-problem-response blocks produces 4 unique prompts, 4 distinct questionKeys (no _2/_3/_4), and parseConfidence >= 0.7', () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="block-v1:urfu+SoftSkills+fall_2026+type@problem+block@82b1202be9e01b37003c">
+            <h3 class="hd hd-3 problem-header">.</h3>
+            <div class="problem">
+                <p>Стадии развития команды по модели Б. Такмана (впишите пропущенные названия):</p>
+                <p>1) Этап конфликта:
+                    <div class="wrapper-problem-response" aria-label="Вопрос 2" role="group">
+                        <div id="inputtype_82b1202be9e01b37003c_3_1" class=" capa_inputtype  textline">
+                            <div class="unanswered ">
+                                <input type="text" name="input_82b1202be9e01b37003c_3_1" id="input_82b1202be9e01b37003c_3_1" value="столкновение">
+                                <span class="trailing_text" id="trailing_text_82b1202be9e01b37003c_3_1"> — проявление разногласий</span>
+                                <span class="status unanswered" id="status_82b1202be9e01b37003c_3_1"><span class="sr">нет ответа</span><span class="status-icon"></span></span>
+                                <p id="answer_82b1202be9e01b37003c_3_1" class="answer"></p>
+                            </div>
+                        </div>
+                    </div>
+                </p>
+                <p>2) Этап выработки правил:
+                    <div class="wrapper-problem-response" aria-label="Вопрос 3" role="group">
+                        <div id="inputtype_82b1202be9e01b37003c_4_1" class=" capa_inputtype  textline">
+                            <div class="unanswered ">
+                                <input type="text" name="input_82b1202be9e01b37003c_4_1" id="input_82b1202be9e01b37003c_4_1" value="нормализация">
+                                <span class="trailing_text" id="trailing_text_82b1202be9e01b37003c_4_1"> — установление норм</span>
+                                <span class="status unanswered" id="status_82b1202be9e01b37003c_4_1"><span class="sr">нет ответа</span><span class="status-icon"></span></span>
+                                <p id="answer_82b1202be9e01b37003c_4_1" class="answer"></p>
+                            </div>
+                        </div>
+                    </div>
+                </p>
+                <p>3) Этап продуктивной работы:
+                    <div class="wrapper-problem-response" aria-label="Вопрос 4" role="group">
+                        <div id="inputtype_82b1202be9e01b37003c_5_1" class=" capa_inputtype  textline">
+                            <div class="unanswered ">
+                                <input type="text" name="input_82b1202be9e01b37003c_5_1" id="input_82b1202be9e01b37003c_5_1" value="исполнение">
+                                <span class="trailing_text" id="trailing_text_82b1202be9e01b37003c_5_1"> — достижение целей</span>
+                                <span class="status unanswered" id="status_82b1202be9e01b37003c_5_1"><span class="sr">нет ответа</span><span class="status-icon"></span></span>
+                                <p id="answer_82b1202be9e01b37003c_5_1" class="answer"></p>
+                            </div>
+                        </div>
+                    </div>
+                </p>
+                <p>4) Этап завершения проекта:
+                    <div class="wrapper-problem-response" aria-label="Вопрос 5" role="group">
+                        <div id="inputtype_82b1202be9e01b37003c_6_1" class=" capa_inputtype  textline">
+                            <div class="unanswered ">
+                                <input type="text" name="input_82b1202be9e01b37003c_6_1" id="input_82b1202be9e01b37003c_6_1" value="закрытие">
+                                <span class="trailing_text" id="trailing_text_82b1202be9e01b37003c_6_1"> — расформирование команды</span>
+                                <span class="status unanswered" id="status_82b1202be9e01b37003c_6_1"><span class="sr">нет ответа</span><span class="status-icon"></span></span>
+                                <p id="answer_82b1202be9e01b37003c_6_1" class="answer"></p>
+                            </div>
+                        </div>
+                    </div>
+                </p>
+            </div>
+        </div>`;
+
+    const h = loadOpeneduHarness(html, { suppressCycleRun: true });
+    try {
+        const questions = h.api.parseQuestions();
+        assert.equal(questions.length, 4);
+
+        const keys = new Set(questions.map((q) => q.questionKey));
+        const prompts = new Set(questions.map((q) => q.prompt));
+        assert.equal(keys.size, 4, 'all 4 blanks must have unique questionKeys');
+        assert.equal(prompts.size, 4, 'all 4 blanks must have unique prompts');
+
+        questions.forEach((q, idx) => {
+            assert.equal(q.questionType, 'text_input');
+            assert.ok(!/_\d+$/.test(q.questionKey), `questionKey must not have collision suffix: ${q.questionKey}`);
+            assert.ok(q.parseConfidence >= 0.7, `expected confidence >= 0.7, got ${q.parseConfidence} for prompt=${q.prompt}`);
+            assert.ok(q.prompt.includes('Стадии развития команды'), `prompt ${idx} should retain problem stem: ${q.prompt}`);
+        });
+        assert.match(questions[0].prompt, /проявление разногласий/);
+        assert.match(questions[1].prompt, /установление норм/);
+        assert.match(questions[2].prompt, /достижение целей/);
+        assert.match(questions[3].prompt, /расформирование команды/);
+        assert.equal(h.capturedUnknowns.filter((u) => u.reason === 'low_confidence').length, 0);
+
+        // Standalone openedu_parser.js must also produce 4 distinct high-confidence questions
+        const standalone = openeduParser.parseDocumentTree(h.w.document);
+        assert.equal(standalone.length, 4);
+        assert.equal(new Set(standalone.map((q) => q.questionKey)).size, 4);
+        standalone.forEach((q) => {
+            assert.ok(q.parseConfidence >= 0.7, `standalone parser conf=${q.parseConfidence}, prompt=${q.prompt}`);
+        });
+    } finally {
+        h.dom.window.close();
+    }
+});
+
+test('Multi-blank text_input without per-blank text uses shared stem + aria-label/slot marker for 4 unique keys', () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p_bare_blanks">
+            <div class="problem">
+                <p>Назовите четыре ключевые стадии развития проектной команды:</p>
+                <div class="wrapper-problem-response" aria-label="Вопрос 2" role="group">
+                    <div id="inputtype_bare_3_1" class="capa_inputtype textline"><div class="unanswered"><input type="text" name="input_bare_3_1" id="input_bare_3_1"><span class="trailing_text"></span><p class="answer"></p></div></div>
+                </div>
+                <div class="wrapper-problem-response" aria-label="Вопрос 3" role="group">
+                    <div id="inputtype_bare_4_1" class="capa_inputtype textline"><div class="unanswered"><input type="text" name="input_bare_4_1" id="input_bare_4_1"><span class="trailing_text"></span><p class="answer"></p></div></div>
+                </div>
+                <div class="wrapper-problem-response" aria-label="Вопрос 4" role="group">
+                    <div id="inputtype_bare_5_1" class="capa_inputtype textline"><div class="unanswered"><input type="text" name="input_bare_5_1" id="input_bare_5_1"><span class="trailing_text"></span><p class="answer"></p></div></div>
+                </div>
+                <div class="wrapper-problem-response" aria-label="Вопрос 5" role="group">
+                    <div id="inputtype_bare_6_1" class="capa_inputtype textline"><div class="unanswered"><input type="text" name="input_bare_6_1" id="input_bare_6_1"><span class="trailing_text"></span><p class="answer"></p></div></div>
+                </div>
+            </div>
+        </div>`;
+
+    const h = loadOpeneduHarness(html, { suppressCycleRun: true });
+    try {
+        const questions = h.api.parseQuestions();
+        assert.equal(questions.length, 4);
+        assert.equal(new Set(questions.map((q) => q.questionKey)).size, 4);
+        assert.equal(new Set(questions.map((q) => q.prompt)).size, 4);
+        questions.forEach((q, idx) => {
+            assert.ok(!/_\d+$/.test(q.questionKey), `no collision suffix: ${q.questionKey}`);
+            assert.ok(q.parseConfidence >= 0.7);
+            assert.ok(q.prompt.includes(`Вопрос ${idx + 2}`), q.prompt);
+        });
+        assert.equal(h.capturedUnknowns.length, 0);
+    } finally {
+        h.dom.window.close();
+    }
+});
+
+test('Ordinary single text_input keeps exact v3.2.1 questionKey with zero regressions', () => {
+    const promptText = 'Введите год основания Уральского федерального университета';
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p_single_text">
+            <div class="problem">
+                <div class="wrapper-problem-response" aria-label="Вопрос 1" role="group">
+                    <p>${promptText}</p>
+                    <div id="inputtype_single_2_1" class="capa_inputtype textline">
+                        <div class="unanswered">
+                            <input type="text" name="input_single_2_1" id="input_single_2_1" value="">
+                            <span class="trailing_text" id="trailing_text_single_2_1"> г.</span>
+                            <p id="answer_single_2_1" class="answer"></p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>`;
+
+    const expectedKey = openeduShared.buildStableQuestionKeyBase({
+        sourcePath: '/xblock/block-v1:urfu+SoftSkills+fall_2026+type@vertical+block@34ffff8460e14adc882b0dd8665f9733',
+        prompt: promptText,
+        answerTexts: [],
+        choiceCount: 1,
+        textInputCount: 1,
+        allowsMultipleAnswers: false
+    });
+
+    const h = loadOpeneduHarness(html, { suppressCycleRun: true });
+    try {
+        const questions = h.api.parseQuestions();
+        assert.equal(questions.length, 1);
+        assert.equal(questions[0].prompt, promptText);
+        assert.equal(questions[0].questionKey, expectedKey);
+    } finally {
+        h.dom.window.close();
+    }
+});
+
+// ============================================================================
+// 3. [P1] MatchingTableVueApp (bdb2dd5c) foreign-ID fingerprint & read-back
+// ============================================================================
+
+test('MatchingTableVueApp (bdb2dd5c) applies foreign-ID fingerprint answers strictly by cellLabel + answerTitle with read-back OK and zero complex_table', () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p_bdb2dd5c">
+            <div class="problem">
+                <div>
+                    <div class="adv-app" data-type="MatchingTableVueApp">${buildBdb2dd5cTableMarkup()}</div>
+                    <div>
+                        <div class="wrapper-problem-response" aria-label="Вопрос 1" role="group">
+                            <div id="inputtype_bdb2dd5c_2_1" class="capa_inputtype textline">
+                                <div class="unanswered">
+                                    <input type="text" name="input_bdb2dd5c_2_1" id="input_bdb2dd5c_2_1" value="">
+                                    <p id="answer_bdb2dd5c_2_1" class="answer"></p>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>`;
+
+    const h = loadOpeneduHarness(html, { suppressCycleRun: true });
+    try {
+        const [q] = h.api.parseQuestions();
+        assert.equal(q.questionType, 'drag_table');
+        q.matchSource = 'fingerprint';
+        q.applyMode = 'manual';
+
+        const foreignFingerprintAnswers = [
+            { answerKey: 'match:id_FOREIGN_CELL_1:id_FOREIGN_CARD_A', answerText: 'Гибкие навыки / Примеры: «Коммуникация».' },
+            { answerKey: 'match:id_FOREIGN_CELL_2:id_FOREIGN_CARD_B', answerText: 'Жёсткие навыки / Примеры: Программирование на Python' }
+        ];
+
+        const ok = h.api.applyAnswersToQuestion(q, foreignFingerprintAnswers, 'set-all');
+        assert.equal(ok, true);
+        assert.equal(q.applyResult.applied, 2);
+        assert.equal(q.applyResult.total, 2);
+        assert.equal(q.applyResult.failureReason, '');
+
+        const backing = h.w.document.getElementById('input_bdb2dd5c_2_1');
+        assert.deepEqual(JSON.parse(backing.value), {
+            answer: {
+                id_iZTpCzKR: ['id_fbYzSayN'],
+                id_nCrbWFJk: ['id_o52b6E0u']
+            }
+        });
+        assert.ok(h.w.document.getElementById('id_iZTpCzKR').contains(h.w.document.getElementById('id_fbYzSayN')));
+        assert.ok(h.w.document.getElementById('id_nCrbWFJk').contains(h.w.document.getElementById('id_o52b6E0u')));
+        assert.equal(h.capturedUnknowns.filter((u) => u.reason === 'complex_table').length, 0);
+        assert.equal(h.capturedApplyEvents.length, 1);
+        assert.equal(h.capturedApplyEvents[0].status, 'full');
+        assert.equal(h.capturedApplyEvents[0].extensionVersion, '3.2.1');
+        assert.equal(h.capturedApplyEvents[0].failureReason, '');
+    } finally {
+        h.dom.window.close();
+    }
+});
+
+test('MatchingTableVueApp safely refuses foreign/unmatched and ambiguous fingerprint answers without mutating DOM', () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p_bdb2dd5c_fail">
+            <div class="problem">
+                <div>
+                    <div class="adv-app" data-type="MatchingTableVueApp">${buildBdb2dd5cTableMarkup()}</div>
+                    <div>
+                        <div class="wrapper-problem-response" aria-label="Вопрос 1" role="group">
+                            <div id="inputtype_bdb2_2_1" class="capa_inputtype textline">
+                                <div class="unanswered">
+                                    <input type="text" name="input_bdb2_2_1" id="input_bdb2_2_1" value="">
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>`;
+
+    const h = loadOpeneduHarness(html, { suppressCycleRun: true });
+    try {
+        const [q] = h.api.parseQuestions();
+        const backing = h.w.document.getElementById('input_bdb2_2_1');
+        q.matchSource = 'fingerprint';
+
+        // 1. Even if raw answerKey happens to match a real local ID pair, mismatched text must NOT be blindly applied on fingerprint!
+        const okForeignText = h.api.applyAnswersToQuestion(q, [
+            { answerKey: 'match:id_iZTpCzKR:id_fbYzSayN', answerText: 'Чужая категория / Примеры: Несуществующий вариант' }
+        ], 'set-all');
+        assert.equal(okForeignText, false);
+        assert.equal(backing.value, '');
+        assert.equal(q.applyResult.failureReason, 'no_targets_matched');
+        assert.equal(h.capturedApplyEvents.at(-1).failureReason, 'no_targets_matched');
+
+        // 2. Ambiguous fingerprint answer (only card title, no cellLabel, on 2-cell table) -> table_mapping_ambiguous!
+        const okAmbiguous = h.api.applyAnswersToQuestion(q, [
+            { answerKey: 'match:id_FOREIGN_1:id_FOREIGN_A', answerText: 'Коммуникация' }
+        ], 'set-all');
+        assert.equal(okAmbiguous, false);
+        assert.equal(backing.value, '');
+        assert.equal(q.applyResult.failureReason, 'table_mapping_ambiguous');
+        assert.equal(h.capturedApplyEvents.at(-1).failureReason, 'table_mapping_ambiguous');
+
+        // 3. Simulated read-back mismatch (reactive listener wipes input.value on change) -> table_readback_mismatch!
+        backing.addEventListener('change', () => { backing.value = '{"answer":{}}'; });
+        const okReadback = h.api.applyAnswersToQuestion(q, [
+            { answerKey: 'match:id_FOREIGN_1:id_FOREIGN_A', answerText: 'Гибкие навыки / Примеры: Коммуникация' }
+        ], 'set-all');
+        assert.equal(okReadback, false);
+        assert.equal(q.applyResult.failureReason, 'table_readback_mismatch');
+        assert.equal(h.capturedApplyEvents.at(-1).failureReason, 'table_readback_mismatch');
+    } finally {
+        h.dom.window.close();
+    }
+});
+
+// ============================================================================
+// 4. [P1] VideoErrorsApp (f1464295) parser and apply adapter
+// ============================================================================
+
+function buildF1464295Html(backingValue = '') {
+    const escaped = String(backingValue).replace(/"/g, '&quot;');
+    return `
+        <div class="problems-wrapper" data-problem-id="block-v1:urfu+SoftSkills+fall_2026+type@problem+block@f1464295">
+            <div class="problem">
+                <div>
+                    <div>
+                        <div data-type="VideoErrorsApp" class="adv-app">
+                            <div>
+                                <div class="video-errors-source-video">
+                                    <video></video>
+                                    <p>Посмотрите видеофрагмент выступления и найдите допущенные коммуникативные ошибки.</p>
+                                    <p>Укажите время и тип каждой ошибки.</p>
+                                </div>
+                                <div class="video-errors-find-block">
+                                    <div class="video-error incorrect">
+                                        <div class="remove-button"><i class="fa fa-trash"></i></div>
+                                        <div class="error-number-title"><strong>Ошибка 1</strong></div>
+                                        <div class="video-error-inputs">
+                                            <div class="time-error">
+                                                <div class="label">Время ошибки</div>
+                                                <div class="error-time-block">
+                                                    <div class="error-time-label">00:00</div>
+                                                    <input type="range" min="0" max="120" value="0" class="error-time-input">
+                                                </div>
+                                            </div>
+                                            <div class="type-error">
+                                                <div class="label">Тип ошибки</div>
+                                                <select>
+                                                    <option disabled="disabled" selected value="">Выберите тип ошибки</option>
+                                                    <option value="err_interrupt">Перебивание собеседника</option>
+                                                    <option value="err_eye">Отсутствие зрительного контакта</option>
+                                                    <option value="err_posture">Закрытая поза</option>
+                                                    <option value="err_tone">Монотонный тон</option>
+                                                    <option value="err_jargon">Избыточный жаргон</option>
+                                                    <option value="err_pace">Слишком быстрый темп</option>
+                                                    <option value="err_offtopic">Уход от темы</option>
+                                                </select>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div class="video-error incorrect">
+                                        <div class="remove-button"><i class="fa fa-trash"></i></div>
+                                        <div class="error-number-title"><strong>Ошибка 2</strong></div>
+                                        <div class="video-error-inputs">
+                                            <div class="time-error">
+                                                <div class="label">Время ошибки</div>
+                                                <div class="error-time-block">
+                                                    <div class="error-time-label">00:00</div>
+                                                    <input type="range" min="0" max="120" value="0" class="error-time-input">
+                                                </div>
+                                            </div>
+                                            <div class="type-error">
+                                                <div class="label">Тип ошибки</div>
+                                                <select>
+                                                    <option disabled="disabled" selected value="">Выберите тип ошибки</option>
+                                                    <option value="err_interrupt">Перебивание собеседника</option>
+                                                    <option value="err_eye">Отсутствие зрительного контакта</option>
+                                                    <option value="err_posture">Закрытая поза</option>
+                                                    <option value="err_tone">Монотонный тон</option>
+                                                    <option value="err_jargon">Избыточный жаргон</option>
+                                                    <option value="err_pace">Слишком быстрый темп</option>
+                                                    <option value="err_offtopic">Уход от темы</option>
+                                                </select>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div class="add-error-block"><a class="add-error-button">Добавить ошибку</a></div>
+                                </div>
+                                <div></div>
+                            </div>
+                            <div class="rightAnswerContainer"></div>
+                            <div class="problemVersion"></div>
+                        </div>
+                        <div>
+                            <div class="wrapper-problem-response" aria-label="Вопрос 1" role="group">
+                                <div id="inputtype_f1464295_2_1" class=" capa_inputtype  textline">
+                                    <div class="incorrect ">
+                                        <input type="text" name="input_f1464295_2_1" id="input_f1464295_2_1" value="${escaped}">
+                                        <span class="trailing_text" id="trailing_text_f1464295_2_1"></span>
+                                        <span class="status incorrect" id="status_f1464295_2_1"><span class="sr"></span><span class="status-icon"></span></span>
+                                        <p id="answer_f1464295_2_1" class="answer"></p>
+                                        <span></span>
+                                    </div>
+                                    <span class="message"></span>
+                                </div>
+                                <br>
+                            </div>
+                        </div>
+                        <div class="solution-span"><span id="solution_f1464295_solution_1"></span></div>
+                    </div>
+                </div>
+            </div>
+        </div>`;
+}
+
+test('VideoErrorsApp (f1464295) is parsed as 1 clean question without generic select capture and restores JSON + range + select cleanly', () => {
+    const savedJson = JSON.stringify([
+        { time: 18, type: 'Перебивание собеседника' },
+        { time: 64, type: 'Отсутствие зрительного контакта' }
+    ]);
+
+    const h = loadOpeneduHarness(buildF1464295Html(), { suppressCycleRun: true });
+    try {
+        const questions = h.api.parseQuestions();
+        assert.equal(questions.length, 1, 'VideoErrorsApp must produce exactly 1 question, not separate select questions');
+        const q = questions[0];
+        assert.equal(q.questionType, 'text_input');
+        assert.equal(q.rawType, 'video_errors_app');
+        assert.equal(q.options.length, 1);
+        assert.equal(q.options[0].inputType, 'video-errors');
+        assert.match(q.prompt, /Посмотрите видеофрагмент выступления/);
+        assert.ok(!q.prompt.includes('Перебивание собеседника'), 'select options must not leak into prompt');
+        assert.ok(q.parseConfidence >= 0.85);
+        assert.equal(h.capturedUnknowns.length, 0);
+
+        // Apply saved JSON answer
+        const ok = h.api.applyAnswersToQuestion(q, [{ answerText: savedJson }], 'set-all');
+        assert.equal(ok, true);
+        assert.equal(q.applyResult.applied, 2);
+        assert.equal(q.applyResult.total, 2);
+        assert.equal(q.applyResult.failureReason, '');
+
+        const backing = h.w.document.getElementById('input_f1464295_2_1');
+        assert.equal(backing.value, savedJson);
+
+        const rows = Array.from(h.w.document.querySelectorAll('.video-error'));
+        assert.equal(rows[0].querySelector('input[type="range"]').value, '18');
+        assert.equal(rows[0].querySelector('select').value, 'err_interrupt');
+        assert.equal(rows[1].querySelector('input[type="range"]').value, '64');
+        assert.equal(rows[1].querySelector('select').value, 'err_eye');
+
+        assert.equal(h.api.areAnswersAppliedToQuestion(q, [{ answerText: savedJson }]), true);
+        assert.equal(h.capturedUnknowns.filter((u) => u.reason === 'apply_failed').length, 0);
+        assert.equal(h.capturedApplyEvents.at(-1).status, 'full');
+        assert.equal(h.capturedApplyEvents.at(-1).failureReason, '');
+
+        // Re-parsing after apply preserves exact same questionKey and reads JSON answer
+        const reparsed = h.api.parseQuestions();
+        assert.equal(reparsed.length, 1);
+        assert.equal(reparsed[0].questionKey, q.questionKey);
+        assert.equal(reparsed[0].options[0].answerText, savedJson);
+        assert.equal(reparsed[0].options[0].selected, true);
+    } finally {
+        h.dom.window.close();
+    }
+});
+
+// ============================================================================
+// 5. [P1] Telemetry: extensionVersion + failureReason + complex_table accuracy
+// ============================================================================
+
+test('apply-events emits extensionVersion and normalized failureReason across full, disabled_controls, missing_input, and non-table apply_failed', () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p_telemetry">
+            <div class="problem">
+                <table><tr><td>Декоративная таблица условия</td></tr></table>
+                <fieldset>
+                    <legend>Выберите один правильный вариант ответа на вопрос о команде</legend>
+                    <input type="radio" name="r_tel" id="r_tel_0" value="a" disabled>
+                    <label for="r_tel_0">Вариант Альфа</label>
+                    <input type="radio" name="r_tel" id="r_tel_1" value="b">
+                    <label for="r_tel_1">Вариант Бета</label>
+                </fieldset>
+            </div>
+        </div>`;
+
+    const h = loadOpeneduHarness(html, { suppressCycleRun: true, extensionVersion: '3.2.1' });
+    try {
+        const [q] = h.api.parseQuestions();
+        q.matchSource = 'exact';
+        q.applyMode = 'manual';
+
+        // Disabled radio -> failureReason = disabled_controls, unknown capture = apply_failed (NOT complex_table!)
+        const disabledOk = h.api.applyAnswersToQuestion(q, [{ answerText: 'Вариант Альфа' }], 'set-all');
+        assert.equal(disabledOk, false);
+        assert.equal(h.capturedApplyEvents.at(-1).extensionVersion, '3.2.1');
+        assert.equal(h.capturedApplyEvents.at(-1).status, 'failed');
+        assert.equal(h.capturedApplyEvents.at(-1).failureReason, 'disabled_controls');
+        assert.equal(h.capturedUnknowns.at(-1).reason, 'apply_failed');
+
+        // Enabled radio -> status = full, failureReason = ''
+        const fullOk = h.api.applyAnswersToQuestion(q, [{ answerText: 'Вариант Бета' }], 'set-all');
+        assert.equal(fullOk, true);
+        assert.equal(h.capturedApplyEvents.at(-1).extensionVersion, '3.2.1');
+        assert.equal(h.capturedApplyEvents.at(-1).status, 'full');
+        assert.equal(h.capturedApplyEvents.at(-1).failureReason, '');
+
+        // Detached question -> missing_input
+        q.root.remove();
+        const missingOk = h.api.applyAnswersToQuestion(q, [{ answerText: 'Вариант Бета' }], 'set-all');
+        assert.equal(missingOk, false);
+        assert.equal(h.capturedApplyEvents.at(-1).failureReason, 'missing_input');
+    } finally {
+        h.dom.window.close();
+    }
+});

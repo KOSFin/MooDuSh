@@ -180,11 +180,44 @@
             promptPreview: '', sanitizedDom: JSON.stringify(snapshot.tree), structureSummary: snapshot.structureSummary
         }, config);
     }
+    function hasLoadingAdvApp(el) {
+        if (!el || typeof el.querySelectorAll !== 'function') return false;
+        const isSpinnerVisible = (spinner) => Boolean(
+            spinner && !spinner.hidden && !spinner.classList?.contains('is-hidden') && spinner.getAttribute?.('aria-hidden') !== 'true'
+        );
+        const checkApp = (app) => {
+            if (!app || typeof app.matches !== 'function' || !app.matches('.adv-app')) return false;
+            const spinners = Array.from(app.querySelectorAll('.loadingspinner, .initial-load-spinner'));
+            if (spinners.some(isSpinnerVisible)) return true;
+            const dataType = String(app.getAttribute('data-type') || '').trim();
+            if (dataType === 'MatchingTableVueApp') {
+                const mounted = Boolean(
+                    app.querySelector('table.matching-table td[id^="id_"], table.matching-table td.conf-answers-place[id]')
+                    && app.querySelector('.answers .answer[id], td[id] .answer[id], [data-problem-type="answer"][id]')
+                );
+                return !mounted && !app.getAttribute('data-initial-data');
+            }
+            if (dataType === 'VideoErrorsApp') {
+                return !app.querySelector('.video-error, .video-errors-find-block, .add-error-button, .error-time-input, video');
+            }
+            return false;
+        };
+        if (typeof el.matches === 'function' && el.matches('.adv-app') && checkApp(el)) return true;
+        if (Array.from(el.querySelectorAll('.adv-app')).some(checkApp)) return true;
+        const boundary = typeof el.closest === 'function' ? el.closest('.problem, .problems-wrapper, [data-problem-id]') : null;
+        if (boundary && boundary !== el && Array.from(boundary.querySelectorAll('.adv-app')).some(checkApp)) return true;
+        return false;
+    }
     function inspectParsed(el, questions, config) {
-        if (!el) return;
+        if (!el || hasLoadingAdvApp(el)) return;
         if (!questions?.length || questions.every(q => !q.options?.length)) {
             if (el.querySelector('input,select,textarea,iframe,canvas')) capture(el, 'parse_failed', config);
-        } else for (const q of questions) if (Number(q.parseConfidence) < 0.55) capture(q.root || el, 'low_confidence', config);
+        } else for (const q of questions) {
+            if (Number(q.parseConfidence) < 0.55) {
+                if (hasLoadingAdvApp(q.root || el)) continue;
+                capture(q.root || el, 'low_confidence', config);
+            }
+        }
     }
     root.ParamExtOpeneduUnknownCapture = { buildSanitizedDomSnapshot, capture, inspectParsed, enqueue, flush };
 })(globalThis);

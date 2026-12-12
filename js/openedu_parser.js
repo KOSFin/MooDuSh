@@ -509,6 +509,73 @@
         return decodeHtml(valueMatch?.[1] || valueMatch?.[2] || valueMatch?.[3] || '');
     }
 
+    const LOADING_SPINNER_SELECTOR = '.loadingspinner, .initial-load-spinner';
+
+    function hasVisibleLoadingSpinner(scope) {
+        if (!scope || typeof scope.querySelectorAll !== 'function') {
+            return false;
+        }
+        return Array.from(scope.querySelectorAll(LOADING_SPINNER_SELECTOR)).some((spinner) => (
+            !spinner.hidden
+            && !spinner.classList?.contains('is-hidden')
+            && spinner.getAttribute?.('aria-hidden') !== 'true'
+        ));
+    }
+
+    function isLoadingAdvAppElement(app) {
+        if (!app || typeof app.matches !== 'function' || !app.matches('.adv-app')) {
+            return false;
+        }
+        if (hasVisibleLoadingSpinner(app)) {
+            return true;
+        }
+        const dataType = String(app.getAttribute('data-type') || '').trim();
+        if (dataType === 'MatchingTableVueApp') {
+            const hasMountedTable = Boolean(
+                app.querySelector('table.matching-table td[id^="id_"], table.matching-table td.conf-answers-place[id]')
+                && app.querySelector('.answers .answer[id], td[id] .answer[id], [data-problem-type="answer"][id]')
+            );
+            if (hasMountedTable) {
+                return false;
+            }
+            const initialData = parseDataLiteral(app.getAttribute('data-initial-data') || '');
+            return !(initialData && typeof initialData === 'object' && Array.isArray(initialData.table) && Array.isArray(initialData.answers));
+        }
+        if (dataType === 'VideoErrorsApp') {
+            return !app.querySelector('.video-error, .video-errors-find-block, .add-error-button, .error-time-input, video');
+        }
+        return false;
+    }
+
+    function isLoadingAdvApp(node) {
+        if (!node || typeof node.querySelectorAll !== 'function') {
+            return false;
+        }
+        if (typeof node.matches === 'function' && node.matches('.adv-app')) {
+            return isLoadingAdvAppElement(node);
+        }
+        if (Array.from(node.querySelectorAll('.adv-app')).some(isLoadingAdvAppElement)) {
+            return true;
+        }
+        if (typeof node.closest === 'function') {
+            const ownApp = node.closest('.adv-app');
+            if (ownApp && isLoadingAdvAppElement(ownApp)) {
+                return true;
+            }
+            const isBackingTextOnly = (
+                node.matches?.('input[type="text"], textarea, .capa_inputtype, .wrapper-problem-response')
+                && !node.querySelector?.('input[type="radio"], input[type="checkbox"], select')
+            );
+            if (isBackingTextOnly) {
+                const boundary = node.closest('.problem') || node.closest('[data-problem-id], .problems-wrapper, .xblock-student_view-problem');
+                if (boundary && boundary !== node && Array.from(boundary.querySelectorAll('.adv-app')).some(isLoadingAdvAppElement)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     function isPhilosophyTestInputBlock(root) {
         return Boolean(root?.closest?.('[id^="philosophy_test_input_"]'))
             || Boolean(root?.querySelector?.('[id^="philosophy_test_input_"]'));
@@ -621,6 +688,109 @@
         return collapseWhitespace([headerText, ...chunks].filter(Boolean).join(' '));
     }
 
+    function extractTrailingText(block) {
+        if (!block || typeof block.querySelectorAll !== 'function' || block.closest?.('.inline-input-task')) {
+            return '';
+        }
+        const parts = [];
+        block.querySelectorAll('.trailing_text').forEach((node) => {
+            if (node.hidden || node.classList?.contains('is-hidden') || node.getAttribute?.('aria-hidden') === 'true') {
+                return;
+            }
+            const text = cleanPromptText(textOf(node));
+            if (text && !SYSTEM_TEXT_RE.test(text)) {
+                parts.push(text);
+            }
+        });
+        return collapseWhitespace(parts.join(' '));
+    }
+
+    function extractBoundedTextContext(block) {
+        if (!block || typeof block.closest !== 'function' || block.closest('.inline-input-task')) {
+            return { localText: '', trailingText: '', stemText: '', marker: '' };
+        }
+        const trailingText = extractTrailingText(block);
+        const problemScope = block.closest('.problem') || block.closest('[data-problem-id], .problems-wrapper, .xblock-student_view-problem');
+
+        const localBefore = [];
+        let cursor = block;
+        while (cursor && cursor !== problemScope && cursor.parentNode) {
+            const parent = cursor.parentElement;
+            if (!parent) break;
+            let sibling = cursor.previousSibling;
+            let steps = 0;
+            while (sibling && steps < 8) {
+                steps += 1;
+                if (sibling.nodeType === 3) {
+                    const txt = cleanPromptText(sibling.textContent || '');
+                    if (txt && !SYSTEM_TEXT_RE.test(txt)) {
+                        localBefore.unshift(txt);
+                    }
+                } else if (sibling.nodeType === 1) {
+                    if (sibling.matches?.('.wrapper-problem-response, ' + INPUT_SELECTOR) || sibling.querySelector?.('.wrapper-problem-response, ' + INPUT_SELECTOR)) {
+                        break;
+                    }
+                    if (!sibling.matches?.('.problem-progress, .action, .notification, .solution-span, script, style, button')) {
+                        const txt = cleanPromptText(textOf(sibling));
+                        if (txt && !SYSTEM_TEXT_RE.test(txt)) {
+                            localBefore.unshift(txt);
+                            if (sibling.matches?.('p, li, div, h1, h2, h3, h4, blockquote')) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                sibling = sibling.previousSibling;
+            }
+            if (localBefore.length > 0) {
+                break;
+            }
+            if (!parent.matches?.('p, li, td, th, span, div') || parent === problemScope) {
+                break;
+            }
+            cursor = parent;
+        }
+
+        if (localBefore.length === 0) {
+            const cell = block.closest('td, th');
+            if (cell && cell.previousElementSibling) {
+                const cellTxt = cleanPromptText(textOf(cell.previousElementSibling));
+                if (cellTxt && !SYSTEM_TEXT_RE.test(cellTxt)) {
+                    localBefore.push(cellTxt);
+                }
+            }
+        }
+
+        const localText = collapseWhitespace([...localBefore, trailingText].filter(Boolean).join(' '));
+
+        let stemText = '';
+        if (problemScope) {
+            const firstResponse = problemScope.querySelector('.wrapper-problem-response, ' + INPUT_SELECTOR);
+            const candidates = Array.from(problemScope.querySelectorAll('p, blockquote, .problem-group-label, legend, .problem-header, h2, h3, h4'));
+            for (const candidate of candidates) {
+                if (candidate.closest?.('.wrapper-problem-response, .capa_inputtype, .action, .notification, .solution-span, .answer, p.answer')) {
+                    continue;
+                }
+                if (firstResponse && typeof candidate.compareDocumentPosition === 'function' && (candidate.compareDocumentPosition(firstResponse) & 4) === 0) {
+                    continue;
+                }
+                const txt = cleanPromptText(textOf(candidate));
+                if (txt && txt.length >= 4 && !SYSTEM_TEXT_RE.test(txt) && !/^(?:выберите|впишите|введите|дополните|заполните)(?:\s+(?:ответ|пропуск|пропущенн\S*|слово|слова|значение))?[.!?:;]*$/i.test(txt)) {
+                    stemText = txt;
+                    break;
+                }
+            }
+        }
+
+        const ariaLabel = collapseWhitespace(block.getAttribute?.('aria-label') || '');
+        const firstInput = block.querySelector?.('input[type="text"], textarea');
+        const inputName = String(firstInput?.getAttribute?.('name') || firstInput?.getAttribute?.('id') || '').trim();
+        const slotMatch = inputName.match(/_(\d+_\d+)$/);
+        const marker = ariaLabel || (slotMatch ? ('Поле ' + slotMatch[1]) : '');
+
+        return { localText, trailingText, stemText, marker };
+    }
+
     function extractPrompt(block, answerTexts) {
         const directPrompt = [...runtimeNodes(block, 'extraPromptSelectors'), ...Array.from(block.querySelectorAll('.field-group-hd, legend, .problem-group-label, .problem-header, h2.problem-header, h3.problem-header'))]
             .map((node) => cleanPromptText(textOf(node)))
@@ -634,6 +804,7 @@
         clone.querySelectorAll('input[type="text"], textarea, select').forEach((node) => {
             node.replaceWith((clone.ownerDocument || document).createTextNode(' ____ '));
         });
+        const inInlineInputTask = Boolean(block.closest?.('.inline-input-task'));
         clone.querySelectorAll([
             'script',
             'style',
@@ -650,17 +821,32 @@
             'select',
             'label',
             '.choicegroup',
-            '.capa_inputtype',
             '.problem-progress',
             '.notification',
             '.notification-message',
             '.status',
             '.status-icon',
-            '.submit-attempt-container'
+            '.sr',
+            'p.answer',
+            '.error_message',
+            '.message',
+            '.solution-span',
+            '.submit-attempt-container',
+            ...(inInlineInputTask ? ['.trailing_text'] : [])
         ].join(',')).forEach((node) => node.remove());
         let prompt = cleanPromptText(clone.textContent || '');
+        const trailingClean = extractTrailingText(block);
+        if (prompt && /^_+$/.test(prompt)) {
+            prompt = '';
+        }
+        if ((!prompt || prompt.length < 8 || SYSTEM_TEXT_RE.test(prompt)) && trailingClean && trailingClean.length >= 8) {
+            prompt = trailingClean;
+        }
         if (!prompt || prompt.length < 8 || SYSTEM_TEXT_RE.test(prompt)) {
-            prompt = nearbyPrompt(block);
+            const nearby = nearbyPrompt(block);
+            if (nearby && (!prompt || nearby.length > prompt.length)) {
+                prompt = nearby;
+            }
         }
         return sanitizePrompt(prompt, answerTexts);
     }
@@ -695,14 +881,20 @@
         });
 
         roots.forEach((block, index) => {
+            if (isLoadingAdvApp(block)) {
+                return;
+            }
             if (block.querySelector('table.drag-table, table.answerPlaceStudent') && block.querySelector('.dragAnswer[id]')) {
+                return;
+            }
+            if (block.closest?.('.adv-app[data-type="VideoErrorsApp"]')) {
                 return;
             }
             if (isPhilosophyTestInputBlock(block)) {
                 return;
             }
             const inputs = Array.from(block.querySelectorAll(INPUT_SELECTOR))
-                .filter((input) => !input.disabled && input.type !== 'hidden');
+                .filter((input) => !input.disabled && input.type !== 'hidden' && !input.closest?.('.adv-app[data-type="VideoErrorsApp"]'));
             const hiddenTextInputs = Array.from(block.querySelectorAll('textarea.answer[hidden], textarea[name="answer"][hidden]'));
             const effectiveInputs = inputs.length ? inputs : hiddenTextInputs;
             if (effectiveInputs.length === 0) {
@@ -723,10 +915,46 @@
                 };
             });
             const visibleAnswers = answers.map((item) => item.answerText).filter(Boolean);
-            const prompt = extractPrompt(block, visibleAnswers);
             const questionType = getQuestionType(effectiveInputs);
+            let prompt = extractPrompt(block, visibleAnswers);
+            if (questionType === 'text_input' && !block.closest?.('.inline-input-task')) {
+                const ctx = extractBoundedTextContext(block);
+                const problemScope = block.closest?.('.problem') || block.closest?.('[data-problem-id], .problems-wrapper');
+                const siblingTextBlanks = problemScope
+                    ? Array.from(problemScope.querySelectorAll('.wrapper-problem-response')).filter((el) => el.querySelector('input[type="text"], textarea') && !el.querySelector('input[type="radio"], input[type="checkbox"], select')).length
+                    : 1;
+                if (!prompt || prompt.length < 4 || (siblingTextBlanks >= 2 && (ctx.localText || ctx.marker))) {
+                    const parts = [];
+                    const cleanPart = (val) => collapseWhitespace(String(val || '').replace(/^[\s—–\-:]+/, ''));
+                    const pushPart = (val) => {
+                        const cleaned = cleanPart(val);
+                        if (!cleaned) return;
+                        const lower = cleaned.toLowerCase();
+                        if (parts.some((p) => p.toLowerCase().includes(lower))) return;
+                        if (parts.length === 1 && lower.includes(parts[0].toLowerCase())) {
+                            parts[0] = cleaned;
+                            return;
+                        }
+                        parts.push(cleaned);
+                    };
+                    if (ctx.stemText) {
+                        pushPart(ctx.stemText);
+                    } else if (prompt && prompt.length >= 4) {
+                        pushPart(prompt);
+                    }
+                    if (ctx.localText) {
+                        pushPart(ctx.localText);
+                    } else if (siblingTextBlanks >= 2 && ctx.marker && parts.length > 0 && !parts[0].toLowerCase().includes(ctx.marker.toLowerCase())) {
+                        parts.push('[' + ctx.marker + ']');
+                    }
+                    const combined = collapseWhitespace(parts.join(' — '));
+                    if (combined) {
+                        prompt = sanitizePrompt(combined, visibleAnswers);
+                    }
+                }
+            }
             const problemId = block.getAttribute('data-problem-id') || block.id || '';
-            const questionFingerprint = fingerprintQuestion(prompt, visibleAnswers);
+            const questionFingerprint = fingerprintQuestion(prompt, questionType === 'text_input' ? [] : visibleAnswers);
             const key = questionFingerprint || hashText(problemId + '|' + index);
             if (seen.has(key)) {
                 return;
@@ -774,7 +1002,8 @@
         parseDocument,
         parseDocumentTree,
         confidenceFor,
-        fingerprintQuestion
+        fingerprintQuestion,
+        isLoadingAdvApp
     };
 
     if (typeof module !== 'undefined' && module.exports) {
