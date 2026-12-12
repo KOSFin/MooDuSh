@@ -2821,6 +2821,72 @@ button:disabled {
             return healed || rootHost.isConnected;
         }
 
+        function normalizeAnswerIdentityText(value) {
+            return String(value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        }
+
+        function extractAnswerIdentityKey(answer) {
+            const rawKey = String(
+                answer?.raw?.original?.answerKey
+                ?? answer?.raw?.answerKey
+                ?? answer?.answerKey
+                ?? ''
+            ).trim().toLowerCase();
+            if (rawKey) {
+                return rawKey;
+            }
+            const id = String(answer?.id || '').trim();
+            const stripped = id.replace(/^(verified|fallback|similar|incorrect|stale):/i, '').trim().toLowerCase();
+            return stripped && stripped !== id.toLowerCase() ? stripped : '';
+        }
+
+        function getSafeSuggestedAnswers(question) {
+            if (!question || question.validationError) {
+                return [];
+            }
+            const incorrectAnswers = question.answers.filter((a) => a.source === ANSWER_SOURCES.INCORRECT);
+            const incorrectIds = new Set();
+            const incorrectKeys = new Set();
+            const incorrectTexts = new Set();
+
+            incorrectAnswers.forEach((ans) => {
+                const id = String(ans.id || '').trim().toLowerCase();
+                if (id) {
+                    incorrectIds.add(id);
+                }
+                const key = extractAnswerIdentityKey(ans);
+                if (key) {
+                    incorrectKeys.add(key);
+                }
+                const normText = normalizeAnswerIdentityText(ans.text);
+                if (normText) {
+                    incorrectTexts.add(normText);
+                }
+            });
+
+            return question.answers.filter((ans) => {
+                if (ans.source === ANSWER_SOURCES.INCORRECT) {
+                    return false;
+                }
+                if (ans.source === ANSWER_SOURCES.VERIFIED) {
+                    return true;
+                }
+                const id = String(ans.id || '').trim().toLowerCase();
+                if (id && incorrectIds.has(id)) {
+                    return false;
+                }
+                const key = extractAnswerIdentityKey(ans);
+                if (key && incorrectKeys.has(key)) {
+                    return false;
+                }
+                const normText = normalizeAnswerIdentityText(ans.text);
+                if (normText && incorrectTexts.has(normText)) {
+                    return false;
+                }
+                return true;
+            });
+        }
+
         function computeStatsSummary() {
             const total = questions.length;
             let answered = 0;
@@ -2842,7 +2908,7 @@ button:disabled {
                 if (!q.validationError && q.answers.some((a) => a.source === ANSWER_SOURCES.VERIFIED)) {
                     verified += 1;
                 }
-                if (!q.validationError && q.answers.some((a) => a.source !== ANSWER_SOURCES.INCORRECT)) {
+                if (!q.validationError && getSafeSuggestedAnswers(q).length > 0) {
                     suggested += 1;
                 }
                 if (q.kind === 'similar') {
@@ -2866,7 +2932,7 @@ button:disabled {
                     count: targets.length
                 };
             }
-            const suggestedAnswers = question.answers.filter((a) => a.source !== ANSWER_SOURCES.INCORRECT);
+            const suggestedAnswers = getSafeSuggestedAnswers(question);
             if (suggestedAnswers.length > 0) {
                 const targets = question.allowsMultipleAnswers ? suggestedAnswers : [suggestedAnswers[0]];
                 return {
@@ -3250,7 +3316,7 @@ button:disabled {
                 return;
             }
             const verifiedQuestions = questions.filter((q) => !q.validationError && q.answers.some((a) => a.source === ANSWER_SOURCES.VERIFIED));
-            const suggestedQuestions = questions.filter((q) => !q.validationError && q.answers.some((a) => a.source !== ANSWER_SOURCES.INCORRECT));
+            const suggestedQuestions = questions.filter((q) => !q.validationError && getSafeSuggestedAnswers(q).length > 0);
             const mode = verifiedQuestions.length > 0 ? 'verified' : (suggestedQuestions.length > 0 ? 'suggested' : 'none');
             const targetQuestions = mode === 'verified' ? verifiedQuestions : suggestedQuestions;
             if (mode === 'none' || targetQuestions.length === 0) {
@@ -3292,11 +3358,11 @@ button:disabled {
                 announce(applyAllFeedback.text);
             };
 
+            isApplyingAll = true;
+            applyAllFeedback = null;
             try {
                 const res = opts.onApplyAll(payload);
                 if (res && typeof res.then === 'function') {
-                    isApplyingAll = true;
-                    applyAllFeedback = null;
                     updateActionBar();
                     res.then(finish, fail);
                 } else {
@@ -3508,6 +3574,7 @@ button:disabled {
             if (destroyed || !question || applyingQuestionIds.has(question.id)) {
                 return;
             }
+            const qId = question.id;
             const info = getQuestionQuickApplyInfo(question);
             if (!info || info.targets.length === 0) {
                 return;
@@ -3522,20 +3589,23 @@ button:disabled {
                 if (destroyed) {
                     return;
                 }
-                applyingQuestionIds.delete(question.id);
+                applyingQuestionIds.delete(qId);
+                const latestQuestion = questionsById.get(qId);
                 const formatted = formatAnswerApplyResult(rawResult);
-                questionApplyFeedbackById.set(question.id, Object.assign({ result: rawResult }, formatted));
-                if (formatted.status === 'ok') {
-                    info.targets.forEach((ans) => {
-                        applyFeedbackByKey.set(question.id + '::' + ans.id, {
-                            status: 'ok',
-                            text: 'Применено',
-                            canUndo: false,
-                            showBadge: false
+                if (latestQuestion) {
+                    questionApplyFeedbackById.set(qId, Object.assign({ result: rawResult }, formatted));
+                    if (formatted.status === 'ok') {
+                        info.targets.forEach((ans) => {
+                            applyFeedbackByKey.set(qId + '::' + ans.id, {
+                                status: 'ok',
+                                text: 'Применено',
+                                canUndo: false,
+                                showBadge: false
+                            });
                         });
-                    });
+                    }
+                    syncQuestionViews(latestQuestion);
                 }
-                syncQuestionViews(question);
                 announce(formatted.text);
             };
 
@@ -3543,15 +3613,18 @@ button:disabled {
                 if (destroyed) {
                     return;
                 }
-                applyingQuestionIds.delete(question.id);
+                applyingQuestionIds.delete(qId);
+                const latestQuestion = questionsById.get(qId);
                 const formatted = {
                     status: 'error',
                     text: err?.message || 'Не удалось применить',
                     canUndo: false,
                     showBadge: true
                 };
-                questionApplyFeedbackById.set(question.id, formatted);
-                syncQuestionViews(question);
+                if (latestQuestion) {
+                    questionApplyFeedbackById.set(qId, formatted);
+                    syncQuestionViews(latestQuestion);
+                }
                 announce(formatted.text);
             };
 
@@ -3561,7 +3634,7 @@ button:disabled {
                 for (let idx = 0; idx < info.targets.length; idx += 1) {
                     const ans = info.targets[idx];
                     const res = await Promise.resolve(opts.onApplyAnswer({
-                        questionId: question.id,
+                        questionId: qId,
                         question: question.raw,
                         normalizedQuestion: question,
                         answer: ans.raw,
@@ -3583,11 +3656,12 @@ button:disabled {
                 };
             };
 
+            applyingQuestionIds.add(qId);
             try {
                 let res;
                 if (hasQuestionHandler) {
                     res = opts.onApplyQuestion({
-                        questionId: question.id,
+                        questionId: qId,
                         question: question.raw,
                         normalizedQuestion: question,
                         answers: info.targets.map((a) => a.raw),
@@ -3599,7 +3673,7 @@ button:disabled {
                 } else if (info.targets.length === 1) {
                     const single = info.targets[0];
                     res = opts.onApplyAnswer({
-                        questionId: question.id,
+                        questionId: qId,
                         question: question.raw,
                         normalizedQuestion: question,
                         answer: single.raw,
@@ -3614,8 +3688,10 @@ button:disabled {
                 }
 
                 if (res && typeof res.then === 'function') {
-                    applyingQuestionIds.add(question.id);
-                    syncQuestionViews(question);
+                    const currentQuestion = questionsById.get(qId);
+                    if (currentQuestion) {
+                        syncQuestionViews(currentQuestion);
+                    }
                     res.then(finish, fail);
                 } else {
                     finish(res);
@@ -3763,18 +3839,32 @@ button:disabled {
                             }
                             applyBtn.disabled = false;
                             const formatted = formatAnswerApplyResult(resolved);
-                            applyFeedbackByKey.set(compositeKey, Object.assign({ result: resolved }, formatted));
+                            const latestQ = questionsById.get(q.id);
+                            if (latestQ) {
+                                const latestIdx = latestQ.answers.findIndex((item) => item.id === a.id);
+                                const latestA = latestIdx >= 0 ? latestQ.answers[latestIdx] : null;
+                                if (latestA) {
+                                    applyFeedbackByKey.set(compositeKey, Object.assign({ result: resolved }, formatted));
+                                    syncMatchingRowAcrossViews(latestQ, latestA, latestIdx);
+                                }
+                            }
                             announce(formatted.text);
-                            syncMatchingRowAcrossViews(q, a, rowRec.boundIndex);
                         }).catch((err) => {
                             if (destroyed) {
                                 return;
                             }
                             applyBtn.disabled = false;
                             const formatted = { status: 'error', text: err?.message || 'Ошибка применения', canUndo: false, showBadge: true };
-                            applyFeedbackByKey.set(compositeKey, formatted);
+                            const latestQ = questionsById.get(q.id);
+                            if (latestQ) {
+                                const latestIdx = latestQ.answers.findIndex((item) => item.id === a.id);
+                                const latestA = latestIdx >= 0 ? latestQ.answers[latestIdx] : null;
+                                if (latestA) {
+                                    applyFeedbackByKey.set(compositeKey, formatted);
+                                    syncMatchingRowAcrossViews(latestQ, latestA, latestIdx);
+                                }
+                            }
                             announce(formatted.text);
-                            syncMatchingRowAcrossViews(q, a, rowRec.boundIndex);
                         });
                     } else {
                         const formatted = formatAnswerApplyResult(res);

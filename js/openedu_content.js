@@ -473,6 +473,11 @@
     window.addEventListener('message', (event) => {
         if (!event.data || typeof event.data.type !== 'string') return;
 
+        if (event.data.type === 'paramext-openedu-apply-result') {
+            handleCrossFrameApplyResult(event);
+            return;
+        }
+
         if (event.data.type === 'PARAMEXT_OPENEDU_COURSE_PAYLOAD') {
             ingestCapturedOpeneduCoursePayload(event.data.url, event.data.payload);
             return;
@@ -543,9 +548,26 @@
                 scrollToQuestion(question);
             }
         } else if (event.data.type === 'PARAMEXT_APPLY_ANSWERS' || event.data.type === 'PARAMEXT_APPLY_ANSWER') {
-            if (!isTopFrame && event.data.frameId && event.data.frameId !== frameSyncId) {
+            const targetFrameId = String(event.data.frameId || '').trim();
+            if (!isTopFrame && targetFrameId && targetFrameId !== frameSyncId) {
                 return;
             }
+            const requestId = String(event.data.requestId || '').trim();
+            const replySource = event.source;
+            const replyToApplySource = (ok) => {
+                if (!requestId || !replySource || typeof replySource.postMessage !== 'function') {
+                    return;
+                }
+                try {
+                    replySource.postMessage({
+                        type: 'paramext-openedu-apply-result',
+                        requestId,
+                        frameId: frameSyncId,
+                        ok: ok === true
+                    }, '*');
+                } catch (_) {}
+            };
+
             const reference = event.data.question || {
                 questionKey: event.data.questionKey,
                 domId: event.data.domId || '',
@@ -571,11 +593,33 @@
             if (question) {
                 question.applyMode = event.data.applyMode === 'auto' ? 'auto' : 'manual';
                 question.matchSource = event.data.matchSource || 'local';
-                Promise.resolve(applyAnswersToQuestion(question, answers, mode)).catch(() => false);
+                (async () => {
+                    let ok = false;
+                    try {
+                        const res = await Promise.resolve(applyAnswersToQuestion(question, answers, mode));
+                        ok = res === true;
+                    } catch (_) {
+                        ok = false;
+                    }
+                    replyToApplySource(ok);
+                })();
                 return;
             }
 
-            broadcastApplyMessageToChildFrames(event.data);
+            if (targetFrameId && targetFrameId === frameSyncId) {
+                replyToApplySource(false);
+                return;
+            }
+
+            const forwarded = broadcastApplyMessageToChildFrames(Object.assign({}, event.data, { requestId: '' }));
+            if (forwarded && typeof forwarded.then === 'function') {
+                forwarded.then(
+                    (ok) => replyToApplySource(ok === true),
+                    () => replyToApplySource(false)
+                );
+            } else {
+                replyToApplySource(forwarded === true);
+            }
         }
     });
 
@@ -5860,6 +5904,45 @@
         });
     }
 
+    const CROSS_FRAME_APPLY_TIMEOUT_MS = 4000;
+    let crossFrameApplyTimeoutMs = CROSS_FRAME_APPLY_TIMEOUT_MS;
+    let crossFrameApplySeq = 0;
+    const pendingCrossFrameApplies = new Map();
+
+    function handleCrossFrameApplyResult(event) {
+        const data = event?.data;
+        if (!data || data.type !== 'paramext-openedu-apply-result') {
+            return;
+        }
+        const requestId = String(data.requestId || '').trim();
+        if (!requestId) {
+            return;
+        }
+        const record = pendingCrossFrameApplies.get(requestId);
+        if (!record || record.settled) {
+            return;
+        }
+        if (!event.source || !record.sentWindows.has(event.source)) {
+            return;
+        }
+        const respFrameId = String(data.frameId || '').trim();
+        if (record.targetFrameId) {
+            if (respFrameId !== record.targetFrameId) {
+                return;
+            }
+            record.settle(data.ok === true);
+            return;
+        }
+        if (data.ok === true) {
+            record.settle(true);
+            return;
+        }
+        record.respondedWindows.add(event.source);
+        if (record.respondedWindows.size >= record.sentWindows.size) {
+            record.settle(false);
+        }
+    }
+
     function broadcastOpeneduMessageToChildFrames(payload) {
         let posted = false;
         const frames = document.querySelectorAll('iframe, frame');
@@ -5877,7 +5960,58 @@
     }
 
     function broadcastApplyMessageToChildFrames(payload) {
-        return broadcastOpeneduMessageToChildFrames(payload);
+        const frames = document.querySelectorAll('iframe, frame');
+        if (!frames.length) {
+            return false;
+        }
+        const requestId = String(payload?.requestId || '').trim()
+            || ('apply_' + frameSyncId + '_' + (++crossFrameApplySeq) + '_' + Date.now());
+        const targetFrameId = String(payload?.frameId || '').trim();
+        const outboundPayload = Object.assign({}, payload, { requestId });
+        const sentWindows = new Set();
+
+        frames.forEach((frame) => {
+            try {
+                if (frame.contentWindow && typeof frame.contentWindow.postMessage === 'function') {
+                    frame.contentWindow.postMessage(outboundPayload, '*');
+                    sentWindows.add(frame.contentWindow);
+                }
+            } catch (_) {
+                // Ignore inaccessible child frames.
+            }
+        });
+
+        if (sentWindows.size === 0) {
+            return false;
+        }
+
+        const timeoutMs = Math.max(10, Number(crossFrameApplyTimeoutMs) || CROSS_FRAME_APPLY_TIMEOUT_MS);
+        return new Promise((resolve) => {
+            const record = {
+                requestId,
+                targetFrameId,
+                sentWindows,
+                respondedWindows: new Set(),
+                settled: false,
+                timerId: null,
+                settle(ok) {
+                    if (this.settled) {
+                        return;
+                    }
+                    this.settled = true;
+                    if (this.timerId) {
+                        clearTimeout(this.timerId);
+                        this.timerId = null;
+                    }
+                    pendingCrossFrameApplies.delete(requestId);
+                    resolve(ok === true);
+                }
+            };
+            record.timerId = setTimeout(() => {
+                record.settle(false);
+            }, timeoutMs);
+            pendingCrossFrameApplies.set(requestId, record);
+        });
     }
 
     function requestApplyAnswers(question, answers, mode, applyMode = 'manual', matchSource) {
@@ -8174,7 +8308,7 @@
         }
 
         if (isTopFrame && question.fromIframe) {
-            return broadcastApplyMessageToChildFrames({
+            return broadcastOpeneduMessageToChildFrames({
                 type: 'PARAMEXT_OPENEDU_SCROLL_QUESTION',
                 question: {
                     questionKey: question.questionKey,
@@ -9100,6 +9234,34 @@
         if (isTopFrame) broadcastOpeneduMessageToChildFrames({type:'PARAMEXT_OPENEDU_FORCE_SYNC', source:'shadow-refresh'});
         return runStickCycle(true);
     }
+    function buildIncorrectAnswerMatcher(incorrectAnswers) {
+        const keys = new Set();
+        const texts = new Set();
+        (Array.isArray(incorrectAnswers) ? incorrectAnswers : []).forEach((item) => {
+            const key = String(item?.answerKey || '').trim().toLowerCase();
+            if (key) keys.add(key);
+            const text = normalizeText(item?.answerText ?? item?.text ?? '');
+            if (text) texts.add(text);
+        });
+        return (item) => {
+            if (!item) return false;
+            const key = String(item?.answerKey || '').trim().toLowerCase();
+            if (key && keys.has(key)) return true;
+            const text = normalizeText(item?.answerText ?? item?.text ?? '');
+            if (text && texts.has(text)) return true;
+            return false;
+        };
+    }
+
+    function filterOutKnownIncorrectAnswers(answers, incorrectAnswers) {
+        const list = Array.isArray(answers) ? answers : [];
+        if (!list.length || !Array.isArray(incorrectAnswers) || !incorrectAnswers.length) {
+            return list;
+        }
+        const isKnownIncorrect = buildIncorrectAnswerMatcher(incorrectAnswers);
+        return list.filter((item) => !isKnownIncorrect(item));
+    }
+
     function ensureShadowStickUI() {
         if (!window.MoodushStickUI) return null;
         if (!shadowStickUI) shadowStickUI = window.MoodushStickUI.createMoodushStickUI({
@@ -9127,9 +9289,13 @@
                 const appliedOk = ok === true;
                 return {ok: appliedOk, appliedCount: question.applyResult?.applied ?? (appliedOk ? 1 : 0), totalCount: question.applyResult?.total ?? 1};
             },
-            onApplyQuestion: async ({questionId, answers, mode}) => {
+            onApplyQuestion: async ({questionId, answers, mode, sourceMode}) => {
                 const question = shadowQuestions.find(q => q.questionKey === questionId);
-                const list = Array.isArray(answers) ? answers.map(a => a?.original || a).filter(Boolean) : [];
+                let list = Array.isArray(answers) ? answers.map(a => a?.original || a).filter(Boolean) : [];
+                if (question && sourceMode === 'suggested') {
+                    const presentation = getQuestionPresentationState(shadowStats[question.questionKey] || createEmptyStatsEntry());
+                    list = filterOutKnownIncorrectAnswers(list, presentation.incorrectAnswers);
+                }
                 if (!question || !list.length) return {ok:false, appliedCount:0, totalCount:Math.max(1, list.length)};
                 const payload = question.allowsMultipleAnswers ? list : [list[0]];
                 delete question.applyResult;
@@ -9157,6 +9323,7 @@
                     const entry = shadowStats[q.questionKey] || createEmptyStatsEntry();
                     if (entry?.error) continue;
                     const presentation = getQuestionPresentationState(entry);
+                    const safeFallbackAnswers = filterOutKnownIncorrectAnswers(presentation.fallbackAnswers, presentation.incorrectAnswers);
                     let candidateAnswers = [];
                     if (!isSuggestedMode) {
                         if (!presentation.isSimilar && presentation.verifiedAnswers.length > 0) {
@@ -9164,14 +9331,14 @@
                         }
                     } else if (presentation.verifiedAnswers.length > 0) {
                         candidateAnswers = q.allowsMultipleAnswers ? presentation.verifiedAnswers : [presentation.verifiedAnswers[0]];
-                    } else if (presentation.fallbackAnswers.length > 0) {
-                        candidateAnswers = q.allowsMultipleAnswers ? presentation.fallbackAnswers : [presentation.fallbackAnswers[0]];
+                    } else if (safeFallbackAnswers.length > 0) {
+                        candidateAnswers = q.allowsMultipleAnswers ? safeFallbackAnswers : [safeFallbackAnswers[0]];
                     }
                     if (!candidateAnswers.length) continue;
                     const uiQuestion = uiQuestions.find(item => item.id === q.questionKey);
                     const answerIds = uiQuestion
                         ? uiQuestion.answers
-                            .filter(a => candidateAnswers.some(c => a.raw?.original === c || (c.answerKey && a.raw?.original?.answerKey === c.answerKey) || a.text === c.answerText))
+                            .filter(a => a.source !== 'incorrect' && candidateAnswers.some(c => a.raw?.original === c || (c.answerKey && a.raw?.original?.answerKey === c.answerKey) || a.text === c.answerText))
                             .map(a => a.id)
                         : [];
                     targets.push({question: q, answers: candidateAnswers, answerIds});
@@ -9230,14 +9397,20 @@
         shadowStats = stats || {};
         const models = shadowQuestions.map((q, index) => {
             const presentation = getQuestionPresentationState(shadowStats[q.questionKey] || createEmptyStatsEntry());
+            const safeFallbackAnswers = filterOutKnownIncorrectAnswers(presentation.fallbackAnswers, presentation.incorrectAnswers);
+            const buckets = {
+                verified: presentation.verifiedAnswers || [],
+                fallback: safeFallbackAnswers,
+                incorrect: presentation.incorrectAnswers || []
+            };
             return {id:q.questionKey, number:index+1, prompt:q.prompt || q.questionText || q.questionKey,
                 questionType: q.questionType || q.type || '',
                 allowsMultipleAnswers: Boolean(q.allowsMultipleAnswers),
                 hasExistingValue: Boolean(q.options?.some(o => o.selected)),
                 matchKind: presentation.matchKind,
                 validationError: shadowStats[q.questionKey]?.error || null,
-                answers:['verified','fallback','incorrect'].flatMap(source => (presentation[source+'Answers'] || []).map((a, n) => ({
-                    id:source+':'+(a.answerKey || n), text:a.answerText, source: presentation.isSimilar && source !== "incorrect" ? "similar" : source, matchKind:presentation.matchKind, original:a, count:a.count
+                answers:['verified','fallback','incorrect'].flatMap(source => buckets[source].map((a, n) => ({
+                    id:source+':'+(a.answerKey || n), answerKey:a.answerKey || '', text:a.answerText, source: presentation.isSimilar && source !== "incorrect" ? "similar" : source, matchKind:presentation.matchKind, original:a, count:a.count
                 })))};
         });
         ui.setQuestions(models);

@@ -810,3 +810,132 @@ test('Per-question group button renders Применить все верные (
         ui.destroy();
     }
 });
+
+test('MoodushStickUI excludes known incorrect answers from Применить подбор (N) and group apply while keeping manual Выбрать всё равно', () => {
+    const { document } = createDomEnv();
+    const applyAllCalls = [];
+    const applyAnswerCalls = [];
+
+    const ui = createMoodushStickUI({
+        document,
+        initialOpen: true,
+        onApplyAll: (payload) => applyAllCalls.push(payload),
+        onApplyAnswer: (payload) => {
+            applyAnswerCalls.push(payload);
+            return { ok: true, appliedCount: 1, totalCount: 1 };
+        }
+    });
+
+    try {
+        ui.setQuestions([
+            {
+                id: 'q-inc-overlap',
+                number: 1,
+                prompt: 'Вопрос с пересечением incorrect и fallback',
+                answers: [
+                    { id: 'fallback:bad', answerKey: 'bad', text: '  Wrong  ', source: 'fallback', count: 6 },
+                    { id: 'incorrect:bad', answerKey: 'bad', text: 'wrong', source: 'incorrect', count: 2 }
+                ]
+            }
+        ]);
+        const sr = ui.getShadowRoot();
+        const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
+        assert.equal(applyAllBtn.disabled, true);
+        assert.equal(applyAllBtn.textContent, 'Применить всё (0)');
+
+        const anchor1 = document.getElementById('q1-anchor');
+        ui.mountInlineTrigger(anchor1, 'q-inc-overlap');
+        ui.openPopover('q-inc-overlap', anchor1);
+        assert.equal(sr.querySelector('[data-testid="popover-quick-action"]').style.display, 'none');
+
+        applyAllBtn.click();
+        assert.equal(applyAllCalls.length, 0);
+
+        const dangerBtn = sr.querySelector('[data-question-id="q-inc-overlap"] [data-source="incorrect"] [data-testid="apply-answer-btn"]');
+        assert.equal(dangerBtn.textContent, 'Выбрать всё равно');
+        dangerBtn.click();
+        assert.equal(applyAnswerCalls.length, 1);
+    } finally {
+        ui.destroy();
+    }
+});
+
+test('Hardening: background setQuestions during async onApplyQuestion preserves fresh question data and synchronous re-entry is blocked', async () => {
+    const { document } = createDomEnv();
+    let resolveQuestionApply = null;
+    let questionCalls = 0;
+    let applyAllCalls = 0;
+
+    let ui;
+    ui = createMoodushStickUI({
+        document,
+        initialOpen: true,
+        onApplyAnswer: () => ({ ok: true, appliedCount: 1, totalCount: 1 }),
+        onApplyQuestion: () => {
+            questionCalls += 1;
+            // Attempt synchronous re-entry via DOM click
+            ui.getShadowRoot().querySelector('[data-question-id="q-live"] [data-testid="card-apply-question-btn"]').click();
+            return new Promise((resolve) => {
+                resolveQuestionApply = resolve;
+            });
+        },
+        onApplyAll: () => {
+            applyAllCalls += 1;
+            // Attempt synchronous re-entry via DOM click
+            ui.getShadowRoot().querySelector('[data-testid="apply-all-btn"]').click();
+            return { ok: true, appliedCount: 1, totalCount: 1, failedCount: 0 };
+        }
+    });
+
+    try {
+        ui.setQuestions([
+            {
+                id: 'q-live',
+                number: 1,
+                questionType: 'multiple_choice',
+                allowsMultipleAnswers: true,
+                prompt: 'Старый текст вопроса',
+                answers: [
+                    { id: 'v1', text: 'Ответ 1', source: 'verified', count: 5 },
+                    { id: 'v2', text: 'Ответ 2', source: 'verified', count: 4 }
+                ]
+            }
+        ]);
+
+        const sr = ui.getShadowRoot();
+        const cardBtn = sr.querySelector('[data-question-id="q-live"] [data-testid="card-apply-question-btn"]');
+        cardBtn.click();
+        assert.equal(questionCalls, 1, 'synchronous re-entry inside onApplyQuestion must be blocked');
+        assert.equal(cardBtn.textContent, 'Применяю…');
+
+        // Background sync updates prompt and counts while Promise is still pending
+        ui.setQuestions([
+            {
+                id: 'q-live',
+                number: 1,
+                questionType: 'multiple_choice',
+                allowsMultipleAnswers: true,
+                prompt: 'Обновлённый текст вопроса из фонового sync',
+                answers: [
+                    { id: 'v1', text: 'Ответ 1', source: 'verified', count: 99 },
+                    { id: 'v2', text: 'Ответ 2', source: 'verified', count: 88 }
+                ]
+            }
+        ]);
+
+        // Now resolve onApplyQuestion -> must NOT roll back prompt or counts to old snapshot!
+        resolveQuestionApply({ ok: true, appliedCount: 2, totalCount: 2 });
+        await new Promise((r) => setTimeout(r, 15));
+
+        const card = sr.querySelector('[data-question-id="q-live"]');
+        assert.equal(card.querySelector('.ms-card__prompt').textContent, 'Обновлённый текст вопроса из фонового sync');
+        assert.ok(card.querySelector('[data-answer-id="v1"] .ms-answer__count').textContent.includes('99 подтв.'));
+        assert.equal(cardBtn.textContent, '✓ Применено (2)');
+
+        // Verify synchronous re-entry guard on Apply All too
+        sr.querySelector('[data-testid="apply-all-btn"]').click();
+        assert.equal(applyAllCalls, 1, 'synchronous re-entry inside onApplyAll must be blocked');
+    } finally {
+        ui.destroy();
+    }
+});

@@ -52,6 +52,9 @@ function loadOpeneduHarness(bodyHtml, options = {}) {
     for (const file of files) {
         let code = fs.readFileSync(require.resolve('../js/' + file + '.js'), 'utf8');
         if (file === 'openedu_content') {
+            if (options.isChildFrame) {
+                code = code.replace('const isTopFrame = window === window.top;', 'const isTopFrame = false;');
+            }
             code = code.replace(
                 '    boot();',
                 `settings = window.ParamExtSettings.normalizeSettings({
@@ -101,6 +104,10 @@ function loadOpeneduHarness(bodyHtml, options = {}) {
                     getVideoErrorsAppData,
                     cleanBoundedContextNodeText,
                     extractBoundedTextInputContext,
+                    getFrameSyncId: () => frameSyncId,
+                    setCrossFrameApplyTimeoutMs: (ms) => { crossFrameApplyTimeoutMs = ms; },
+                    getPendingCrossFrameApplyCount: () => pendingCrossFrameApplies.size,
+                    setApplyAnswersOverride: (fn) => { applyAnswersToQuestion = fn; },
                     setRequestApplyOverride: (fn) => { requestApplyAnswers = fn; }
                 };`
             );
@@ -1270,6 +1277,167 @@ test('Stick UI Apply All awaits async VideoErrorsApp, reports honest applied/fai
         assert.equal(statusEl.textContent, '✓ Применено 3 из 3');
         assert.equal(statusEl.getAttribute('data-status'), 'ok');
         assert.equal(h.w.document.getElementById('input_f1464295_2_1').value, validVideoJson);
+    } finally {
+        h.w.MoodushStickUI?.getRegistry().getInstances().forEach((inst) => inst.destroy());
+        h.dom.window.close();
+    }
+});
+
+test('P1 #1: Cross-frame requestApplyAnswers / onApplyAll uses request/response protocol and handles missing-frame timeout, child false/reject, and child true honestly', async () => {
+    const childHtml = `
+        <div class="problems-wrapper" data-problem-id="p_iframe_child">
+            <div class="problem">
+                <fieldset>
+                    <legend>Вопрос внутри iframe</legend>
+                    <input type="radio" name="ifr_r" id="ifr_r0" value="a"><label for="ifr_r0">Верный из iframe</label>
+                    <input type="radio" name="ifr_r" id="ifr_r1" value="b" disabled><label for="ifr_r1">Отключённый вариант</label>
+                </fieldset>
+            </div>
+        </div>`;
+
+    const parent = loadOpeneduHarness('<iframe id="child-frame"></iframe>', { suppressCycleRun: true, withStickUI: true });
+    const child = loadOpeneduHarness(childHtml, { suppressCycleRun: true, isChildFrame: true });
+
+    try {
+        parent.api.setCrossFrameApplyTimeoutMs(60);
+
+        // Wire parent <-> child postMessage bridge
+        const iframeEl = parent.w.document.getElementById('child-frame');
+        const childWin = child.w;
+        const parentWin = parent.w;
+
+        // Forward messages posted to childWin into child's message event listener with source = parentProxy
+        const parentProxy = {
+            postMessage: (data) => {
+                parentWin.dispatchEvent(new parentWin.MessageEvent('message', { data, source: childProxy }));
+            }
+        };
+        const childProxy = {
+            postMessage: (data) => {
+                childWin.dispatchEvent(new childWin.MessageEvent('message', { data, source: parentProxy }));
+            }
+        };
+        Object.defineProperty(iframeEl, 'contentWindow', { value: childProxy, configurable: true });
+
+        const [childQuestion] = child.api.parseQuestions();
+        assert.ok(childQuestion, 'child frame parses radio question');
+        const realFrameId = child.api.getFrameSyncId();
+
+        // 1. Missing frameId -> times out cleanly and resolves false, onApplyAll reports failedCount=1
+        const missingFrameQ = {
+            questionKey: childQuestion.questionKey,
+            domId: childQuestion.domId,
+            prompt: childQuestion.prompt,
+            options: childQuestion.options,
+            fromIframe: true,
+            frameId: 'missing-frame'
+        };
+        const missingStats = {
+            [missingFrameQ.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: 'r0', answerText: 'Верный из iframe', count: 5 }]
+            }
+        };
+        const missingOk = await parent.api.requestApplyAnswers(missingFrameQ, missingStats[missingFrameQ.questionKey].verifiedAnswers, 'set-all');
+        assert.equal(missingOk, false, 'missing-frame must resolve false on timeout');
+        assert.equal(parent.api.getPendingCrossFrameApplyCount(), 0, 'pending map cleaned up after timeout');
+
+        parent.api.renderShadowStick(missingStats, [missingFrameQ]);
+        const ui = parent.api.ensureShadowStickUI();
+        ui.openPanel();
+        const sr = ui.getShadowRoot();
+        sr.querySelector('[data-testid="apply-all-btn"]').click();
+        await new Promise((r) => setTimeout(r, 120));
+        assert.equal(sr.querySelector('[data-testid="apply-all-status"]').getAttribute('data-status'), 'error');
+        assert.match(sr.querySelector('[data-testid="apply-all-status"]').textContent, /ошибки: 1/);
+
+        // 2. Real child frame returns ok:false (disabled control) -> immediate false, failedCount=1
+        const realIframeQ = Object.assign({}, missingFrameQ, { frameId: realFrameId });
+        const disabledStats = {
+            [realIframeQ.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: 'r1', answerText: 'Отключённый вариант', count: 5 }]
+            }
+        };
+        const disabledOk = await parent.api.requestApplyAnswers(realIframeQ, disabledStats[realIframeQ.questionKey].verifiedAnswers, 'set-all');
+        assert.equal(disabledOk, false, 'disabled radio in child frame must resolve false');
+        assert.equal(parent.api.getPendingCrossFrameApplyCount(), 0);
+
+        // 3. Real child frame rejects apply Promise -> catches cleanly and replies ok:false
+        const origChildApply = child.api.applyAnswersToQuestion;
+        child.api.setApplyAnswersOverride(() => Promise.reject(new Error('child_apply_boom')));
+        const rejectedOk = await parent.api.requestApplyAnswers(realIframeQ, missingStats[missingFrameQ.questionKey].verifiedAnswers, 'set-all');
+        assert.equal(rejectedOk, false, 'rejected apply in child frame must resolve false');
+        assert.equal(parent.api.getPendingCrossFrameApplyCount(), 0);
+
+        // 4. Real child frame applies cleanly -> replies ok:true, DOM radio checked, onApplyAll shows ✓ Применено 1 из 1
+        child.api.setApplyAnswersOverride(origChildApply);
+        parent.api.renderShadowStick(missingStats, [realIframeQ]);
+        sr.querySelector('[data-testid="apply-all-btn"]').click();
+        await new Promise((r) => setTimeout(r, 80));
+
+        assert.equal(child.w.document.getElementById('ifr_r0').checked, true, 'child iframe radio must be checked');
+        assert.equal(sr.querySelector('[data-testid="apply-all-status"]').textContent, '✓ Применено 1 из 1');
+        assert.equal(sr.querySelector('[data-testid="apply-all-status"]').getAttribute('data-status'), 'ok');
+        assert.equal(parent.api.getPendingCrossFrameApplyCount(), 0);
+    } finally {
+        parent.w.MoodushStickUI?.getRegistry().getInstances().forEach((inst) => inst.destroy());
+        parent.dom.window.close();
+        child.dom.window.close();
+    }
+});
+
+test('P1 #2: Overlapping incorrectAnswers and fallbackAnswers never trigger Применить подбор (1) or auto-apply Wrong, while keeping manual Выбрать всё равно', async () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p_overlap_incorrect">
+            <div class="problem">
+                <fieldset>
+                    <legend>Вопрос только с известным неверным ответом</legend>
+                    <input type="radio" name="ov_r" id="ov_r0" value="bad"><label for="ov_r0">Wrong</label>
+                    <input type="radio" name="ov_r" id="ov_r1" value="other"><label for="ov_r1">Other</label>
+                </fieldset>
+            </div>
+        </div>`;
+
+    const h = loadOpeneduHarness(html, { suppressCycleRun: true, withStickUI: true });
+    try {
+        const [q] = h.api.parseQuestions();
+        const stats = {
+            [q.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [],
+                incorrectAnswers: [{ answerKey: 'bad', answerText: 'Wrong', count: 3 }],
+                fallbackAnswers: [{ answerKey: 'bad', answerText: 'Wrong', count: 7 }]
+            }
+        };
+
+        h.api.renderShadowStick(stats, [q]);
+        const ui = h.api.ensureShadowStickUI();
+        ui.openPanel();
+        const sr = ui.getShadowRoot();
+
+        // Top Apply All button must be disabled "Применить всё (0)", NOT "Применить подбор (1)"
+        const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
+        assert.equal(applyAllBtn.disabled, true);
+        assert.equal(applyAllBtn.textContent, 'Применить всё (0)');
+
+        // Popover must NOT offer a group apply button for the known-incorrect answer
+        const anchor = h.w.document.querySelector('.problems-wrapper');
+        ui.openPopover(q.questionKey, anchor);
+        assert.equal(sr.querySelector('[data-testid="popover-quick-action"]').style.display, 'none');
+
+        // Clicking disabled Apply All does NOT check Wrong
+        applyAllBtn.click();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(h.w.document.getElementById('ov_r0').checked, false);
+
+        // Manual "Выбрать всё равно" on the red incorrect row is still available and works on explicit click
+        const manualDangerBtn = sr.querySelector(`[data-question-id="${q.questionKey}"] [data-source="incorrect"] [data-testid="apply-answer-btn"]`);
+        assert.ok(manualDangerBtn, 'manual Выбрать всё равно button must remain available on red incorrect row');
+        assert.equal(manualDangerBtn.textContent, 'Выбрать всё равно');
+        manualDangerBtn.click();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(h.w.document.getElementById('ov_r0').checked, true);
     } finally {
         h.w.MoodushStickUI?.getRegistry().getInstances().forEach((inst) => inst.destroy());
         h.dom.window.close();
