@@ -7,6 +7,8 @@ import json
 import logging
 import re
 import uuid
+import time
+from contextlib import contextmanager
 from typing import Any
 
 import asyncpg
@@ -732,6 +734,26 @@ def merge_key_order(primary: list[str], extra: list[str]) -> list[str]:
 class Database:
     def __init__(self) -> None:
         self.pool: asyncpg.Pool | None = None
+        self.skipped_activity_touches = 0
+        self._last_touch_warning = float("-inf")
+
+    def _skip_touch(self, exc: Exception) -> None:
+        self.skipped_activity_touches += 1
+        now = time.monotonic()
+        if now - self._last_touch_warning >= 60:
+            self._last_touch_warning = now
+            logger.warning("Skipped user metadata touch type=%s count=%d", type(exc).__name__, self.skipped_activity_touches)
+
+    @contextmanager
+    def _sql_timer(self, name: str, **counts):
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            elapsed = (time.monotonic() - started) * 1000
+            if elapsed >= 2000:
+                logger.warning("Slow SQL query=%s elapsed_ms=%.1f counts=%s pool_size=%s pool_idle=%s",
+                               name, elapsed, counts, getattr(self.pool, 'get_size', lambda: None)(), getattr(self.pool, 'get_idle_size', lambda: None)())
 
     @staticmethod
     def _command_count(status: str) -> int:
@@ -761,24 +783,28 @@ class Database:
         if not any([extension_version, build_id, parser_version, platform, client_id]):
             return
 
-        await conn.execute(
-            """
-            UPDATE users
-            SET latest_extension_version = COALESCE(NULLIF($2, ''), latest_extension_version),
-                latest_build_id = COALESCE(NULLIF($3, ''), latest_build_id),
-                latest_parser_version = COALESCE(NULLIF($4, ''), latest_parser_version),
-                latest_client_platform = COALESCE(NULLIF($5, ''), latest_client_platform),
-                latest_client_id = COALESCE(NULLIF($6, ''), latest_client_id),
-                latest_client_seen_at = NOW()
-            WHERE id = $1 AND ((NULLIF($2, '') IS NOT NULL AND latest_extension_version IS DISTINCT FROM $2) OR (NULLIF($3, '') IS NOT NULL AND latest_build_id IS DISTINCT FROM $3) OR (NULLIF($4, '') IS NOT NULL AND latest_parser_version IS DISTINCT FROM $4) OR (NULLIF($5, '') IS NOT NULL AND latest_client_platform IS DISTINCT FROM $5) OR (NULLIF($6, '') IS NOT NULL AND latest_client_id IS DISTINCT FROM $6))
-            """,
-            user_id,
-            extension_version,
-            build_id,
-            parser_version,
-            platform,
-            client_id,
-        )
+        try:
+            async with asyncio.timeout(1.0), conn.transaction():
+                await conn.execute(
+                    """
+                    UPDATE users
+                    SET latest_extension_version = COALESCE(NULLIF($2, ''), latest_extension_version),
+                        latest_build_id = COALESCE(NULLIF($3, ''), latest_build_id),
+                        latest_parser_version = COALESCE(NULLIF($4, ''), latest_parser_version),
+                        latest_client_platform = COALESCE(NULLIF($5, ''), latest_client_platform),
+                        latest_client_id = COALESCE(NULLIF($6, ''), latest_client_id),
+                        latest_client_seen_at = NOW()
+                    WHERE id IN (SELECT id FROM users WHERE id = $1 AND ((NULLIF($2, '') IS NOT NULL AND latest_extension_version IS DISTINCT FROM $2) OR (NULLIF($3, '') IS NOT NULL AND latest_build_id IS DISTINCT FROM $3) OR (NULLIF($4, '') IS NOT NULL AND latest_parser_version IS DISTINCT FROM $4) OR (NULLIF($5, '') IS NOT NULL AND latest_client_platform IS DISTINCT FROM $5) OR (NULLIF($6, '') IS NOT NULL AND latest_client_id IS DISTINCT FROM $6)) FOR UPDATE SKIP LOCKED)
+                    """,
+                    user_id,
+                    extension_version,
+                    build_id,
+                    parser_version,
+                    platform,
+                    client_id,
+                )
+        except (asyncpg.exceptions.LockNotAvailableError, asyncpg.exceptions.QueryCanceledError, TimeoutError) as exc:
+            self._skip_touch(exc)
 
     async def connect(self) -> None:
         self.pool = await asyncpg.create_pool(
@@ -804,16 +830,19 @@ class Database:
         if self.pool is None:
             return False
 
+        stage = 'acquire'
+        started = time.monotonic()
         async def _probe() -> bool:
-            assert self.pool is not None
+            nonlocal stage
             async with self.pool.acquire() as conn:
-                result = await conn.fetchval('SELECT 1')
-                return result == 1
-
+                stage = 'select1'
+                return await conn.fetchval('SELECT 1') == 1
         try:
             return await asyncio.wait_for(_probe(), timeout=timeout)
         except Exception as exc:
-            logger.warning('Database healthcheck failed: %s', exc)
+            logger.warning('Database healthcheck failed type=%s error=%r stage=%s elapsed_ms=%.1f pool_size=%s pool_idle=%s pool_max=%s',
+                           type(exc).__name__, exc, stage, (time.monotonic() - started) * 1000,
+                           getattr(self.pool, 'get_size', lambda: None)(), getattr(self.pool, 'get_idle_size', lambda: None)(), getattr(self.pool, 'get_max_size', lambda: None)())
             return False
 
     async def _execute_schema_step(self, conn, sql: str, *args) -> None:
@@ -1212,6 +1241,18 @@ class Database:
                         rules_json JSONB NOT NULL,
                         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                         updated_by TEXT NOT NULL DEFAULT 'system'
+                    );
+
+                    CREATE TABLE IF NOT EXISTS openedu_v2_apply_diagnostics_daily (
+                        metric_date DATE NOT NULL,
+                        extension_version TEXT NOT NULL DEFAULT '' CHECK (length(extension_version) <= 32),
+                        question_type TEXT NOT NULL DEFAULT 'unknown' CHECK (length(question_type) <= 96),
+                        match_source TEXT NOT NULL DEFAULT 'unknown' CHECK (length(match_source) <= 64),
+                        status TEXT NOT NULL DEFAULT 'failed' CHECK (length(status) <= 16),
+                        failure_reason TEXT NOT NULL DEFAULT '' CHECK (length(failure_reason) <= 64),
+                        events_count BIGINT NOT NULL DEFAULT 0,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (metric_date, extension_version, question_type, match_source, status, failure_reason)
                     );
 
                     CREATE TABLE IF NOT EXISTS openedu_v2_apply_metrics_daily (
@@ -1929,11 +1970,16 @@ class Database:
 
     async def touch_user_activity(self, user_id: int) -> None:
         assert self.pool is not None
-        async with self.pool.acquire() as conn:
-            await conn.execute(
-                "UPDATE users SET last_active_at = NOW() WHERE id = $1 AND (last_active_at IS NULL OR last_active_at < NOW() - INTERVAL '60 seconds')",
-                user_id,
-            )
+        try:
+            async with asyncio.timeout(1.0):
+                async with self.pool.acquire() as conn:
+                    await conn.execute(
+                        """UPDATE users SET last_active_at = NOW()
+                        WHERE id IN (SELECT id FROM users WHERE id = $1
+                        AND (last_active_at IS NULL OR last_active_at < NOW() - INTERVAL '60 seconds')
+                        FOR UPDATE SKIP LOCKED)""", user_id, timeout=1.0)
+        except (asyncpg.exceptions.LockNotAvailableError, asyncpg.exceptions.QueryCanceledError, TimeoutError) as exc:
+            self._skip_touch(exc)
 
     async def update_user_client_meta(self, user_id: int | None, client: dict[str, Any]) -> None:
         assert self.pool is not None
@@ -2306,16 +2352,17 @@ class Database:
                         if entry['selected'] and entry['incorrect']:
                             current_incorrect_answer_keys.add(answer_key)
 
-                    previous_state = await conn.fetchrow(
-                        """
-                        SELECT selected_answer_keys, verified_answer_keys, incorrect_answer_keys, is_correct
-                        FROM openedu_participant_question_state
-                        WHERE test_key = $1 AND participant_key = $2 AND question_key = $3
-                        """,
-                        context['testKey'],
-                        participant_key,
-                        question_key,
-                    )
+                    with self._sql_timer("previous_state"):
+                        previous_state = await conn.fetchrow(
+                            """
+                            SELECT selected_answer_keys, verified_answer_keys, incorrect_answer_keys, is_correct
+                            FROM openedu_participant_question_state
+                            WHERE test_key = $1 AND participant_key = $2 AND question_key = $3
+                            """,
+                            context['testKey'],
+                            participant_key,
+                            question_key,
+                        )
 
                     prev_selected_keys = set(previous_state['selected_answer_keys'] or []) if previous_state else set()
                     prev_verified_keys = set(previous_state['verified_answer_keys'] or []) if previous_state else set()
@@ -2369,7 +2416,7 @@ class Database:
                         selected_inc = 1 if answer_key in selected_increment_keys else 0
                         verified_inc = 1 if answer_key in verified_increment_keys else 0
                         incorrect_inc = 1 if answer_key in incorrect_increment_keys else 0
-                        if selected_inc == 0 and verified_inc == 0 and incorrect_inc == 0:
+                        if selected_inc == 0 and verified_inc == 0 and incorrect_inc == 0 and not (is_group_graded and entry['answer_key'] in prev_verified):
                             continue
                         await conn.execute(
                             """
@@ -2777,270 +2824,273 @@ class Database:
             for question in ordered_questions:
                 await self._upsert_openedu_v2_hierarchy(conn, context, question.get('course') or {}, cache=hierarchy_cache)
 
-            async with conn.transaction():
-                inserted_attempt = await conn.fetchval(
-                    """
-                    INSERT INTO openedu_v2_attempts
-                        (test_key, completed, source, fingerprint, user_id, extension_version, build_id, parser_version, platform, client_id, session_id)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-                    ON CONFLICT DO NOTHING
-                    RETURNING id
-                    """,
-                    context['testKey'],
-                    completed,
-                    str(payload.get('source') or 'extension'),
-                    fingerprint,
-                    user_id,
-                    str(client.get('extensionVersion') or ''),
-                    str(client.get('buildId') or ''),
-                    str(client.get('parserVersion') or ''),
-                    str(client.get('platform') or 'openedu'),
-                    str(client.get('clientId') or ''),
-                    str(client.get('sessionId') or ''),
-                )
-                if not inserted_attempt:
-                    return {'accepted': 0, 'quarantined': 0, 'duplicate': 1}
-
-                for question in ordered_questions:
-                    question_key = str(question.get('questionKey') or '').strip()
-                    if not question_key:
-                        continue
-
-                    course = question.get('course') or {}
-                    answers = question.get('answers', [])
-                    raw_answer_entries = self._dedupe_v2_answer_entries(answers, self._pick_answer_text)
-                    prepared_q = self._prepare_v2_question_for_storage(
-                        question,
-                        raw_answer_entries,
-                        completed=completed,
-                    )
-                    question_type = prepared_q['question_type']
-                    answer_texts = prepared_q['answer_texts']
-                    prompt_raw = prepared_q['prompt_raw']
-                    prompt_norm = prepared_q['prompt_norm']
-                    prompt_synthesized = prepared_q['prompt_synthesized']
-                    question['prompt'] = prompt_raw
-                    question['questionType'] = question_type
-                    quarantine_reason = self._v2_question_quarantine_reason(
-                        question,
-                        answer_texts,
-                        prompt_synthesized=prompt_synthesized,
-                        completed=completed,
-                    )
-                    if quarantine_reason:
-                        quarantined += 1
-                        actor_hash = hashlib.sha256(actor_key.encode('utf-8')).hexdigest()
-                        await conn.execute(
-                            """
-                            INSERT INTO openedu_v2_parse_reports
-                                (test_key, question_key, course_id, vertical_id, reason, prompt_preview, question_type, parser_version, parser_source, parse_confidence, payload)
-                            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
-                            """,
-                            context['testKey'],
-                            question_key,
-                            str(course.get('courseId') or ''),
-                            str(course.get('verticalId') or ''),
-                            quarantine_reason,
-                            prompt_raw[:500],
-                            question_type,
-                            str(client.get('parserVersion') or ''),
-                            str(question.get('parserSource') or ''),
-                            float(question.get('parseConfidence') or 0),
-                            self._safe_json({'question': question, 'client': client, 'actorHash': actor_hash}),
-                        )
-                        continue
-
-                    await conn.execute(
-                        "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
-                        context['testKey'],
-                        participant_key + '|' + question_key,
-                    )
-
-                    accepted += 1
-                    question_correct = bool(question.get('isCorrect'))
-                    is_group_graded = question_type in _WHOLE_GROUP_GRADED_TYPES
-                    selected_key_list = merge_key_order([
-                        entry['answer_key'] for entry in raw_answer_entries if entry['selected']
-                    ], [])
-                    current_verified_list = merge_key_order([
-                        entry['answer_key']
-                        for entry in raw_answer_entries
-                        if question_correct and entry['selected'] and entry['correct']
-                    ], [])
-                    # Group-graded questions (multiple_choice, drag_table, matching_table, drag_order)
-                    # are scored atomically by OpenEdu: marking all selected choices as incorrect
-                    # when a submission fails poisons genuinely correct individual options.
-                    current_incorrect_list = (
-                        []
-                        if is_group_graded
-                        else merge_key_order([
-                            entry['answer_key'] for entry in raw_answer_entries if entry['selected'] and entry['incorrect']
-                        ], [])
-                    )
-                    selected_keys = set(selected_key_list)
-                    current_verified = set(current_verified_list)
-                    current_incorrect = set(current_incorrect_list)
-
-                    previous_state = await conn.fetchrow(
+            with self._sql_timer("upsert_openedu_v2_attempt_transaction"):
+                async with conn.transaction():
+                    inserted_attempt = await conn.fetchval(
                         """
-                        SELECT selected_answer_keys, verified_answer_keys, incorrect_answer_keys, is_correct
-                        FROM openedu_v2_participant_question_state
-                        WHERE test_key = $1 AND participant_key = $2 AND question_key = $3
+                        INSERT INTO openedu_v2_attempts
+                            (test_key, completed, source, fingerprint, user_id, extension_version, build_id, parser_version, platform, client_id, session_id)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                        ON CONFLICT DO NOTHING
+                        RETURNING id
                         """,
                         context['testKey'],
-                        participant_key,
-                        question_key,
-                    )
-                    prev_selected = set(previous_state['selected_answer_keys'] or []) if previous_state else set()
-                    prev_verified = set(previous_state['verified_answer_keys'] or []) if previous_state else set()
-                    prev_incorrect = set(previous_state['incorrect_answer_keys'] or []) if previous_state else set()
-                    prev_correct = bool(previous_state['is_correct']) if previous_state else False
-                    verified_key_list = merge_key_order(current_verified_list, list(previous_state['verified_answer_keys'] or []) if previous_state else [])
-                    incorrect_key_list = merge_key_order(current_incorrect_list, list(previous_state['incorrect_answer_keys'] or []) if previous_state else [])
-                    if prev_correct:
-                        question_correct = True
-                    completed_delta = 1 if question_correct and not prev_correct else 0
-
-                    await conn.execute(
-                        """
-                        INSERT INTO openedu_v2_questions
-                            (test_key, question_key, course_id, chapter_id, sequential_id, vertical_id, problem_id, prompt, prompt_norm,
-                             question_type, question_fingerprint, extension_version, build_id, parser_version, parser_source, raw_type, parse_confidence, completed_count, updated_at)
-                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, NOW())
-                        ON CONFLICT (test_key, question_key)
-                        DO UPDATE SET course_id = COALESCE(NULLIF(EXCLUDED.course_id, ''), openedu_v2_questions.course_id),
-                                      chapter_id = COALESCE(NULLIF(EXCLUDED.chapter_id, ''), openedu_v2_questions.chapter_id),
-                                      sequential_id = COALESCE(NULLIF(EXCLUDED.sequential_id, ''), openedu_v2_questions.sequential_id),
-                                      vertical_id = COALESCE(NULLIF(EXCLUDED.vertical_id, ''), openedu_v2_questions.vertical_id),
-                                      problem_id = COALESCE(NULLIF(EXCLUDED.problem_id, ''), openedu_v2_questions.problem_id),
-                                      prompt = CASE
-                                          WHEN $19::boolean AND openedu_v2_questions.prompt != '' THEN openedu_v2_questions.prompt
-                                          ELSE COALESCE(NULLIF(EXCLUDED.prompt, ''), openedu_v2_questions.prompt)
-                                      END,
-                                      prompt_norm = CASE
-                                          WHEN $19::boolean AND openedu_v2_questions.prompt_norm != '' THEN openedu_v2_questions.prompt_norm
-                                          ELSE COALESCE(NULLIF(EXCLUDED.prompt_norm, ''), openedu_v2_questions.prompt_norm)
-                                      END,
-                                      question_type = COALESCE(NULLIF(EXCLUDED.question_type, ''), openedu_v2_questions.question_type),
-                                      question_fingerprint = COALESCE(NULLIF(EXCLUDED.question_fingerprint, ''), openedu_v2_questions.question_fingerprint),
-                                      extension_version = COALESCE(NULLIF(EXCLUDED.extension_version, ''), openedu_v2_questions.extension_version),
-                                      build_id = COALESCE(NULLIF(EXCLUDED.build_id, ''), openedu_v2_questions.build_id),
-                                      parser_version = COALESCE(NULLIF(EXCLUDED.parser_version, ''), openedu_v2_questions.parser_version),
-                                      parser_source = COALESCE(NULLIF(EXCLUDED.parser_source, ''), openedu_v2_questions.parser_source),
-                                      raw_type = COALESCE(NULLIF(EXCLUDED.raw_type, ''), openedu_v2_questions.raw_type),
-                                      parse_confidence = GREATEST(openedu_v2_questions.parse_confidence, EXCLUDED.parse_confidence),
-                                      completed_count = openedu_v2_questions.completed_count + $18,
-                                      updated_at = NOW()
-                        """,
-                        context['testKey'],
-                        question_key,
-                        str(course.get('courseId') or ''),
-                        str(course.get('chapterId') or ''),
-                        str(course.get('sequentialId') or ''),
-                        str(course.get('verticalId') or ''),
-                        str(course.get('problemId') or ''),
-                        prompt_raw,
-                        prompt_norm,
-                        question_type,
-                        str(question.get('questionFingerprint') or '') or compute_question_fingerprint(prompt_raw, answer_texts),
+                        completed,
+                        str(payload.get('source') or 'extension'),
+                        fingerprint,
+                        user_id,
                         str(client.get('extensionVersion') or ''),
                         str(client.get('buildId') or ''),
                         str(client.get('parserVersion') or ''),
-                        str(question.get('parserSource') or ''),
-                        str(question.get('rawType') or ''),
-                        float(question.get('parseConfidence') or 0),
-                        completed_delta,
-                        prompt_synthesized,
+                        str(client.get('platform') or 'openedu'),
+                        str(client.get('clientId') or ''),
+                        str(client.get('sessionId') or ''),
                     )
+                    if not inserted_attempt:
+                        return {'accepted': 0, 'quarantined': 0, 'duplicate': 1}
 
-                    selected_increment_keys = selected_keys - prev_selected
-                    verified_increment_keys = current_verified - prev_verified
-                    incorrect_increment_keys = current_incorrect - prev_incorrect
-                    verified_contributions += len(verified_increment_keys)
-                    stored_selected_key_list = merge_key_order(selected_key_list, list(previous_state['selected_answer_keys'] or []) if previous_state else [])
-
-                    for entry in raw_answer_entries:
-                        selected_inc = 1 if entry['answer_key'] in selected_increment_keys else 0
-                        verified_inc = 1 if entry['answer_key'] in verified_increment_keys else 0
-                        incorrect_inc = 1 if entry['answer_key'] in incorrect_increment_keys else 0
-                        if selected_inc == 0 and verified_inc == 0 and incorrect_inc == 0:
+                    for question in ordered_questions:
+                        question_key = str(question.get('questionKey') or '').strip()
+                        if not question_key:
                             continue
+
+                        course = question.get('course') or {}
+                        answers = question.get('answers', [])
+                        raw_answer_entries = self._dedupe_v2_answer_entries(answers, self._pick_answer_text)
+                        prepared_q = self._prepare_v2_question_for_storage(
+                            question,
+                            raw_answer_entries,
+                            completed=completed,
+                        )
+                        question_type = prepared_q['question_type']
+                        answer_texts = prepared_q['answer_texts']
+                        prompt_raw = prepared_q['prompt_raw']
+                        prompt_norm = prepared_q['prompt_norm']
+                        prompt_synthesized = prepared_q['prompt_synthesized']
+                        question['prompt'] = prompt_raw
+                        question['questionType'] = question_type
+                        quarantine_reason = self._v2_question_quarantine_reason(
+                            question,
+                            answer_texts,
+                            prompt_synthesized=prompt_synthesized,
+                            completed=completed,
+                        )
+                        if quarantine_reason:
+                            quarantined += 1
+                            actor_hash = hashlib.sha256(actor_key.encode('utf-8')).hexdigest()
+                            await conn.execute(
+                                """
+                                INSERT INTO openedu_v2_parse_reports
+                                    (test_key, question_key, course_id, vertical_id, reason, prompt_preview, question_type, parser_version, parser_source, parse_confidence, payload)
+                                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
+                                """,
+                                context['testKey'],
+                                question_key,
+                                str(course.get('courseId') or ''),
+                                str(course.get('verticalId') or ''),
+                                quarantine_reason,
+                                prompt_raw[:500],
+                                question_type,
+                                str(client.get('parserVersion') or ''),
+                                str(question.get('parserSource') or ''),
+                                float(question.get('parseConfidence') or 0),
+                                self._safe_json({'question': question, 'client': client, 'actorHash': actor_hash}),
+                            )
+                            continue
+
+                        await conn.execute(
+                            "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+                            context['testKey'],
+                            participant_key + '|' + question_key,
+                        )
+
+                        accepted += 1
+                        question_correct = bool(question.get('isCorrect'))
+                        is_group_graded = question_type in _WHOLE_GROUP_GRADED_TYPES
+                        selected_key_list = merge_key_order([
+                            entry['answer_key'] for entry in raw_answer_entries if entry['selected']
+                        ], [])
+                        current_verified_list = merge_key_order([
+                            entry['answer_key']
+                            for entry in raw_answer_entries
+                            if question_correct and entry['selected'] and entry['correct']
+                        ], [])
+                        # Group-graded questions (multiple_choice, drag_table, matching_table, drag_order)
+                        # are scored atomically by OpenEdu: marking all selected choices as incorrect
+                        # when a submission fails poisons genuinely correct individual options.
+                        current_incorrect_list = (
+                            []
+                            if is_group_graded
+                            else merge_key_order([
+                                entry['answer_key'] for entry in raw_answer_entries if entry['selected'] and entry['incorrect']
+                            ], [])
+                        )
+                        selected_keys = set(selected_key_list)
+                        current_verified = set(current_verified_list)
+                        current_incorrect = set(current_incorrect_list)
+
+                        with self._sql_timer("previous_state"):
+                            previous_state = await conn.fetchrow(
+                                """
+                                SELECT selected_answer_keys, verified_answer_keys, incorrect_answer_keys, is_correct
+                                FROM openedu_v2_participant_question_state
+                                WHERE test_key = $1 AND participant_key = $2 AND question_key = $3
+                                """,
+                                context['testKey'],
+                                participant_key,
+                                question_key,
+                            )
+                        prev_selected = set(previous_state['selected_answer_keys'] or []) if previous_state else set()
+                        prev_verified = set(previous_state['verified_answer_keys'] or []) if previous_state else set()
+                        prev_incorrect = set(previous_state['incorrect_answer_keys'] or []) if previous_state else set()
+                        prev_correct = bool(previous_state['is_correct']) if previous_state else False
+                        verified_key_list = merge_key_order(current_verified_list, list(previous_state['verified_answer_keys'] or []) if previous_state else [])
+                        incorrect_key_list = [] if is_group_graded else merge_key_order(current_incorrect_list, list(previous_state['incorrect_answer_keys'] or []) if previous_state else [])
+                        if prev_correct:
+                            question_correct = True
+                        completed_delta = 1 if question_correct and not prev_correct else 0
+
                         await conn.execute(
                             """
-                            INSERT INTO openedu_v2_answers
-                                (test_key, question_key, answer_key, answer_text, answer_norm, answer_fingerprint,
-                                 extension_version, build_id, parser_version, verified_count, incorrect_count, fallback_count, updated_at)
-                            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
-                            ON CONFLICT (test_key, question_key, answer_key)
-                            DO UPDATE SET answer_text = COALESCE(NULLIF(EXCLUDED.answer_text, ''), openedu_v2_answers.answer_text),
-                                          answer_norm = COALESCE(NULLIF(EXCLUDED.answer_norm, ''), openedu_v2_answers.answer_norm),
-                                          answer_fingerprint = COALESCE(NULLIF(EXCLUDED.answer_fingerprint, ''), openedu_v2_answers.answer_fingerprint),
-                                          extension_version = COALESCE(NULLIF(EXCLUDED.extension_version, ''), openedu_v2_answers.extension_version),
-                                          build_id = COALESCE(NULLIF(EXCLUDED.build_id, ''), openedu_v2_answers.build_id),
-                                          parser_version = COALESCE(NULLIF(EXCLUDED.parser_version, ''), openedu_v2_answers.parser_version),
-                                          verified_count = openedu_v2_answers.verified_count + EXCLUDED.verified_count,
-                                          incorrect_count = openedu_v2_answers.incorrect_count + EXCLUDED.incorrect_count,
-                                          fallback_count = openedu_v2_answers.fallback_count + EXCLUDED.fallback_count,
+                            INSERT INTO openedu_v2_questions
+                                (test_key, question_key, course_id, chapter_id, sequential_id, vertical_id, problem_id, prompt, prompt_norm,
+                                 question_type, question_fingerprint, extension_version, build_id, parser_version, parser_source, raw_type, parse_confidence, completed_count, updated_at)
+                            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, NOW())
+                            ON CONFLICT (test_key, question_key)
+                            DO UPDATE SET course_id = COALESCE(NULLIF(EXCLUDED.course_id, ''), openedu_v2_questions.course_id),
+                                          chapter_id = COALESCE(NULLIF(EXCLUDED.chapter_id, ''), openedu_v2_questions.chapter_id),
+                                          sequential_id = COALESCE(NULLIF(EXCLUDED.sequential_id, ''), openedu_v2_questions.sequential_id),
+                                          vertical_id = COALESCE(NULLIF(EXCLUDED.vertical_id, ''), openedu_v2_questions.vertical_id),
+                                          problem_id = COALESCE(NULLIF(EXCLUDED.problem_id, ''), openedu_v2_questions.problem_id),
+                                          prompt = CASE
+                                              WHEN $19::boolean AND openedu_v2_questions.prompt != '' THEN openedu_v2_questions.prompt
+                                              ELSE COALESCE(NULLIF(EXCLUDED.prompt, ''), openedu_v2_questions.prompt)
+                                          END,
+                                          prompt_norm = CASE
+                                              WHEN $19::boolean AND openedu_v2_questions.prompt_norm != '' THEN openedu_v2_questions.prompt_norm
+                                              ELSE COALESCE(NULLIF(EXCLUDED.prompt_norm, ''), openedu_v2_questions.prompt_norm)
+                                          END,
+                                          question_type = COALESCE(NULLIF(EXCLUDED.question_type, ''), openedu_v2_questions.question_type),
+                                          question_fingerprint = COALESCE(NULLIF(EXCLUDED.question_fingerprint, ''), openedu_v2_questions.question_fingerprint),
+                                          extension_version = COALESCE(NULLIF(EXCLUDED.extension_version, ''), openedu_v2_questions.extension_version),
+                                          build_id = COALESCE(NULLIF(EXCLUDED.build_id, ''), openedu_v2_questions.build_id),
+                                          parser_version = COALESCE(NULLIF(EXCLUDED.parser_version, ''), openedu_v2_questions.parser_version),
+                                          parser_source = COALESCE(NULLIF(EXCLUDED.parser_source, ''), openedu_v2_questions.parser_source),
+                                          raw_type = COALESCE(NULLIF(EXCLUDED.raw_type, ''), openedu_v2_questions.raw_type),
+                                          parse_confidence = GREATEST(openedu_v2_questions.parse_confidence, EXCLUDED.parse_confidence),
+                                          completed_count = openedu_v2_questions.completed_count + $18,
                                           updated_at = NOW()
                             """,
                             context['testKey'],
                             question_key,
-                            entry['answer_key'],
-                            entry['answer_text'],
-                            entry['answer_norm'],
-                            entry['answer_fingerprint'],
+                            str(course.get('courseId') or ''),
+                            str(course.get('chapterId') or ''),
+                            str(course.get('sequentialId') or ''),
+                            str(course.get('verticalId') or ''),
+                            str(course.get('problemId') or ''),
+                            prompt_raw,
+                            prompt_norm,
+                            question_type,
+                            str(question.get('questionFingerprint') or '') or compute_question_fingerprint(prompt_raw, answer_texts),
                             str(client.get('extensionVersion') or ''),
                             str(client.get('buildId') or ''),
                             str(client.get('parserVersion') or ''),
-                            verified_inc,
-                            incorrect_inc,
-                            selected_inc,
+                            str(question.get('parserSource') or ''),
+                            str(question.get('rawType') or ''),
+                            float(question.get('parseConfidence') or 0),
+                            completed_delta,
+                            prompt_synthesized,
                         )
 
-                    await conn.execute(
-                        """
-                        INSERT INTO openedu_v2_participant_question_state
-                            (test_key, participant_key, question_key, user_id, selected_answer_keys, verified_answer_keys,
-                             incorrect_answer_keys, is_correct, extension_version, build_id, parser_version, updated_at)
-                        VALUES ($1, $2, $3, $4, $5::text[], $6::text[], $7::text[], $8, $9, $10, $11, NOW())
-                        ON CONFLICT (test_key, participant_key, question_key)
-                        DO UPDATE SET selected_answer_keys = EXCLUDED.selected_answer_keys,
-                                      verified_answer_keys = EXCLUDED.verified_answer_keys,
-                                      incorrect_answer_keys = EXCLUDED.incorrect_answer_keys,
-                                      is_correct = EXCLUDED.is_correct,
-                                      user_id = COALESCE(EXCLUDED.user_id, openedu_v2_participant_question_state.user_id),
-                                      extension_version = EXCLUDED.extension_version,
-                                      build_id = EXCLUDED.build_id,
-                                      parser_version = EXCLUDED.parser_version,
-                                      updated_at = NOW()
-                        """,
-                        context['testKey'],
-                        participant_key,
-                        question_key,
-                        user_id,
-                        stored_selected_key_list,
-                        verified_key_list,
-                        incorrect_key_list,
-                        question_correct,
-                        str(client.get('extensionVersion') or ''),
-                        str(client.get('buildId') or ''),
-                        str(client.get('parserVersion') or ''),
-                    )
+                        selected_increment_keys = selected_keys - prev_selected
+                        verified_increment_keys = current_verified - prev_verified
+                        incorrect_increment_keys = current_incorrect - prev_incorrect
+                        verified_contributions += len(verified_increment_keys)
+                        stored_selected_key_list = merge_key_order(selected_key_list, list(previous_state['selected_answer_keys'] or []) if previous_state else [])
 
-                if user_id is not None:
-                    await conn.execute(
-                        """
-                        INSERT INTO user_daily_activity
-                            (activity_date, user_id, queries_count, attempts_count, verified_contributions, updated_at)
-                        VALUES (CURRENT_DATE, $1, 0, 1, $2, NOW())
-                        ON CONFLICT (activity_date, user_id)
-                        DO UPDATE SET attempts_count = user_daily_activity.attempts_count + 1,
-                                      verified_contributions = user_daily_activity.verified_contributions + EXCLUDED.verified_contributions,
-                                      updated_at = NOW()
-                        """,
-                        user_id,
-                        verified_contributions,
-                    )
+                        for entry in raw_answer_entries:
+                            selected_inc = 1 if entry['answer_key'] in selected_increment_keys else 0
+                            verified_inc = 1 if entry['answer_key'] in verified_increment_keys else 0
+                            incorrect_inc = 1 if entry['answer_key'] in incorrect_increment_keys else 0
+                            if selected_inc == 0 and verified_inc == 0 and incorrect_inc == 0 and not (is_group_graded and entry['answer_key'] in prev_verified):
+                                continue
+                            await conn.execute(
+                                """
+                                INSERT INTO openedu_v2_answers
+                                    (test_key, question_key, answer_key, answer_text, answer_norm, answer_fingerprint,
+                                     extension_version, build_id, parser_version, verified_count, incorrect_count, fallback_count, updated_at)
+                                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+                                ON CONFLICT (test_key, question_key, answer_key)
+                                DO UPDATE SET answer_text = COALESCE(NULLIF(EXCLUDED.answer_text, ''), openedu_v2_answers.answer_text),
+                                              answer_norm = COALESCE(NULLIF(EXCLUDED.answer_norm, ''), openedu_v2_answers.answer_norm),
+                                              answer_fingerprint = COALESCE(NULLIF(EXCLUDED.answer_fingerprint, ''), openedu_v2_answers.answer_fingerprint),
+                                              extension_version = COALESCE(NULLIF(EXCLUDED.extension_version, ''), openedu_v2_answers.extension_version),
+                                              build_id = COALESCE(NULLIF(EXCLUDED.build_id, ''), openedu_v2_answers.build_id),
+                                              parser_version = COALESCE(NULLIF(EXCLUDED.parser_version, ''), openedu_v2_answers.parser_version),
+                                              verified_count = openedu_v2_answers.verified_count + EXCLUDED.verified_count,
+                                              incorrect_count = CASE WHEN $13 AND (openedu_v2_answers.verified_count + EXCLUDED.verified_count) > 0 THEN 0 ELSE openedu_v2_answers.incorrect_count + EXCLUDED.incorrect_count END,
+                                              fallback_count = openedu_v2_answers.fallback_count + EXCLUDED.fallback_count,
+                                              updated_at = NOW()
+                                """,
+                                context['testKey'],
+                                question_key,
+                                entry['answer_key'],
+                                entry['answer_text'],
+                                entry['answer_norm'],
+                                entry['answer_fingerprint'],
+                                str(client.get('extensionVersion') or ''),
+                                str(client.get('buildId') or ''),
+                                str(client.get('parserVersion') or ''),
+                                verified_inc,
+                                incorrect_inc,
+                                selected_inc,
+                                is_group_graded,
+                            )
+
+                        await conn.execute(
+                            """
+                            INSERT INTO openedu_v2_participant_question_state
+                                (test_key, participant_key, question_key, user_id, selected_answer_keys, verified_answer_keys,
+                                 incorrect_answer_keys, is_correct, extension_version, build_id, parser_version, updated_at)
+                            VALUES ($1, $2, $3, $4, $5::text[], $6::text[], $7::text[], $8, $9, $10, $11, NOW())
+                            ON CONFLICT (test_key, participant_key, question_key)
+                            DO UPDATE SET selected_answer_keys = EXCLUDED.selected_answer_keys,
+                                          verified_answer_keys = EXCLUDED.verified_answer_keys,
+                                          incorrect_answer_keys = EXCLUDED.incorrect_answer_keys,
+                                          is_correct = EXCLUDED.is_correct,
+                                          user_id = COALESCE(EXCLUDED.user_id, openedu_v2_participant_question_state.user_id),
+                                          extension_version = EXCLUDED.extension_version,
+                                          build_id = EXCLUDED.build_id,
+                                          parser_version = EXCLUDED.parser_version,
+                                          updated_at = NOW()
+                            """,
+                            context['testKey'],
+                            participant_key,
+                            question_key,
+                            user_id,
+                            stored_selected_key_list,
+                            verified_key_list,
+                            incorrect_key_list,
+                            question_correct,
+                            str(client.get('extensionVersion') or ''),
+                            str(client.get('buildId') or ''),
+                            str(client.get('parserVersion') or ''),
+                        )
+
+                    if user_id is not None:
+                        await conn.execute(
+                            """
+                            INSERT INTO user_daily_activity
+                                (activity_date, user_id, queries_count, attempts_count, verified_contributions, updated_at)
+                            VALUES (CURRENT_DATE, $1, 0, 1, $2, NOW())
+                            ON CONFLICT (activity_date, user_id)
+                            DO UPDATE SET attempts_count = user_daily_activity.attempts_count + 1,
+                                          verified_contributions = user_daily_activity.verified_contributions + EXCLUDED.verified_contributions,
+                                          updated_at = NOW()
+                            """,
+                            user_id,
+                            verified_contributions,
+                        )
 
             await self._touch_user_client_meta(conn, user_id, client)
         return {'accepted': accepted, 'quarantined': quarantined, 'duplicate': 0}
@@ -3381,39 +3431,42 @@ class Database:
                     incoming_type_by_qk[qk_item] = qt_item
 
         async with self.pool.acquire() as conn:
-            question_rows = await conn.fetch(
-                "SELECT question_key, completed_count, question_type FROM openedu_v2_questions WHERE test_key = $1 AND question_key = ANY($2::text[])",
-                test_key,
-                question_keys,
-            )
-            stat_rows = await conn.fetch(
-                """
-                SELECT question_key, answer_key, answer_text, verified_count, incorrect_count, fallback_count
-                FROM openedu_v2_answers
-                WHERE test_key = $1 AND question_key = ANY($2::text[])
-                ORDER BY question_key, verified_count DESC, incorrect_count DESC, fallback_count DESC
-                """,
-                test_key,
-                question_keys,
-            )
-            order_rows = await conn.fetch(
-                """
-                SELECT question_key, verified_answer_keys
-                FROM (
-                    SELECT question_key,
-                           verified_answer_keys,
-                           ROW_NUMBER() OVER (PARTITION BY question_key ORDER BY updated_at DESC) AS rn
-                    FROM openedu_v2_participant_question_state
-                    WHERE test_key = $1
-                      AND question_key = ANY($2::text[])
-                      AND is_correct
-                      AND array_length(verified_answer_keys, 1) > 0
-                ) ranked
-                WHERE rn = 1
-                """,
-                test_key,
-                question_keys,
-            )
+            with self._sql_timer("Stage A", questions=len(question_keys)):
+                question_rows = await conn.fetch(
+                    "SELECT question_key, completed_count, question_type FROM openedu_v2_questions WHERE test_key = $1 AND question_key = ANY($2::text[])",
+                    test_key,
+                    question_keys,
+                )
+            with self._sql_timer("Stage A", questions=len(question_keys)):
+                stat_rows = await conn.fetch(
+                    """
+                    SELECT question_key, answer_key, answer_text, verified_count, incorrect_count, fallback_count
+                    FROM openedu_v2_answers
+                    WHERE test_key = $1 AND question_key = ANY($2::text[])
+                    ORDER BY question_key, verified_count DESC, incorrect_count DESC, fallback_count DESC
+                    """,
+                    test_key,
+                    question_keys,
+                )
+            with self._sql_timer("Stage A", questions=len(question_keys)):
+                order_rows = await conn.fetch(
+                    """
+                    SELECT question_key, verified_answer_keys
+                    FROM (
+                        SELECT question_key,
+                               verified_answer_keys,
+                               ROW_NUMBER() OVER (PARTITION BY question_key ORDER BY updated_at DESC) AS rn
+                        FROM openedu_v2_participant_question_state
+                        WHERE test_key = $1
+                          AND question_key = ANY($2::text[])
+                          AND is_correct
+                          AND array_length(verified_answer_keys, 1) > 0
+                    ) ranked
+                    WHERE rn = 1
+                    """,
+                    test_key,
+                    question_keys,
+                )
 
             completed_map = {row['question_key']: int(row['completed_count']) for row in question_rows}
             qtype_map = {
@@ -3511,36 +3564,38 @@ class Database:
 
             same_test_candidates: list[Any] = []
             if all_fps or all_prompts:
-                same_test_candidates = await conn.fetch(
-                    """
-                    SELECT q.test_key,
-                           q.question_key,
-                           q.question_type,
-                           q.question_fingerprint,
-                           q.prompt_norm,
-                           q.completed_count,
-                           COALESCE(SUM(a.verified_count), 0) AS verified_sum,
-                           COALESCE(SUM(a.incorrect_count), 0) AS incorrect_sum,
-                           COALESCE(SUM(a.fallback_count), 0) AS fallback_sum,
-                           q.updated_at
-                    FROM (
-                        SELECT * FROM openedu_v2_questions WHERE test_key = $1 AND question_fingerprint != '' AND question_fingerprint = ANY($2::text[])
-                        UNION ALL
-                        SELECT * FROM openedu_v2_questions WHERE test_key = $1 AND prompt_norm != '' AND md5(prompt_norm) = ANY($4::text[]) AND prompt_norm = ANY($3::text[]) AND NOT (question_fingerprint != '' AND question_fingerprint = ANY($2::text[]))
-                    ) q
-                    JOIN openedu_v2_answers a ON a.test_key = q.test_key AND a.question_key = q.question_key
-                    GROUP BY q.test_key, q.question_key, q.question_type, q.question_fingerprint, q.prompt_norm, q.completed_count, q.updated_at
-                    HAVING COALESCE(SUM(a.verified_count + a.incorrect_count + a.fallback_count), 0) > 0
-                    """,
-                    test_key,
-                    all_fps,
-                    all_prompts,
-                    [hashlib.md5(p.encode()).hexdigest() for p in all_prompts],
-                )
+                with self._sql_timer("same_test_candidates"):
+                    same_test_candidates = await conn.fetch(
+                        """
+                        SELECT q.test_key,
+                               q.question_key,
+                               q.question_type,
+                               q.question_fingerprint,
+                               q.prompt_norm,
+                               q.completed_count,
+                               COALESCE(SUM(a.verified_count), 0) AS verified_sum,
+                               COALESCE(SUM(a.incorrect_count), 0) AS incorrect_sum,
+                               COALESCE(SUM(a.fallback_count), 0) AS fallback_sum,
+                               q.updated_at
+                        FROM (
+                            (SELECT * FROM openedu_v2_questions WHERE test_key = $1 AND question_fingerprint != '' AND question_fingerprint = ANY($2::text[]) ORDER BY completed_count DESC LIMIT 250)
+                            UNION ALL
+                            (SELECT * FROM openedu_v2_questions WHERE test_key = $1 AND prompt_norm != '' AND md5(prompt_norm) = ANY($4::text[]) AND prompt_norm = ANY($3::text[]) AND NOT (question_fingerprint != '' AND question_fingerprint = ANY($2::text[])) ORDER BY completed_count DESC LIMIT 250)
+                        ) q
+                        JOIN openedu_v2_answers a ON a.test_key = q.test_key AND a.question_key = q.question_key
+                        GROUP BY q.test_key, q.question_key, q.question_type, q.question_fingerprint, q.prompt_norm, q.completed_count, q.updated_at
+                        HAVING COALESCE(SUM(a.verified_count + a.incorrect_count + a.fallback_count), 0) > 0
+                        """,
+                        test_key,
+                        all_fps,
+                        all_prompts,
+                        [hashlib.md5(p.encode()).hexdigest() for p in all_prompts],
+                    )
 
-            candidate_stats, candidate_orders = await self._fetch_v2_stats_for_pairs(
-                conn, [(c['test_key'], c['question_key']) for c in same_test_candidates]
-            )
+            with self._sql_timer("Stage B", candidates=len(same_test_candidates)):
+                candidate_stats, candidate_orders = await self._fetch_v2_stats_for_pairs(
+                    conn, [(c['test_key'], c['question_key']) for c in same_test_candidates]
+                )
 
             def _pick_best_candidate(
                 item: dict[str, Any],
@@ -3639,33 +3694,34 @@ class Database:
                     rem_prompts = list(dict.fromkeys(item['promptNorm'] for item in course_missing if item['promptNorm']))
                     course_candidates: list[Any] = []
                     if rem_fps or rem_prompts:
-                        course_candidates = await conn.fetch(
-                            """
-                            SELECT q.course_id,
-                                   q.test_key,
-                                   q.question_key,
-                                   q.question_type,
-                                   q.question_fingerprint,
-                                   q.prompt_norm,
-                                   q.completed_count,
-                                   COALESCE(SUM(a.verified_count), 0) AS verified_sum,
-                                   COALESCE(SUM(a.incorrect_count), 0) AS incorrect_sum,
-                                   COALESCE(SUM(a.fallback_count), 0) AS fallback_sum,
-                                   q.updated_at
-                            FROM (
-                        SELECT * FROM openedu_v2_questions WHERE course_id = ANY($1::text[]) AND course_id != '' AND question_fingerprint != '' AND question_fingerprint = ANY($2::text[])
-                        UNION ALL
-                        SELECT * FROM openedu_v2_questions WHERE course_id = ANY($1::text[]) AND course_id != '' AND prompt_norm != '' AND md5(prompt_norm) = ANY($4::text[]) AND prompt_norm = ANY($3::text[]) AND NOT (question_fingerprint != '' AND question_fingerprint = ANY($2::text[]))
-                    ) q
-                    JOIN openedu_v2_answers a ON a.test_key = q.test_key AND a.question_key = q.question_key
-                            GROUP BY q.course_id, q.test_key, q.question_key, q.question_type, q.question_fingerprint, q.prompt_norm, q.completed_count, q.updated_at
-                            HAVING COALESCE(SUM(a.verified_count + a.incorrect_count + a.fallback_count), 0) > 0
-                            """,
-                            course_ids,
-                            rem_fps,
-                            rem_prompts,
-                            [hashlib.md5(p.encode()).hexdigest() for p in rem_prompts],
-                        )
+                        with self._sql_timer("course_candidates"):
+                            course_candidates = await conn.fetch(
+                                """
+                                SELECT q.course_id,
+                                       q.test_key,
+                                       q.question_key,
+                                       q.question_type,
+                                       q.question_fingerprint,
+                                       q.prompt_norm,
+                                       q.completed_count,
+                                       COALESCE(SUM(a.verified_count), 0) AS verified_sum,
+                                       COALESCE(SUM(a.incorrect_count), 0) AS incorrect_sum,
+                                       COALESCE(SUM(a.fallback_count), 0) AS fallback_sum,
+                                       q.updated_at
+                                FROM (
+                            SELECT * FROM openedu_v2_questions WHERE course_id = ANY($1::text[]) AND course_id != '' AND question_fingerprint != '' AND question_fingerprint = ANY($2::text[])
+                            UNION ALL
+                            SELECT * FROM openedu_v2_questions WHERE course_id = ANY($1::text[]) AND course_id != '' AND prompt_norm != '' AND md5(prompt_norm) = ANY($4::text[]) AND prompt_norm = ANY($3::text[]) AND NOT (question_fingerprint != '' AND question_fingerprint = ANY($2::text[]))
+                        ) q
+                        JOIN openedu_v2_answers a ON a.test_key = q.test_key AND a.question_key = q.question_key
+                                GROUP BY q.course_id, q.test_key, q.question_key, q.question_type, q.question_fingerprint, q.prompt_norm, q.completed_count, q.updated_at
+                                HAVING COALESCE(SUM(a.verified_count + a.incorrect_count + a.fallback_count), 0) > 0
+                                """,
+                                course_ids,
+                                rem_fps,
+                                rem_prompts,
+                                [hashlib.md5(p.encode()).hexdigest() for p in rem_prompts],
+                            )
                     more_stats, more_orders = await self._fetch_v2_stats_for_pairs(
                         conn, [(c['test_key'], c['question_key']) for c in course_candidates]
                     )
@@ -4213,6 +4269,7 @@ class Database:
             return {'accepted': 0}
 
         buckets: dict[tuple[str, str, str, str], dict[str, int]] = {}
+        diagnostics = {}
         accepted = 0
         for item in items[:50]:
             if not isinstance(item, dict):
@@ -4244,6 +4301,10 @@ class Database:
                 bucket['partial_count'] += 1
             else:
                 bucket['failed_count'] += 1
+            version = str(item.get('extensionVersion') or (client or {}).get('extensionVersion') or '').strip()[:32]
+            reason = re.sub(r'[^a-z0-9]+', '_', str(item.get('failureReason') or '').strip().lower()).strip('_')[:64]
+            diag_key = (version, question_type, match_source, status_val, reason)
+            diagnostics[diag_key] = diagnostics.get(diag_key, 0) + 1
             accepted += 1
 
         if not buckets:
@@ -4277,6 +4338,14 @@ class Database:
                         counts['partial_count'],
                         counts['failed_count'],
                     )
+                for key, count in sorted(diagnostics.items()):
+                    await conn.execute(
+                        """INSERT INTO openedu_v2_apply_diagnostics_daily
+                        (metric_date, extension_version, question_type, match_source, status, failure_reason, events_count)
+                        VALUES (CURRENT_DATE, $1, $2, $3, $4, $5, $6)
+                        ON CONFLICT (metric_date, extension_version, question_type, match_source, status, failure_reason)
+                        DO UPDATE SET events_count = openedu_v2_apply_diagnostics_daily.events_count + EXCLUDED.events_count,
+                                      updated_at = NOW()""", key[0], key[1], key[2], key[3], key[4], count)
         return {'accepted': accepted}
 
     async def get_user_public_stats(self, user_id: int | None) -> dict[str, Any]:
@@ -5002,6 +5071,20 @@ class Database:
                 LIMIT 15
                 """
             )
+            apply_version_rows = await conn.fetch(
+                """SELECT extension_version, SUM(events_count) AS attempts_count,
+                COALESCE(SUM(events_count) FILTER (WHERE status = 'full'), 0) AS full_success_count,
+                COALESCE(SUM(events_count) FILTER (WHERE status = 'partial'), 0) AS partial_count,
+                COALESCE(SUM(events_count) FILTER (WHERE status = 'failed'), 0) AS failed_count
+                FROM openedu_v2_apply_diagnostics_daily
+                WHERE metric_date >= CURRENT_DATE - INTERVAL '30 days'
+                GROUP BY extension_version ORDER BY attempts_count DESC""")
+            apply_failure_rows = await conn.fetch(
+                """SELECT extension_version, question_type, match_source, status, failure_reason,
+                SUM(events_count) AS events_count FROM openedu_v2_apply_diagnostics_daily
+                WHERE status != 'full' AND metric_date >= CURRENT_DATE - INTERVAL '30 days'
+                GROUP BY extension_version, question_type, match_source, status, failure_reason
+                ORDER BY events_count DESC LIMIT 20""")
             apply_by_type_rows = await conn.fetch(
                 """
                 SELECT question_type,
@@ -5127,6 +5210,8 @@ class Database:
                 'by_question_type': apply_by_type,
                 'by_match_source': apply_by_source,
                 'by_type_and_source': apply_by_type_source,
+                'by_extension_version': [_enrich_apply_rates(r) for r in apply_version_rows],
+                'top_failure_reasons': [dict(r) for r in apply_failure_rows],
             },
         }
 
@@ -5659,16 +5744,17 @@ class Database:
                         current_verified = set(current_verified_list)
                         current_incorrect = set(current_incorrect_list)
 
-                        previous_state = await conn.fetchrow(
-                            """
-                            SELECT selected_answer_keys, verified_answer_keys, incorrect_answer_keys, is_correct
-                            FROM openedu_v2_participant_question_state
-                            WHERE test_key = $1 AND participant_key = $2 AND question_key = $3
-                            """,
-                            test_key,
-                            participant_key,
-                            question_key,
-                        )
+                        with self._sql_timer("previous_state"):
+                            previous_state = await conn.fetchrow(
+                                """
+                                SELECT selected_answer_keys, verified_answer_keys, incorrect_answer_keys, is_correct
+                                FROM openedu_v2_participant_question_state
+                                WHERE test_key = $1 AND participant_key = $2 AND question_key = $3
+                                """,
+                                test_key,
+                                participant_key,
+                                question_key,
+                            )
                         prev_selected = set(previous_state['selected_answer_keys'] or []) if previous_state else set()
                         prev_verified = set(previous_state['verified_answer_keys'] or []) if previous_state else set()
                         prev_incorrect = set(previous_state['incorrect_answer_keys'] or []) if previous_state else set()
@@ -5677,7 +5763,7 @@ class Database:
                             current_verified_list,
                             list(previous_state['verified_answer_keys'] or []) if previous_state else [],
                         )
-                        incorrect_key_list = merge_key_order(
+                        incorrect_key_list = [] if is_group_graded else merge_key_order(
                             current_incorrect_list,
                             list(previous_state['incorrect_answer_keys'] or []) if previous_state else [],
                         )
@@ -5750,7 +5836,7 @@ class Database:
                             selected_inc = 1 if entry['answer_key'] in selected_increment_keys else 0
                             verified_inc = 1 if entry['answer_key'] in verified_increment_keys else 0
                             incorrect_inc = 1 if entry['answer_key'] in incorrect_increment_keys else 0
-                            if selected_inc == 0 and verified_inc == 0 and incorrect_inc == 0:
+                            if selected_inc == 0 and verified_inc == 0 and incorrect_inc == 0 and not (is_group_graded and entry['answer_key'] in prev_verified):
                                 continue
                             await conn.execute(
                                 """
@@ -5766,7 +5852,7 @@ class Database:
                                               build_id = COALESCE(NULLIF(EXCLUDED.build_id, ''), openedu_v2_answers.build_id),
                                               parser_version = COALESCE(NULLIF(EXCLUDED.parser_version, ''), openedu_v2_answers.parser_version),
                                               verified_count = openedu_v2_answers.verified_count + EXCLUDED.verified_count,
-                                              incorrect_count = openedu_v2_answers.incorrect_count + EXCLUDED.incorrect_count,
+                                              incorrect_count = CASE WHEN $13 AND (openedu_v2_answers.verified_count + EXCLUDED.verified_count) > 0 THEN 0 ELSE openedu_v2_answers.incorrect_count + EXCLUDED.incorrect_count END,
                                               fallback_count = openedu_v2_answers.fallback_count + EXCLUDED.fallback_count,
                                               updated_at = NOW()
                                 """,
@@ -5782,6 +5868,7 @@ class Database:
                                 verified_inc,
                                 incorrect_inc,
                                 selected_inc,
+                                is_group_graded,
                             )
                             applied_answers += 1
 

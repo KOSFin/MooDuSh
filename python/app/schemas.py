@@ -276,6 +276,14 @@ class UnknownTasksBatchIn(BaseModel):
 
 
 class ApplyEventIn(BaseModel):
+    extensionVersion: str = Field(default='', max_length=32)
+    failureReason: str = Field(default='', max_length=64)
+
+    @field_validator('failureReason', mode='before')
+    @classmethod
+    def normalize_failure_reason(cls, value: Any) -> str:
+        return re.sub(r'[^a-z0-9]+', '_', str(value or '').strip().lower()).strip('_')[:64]
+
     courseId: str = Field(default='', max_length=256)
     questionType: str = Field(default='unknown', max_length=96)
     matchSource: str = Field(default='exact', max_length=64)
