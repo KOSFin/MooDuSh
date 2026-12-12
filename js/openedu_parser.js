@@ -510,25 +510,61 @@
     }
 
     const LOADING_SPINNER_SELECTOR = '.loadingspinner, .initial-load-spinner';
+    const MAX_ADV_APP_LOAD_WAIT_MS = 12000;
+    const advAppLoadingFirstSeenAt = root.__PARAMEXT_ADV_APP_LOADING_SEEN || (root.__PARAMEXT_ADV_APP_LOADING_SEEN = new WeakMap());
+    const CONTEXT_STRIP_SELECTOR = [
+        'script', 'style', 'noscript', 'template', 'link', 'meta', 'button',
+        'input', 'textarea', 'select', 'option',
+        '.capa_inputtype', '.wrapper-problem-response',
+        '.solution', '.solution-span', 'p.answer', '.answer', '[id^="answer_"]',
+        '.status', '.status-icon', '.indicator-container', '.sr', '.sr-only',
+        '.error_message', '.message', '.feedback', '.notification', '.action', '.problem-progress',
+        '[hidden]', '[aria-hidden="true"]',
+        '[data-moodush-extension]', '[data-moodush-openedu-debug]',
+        '.moodush-openedu-debug-label', '.moodush-openedu-inline-menu', '.moodush-openedu-inline-popover', '.moodush-openedu-wand-toggle', '.moodush-openedu-stick',
+        '.MathJax_Preview', '.MJX_Assistive_MathML', 'mjx-assistive-mml'
+    ].join(',');
+
+    function isNodeVisiblyDisplayed(node, stopAt) {
+        let current = node;
+        while (current && current.nodeType === 1) {
+            if (current.hidden || current.hasAttribute?.('hidden') || current.getAttribute?.('aria-hidden') === 'true') {
+                return false;
+            }
+            const cl = current.classList;
+            if (cl && (cl.contains('is-hidden') || cl.contains('hidden') || cl.contains('d-none') || cl.contains('u-hidden'))) {
+                return false;
+            }
+            const inlineStyle = current.style;
+            if (inlineStyle && (inlineStyle.display === 'none' || inlineStyle.visibility === 'hidden' || inlineStyle.visibility === 'collapse' || inlineStyle.opacity === '0')) {
+                return false;
+            }
+            const styleAttr = String(current.getAttribute?.('style') || '');
+            if (styleAttr && /\b(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$))/i.test(styleAttr)) {
+                return false;
+            }
+            try {
+                const cs = current.ownerDocument?.defaultView?.getComputedStyle?.(current);
+                if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' || cs.opacity === '0')) {
+                    return false;
+                }
+            } catch (_) {}
+            if (current === stopAt) {
+                break;
+            }
+            current = current.parentElement;
+        }
+        return true;
+    }
 
     function hasVisibleLoadingSpinner(scope) {
         if (!scope || typeof scope.querySelectorAll !== 'function') {
             return false;
         }
-        return Array.from(scope.querySelectorAll(LOADING_SPINNER_SELECTOR)).some((spinner) => (
-            !spinner.hidden
-            && !spinner.classList?.contains('is-hidden')
-            && spinner.getAttribute?.('aria-hidden') !== 'true'
-        ));
+        return Array.from(scope.querySelectorAll(LOADING_SPINNER_SELECTOR)).some((spinner) => isNodeVisiblyDisplayed(spinner, scope));
     }
 
-    function isLoadingAdvAppElement(app) {
-        if (!app || typeof app.matches !== 'function' || !app.matches('.adv-app')) {
-            return false;
-        }
-        if (hasVisibleLoadingSpinner(app)) {
-            return true;
-        }
+    function isAdvAppMountedElement(app) {
         const dataType = String(app.getAttribute('data-type') || '').trim();
         if (dataType === 'MatchingTableVueApp') {
             const hasMountedTable = Boolean(
@@ -536,30 +572,56 @@
                 && app.querySelector('.answers .answer[id], td[id] .answer[id], [data-problem-type="answer"][id]')
             );
             if (hasMountedTable) {
-                return false;
+                return true;
             }
             const initialData = parseDataLiteral(app.getAttribute('data-initial-data') || '');
-            return !(initialData && typeof initialData === 'object' && Array.isArray(initialData.table) && Array.isArray(initialData.answers));
+            return Boolean(initialData && typeof initialData === 'object' && Array.isArray(initialData.table) && Array.isArray(initialData.answers));
         }
         if (dataType === 'VideoErrorsApp') {
-            return !app.querySelector('.video-error, .video-errors-find-block, .add-error-button, .error-time-input, video');
+            return Boolean(app.querySelector('.video-error, .video-errors-find-block, .add-error-button, .error-time-input'));
         }
-        return false;
+        return Boolean(app.querySelector('table.matching-table, table.drag-table, table.conf-table, .dragAnswer, input:not([type="hidden"]), select, textarea, canvas, [draggable="true"]'));
     }
 
-    function isLoadingAdvApp(node) {
+    function isLoadingAdvAppElement(app, now = Date.now()) {
+        if (!app || typeof app.matches !== 'function' || !app.matches('.adv-app')) {
+            return false;
+        }
+        if (isAdvAppMountedElement(app)) {
+            advAppLoadingFirstSeenAt.delete(app);
+            return false;
+        }
+        const dataType = String(app.getAttribute('data-type') || '').trim();
+        const hasSpinner = hasVisibleLoadingSpinner(app);
+        const isKnownUnmounted = dataType === 'MatchingTableVueApp' || dataType === 'VideoErrorsApp';
+        if (!hasSpinner && !isKnownUnmounted) {
+            advAppLoadingFirstSeenAt.delete(app);
+            return false;
+        }
+        let firstSeen = advAppLoadingFirstSeenAt.get(app);
+        if (typeof firstSeen !== 'number') {
+            firstSeen = now;
+            advAppLoadingFirstSeenAt.set(app, firstSeen);
+        }
+        if ((now - firstSeen) >= MAX_ADV_APP_LOAD_WAIT_MS) {
+            return false;
+        }
+        return true;
+    }
+
+    function isLoadingAdvApp(node, now = Date.now()) {
         if (!node || typeof node.querySelectorAll !== 'function') {
             return false;
         }
         if (typeof node.matches === 'function' && node.matches('.adv-app')) {
-            return isLoadingAdvAppElement(node);
+            return isLoadingAdvAppElement(node, now);
         }
-        if (Array.from(node.querySelectorAll('.adv-app')).some(isLoadingAdvAppElement)) {
+        if (Array.from(node.querySelectorAll('.adv-app')).some((app) => isLoadingAdvAppElement(app, now))) {
             return true;
         }
         if (typeof node.closest === 'function') {
             const ownApp = node.closest('.adv-app');
-            if (ownApp && isLoadingAdvAppElement(ownApp)) {
+            if (ownApp && isLoadingAdvAppElement(ownApp, now)) {
                 return true;
             }
             const isBackingTextOnly = (
@@ -568,12 +630,22 @@
             );
             if (isBackingTextOnly) {
                 const boundary = node.closest('.problem') || node.closest('[data-problem-id], .problems-wrapper, .xblock-student_view-problem');
-                if (boundary && boundary !== node && Array.from(boundary.querySelectorAll('.adv-app')).some(isLoadingAdvAppElement)) {
+                if (boundary && boundary !== node && Array.from(boundary.querySelectorAll('.adv-app')).some((app) => isLoadingAdvAppElement(app, now))) {
                     return true;
                 }
             }
         }
         return false;
+    }
+
+    function cleanContextNodeText(node) {
+        if (!node) {
+            return '';
+        }
+        const clone = node.cloneNode(true);
+        replaceMathNodesInClone(clone);
+        clone.querySelectorAll?.(CONTEXT_STRIP_SELECTOR).forEach((item) => item.remove());
+        return cleanPromptText(collapseWhitespace(clone.textContent || ''));
     }
 
     function isPhilosophyTestInputBlock(root) {
@@ -731,7 +803,7 @@
                         break;
                     }
                     if (!sibling.matches?.('.problem-progress, .action, .notification, .solution-span, script, style, button')) {
-                        const txt = cleanPromptText(textOf(sibling));
+                        const txt = cleanContextNodeText(sibling);
                         if (txt && !SYSTEM_TEXT_RE.test(txt)) {
                             localBefore.unshift(txt);
                             if (sibling.matches?.('p, li, div, h1, h2, h3, h4, blockquote')) {
@@ -754,7 +826,7 @@
         if (localBefore.length === 0) {
             const cell = block.closest('td, th');
             if (cell && cell.previousElementSibling) {
-                const cellTxt = cleanPromptText(textOf(cell.previousElementSibling));
+                const cellTxt = cleanContextNodeText(cell.previousElementSibling);
                 if (cellTxt && !SYSTEM_TEXT_RE.test(cellTxt)) {
                     localBefore.push(cellTxt);
                 }
@@ -804,7 +876,6 @@
         clone.querySelectorAll('input[type="text"], textarea, select').forEach((node) => {
             node.replaceWith((clone.ownerDocument || document).createTextNode(' ____ '));
         });
-        const inInlineInputTask = Boolean(block.closest?.('.inline-input-task'));
         clone.querySelectorAll([
             'script',
             'style',
@@ -821,32 +892,17 @@
             'select',
             'label',
             '.choicegroup',
+            '.capa_inputtype',
             '.problem-progress',
             '.notification',
             '.notification-message',
             '.status',
             '.status-icon',
-            '.sr',
-            'p.answer',
-            '.error_message',
-            '.message',
-            '.solution-span',
-            '.submit-attempt-container',
-            ...(inInlineInputTask ? ['.trailing_text'] : [])
+            '.submit-attempt-container'
         ].join(',')).forEach((node) => node.remove());
         let prompt = cleanPromptText(clone.textContent || '');
-        const trailingClean = extractTrailingText(block);
-        if (prompt && /^_+$/.test(prompt)) {
-            prompt = '';
-        }
-        if ((!prompt || prompt.length < 8 || SYSTEM_TEXT_RE.test(prompt)) && trailingClean && trailingClean.length >= 8) {
-            prompt = trailingClean;
-        }
         if (!prompt || prompt.length < 8 || SYSTEM_TEXT_RE.test(prompt)) {
-            const nearby = nearbyPrompt(block);
-            if (nearby && (!prompt || nearby.length > prompt.length)) {
-                prompt = nearby;
-            }
+            prompt = nearbyPrompt(block);
         }
         return sanitizePrompt(prompt, answerTexts);
     }
@@ -918,12 +974,12 @@
             const questionType = getQuestionType(effectiveInputs);
             let prompt = extractPrompt(block, visibleAnswers);
             if (questionType === 'text_input' && !block.closest?.('.inline-input-task')) {
-                const ctx = extractBoundedTextContext(block);
                 const problemScope = block.closest?.('.problem') || block.closest?.('[data-problem-id], .problems-wrapper');
                 const siblingTextBlanks = problemScope
                     ? Array.from(problemScope.querySelectorAll('.wrapper-problem-response')).filter((el) => el.querySelector('input[type="text"], textarea') && !el.querySelector('input[type="radio"], input[type="checkbox"], select')).length
                     : 1;
-                if (!prompt || prompt.length < 4 || (siblingTextBlanks >= 2 && (ctx.localText || ctx.marker))) {
+                if (siblingTextBlanks >= 2 || !prompt || prompt.length < 4) {
+                    const ctx = extractBoundedTextContext(block);
                     const parts = [];
                     const cleanPart = (val) => collapseWhitespace(String(val || '').replace(/^[\s—–\-:]+/, ''));
                     const pushPart = (val) => {

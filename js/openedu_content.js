@@ -2316,18 +2316,64 @@
 
     const ADV_APP_LOADING_SPINNER_SELECTOR = '.loadingspinner, .initial-load-spinner';
     const ADV_APP_RESYNC_DELAYS_MS = [450, 1000, 2000, 3500, 5000];
+    const MAX_ADV_APP_LOAD_WAIT_MS = 12000;
+    const advAppLoadingFirstSeenAt = globalThis.__PARAMEXT_ADV_APP_LOADING_SEEN || (globalThis.__PARAMEXT_ADV_APP_LOADING_SEEN = new WeakMap());
     let advAppResyncTimer = 0;
     let advAppResyncAttempts = 0;
+    let advAppTimeoutFallbackScheduled = false;
+
+    function isNodeVisiblyDisplayed(node, stopAt) {
+        let current = node;
+        while (current instanceof Element) {
+            if (current.hidden || current.hasAttribute('hidden') || current.getAttribute('aria-hidden') === 'true') {
+                return false;
+            }
+            if (
+                current.classList.contains('is-hidden')
+                || current.classList.contains('hidden')
+                || current.classList.contains('d-none')
+                || current.classList.contains('u-hidden')
+            ) {
+                return false;
+            }
+            const inlineStyle = current.style;
+            if (
+                inlineStyle
+                && (
+                    inlineStyle.display === 'none'
+                    || inlineStyle.visibility === 'hidden'
+                    || inlineStyle.visibility === 'collapse'
+                    || inlineStyle.opacity === '0'
+                )
+            ) {
+                return false;
+            }
+            const styleAttr = String(current.getAttribute('style') || '');
+            if (styleAttr && /\b(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$))/i.test(styleAttr)) {
+                return false;
+            }
+            try {
+                const cs = current.ownerDocument?.defaultView?.getComputedStyle?.(current);
+                if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' || cs.opacity === '0')) {
+                    return false;
+                }
+            } catch (_) {
+                // Ignore computedStyle errors on detached/cross-origin nodes.
+            }
+            if (current === stopAt) {
+                break;
+            }
+            current = current.parentElement;
+        }
+        return true;
+    }
 
     function hasVisibleLoadingSpinner(scope) {
         if (!(scope instanceof Element)) {
             return false;
         }
         return Array.from(scope.querySelectorAll(ADV_APP_LOADING_SPINNER_SELECTOR)).some((spinner) => (
-            spinner instanceof Element
-            && !spinner.hidden
-            && !spinner.classList.contains('is-hidden')
-            && spinner.getAttribute('aria-hidden') !== 'true'
+            spinner instanceof Element && isNodeVisiblyDisplayed(spinner, scope)
         ));
     }
 
@@ -2338,45 +2384,66 @@
         if (!node.matches('.adv-app[data-type="VideoErrorsApp"]')) {
             return false;
         }
-        if (hasVisibleLoadingSpinner(node)) {
-            return false;
-        }
-        return Boolean(node.querySelector('.video-error, .video-errors-find-block, .add-error-button, .error-time-input, video'));
+        return Boolean(node.querySelector('.video-error, .video-errors-find-block, .add-error-button, .error-time-input'));
     }
 
-    function isLoadingAdvAppElement(app) {
+    function isAdvAppMountedElement(app) {
         if (!(app instanceof Element) || !app.matches('.adv-app')) {
             return false;
-        }
-        if (hasVisibleLoadingSpinner(app)) {
-            return true;
         }
         const dataType = String(app.getAttribute('data-type') || '').trim();
         if (dataType === 'MatchingTableVueApp') {
             if (isDomMatchingTableVueApp(app)) {
-                return false;
+                return true;
             }
             const initialData = parseOpenEduDataLiteral(app.getAttribute('data-initial-data') || '');
-            return !(initialData && typeof initialData === 'object' && Array.isArray(initialData.table) && Array.isArray(initialData.answers));
+            return Boolean(initialData && typeof initialData === 'object' && Array.isArray(initialData.table) && Array.isArray(initialData.answers));
         }
         if (dataType === 'VideoErrorsApp') {
-            return !isDomVideoErrorsApp(app);
+            return isDomVideoErrorsApp(app);
         }
-        return false;
+        return Boolean(app.querySelector('table.matching-table, table.drag-table, table.conf-table, .dragAnswer, input:not([type="hidden"]), select, textarea, canvas, [draggable="true"]'));
     }
 
-    function isLoadingAdvApp(node) {
+    function isLoadingAdvAppElement(app, now = Date.now()) {
+        if (!(app instanceof Element) || !app.matches('.adv-app')) {
+            return false;
+        }
+        // Mounted DOM always takes priority over any residual or hidden spinner.
+        if (isAdvAppMountedElement(app)) {
+            advAppLoadingFirstSeenAt.delete(app);
+            return false;
+        }
+        const dataType = String(app.getAttribute('data-type') || '').trim();
+        const hasSpinner = hasVisibleLoadingSpinner(app);
+        const isKnownUnmounted = dataType === 'MatchingTableVueApp' || dataType === 'VideoErrorsApp';
+        if (!hasSpinner && !isKnownUnmounted) {
+            advAppLoadingFirstSeenAt.delete(app);
+            return false;
+        }
+        let firstSeen = advAppLoadingFirstSeenAt.get(app);
+        if (typeof firstSeen !== 'number') {
+            firstSeen = now;
+            advAppLoadingFirstSeenAt.set(app, firstSeen);
+        }
+        if ((now - firstSeen) >= MAX_ADV_APP_LOAD_WAIT_MS) {
+            return false;
+        }
+        return true;
+    }
+
+    function isLoadingAdvApp(node, now = Date.now()) {
         if (!(node instanceof Element)) {
             return false;
         }
         if (node.matches('.adv-app')) {
-            return isLoadingAdvAppElement(node);
+            return isLoadingAdvAppElement(node, now);
         }
-        if (Array.from(node.querySelectorAll('.adv-app')).some((app) => isLoadingAdvAppElement(app))) {
+        if (Array.from(node.querySelectorAll('.adv-app')).some((app) => isLoadingAdvAppElement(app, now))) {
             return true;
         }
         const ownApp = node.closest('.adv-app');
-        if (ownApp instanceof Element && isLoadingAdvAppElement(ownApp)) {
+        if (ownApp instanceof Element && isLoadingAdvAppElement(ownApp, now)) {
             return true;
         }
         const isBackingTextOnly = (
@@ -2385,19 +2452,19 @@
         );
         if (isBackingTextOnly) {
             const boundary = node.closest('.problem') || node.closest(PROBLEM_BOUNDARY_SELECTOR);
-            if (boundary instanceof Element && boundary !== node && Array.from(boundary.querySelectorAll('.adv-app')).some((app) => isLoadingAdvAppElement(app))) {
+            if (boundary instanceof Element && boundary !== node && Array.from(boundary.querySelectorAll('.adv-app')).some((app) => isLoadingAdvAppElement(app, now))) {
                 return true;
             }
         }
         return false;
     }
 
-    function hasAnyLoadingAdvApp() {
+    function hasAnyLoadingAdvApp(now = Date.now()) {
         const docs = getSearchDocuments();
         for (const doc of docs) {
             const apps = doc.querySelectorAll?.('.adv-app') || [];
             for (const app of apps) {
-                if (isLoadingAdvAppElement(app)) {
+                if (isLoadingAdvAppElement(app, now)) {
                     return true;
                 }
             }
@@ -2411,9 +2478,19 @@
         }
         if (!hasAnyLoadingAdvApp()) {
             advAppResyncAttempts = 0;
+            advAppTimeoutFallbackScheduled = false;
             return;
         }
         if (advAppResyncAttempts >= ADV_APP_RESYNC_DELAYS_MS.length) {
+            if (!advAppTimeoutFallbackScheduled) {
+                advAppTimeoutFallbackScheduled = true;
+                advAppResyncTimer = setTimeout(() => {
+                    advAppResyncTimer = 0;
+                    if (!cyclesStopped) {
+                        scheduleCycle(true, 'adv-app-load-timeout', { allowNetwork: true });
+                    }
+                }, 500);
+            }
             return;
         }
         const delayMs = ADV_APP_RESYNC_DELAYS_MS[advAppResyncAttempts];
@@ -2425,6 +2502,7 @@
             }
             if (!hasAnyLoadingAdvApp()) {
                 advAppResyncAttempts = 0;
+                advAppTimeoutFallbackScheduled = false;
                 scheduleCycle(true, source || 'adv-app-mounted', { allowNetwork: true });
                 return;
             }
@@ -2505,35 +2583,79 @@
         return null;
     }
 
-    function parseVideoErrorsPayloadEntries(raw) {
-        const parsed = typeof raw === 'string' ? parseOpenEduDataLiteral(raw) : raw;
-        if (!parsed || typeof parsed !== 'object') {
-            return [];
+    function validateVideoErrorsPayload(raw) {
+        if (typeof raw !== 'string') {
+            return null;
+        }
+        const trimmed = raw.trim();
+        if (!trimmed) {
+            return null;
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(trimmed);
+        } catch (_) {
+            return null;
         }
         let list = null;
         if (Array.isArray(parsed)) {
             list = parsed;
-        } else if (Array.isArray(parsed.answer)) {
-            list = parsed.answer;
-        } else if (Array.isArray(parsed.errors)) {
-            list = parsed.errors;
-        } else if (Array.isArray(parsed.items)) {
-            list = parsed.items;
-        } else if (parsed.answer && typeof parsed.answer === 'object' && Array.isArray(parsed.answer.errors)) {
-            list = parsed.answer.errors;
-        } else if ('time' in parsed || 'type' in parsed || 'category' in parsed || 'errorType' in parsed) {
-            list = [parsed];
+        } else if (parsed && typeof parsed === 'object') {
+            if (Array.isArray(parsed.answer)) {
+                list = parsed.answer;
+            } else if (Array.isArray(parsed.errors)) {
+                list = parsed.errors;
+            } else if (Array.isArray(parsed.items)) {
+                list = parsed.items;
+            } else if (parsed.answer && typeof parsed.answer === 'object' && Array.isArray(parsed.answer.errors)) {
+                list = parsed.answer.errors;
+            } else {
+                return null;
+            }
+        } else {
+            return null;
         }
-        if (!Array.isArray(list)) {
+
+        const normalized = [];
+        for (const item of list) {
+            if (!item || typeof item !== 'object' || Array.isArray(item)) {
+                return null;
+            }
+            const rawTime = item.time ?? item.timestamp ?? item.seconds ?? item.sec;
+            const rawType = item.type ?? item.category ?? item.errorType ?? item.error_type ?? item.error ?? item.value ?? item.label;
+            const hasTime = rawTime !== undefined && rawTime !== null && String(rawTime).trim() !== '';
+            const typeStr = rawType !== undefined && rawType !== null ? collapseWhitespace(String(rawType)) : '';
+            if (!hasTime && !typeStr) {
+                return null;
+            }
+            let normTime = null;
+            if (hasTime) {
+                const num = Number(rawTime);
+                if (Number.isFinite(num) && num >= 0) {
+                    normTime = num;
+                } else if (/^\d{1,2}:\d{2}(?::\d{2})?$/.test(String(rawTime).trim())) {
+                    normTime = String(rawTime).trim();
+                } else {
+                    return null;
+                }
+            }
+            const entry = {};
+            if (normTime !== null) entry.time = normTime;
+            if (typeStr) entry.type = typeStr;
+            normalized.push(entry);
+        }
+        return normalized;
+    }
+
+    function parseVideoErrorsPayloadEntries(raw) {
+        if (typeof raw === 'string') {
+            return validateVideoErrorsPayload(raw) || [];
+        }
+        try {
+            return validateVideoErrorsPayload(JSON.stringify(raw)) || [];
+        } catch (_) {
             return [];
         }
-        return list
-            .filter((item) => item && typeof item === 'object')
-            .map((item) => ({
-                time: item.time ?? item.timestamp ?? item.seconds ?? item.sec ?? null,
-                type: item.type ?? item.category ?? item.errorType ?? item.error_type ?? item.error ?? item.value ?? item.label ?? ''
-            }))
-            .filter((entry) => entry.time !== null || String(entry.type || '').trim() !== '');
     }
 
     function extractVideoErrorsDomEntries(app) {
@@ -4011,13 +4133,15 @@
                 if (previous.matches(QUESTION_INPUT_SELECTOR) || Boolean(previous.querySelector(QUESTION_INPUT_SELECTOR))) {
                     break;
                 }
-                const direct = withPendingMedia(promptTextOf(previous));
+                const direct = withPendingMedia(cleanBoundedContextNodeText(previous));
                 if (direct && direct.length >= 8) {
                     return direct;
                 }
 
                 const nestedPromptNode = previous.querySelector('h1, h2, h3, h4, legend, .problem-title, .question-title, .problem-header, p');
-                const nested = withPendingMedia(promptTextOf(nestedPromptNode));
+                const nested = nestedPromptNode && !nestedPromptNode.closest('.solution, .solution-span, p.answer, .answer, .status, .error_message, .capa_inputtype, .wrapper-problem-response')
+                    ? withPendingMedia(cleanBoundedContextNodeText(nestedPromptNode))
+                    : '';
                 if (nested && nested.length >= 8) {
                     return nested;
                 }
@@ -4868,6 +4992,32 @@
         return rawQuestions;
     }
 
+    const BOUNDED_CONTEXT_STRIP_SELECTOR = [
+        PARAMEXT_WIDGET_SELECTOR,
+        'script', 'style', 'noscript', 'template', 'link', 'meta', 'button',
+        'input', 'textarea', 'select', 'option',
+        '.capa_inputtype', '.wrapper-problem-response',
+        '.solution', '.solution-span', 'p.answer', '.answer', '[id^="answer_"]',
+        '.status', '.status-icon', '.indicator-container', '.sr', '.sr-only',
+        '.error_message', '.message', '.feedback', '.notification', '.action', '.problem-progress',
+        '[hidden]', '[aria-hidden="true"]'
+    ].join(', ');
+
+    function cleanBoundedContextNodeText(node) {
+        if (!(node instanceof Element)) {
+            return '';
+        }
+        const clone = node.cloneNode(true);
+        if (!(clone instanceof Element)) {
+            return '';
+        }
+        if (typeof openeduShared.replaceMathNodesWithText === 'function') {
+            openeduShared.replaceMathNodesWithText(clone);
+        }
+        clone.querySelectorAll(BOUNDED_CONTEXT_STRIP_SELECTOR).forEach((el) => el.remove());
+        return promptTextOf(clone);
+    }
+
     function extractTextInputTrailingText(block) {
         if (!(block instanceof HTMLElement) || block.closest('.inline-input-task')) {
             return '';
@@ -4917,7 +5067,8 @@
                         break;
                     }
                     if (!sibling.matches('.problem-progress, .action, .notification, .solution-span, script, style, button')) {
-                        const txt = normalizePromptCandidateText(promptTextOf(sibling)) || normalizePromptLikeText(promptTextOf(sibling));
+                        const rawTxt = cleanBoundedContextNodeText(sibling);
+                        const txt = normalizePromptCandidateText(rawTxt) || normalizePromptLikeText(rawTxt);
                         if (txt && !isPromptNoiseText(txt) && !isGenericQuestionInstructionText(txt)) {
                             localBefore.unshift(txt);
                             if (sibling.matches('p, li, div, h1, h2, h3, h4, blockquote')) {
@@ -4940,7 +5091,7 @@
         if (localBefore.length === 0) {
             const cell = block.closest('td, th');
             if (cell instanceof HTMLTableCellElement && cell.previousElementSibling instanceof HTMLTableCellElement) {
-                const cellText = normalizePromptCandidateText(promptTextOf(cell.previousElementSibling));
+                const cellText = normalizePromptCandidateText(cleanBoundedContextNodeText(cell.previousElementSibling));
                 if (cellText) {
                     localBefore.push(cellText);
                 }
@@ -7044,7 +7195,82 @@
         return true;
     }
 
-    function applyVideoErrorsAppAnswers(block, question, answers, mode) {
+    function waitForDomTick(timeoutMs = 20) {
+        return new Promise((resolve) => {
+            Promise.resolve().then(() => {
+                setTimeout(resolve, Math.max(0, Math.min(50, Number(timeoutMs) || 0)));
+            });
+        });
+    }
+
+    function waitForVideoErrorRowChange(app, previousCount, timeoutMs = 250) {
+        const current = app.querySelectorAll('.video-error').length;
+        if (current !== previousCount) {
+            return Promise.resolve(current);
+        }
+        return new Promise((resolve) => {
+            let settled = false;
+            let observer = null;
+            let timer = 0;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                if (observer) {
+                    try { observer.disconnect(); } catch (_) {}
+                }
+                if (timer) clearTimeout(timer);
+                resolve(app.querySelectorAll('.video-error').length);
+            };
+            if (typeof MutationObserver === 'function') {
+                observer = new MutationObserver(() => {
+                    if (app.querySelectorAll('.video-error').length !== previousCount) {
+                        finish();
+                    }
+                });
+                observer.observe(app, { childList: true, subtree: true });
+            }
+            Promise.resolve().then(() => {
+                if (app.querySelectorAll('.video-error').length !== previousCount) {
+                    finish();
+                }
+            });
+            timer = setTimeout(finish, Math.max(10, Number(timeoutMs) || 250));
+        });
+    }
+
+    function videoErrorEntryMatches(actual, expected, allowedTypeAliases) {
+        if (!actual || !expected) {
+            return false;
+        }
+        const expectedHasTime = expected.time !== undefined && expected.time !== null && String(expected.time).trim() !== '';
+        if (expectedHasTime) {
+            const actualHasTime = actual.time !== undefined && actual.time !== null && String(actual.time).trim() !== '';
+            if (!actualHasTime) {
+                return false;
+            }
+            const expNum = Number(expected.time);
+            const actNum = Number(actual.time);
+            const timeMatches = (Number.isFinite(expNum) && Number.isFinite(actNum))
+                ? (actNum === expNum)
+                : (String(actual.time).trim() === String(expected.time).trim());
+            if (!timeMatches) {
+                return false;
+            }
+        }
+        const expectedType = normalizeText(expected.type || '');
+        if (expectedType) {
+            const actualType = normalizeText(actual.type || '');
+            if (!actualType) {
+                return false;
+            }
+            if (actualType !== expectedType && !(allowedTypeAliases && allowedTypeAliases.has(actualType))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    async function applyVideoErrorsAppAnswers(block, question, answers, mode) {
         const videoData = getVideoErrorsAppData(block);
         if (!videoData) {
             question.applyResult = { applied: 0, total: 1, failureReason: 'unsupported_widget' };
@@ -7084,141 +7310,211 @@
             return false;
         }
 
-        const entries = parseVideoErrorsPayloadEntries(rawPayload);
-        const serializedValue = rawPayload;
+        // Strict JSON + schema validation BEFORE any DOM or input mutation.
+        const canonicalEntries = validateVideoErrorsPayload(rawPayload);
+        if (canonicalEntries === null) {
+            question.applyResult = { applied: 0, total: 1, failureReason: 'no_targets_matched' };
+            debugSync('apply_answers_failed', {
+                reason: 'video_errors_invalid_payload',
+                questionKey: question?.questionKey || ''
+            });
+            return false;
+        }
 
-        setNativeInputValue(videoData.input, serializedValue);
+        const canonicalJson = JSON.stringify(canonicalEntries);
+        const modeName = typeof mode === 'string' ? mode : 'add';
+        const deadline = Date.now() + 1500;
+        let domRows = Array.from(videoData.app.querySelectorAll('.video-error'));
+
+        // Adjust row count (supports both synchronous and async Vue nextTick DOM updates, including 0 rows for []).
+        if (domRows.length < canonicalEntries.length) {
+            const maxAdds = Math.min(20, canonicalEntries.length - domRows.length);
+            for (let i = 0; i < maxAdds && Date.now() < deadline; i += 1) {
+                const addBtn = videoData.app.querySelector('.add-error-button');
+                if (!(addBtn instanceof HTMLElement)) {
+                    break;
+                }
+                const beforeCount = domRows.length;
+                addBtn.click();
+                const remainingBudget = Math.max(20, Math.min(250, deadline - Date.now()));
+                const nextCount = await waitForVideoErrorRowChange(videoData.app, beforeCount, remainingBudget);
+                domRows = Array.from(videoData.app.querySelectorAll('.video-error'));
+                if (nextCount <= beforeCount || domRows.length >= canonicalEntries.length) {
+                    if (nextCount <= beforeCount) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (modeName === 'set-all' && domRows.length > canonicalEntries.length) {
+            const maxRemovals = Math.min(20, domRows.length - canonicalEntries.length);
+            for (let i = 0; i < maxRemovals && Date.now() < deadline; i += 1) {
+                const extraRow = domRows[domRows.length - 1];
+                const removeBtn = extraRow?.querySelector?.('.remove-button');
+                if (!(removeBtn instanceof HTMLElement)) {
+                    break;
+                }
+                const beforeCount = domRows.length;
+                removeBtn.click();
+                const remainingBudget = Math.max(20, Math.min(250, deadline - Date.now()));
+                const nextCount = await waitForVideoErrorRowChange(videoData.app, beforeCount, remainingBudget);
+                domRows = Array.from(videoData.app.querySelectorAll('.video-error'));
+                if (nextCount >= beforeCount || domRows.length <= canonicalEntries.length) {
+                    if (nextCount >= beforeCount) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        const matchedAliasesPerEntry = canonicalEntries.map((entry) => {
+            const aliases = new Set();
+            const normType = normalizeText(entry.type || '');
+            if (normType) aliases.add(normType);
+            return aliases;
+        });
+
+        const pairCount = Math.min(canonicalEntries.length, domRows.length);
+        for (let i = 0; i < pairCount; i += 1) {
+            const entry = canonicalEntries[i];
+            const row = domRows[i];
+            const range = row.querySelector('input[type="range"].error-time-input, input[type="range"]');
+            const select = row.querySelector('.type-error select, select');
+
+            if (entry.time !== undefined && entry.time !== null && String(entry.time).trim() !== '' && range instanceof HTMLInputElement && !range.disabled) {
+                setNativeInputValue(range, String(entry.time));
+                range.dispatchEvent(new Event('input', { bubbles: true }));
+                range.dispatchEvent(new Event('change', { bubbles: true }));
+                range.dispatchEvent(new Event('blur', { bubbles: true }));
+            }
+
+            const expectedType = normalizeText(entry.type || '');
+            if (expectedType && select instanceof HTMLSelectElement && !select.disabled) {
+                const optionNodes = Array.from(select.options || []).filter((o) => o instanceof HTMLOptionElement && !isSelectPlaceholderOption(o));
+                const matchedOption = optionNodes.find((o) => (
+                    normalizeText(o.value || '') === expectedType
+                    || normalizeText(getSelectOptionAnswerText(o)) === expectedType
+                )) || null;
+                if (matchedOption) {
+                    const optVal = normalizeText(matchedOption.value || '');
+                    const optTxt = normalizeText(getSelectOptionAnswerText(matchedOption));
+                    if (optVal) matchedAliasesPerEntry[i].add(optVal);
+                    if (optTxt) matchedAliasesPerEntry[i].add(optTxt);
+                    select.value = matchedOption.value;
+                    matchedOption.selected = true;
+                    select.dispatchEvent(new Event('input', { bubbles: true }));
+                    select.dispatchEvent(new Event('change', { bubbles: true }));
+                    select.dispatchEvent(new Event('blur', { bubbles: true }));
+                }
+            }
+        }
+
+        // Write canonical JSON to backing input and dispatch native events.
+        setNativeInputValue(videoData.input, canonicalJson);
         videoData.input.dispatchEvent(new Event('input', { bubbles: true }));
         videoData.input.dispatchEvent(new Event('change', { bubbles: true }));
         videoData.input.dispatchEvent(new Event('blur', { bubbles: true }));
-
-        let syncedEntries = 0;
-        let domRows = Array.from(videoData.app.querySelectorAll('.video-error'));
-        if (entries.length > 0) {
-            const addBtn = videoData.app.querySelector('.add-error-button');
-            if (addBtn instanceof HTMLElement && domRows.length < entries.length) {
-                const toAdd = Math.min(20, entries.length - domRows.length);
-                for (let i = 0; i < toAdd; i += 1) {
-                    const beforeCount = domRows.length;
-                    addBtn.click();
-                    domRows = Array.from(videoData.app.querySelectorAll('.video-error'));
-                    if (domRows.length <= beforeCount) {
-                        break;
-                    }
-                }
-            }
-            if (mode === 'set-all' && domRows.length > entries.length) {
-                const toRemove = Math.min(20, domRows.length - entries.length);
-                for (let i = 0; i < toRemove; i += 1) {
-                    const extraRow = domRows[domRows.length - 1];
-                    const removeBtn = extraRow?.querySelector?.('.remove-button');
-                    if (!(removeBtn instanceof HTMLElement)) {
-                        break;
-                    }
-                    const beforeCount = domRows.length;
-                    removeBtn.click();
-                    domRows = Array.from(videoData.app.querySelectorAll('.video-error'));
-                    if (domRows.length >= beforeCount) {
-                        break;
-                    }
-                }
-            }
-
-            if (domRows.length > 0) {
-                const pairCount = Math.min(entries.length, domRows.length);
-                for (let i = 0; i < pairCount; i += 1) {
-                    const entry = entries[i];
-                    const row = domRows[i];
-                    const range = row.querySelector('input[type="range"].error-time-input, input[type="range"]');
-                    const select = row.querySelector('.type-error select, select');
-
-                    let rangeOk = true;
-                    if (entry.time !== null && entry.time !== undefined && String(entry.time).trim() !== '' && range instanceof HTMLInputElement) {
-                        if (range.disabled) {
-                            rangeOk = false;
-                        } else {
-                            setNativeInputValue(range, String(entry.time));
-                            range.dispatchEvent(new Event('input', { bubbles: true }));
-                            range.dispatchEvent(new Event('change', { bubbles: true }));
-                            range.dispatchEvent(new Event('blur', { bubbles: true }));
-                            rangeOk = String(range.value) === String(entry.time) || Number(range.value) === Number(entry.time);
-                        }
-                    }
-
-                    let selectOk = true;
-                    const expectedType = normalizeText(entry.type || '');
-                    if (expectedType && select instanceof HTMLSelectElement) {
-                        if (select.disabled) {
-                            selectOk = false;
-                        } else {
-                            const optionNodes = Array.from(select.options || []).filter((o) => o instanceof HTMLOptionElement && !isSelectPlaceholderOption(o));
-                            const matchedOption = optionNodes.find((o) => (
-                                normalizeText(o.value || '') === expectedType
-                                || normalizeText(getSelectOptionAnswerText(o)) === expectedType
-                            )) || null;
-                            if (!matchedOption) {
-                                selectOk = false;
-                            } else {
-                                select.value = matchedOption.value;
-                                matchedOption.selected = true;
-                                select.dispatchEvent(new Event('input', { bubbles: true }));
-                                select.dispatchEvent(new Event('change', { bubbles: true }));
-                                select.dispatchEvent(new Event('blur', { bubbles: true }));
-                                selectOk = matchedOption.selected || select.value === matchedOption.value;
-                            }
-                        }
-                    }
-
-                    if (rangeOk && selectOk) {
-                        syncedEntries += 1;
-                    }
-                }
-            }
-        }
-
-        // Re-ensure backing input retained the serialized payload if no Vue listener rewrote it.
-        if (!String(videoData.input.value || '').trim()) {
-            setNativeInputValue(videoData.input, serializedValue);
-            videoData.input.dispatchEvent(new Event('input', { bubbles: true }));
-            videoData.input.dispatchEvent(new Event('change', { bubbles: true }));
-            videoData.input.dispatchEvent(new Event('blur', { bubbles: true }));
-        }
-
-        const inputPersisted = String(videoData.input.value || '').trim().length > 0;
         notifyQuestionAnswerChanged(block, videoData.input);
 
-        if (entries.length > 0 && domRows.length > 0) {
-            const applied = inputPersisted ? syncedEntries : 0;
-            const total = entries.length;
-            const failureReason = applied === total
-                ? ''
-                : (applied > 0 ? 'partial_apply' : 'no_targets_matched');
-            question.applyResult = { applied, total, failureReason };
-            if (applied === total) {
+        // Wait a short settle tick so any async Vue watchers or DOM updates complete before semantic read-back.
+        await waitForDomTick(15);
+
+        // Semantic read-back of backing JSON
+        const persistedEntries = validateVideoErrorsPayload(String(videoData.input.value || ''));
+        const backingMatches = Array.isArray(persistedEntries)
+            && persistedEntries.length === canonicalEntries.length
+            && canonicalEntries.every((entry, idx) => videoErrorEntryMatches(persistedEntries[idx], entry, matchedAliasesPerEntry[idx]));
+
+        // Semantic read-back of visible DOM .video-error rows
+        const finalRows = Array.from(videoData.app.querySelectorAll('.video-error'));
+        if (canonicalEntries.length === 0) {
+            const rowsCleared = modeName !== 'set-all' || finalRows.length === 0;
+            if (rowsCleared && backingMatches) {
+                question.applyResult = { applied: 1, total: 1, failureReason: '' };
                 highlightQuestionBlock(block);
+                return true;
             }
-            return applied === total;
+            const failureReason = !backingMatches ? 'table_readback_mismatch' : 'partial_apply';
+            question.applyResult = { applied: 0, total: Math.max(1, finalRows.length), failureReason };
+            return false;
         }
 
-        const applied = inputPersisted && videoData.input.value.trim() === serializedValue ? 1 : 0;
+        let verifiedRows = 0;
+        const checkCount = Math.min(canonicalEntries.length, finalRows.length);
+        for (let i = 0; i < checkCount; i += 1) {
+            const entry = canonicalEntries[i];
+            const row = finalRows[i];
+            const range = row.querySelector('input[type="range"].error-time-input, input[type="range"]');
+            const select = row.querySelector('.type-error select, select');
+
+            let rangeOk = true;
+            if (entry.time !== undefined && entry.time !== null && String(entry.time).trim() !== '' && range instanceof HTMLInputElement) {
+                const expNum = Number(entry.time);
+                const actNum = Number(range.value);
+                rangeOk = (Number.isFinite(expNum) && Number.isFinite(actNum))
+                    ? (actNum === expNum)
+                    : (String(range.value).trim() === String(entry.time).trim());
+            }
+
+            let selectOk = true;
+            const expectedType = normalizeText(entry.type || '');
+            if (expectedType && select instanceof HTMLSelectElement) {
+                const selectedOpt = Array.from(select.options || []).find((o) => o.selected && !isSelectPlaceholderOption(o)) || null;
+                const selVal = normalizeText(selectedOpt?.value || select.value || '');
+                const selTxt = normalizeText(selectedOpt ? getSelectOptionAnswerText(selectedOpt) : '');
+                selectOk = Boolean(selectedOpt) && (
+                    matchedAliasesPerEntry[i].has(selVal) || matchedAliasesPerEntry[i].has(selTxt)
+                );
+            }
+
+            if (rangeOk && selectOk) {
+                verifiedRows += 1;
+            }
+        }
+
+        const hasDomRows = finalRows.length > 0;
+        const rowCountExact = modeName !== 'set-all' || finalRows.length === canonicalEntries.length;
+        const domVerifiedAll = hasDomRows && verifiedRows === canonicalEntries.length && rowCountExact;
+
+        if (domVerifiedAll && backingMatches) {
+            question.applyResult = { applied: canonicalEntries.length, total: canonicalEntries.length, failureReason: '' };
+            highlightQuestionBlock(block);
+            return true;
+        }
+
+        if (!backingMatches) {
+            const applied = Math.min(verifiedRows, Math.max(0, canonicalEntries.length - 1));
+            question.applyResult = {
+                applied: persistedEntries === null ? 0 : applied,
+                total: canonicalEntries.length,
+                failureReason: 'table_readback_mismatch'
+            };
+            return false;
+        }
+
+        if (!hasDomRows) {
+            // No visual rows exist in DOM at all (e.g. headless widget), but backing JSON verified semantically.
+            question.applyResult = { applied: canonicalEntries.length, total: canonicalEntries.length, failureReason: '' };
+            highlightQuestionBlock(block);
+            return true;
+        }
+
+        const applied = verifiedRows;
         question.applyResult = {
             applied,
-            total: 1,
-            failureReason: applied === 1 ? '' : 'no_targets_matched'
+            total: canonicalEntries.length,
+            failureReason: applied > 0 ? 'partial_apply' : 'no_targets_matched'
         };
-        if (applied === 1) {
-            highlightQuestionBlock(block);
-        }
-        return applied === 1;
+        return false;
     }
 
     function applyAnswersToQuestion(question, answers, mode) {
         let ok = false;
         question.applyResult = { applied: 0, total: Math.max(1, (Array.isArray(answers) ? answers : [answers]).length), failureReason: '' };
-        try { ok = applyAnswersToQuestionInternal(question, answers, mode); return ok; }
-        finally {
+        const finalize = (appliedOk) => {
             const result = question.applyResult;
-            const status = result.applied >= result.total && ok ? 'full' : result.applied ? 'partial' : 'failed';
+            const status = result.applied >= result.total && appliedOk ? 'full' : result.applied ? 'partial' : 'failed';
             const allowedReasons = new Set([
                 'no_targets_matched',
                 'partial_apply',
@@ -7258,7 +7554,21 @@
                     || Boolean(block?.querySelector?.('table.matching-table, table.conf-table, table.drag-table, table.answerPlaceStudent, table input, table select'));
                 globalThis.ParamExtOpeneduUnknownCapture?.capture(block, isRealTable ? 'complex_table' : 'apply_failed', settings?.backend?.openedu);
             }
+            return Boolean(appliedOk);
+        };
+        try {
+            ok = applyAnswersToQuestionInternal(question, answers, mode);
+        } catch (err) {
+            finalize(false);
+            throw err;
         }
+        if (ok && typeof ok.then === 'function') {
+            return ok.then(
+                (resolvedOk) => finalize(Boolean(resolvedOk)),
+                (err) => { finalize(false); throw err; }
+            );
+        }
+        return finalize(Boolean(ok));
     }
 
     function applyAnswersToQuestionInternal(question, answers, mode) {
@@ -8055,11 +8365,20 @@
             return false;
         }
         const requested = Array.isArray(answers) ? answers : [answers];
-        const expected = String(requested[0]?.answerText ?? requested[0] ?? '').trim();
-        if (!expected) {
+        const expectedRaw = String(requested[0]?.answerText ?? requested[0] ?? '').trim();
+        const expectedEntries = validateVideoErrorsPayload(expectedRaw);
+        const actualEntries = validateVideoErrorsPayload(String(videoData.input.value || ''));
+        if (!Array.isArray(expectedEntries) || !Array.isArray(actualEntries)) {
             return false;
         }
-        return videoData.input.value.trim() === expected;
+        if (expectedEntries.length !== actualEntries.length) {
+            return false;
+        }
+        const domRows = Array.from(videoData.app.querySelectorAll('.video-error'));
+        if (expectedEntries.length === 0 && domRows.length > 0) {
+            return false;
+        }
+        return expectedEntries.every((entry, idx) => videoErrorEntryMatches(actualEntries[idx], entry));
     }
 
     function resolveDragMatchingTargets(block, answers) {
@@ -8328,7 +8647,22 @@
             }
 
             const applied = requestApplyAnswers(question, payload, mode, 'auto', statsByQuestion[question.questionKey]?.matchSource || 'local');
-            if (applied) {
+            if (applied && typeof applied.then === 'function') {
+                applied.then((resolvedOk) => {
+                    if (resolvedOk) {
+                        failedApplyQuestionKeys.delete(question.questionKey);
+                        failedApplyContextByQuestionKey.delete(question.questionKey);
+                    } else {
+                        failedApplyQuestionKeys.add(question.questionKey);
+                        failedApplyContextByQuestionKey.set(question.questionKey, autoApplyContext);
+                        maybeLogBackendIssue('openedu_auto_apply_failed', {
+                            questionKey: question.questionKey,
+                            mode,
+                            source: 'verified'
+                        });
+                    }
+                }).catch(() => {});
+            } else if (applied) {
                 failedApplyQuestionKeys.delete(question.questionKey);
                 failedApplyContextByQuestionKey.delete(question.questionKey);
                 appliedCount += 1;
@@ -8733,6 +9067,13 @@
                 if (!question) return {ok:false, appliedCount:0, totalCount:1};
                 delete question.applyResult;
                 const ok = requestApplyAnswers(question, [answer.original || answer], mode === 'add' ? 'add' : 'set-all');
+                if (ok && typeof ok.then === 'function') {
+                    return ok.then((resolvedOk) => ({
+                        ok: Boolean(resolvedOk),
+                        appliedCount: question.applyResult?.applied ?? (resolvedOk ? 1 : 0),
+                        totalCount: question.applyResult?.total ?? 1
+                    }));
+                }
                 return {ok, appliedCount:question.applyResult?.applied ?? (ok ? 1 : 0), totalCount:question.applyResult?.total ?? 1};
             },
             onApplyAll: () => shadowQuestions.forEach(q => {
@@ -10670,7 +11011,7 @@
                 return false;
             }
             const target = mutation.target;
-            const inAdvApp = target instanceof Element && Boolean(target.closest('.adv-app'));
+            const advApp = target instanceof Element ? target.closest('.adv-app') : null;
             if (mutation.type === 'childList') {
                 const spinnerRemoved = Array.from(mutation.removedNodes || []).some((node) => (
                     node instanceof Element
@@ -10686,15 +11027,17 @@
                 if (spinnerRemoved || widgetMounted) {
                     return true;
                 }
-                if (inAdvApp && (mutation.addedNodes.length > 0 || mutation.removedNodes.length > 0)) {
-                    const app = target.closest('.adv-app');
-                    if (app && !isLoadingAdvAppElement(app)) {
-                        return true;
-                    }
+                if (advApp && (mutation.addedNodes.length > 0 || mutation.removedNodes.length > 0) && !isLoadingAdvAppElement(advApp)) {
+                    return true;
                 }
             }
-            if (mutation.type === 'attributes' && target instanceof Element && target.matches(ADV_APP_LOADING_SPINNER_SELECTOR)) {
-                return true;
+            if (mutation.type === 'attributes' && target instanceof Element) {
+                if (target.matches(ADV_APP_LOADING_SPINNER_SELECTOR)) {
+                    return true;
+                }
+                if (advApp && Boolean(target.querySelector(ADV_APP_LOADING_SPINNER_SELECTOR)) && !isLoadingAdvAppElement(advApp)) {
+                    return true;
+                }
             }
             return false;
         };
@@ -10702,7 +11045,10 @@
         const observer = new MutationObserver((mutations) => {
             for (const mutation of mutations) {
                 if (isAdvAppMountMutation(mutation)) {
-                    advAppResyncAttempts = 0;
+                    if (!hasAnyLoadingAdvApp()) {
+                        advAppResyncAttempts = 0;
+                        advAppTimeoutFallbackScheduled = false;
+                    }
                     scheduleCycle(true, 'adv-app-mounted', { allowNetwork: true });
                     return;
                 }
@@ -10736,7 +11082,7 @@
             subtree: true,
             childList: true,
             attributes: true,
-            attributeFilter: ['class', 'aria-label', 'data-tooltip']
+            attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'aria-label', 'data-tooltip']
         });
     }
 

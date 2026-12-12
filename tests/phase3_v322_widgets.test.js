@@ -611,7 +611,7 @@ function buildF1464295Html(backingValue = '') {
         </div>`;
 }
 
-test('VideoErrorsApp (f1464295) is parsed as 1 clean question without generic select capture and restores JSON + range + select cleanly', () => {
+test('VideoErrorsApp (f1464295) is parsed as 1 clean question without generic select capture and restores JSON + range + select cleanly', async () => {
     const savedJson = JSON.stringify([
         { time: 18, type: 'Перебивание собеседника' },
         { time: 64, type: 'Отсутствие зрительного контакта' }
@@ -631,8 +631,8 @@ test('VideoErrorsApp (f1464295) is parsed as 1 clean question without generic se
         assert.ok(q.parseConfidence >= 0.85);
         assert.equal(h.capturedUnknowns.length, 0);
 
-        // Apply saved JSON answer
-        const ok = h.api.applyAnswersToQuestion(q, [{ answerText: savedJson }], 'set-all');
+        // Apply saved JSON answer (async Vue-compatible contract)
+        const ok = await h.api.applyAnswersToQuestion(q, [{ answerText: savedJson }], 'set-all');
         assert.equal(ok, true);
         assert.equal(q.applyResult.applied, 2);
         assert.equal(q.applyResult.total, 2);
@@ -708,6 +708,273 @@ test('apply-events emits extensionVersion and normalized failureReason across fu
         const missingOk = h.api.applyAnswersToQuestion(q, [{ answerText: 'Вариант Бета' }], 'set-all');
         assert.equal(missingOk, false);
         assert.equal(h.capturedApplyEvents.at(-1).failureReason, 'missing_input');
+    } finally {
+        h.dom.window.close();
+    }
+});
+
+// ============================================================================
+// 6. Codex Review P1/P2 Regressions (spinner visibility/timeout, single-input key,
+//    bounded-context privacy, VideoErrorsApp async add/remove/validation/readback)
+// ============================================================================
+
+test('P1-1: Mounted MatchingTableVueApp and VideoErrorsApp with hidden loadingspinner (display:none / hidden ancestor) parse normally', async () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p_mounted_hidden_spinner_match">
+            <div class="problem">
+                <div>
+                    <div class="adv-app" data-type="MatchingTableVueApp">
+                        <span class="loadingspinner" style="display:none"></span>
+                        ${buildBdb2dd5cTableMarkup()}
+                    </div>
+                    <div class="wrapper-problem-response"><div class="capa_inputtype textline"><input type="text" name="input_mh_2_1" id="input_mh_2_1"></div></div>
+                </div>
+            </div>
+        </div>
+        ${buildF1464295Html().replace('<div data-type="VideoErrorsApp" class="adv-app">', '<div data-type="VideoErrorsApp" class="adv-app"><div style="display:none"><span class="loadingspinner"></span></div>')}
+    `;
+
+    const h = loadOpeneduHarness(html, { suppressCycleRun: true });
+    try {
+        const apps = Array.from(h.w.document.querySelectorAll('.adv-app'));
+        assert.equal(apps.length, 2);
+        apps.forEach((app) => {
+            assert.equal(h.api.isLoadingAdvApp(app), false, `mounted ${app.getAttribute('data-type')} must not be treated as loading`);
+            assert.equal(openeduParser.isLoadingAdvApp(app), false);
+        });
+        const questions = h.api.parseQuestions();
+        assert.equal(questions.length, 2);
+        const dragQ = questions.find((q) => q.questionType === 'drag_table');
+        const videoQ = questions.find((q) => q.rawType === 'video_errors_app');
+        assert.ok(dragQ, 'mounted MatchingTableVueApp with hidden spinner must parse as drag_table');
+        assert.ok(videoQ, 'mounted VideoErrorsApp with hidden spinner must parse as video_errors_app');
+        assert.equal(videoQ.questionType, 'text_input');
+
+        // Also verify MutationObserver fires when style="display:none" hides an active spinner on an adv-app
+        const spinnerDiv = h.w.document.createElement('div');
+        spinnerDiv.className = 'problems-wrapper';
+        spinnerDiv.innerHTML = '<div class="problem"><div class="adv-app" data-type="CustomVueApp"><span class="loadingspinner"></span></div></div>';
+        h.w.document.body.appendChild(spinnerDiv);
+        h.api.installPageMonitors();
+        h.scheduledCycles.length = 0;
+        spinnerDiv.querySelector('.loadingspinner').setAttribute('style', 'display:none');
+        await new Promise((r) => setTimeout(r, 20));
+        assert.ok(
+            h.scheduledCycles.some((c) => c.source === 'adv-app-mounted'),
+            'hiding spinner via style attribute must trigger MutationObserver resync'
+        );
+    } finally {
+        h.dom.window.close();
+    }
+});
+
+test('P1-1: Stuck loadingspinner stops suppressing parsing and unknown-tasks capture after timeout deadline', async () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p_stuck_spinner">
+            <div class="problem">
+                <div>
+                    <div class="adv-app" data-type="MatchingTableVueApp"><span class="loadingspinner"></span></div>
+                    <div class="wrapper-problem-response" aria-label="Вопрос 1" role="group">
+                        <div class="capa_inputtype textline"><div class="unanswered"><input type="text" name="input_stuck_2_1" id="input_stuck_2_1"><p class="answer"></p></div></div>
+                    </div>
+                </div>
+            </div>
+        </div>`;
+
+    const h = loadOpeneduHarness(html, { suppressCycleRun: true });
+    const realDateNow = h.w.Date.now;
+    let fakeNow = 1000000;
+    h.w.Date.now = () => fakeNow;
+    const sentUnknownPayloads = [];
+    h.w.ParamExtOpeneduRules.request = async (req) => {
+        if (String(req.url).includes('/unknown-tasks')) {
+            sentUnknownPayloads.push(JSON.parse(req.body));
+        }
+        return { status: 200 };
+    };
+    const cfg = { apiBaseUrl: 'https://paramext.ruka.me', apiToken: 'test-token' };
+    try {
+        const wrapper = h.w.document.querySelector('.problems-wrapper');
+        assert.equal(h.api.isLoadingAdvApp(wrapper), true);
+        assert.equal(h.api.parseQuestions().length, 0);
+        await h.w.ParamExtOpeneduUnknownCapture.flush('unknown-tasks', cfg);
+        assert.equal(sentUnknownPayloads.length, 0, 'stuck spinner must suppress capture before deadline');
+
+        // Advance past MAX_ADV_APP_LOAD_WAIT_MS (12000ms)
+        fakeNow += 13000;
+        assert.equal(h.api.isLoadingAdvApp(wrapper), false, 'stuck widget must time out after 12s');
+        assert.equal(h.api.hasAnyLoadingAdvApp(), false);
+
+        // Now parsing and low_confidence unknown capture are no longer suppressed forever!
+        const parsedAfterTimeout = h.api.parseQuestions();
+        assert.equal(parsedAfterTimeout.length, 1);
+        await h.w.ParamExtOpeneduUnknownCapture.flush('unknown-tasks', cfg);
+        const reasons = sentUnknownPayloads.flatMap((p) => (p.items || []).map((i) => i.reason));
+        assert.ok(reasons.includes('low_confidence'), `stuck widget must be captured after timeout, got reasons=${JSON.stringify(reasons)}`);
+    } finally {
+        h.w.Date.now = realDateNow;
+        h.dom.window.close();
+    }
+});
+
+test('P1-2: Single text_input with trailing_text ("meters") preserves exact v3.2.1 prompt and questionKey in openedu_parser.js', () => {
+    const html = `
+        <div class="problem">
+            <div class="wrapper-problem-response">
+                <p>Calculate the result</p>
+                <div class="capa_inputtype">
+                    <input type="text" name="input_x_2_1">
+                    <span class="trailing_text">meters</span>
+                </div>
+            </div>
+        </div>`;
+
+    const dom = new JSDOM('<!doctype html><html><body>' + html + '</body></html>', { url: 'https://courses.openedu.ru/test' });
+    try {
+        const parsed = openeduParser.parseDocument(dom.window.document);
+        assert.equal(parsed.length, 1);
+        assert.equal(parsed[0].prompt, 'Calculate the result');
+        assert.equal(parsed[0].questionKey, 'qv2_406923e8eaafdd7f67499fe664152a15');
+    } finally {
+        dom.window.close();
+    }
+});
+
+test('P1-2 privacy: Nested textarea, solution-span, and p.answer in preceding sibling/table cell never leak into multi-blank text_input prompt', () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p_privacy">
+            <div class="problem">
+                <p>Заполните показатели таблицы:</p>
+                <table>
+                    <tr>
+                        <td>
+                            Параметр A
+                            <textarea>SECRET_STUDENT_DRAFT</textarea>
+                            <div class="solution-span"><span>SECRET_SOLUTION_TEXT</span></div>
+                            <p class="answer">SECRET_GRADED_ANSWER</p>
+                            <span class="status incorrect">SECRET_STATUS</span>
+                        </td>
+                        <td>
+                            <div class="wrapper-problem-response" aria-label="Вопрос 1" role="group">
+                                <div class="capa_inputtype textline"><div class="unanswered"><input type="text" name="input_priv_2_1" id="input_priv_2_1"><span class="trailing_text"> ед.</span><p class="answer"></p></div></div>
+                            </div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td>
+                            Параметр B
+                            <div class="solution-span"><span>SECRET_SOLUTION_B</span></div>
+                            <p class="answer">SECRET_ANSWER_B</p>
+                        </td>
+                        <td>
+                            <div class="wrapper-problem-response" aria-label="Вопрос 2" role="group">
+                                <div class="capa_inputtype textline"><div class="unanswered"><input type="text" name="input_priv_3_1" id="input_priv_3_1"><span class="trailing_text"> шт.</span><p class="answer"></p></div></div>
+                            </div>
+                        </td>
+                    </tr>
+                </table>
+            </div>
+        </div>`;
+
+    const h = loadOpeneduHarness(html, { suppressCycleRun: true });
+    try {
+        const contentQs = h.api.parseQuestions();
+        const parserQs = openeduParser.parseDocumentTree(h.w.document);
+        const allPrompts = [...contentQs.map((q) => q.prompt), ...parserQs.map((q) => q.prompt)];
+        assert.ok(contentQs.length >= 2);
+        assert.ok(parserQs.length >= 2);
+        for (const prompt of allPrompts) {
+            for (const secret of ['SECRET_STUDENT_DRAFT', 'SECRET_SOLUTION_TEXT', 'SECRET_GRADED_ANSWER', 'SECRET_STATUS', 'SECRET_SOLUTION_B', 'SECRET_ANSWER_B']) {
+                assert.ok(!prompt.includes(secret), `leaked ${secret} into prompt: ${prompt}`);
+            }
+        }
+        assert.ok(contentQs.some((q) => q.prompt.includes('Параметр A')));
+        assert.ok(contentQs.some((q) => q.prompt.includes('Параметр B')));
+    } finally {
+        h.dom.window.close();
+    }
+});
+
+test('P1-3 + P2-1 + P2-2: VideoErrorsApp handles async add (1->3), async remove for empty [] (2->0), rejects invalid JSON before mutation, and catches post-render backing overwrite', async () => {
+    const h = loadOpeneduHarness(buildF1464295Html(), { suppressCycleRun: true });
+    try {
+        const app = h.w.document.querySelector('.adv-app[data-type="VideoErrorsApp"]');
+        const findBlock = app.querySelector('.video-errors-find-block');
+        const addBlock = app.querySelector('.add-error-block');
+        const addBtn = app.querySelector('.add-error-button');
+        const backing = h.w.document.getElementById('input_f1464295_2_1');
+
+        const attachAsyncRemove = (row) => {
+            row.querySelector('.remove-button').addEventListener('click', () => {
+                Promise.resolve().then(() => row.remove());
+            });
+        };
+        const templateRow = app.querySelector('.video-error').cloneNode(true);
+
+        // Start with 1 row and async Vue-like add (Promise.resolve().then)
+        const initialRows = Array.from(app.querySelectorAll('.video-error'));
+        initialRows[1].remove();
+        attachAsyncRemove(initialRows[0]);
+        addBtn.addEventListener('click', () => {
+            Promise.resolve().then(() => {
+                const clone = templateRow.cloneNode(true);
+                attachAsyncRemove(clone);
+                findBlock.insertBefore(clone, addBlock);
+            });
+        });
+
+        const [q] = h.api.parseQuestions();
+
+        // 1. P2-1: Invalid JSON rejected BEFORE any mutation
+        backing.value = '{"preserved":true}';
+        const invalidOk = await h.api.applyAnswersToQuestion(q, [{ answerText: 'not json' }], 'set-all');
+        assert.equal(invalidOk, false);
+        assert.equal(backing.value, '{"preserved":true}', 'backing input must not be overwritten on invalid JSON');
+        assert.equal(q.applyResult.applied, 0);
+        assert.equal(q.applyResult.failureReason, 'no_targets_matched');
+        assert.equal(h.capturedApplyEvents.at(-1).status, 'failed');
+        assert.equal(h.capturedApplyEvents.at(-1).failureReason, 'no_targets_matched');
+
+        const emptyObjOk = await h.api.applyAnswersToQuestion(q, [{ answerText: '{}' }], 'set-all');
+        assert.equal(emptyObjOk, false);
+        assert.equal(backing.value, '{"preserved":true}', 'empty object {} must be rejected');
+
+        // 2. P1-3: Async add 1 -> 3 rows via Promise.resolve().then
+        const threeErrors = [
+            { time: 10, type: 'Перебивание собеседника' },
+            { time: 35, type: 'Закрытая поза' },
+            { time: 80, type: 'Уход от темы' }
+        ];
+        const addOk = await h.api.applyAnswersToQuestion(q, [{ answerText: JSON.stringify(threeErrors) }], 'set-all');
+        assert.equal(addOk, true);
+        assert.equal(q.applyResult.applied, 3);
+        assert.equal(q.applyResult.total, 3);
+        assert.equal(q.applyResult.failureReason, '');
+        const rowsAfterAdd = Array.from(app.querySelectorAll('.video-error'));
+        assert.equal(rowsAfterAdd.length, 3);
+        assert.deepEqual(rowsAfterAdd.map((r) => r.querySelector('.error-time-input').value), ['10', '35', '80']);
+        assert.deepEqual(rowsAfterAdd.map((r) => r.querySelector('select').value), ['err_interrupt', 'err_posture', 'err_offtopic']);
+        assert.deepEqual(JSON.parse(backing.value), threeErrors);
+
+        // 3. P2-2: Async remove 3 -> 0 rows on empty array "[]" in set-all mode
+        const clearOk = await h.api.applyAnswersToQuestion(q, [{ answerText: '[]' }], 'set-all');
+        assert.equal(clearOk, true);
+        assert.equal(app.querySelectorAll('.video-error').length, 0);
+        assert.equal(backing.value, '[]');
+        assert.equal(q.applyResult.failureReason, '');
+        assert.equal(h.capturedApplyEvents.at(-1).status, 'full');
+
+        // 4. P1-3: Semantic post-render read-back catches late Vue watcher overwriting backing JSON!
+        backing.addEventListener('change', () => {
+            Promise.resolve().then(() => {
+                backing.value = JSON.stringify([{ time: 99, type: 'Монотонный тон' }]);
+            });
+        });
+        const overwriteOk = await h.api.applyAnswersToQuestion(q, [{ answerText: JSON.stringify([{ time: 15, type: 'Перебивание собеседника' }]) }], 'set-all');
+        assert.equal(overwriteOk, false);
+        assert.equal(q.applyResult.failureReason, 'table_readback_mismatch');
+        assert.equal(h.capturedApplyEvents.at(-1).status, 'failed');
+        assert.equal(h.capturedApplyEvents.at(-1).failureReason, 'table_readback_mismatch');
     } finally {
         h.dom.window.close();
     }

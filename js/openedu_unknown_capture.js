@@ -180,27 +180,81 @@
             promptPreview: '', sanitizedDom: JSON.stringify(snapshot.tree), structureSummary: snapshot.structureSummary
         }, config);
     }
-    function hasLoadingAdvApp(el) {
+    const MAX_ADV_APP_LOAD_WAIT_MS = 12000;
+    const loadingSeenAt = root.__PARAMEXT_ADV_APP_LOADING_SEEN || (root.__PARAMEXT_ADV_APP_LOADING_SEEN = new WeakMap());
+
+    function isNodeVisiblyDisplayed(node, stopAt) {
+        let current = node;
+        while (current && current.nodeType === 1) {
+            if (current.hidden || current.hasAttribute?.('hidden') || current.getAttribute?.('aria-hidden') === 'true') {
+                return false;
+            }
+            const cl = current.classList;
+            if (cl && (cl.contains('is-hidden') || cl.contains('hidden') || cl.contains('d-none') || cl.contains('u-hidden'))) {
+                return false;
+            }
+            const inlineStyle = current.style;
+            if (inlineStyle && (inlineStyle.display === 'none' || inlineStyle.visibility === 'hidden' || inlineStyle.visibility === 'collapse' || inlineStyle.opacity === '0')) {
+                return false;
+            }
+            const styleAttr = String(current.getAttribute?.('style') || '');
+            if (styleAttr && /\b(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$))/i.test(styleAttr)) {
+                return false;
+            }
+            try {
+                const cs = current.ownerDocument?.defaultView?.getComputedStyle?.(current);
+                if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' || cs.opacity === '0')) {
+                    return false;
+                }
+            } catch (_) {}
+            if (current === stopAt) break;
+            current = current.parentElement;
+        }
+        return true;
+    }
+
+    function isAdvAppMounted(app) {
+        const dataType = String(app.getAttribute?.('data-type') || '').trim();
+        if (dataType === 'MatchingTableVueApp') {
+            if (
+                app.querySelector('table.matching-table td[id^="id_"], table.matching-table td.conf-answers-place[id]')
+                && app.querySelector('.answers .answer[id], td[id] .answer[id], [data-problem-type="answer"][id]')
+            ) {
+                return true;
+            }
+            return Boolean(app.getAttribute?.('data-initial-data'));
+        }
+        if (dataType === 'VideoErrorsApp') {
+            return Boolean(app.querySelector('.video-error, .video-errors-find-block, .add-error-button, .error-time-input'));
+        }
+        return Boolean(app.querySelector('table.matching-table, table.drag-table, table.conf-table, .dragAnswer, input:not([type="hidden"]), select, textarea, canvas, [draggable="true"]'));
+    }
+
+    function hasLoadingAdvApp(el, now = Date.now()) {
         if (!el || typeof el.querySelectorAll !== 'function') return false;
-        const isSpinnerVisible = (spinner) => Boolean(
-            spinner && !spinner.hidden && !spinner.classList?.contains('is-hidden') && spinner.getAttribute?.('aria-hidden') !== 'true'
-        );
         const checkApp = (app) => {
             if (!app || typeof app.matches !== 'function' || !app.matches('.adv-app')) return false;
-            const spinners = Array.from(app.querySelectorAll('.loadingspinner, .initial-load-spinner'));
-            if (spinners.some(isSpinnerVisible)) return true;
+            if (isAdvAppMounted(app)) {
+                loadingSeenAt.delete(app);
+                return false;
+            }
             const dataType = String(app.getAttribute('data-type') || '').trim();
-            if (dataType === 'MatchingTableVueApp') {
-                const mounted = Boolean(
-                    app.querySelector('table.matching-table td[id^="id_"], table.matching-table td.conf-answers-place[id]')
-                    && app.querySelector('.answers .answer[id], td[id] .answer[id], [data-problem-type="answer"][id]')
-                );
-                return !mounted && !app.getAttribute('data-initial-data');
+            const spinners = Array.from(app.querySelectorAll('.loadingspinner, .initial-load-spinner'));
+            const hasVisibleSpinner = spinners.some((spinner) => isNodeVisiblyDisplayed(spinner, app));
+            const isKnownUnmounted = dataType === 'MatchingTableVueApp' || dataType === 'VideoErrorsApp';
+            if (!hasVisibleSpinner && !isKnownUnmounted) {
+                loadingSeenAt.delete(app);
+                return false;
             }
-            if (dataType === 'VideoErrorsApp') {
-                return !app.querySelector('.video-error, .video-errors-find-block, .add-error-button, .error-time-input, video');
+            let firstSeen = loadingSeenAt.get(app);
+            if (typeof firstSeen !== 'number') {
+                firstSeen = now;
+                loadingSeenAt.set(app, firstSeen);
             }
-            return false;
+            if ((now - firstSeen) >= MAX_ADV_APP_LOAD_WAIT_MS) {
+                return false;
+            }
+            return true;
         };
         if (typeof el.matches === 'function' && el.matches('.adv-app') && checkApp(el)) return true;
         if (Array.from(el.querySelectorAll('.adv-app')).some(checkApp)) return true;
