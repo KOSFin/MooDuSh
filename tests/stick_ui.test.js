@@ -612,3 +612,201 @@ test('Per-answer Apply displays replace/add mode, "Заполнено X из Y" 
         ui.destroy();
     }
 });
+
+test('Top sticky Apply All bar shows Применить всё (N) / Применить подбор (N), live busy state, honest partial/full totals, and marks applied rows', async () => {
+    const { document } = createDomEnv();
+    let resolveBatch = null;
+    const calls = [];
+
+    const ui = createMoodushStickUI({
+        document,
+        initialOpen: true,
+        onApplyAnswer: () => ({ ok: true, appliedCount: 1, totalCount: 1 }),
+        onApplyAll: (payload) => {
+            calls.push(payload);
+            return new Promise((resolve) => {
+                resolveBatch = resolve;
+            });
+        }
+    });
+
+    try {
+        const sr = ui.getShadowRoot();
+        ui.setQuestions([
+            {
+                id: 'q-single',
+                number: 1,
+                questionType: 'single_choice',
+                prompt: 'Одиночный вопрос',
+                answers: [{ id: 'a1', text: 'Верный ответ', source: 'verified', count: 5 }]
+            },
+            {
+                id: 'q-multi',
+                number: 2,
+                questionType: 'multiple_choice',
+                allowsMultipleAnswers: true,
+                prompt: 'Множественный выбор',
+                answers: [
+                    { id: 'm1', text: 'Опция 1', source: 'verified', count: 8 },
+                    { id: 'm2', text: 'Опция 2', source: 'verified', count: 7 }
+                ]
+            },
+            {
+                id: 'q-table',
+                number: 3,
+                questionType: 'drag_table',
+                allowsMultipleAnswers: true,
+                prompt: 'Таблица соответствия',
+                answers: [
+                    { id: 't1', text: 'Строка 1: Значение A', source: 'verified', count: 4 },
+                    { id: 't2', text: 'Строка 2: Значение B', source: 'verified', count: 4 }
+                ]
+            }
+        ]);
+        ui.setState(STATES.READY);
+
+        const panel = sr.querySelector('[data-testid="stick-panel"]');
+        const actionBar = sr.querySelector('[data-testid="apply-all-bar"]');
+        const body = sr.querySelector('[data-testid="stick-body"]');
+        assert.ok(actionBar, 'top action bar exists');
+        assert.ok(
+            Boolean(actionBar.compareDocumentPosition(body) & document.DOCUMENT_POSITION_FOLLOWING),
+            'Apply All bar must appear ABOVE scrollable cards body'
+        );
+
+        const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
+        assert.equal(applyAllBtn.textContent, 'Применить всё (3)');
+        assert.equal(applyAllBtn.disabled, false);
+
+        // Zero bare "Добавить" labels anywhere in rendered UI
+        assert.ok(!panel.textContent.includes('Добавить'), 'must not render unclear "Добавить" label');
+
+        // Verify per-type clear labels before apply
+        assert.equal(sr.querySelector('[data-question-id="q-single"] [data-answer-id="a1"] [data-testid="apply-answer-btn"]').textContent, 'Применить');
+        assert.equal(sr.querySelector('[data-question-id="q-multi"] [data-answer-id="m1"] [data-testid="apply-answer-btn"]').textContent, 'Выбрать');
+        assert.equal(sr.querySelector('[data-question-id="q-table"] [data-answer-id="t1"] [data-testid="apply-answer-btn"]').textContent, 'Подставить');
+
+        // Click Apply All -> live busy state
+        applyAllBtn.click();
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0].mode, 'verified');
+        assert.equal(calls[0].questions.length, 3);
+        assert.equal(applyAllBtn.disabled, true);
+        assert.equal(applyAllBtn.textContent, 'Применяю…');
+
+        // Resolve with partial failure (2 applied, 1 failed) -> honest status
+        resolveBatch({
+            ok: false,
+            appliedCount: 2,
+            totalCount: 3,
+            failedCount: 1,
+            results: [
+                { questionId: 'q-single', ok: true, appliedCount: 1, totalCount: 1, answerIds: ['a1'] },
+                { questionId: 'q-multi', ok: true, appliedCount: 2, totalCount: 2, answerIds: ['m1', 'm2'] },
+                { questionId: 'q-table', ok: false, appliedCount: 0, totalCount: 2, answerIds: ['t1', 't2'] }
+            ]
+        });
+        await new Promise((r) => setTimeout(r, 10));
+
+        assert.equal(applyAllBtn.disabled, false);
+        assert.equal(applyAllBtn.textContent, 'Применить всё (3)');
+        const statusEl = sr.querySelector('[data-testid="apply-all-status"]');
+        assert.equal(statusEl.textContent, 'Применено 2 из 3 (ошибки: 1)');
+        assert.equal(statusEl.getAttribute('data-status'), 'partial');
+
+        // Applied buttons reflect ✓ Применено / ✓ Выбрано while staying clickable
+        const singleBtn = sr.querySelector('[data-question-id="q-single"] [data-answer-id="a1"] [data-testid="apply-answer-btn"]');
+        const multiBtn = sr.querySelector('[data-question-id="q-multi"] [data-answer-id="m1"] [data-testid="apply-answer-btn"]');
+        assert.equal(singleBtn.textContent, '✓ Применено');
+        assert.equal(singleBtn.disabled, false);
+        assert.equal(multiBtn.textContent, '✓ Выбрано');
+        assert.equal(multiBtn.disabled, false);
+
+        // When 0 verified answers exist, secondary "Применить подбор (N)" appears
+        ui.setQuestions([
+            {
+                id: 'q-fb',
+                number: 1,
+                prompt: 'Только статистика выбора',
+                answers: [{ id: 'f1', text: 'Популярный вариант', source: 'fallback', count: 4 }]
+            }
+        ]);
+        assert.equal(applyAllBtn.disabled, false);
+        assert.equal(applyAllBtn.getAttribute('data-apply-mode'), 'suggested');
+        assert.equal(applyAllBtn.textContent, 'Применить подбор (1)');
+    } finally {
+        ui.destroy();
+    }
+});
+
+test('Per-question group button renders Применить все верные (N) on multi-answer card/popover and Применить ответ on single popover', async () => {
+    const { document } = createDomEnv();
+    const questionCalls = [];
+
+    const ui = createMoodushStickUI({
+        document,
+        initialOpen: true,
+        onApplyAnswer: () => ({ ok: true, appliedCount: 1, totalCount: 1 }),
+        onApplyQuestion: async (payload) => {
+            questionCalls.push(payload);
+            return { ok: true, appliedCount: payload.normalizedAnswers.length, totalCount: payload.normalizedAnswers.length };
+        }
+    });
+
+    try {
+        ui.setQuestions([
+            {
+                id: 'q-1',
+                number: 1,
+                questionType: 'single_choice',
+                prompt: 'Один ответ',
+                answers: [{ id: 'a1', text: 'Единственный верный', source: 'verified', count: 10 }]
+            },
+            {
+                id: 'q-2',
+                number: 2,
+                questionType: 'multiple_choice',
+                allowsMultipleAnswers: true,
+                prompt: 'Три верных варианта',
+                answers: [
+                    { id: 'b1', text: 'Верный 1', source: 'verified', count: 10 },
+                    { id: 'b2', text: 'Верный 2', source: 'verified', count: 9 },
+                    { id: 'b3', text: 'Верный 3', source: 'verified', count: 8 },
+                    { id: 'b4', text: 'Неверный', source: 'incorrect', count: 2 }
+                ]
+            }
+        ]);
+
+        const sr = ui.getShadowRoot();
+
+        // Multi-answer card has group button Применить все верные (3)
+        const cardBtn = sr.querySelector('[data-question-id="q-2"] [data-testid="card-apply-question-btn"]');
+        assert.ok(cardBtn);
+        assert.equal(cardBtn.textContent, 'Применить все верные (3)');
+
+        // Open popover for q-2 -> top button is Применить все верные (3)
+        const anchor2 = document.getElementById('q2-anchor');
+        ui.mountInlineTrigger(anchor2, 'q-2');
+        ui.openPopover('q-2', anchor2);
+
+        const popBtn = sr.querySelector('[data-testid="popover-apply-question-btn"]');
+        assert.equal(popBtn.textContent, 'Применить все верные (3)');
+        popBtn.click();
+        await new Promise((r) => setTimeout(r, 15));
+
+        assert.equal(questionCalls.length, 1);
+        assert.equal(questionCalls[0].questionId, 'q-2');
+        assert.equal(questionCalls[0].mode, 'set-all');
+        assert.equal(questionCalls[0].normalizedAnswers.length, 3);
+        assert.equal(popBtn.textContent, '✓ Применено (3)');
+        assert.equal(cardBtn.textContent, '✓ Применено (3)');
+
+        // Open popover for single-answer q-1 -> top button is Применить ответ
+        const anchor1 = document.getElementById('q1-anchor');
+        ui.mountInlineTrigger(anchor1, 'q-1');
+        ui.openPopover('q-1', anchor1);
+        assert.equal(popBtn.textContent, 'Применить ответ');
+    } finally {
+        ui.destroy();
+    }
+});

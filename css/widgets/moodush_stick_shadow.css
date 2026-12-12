@@ -460,7 +460,7 @@ button:disabled {
 }
 
 .ms-toggle[aria-expanded="true"] .ms-toggle__badge {
-    background: rgba(255, 255, 255, 0.2);
+    background: rgba(15, 23, 42, 0.34);
     color: #ffffff;
 }
 
@@ -714,6 +714,106 @@ button:disabled {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
+}
+
+/* Sticky Top Action Bar (Page-level Apply All) */
+.ms-action-bar {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--ms-border);
+    background: var(--ms-bg-elevated);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.ms-action-bar[data-visible="false"] {
+    display: none;
+}
+
+.ms-action-bar__btn {
+    width: 100%;
+    min-height: 36px;
+    padding: 7px 12px;
+    font-size: 13px;
+    font-weight: 700;
+}
+
+.ms-action-bar__hint {
+    font-size: 11px;
+    line-height: 1.35;
+    color: var(--ms-text-secondary);
+    text-align: center;
+}
+
+.ms-action-bar__status {
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.35;
+    padding: 6px 10px;
+    border-radius: var(--ms-radius-sm);
+    border: 1px solid var(--ms-verified-border);
+    background: var(--ms-verified-bg);
+    color: var(--ms-verified-text);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+}
+
+.ms-action-bar__status[data-status="partial"] {
+    border-color: var(--ms-stale-border);
+    background: var(--ms-stale-bg);
+    color: var(--ms-stale-text);
+}
+
+.ms-action-bar__status[data-status="error"] {
+    border-color: var(--ms-incorrect-border);
+    background: var(--ms-incorrect-bg);
+    color: var(--ms-incorrect-text);
+}
+
+/* Per-question quick group apply bar (card & popover) */
+.ms-quick-apply {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 8px 12px 0;
+}
+
+.ms-quick-apply--popover {
+    padding: 0;
+}
+
+.ms-quick-apply__btn {
+    width: 100%;
+    min-height: 34px;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+.ms-quick-apply__status {
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.3;
+    padding: 4px 8px;
+    border-radius: var(--ms-radius-xs);
+    border: 1px solid var(--ms-verified-border);
+    background: var(--ms-verified-bg);
+    color: var(--ms-verified-text);
+    text-align: center;
+}
+
+.ms-quick-apply__status[data-status="partial"] {
+    border-color: var(--ms-stale-border);
+    background: var(--ms-stale-bg);
+    color: var(--ms-stale-text);
+}
+
+.ms-quick-apply__status[data-status="error"] {
+    border-color: var(--ms-incorrect-border);
+    background: var(--ms-incorrect-bg);
+    color: var(--ms-incorrect-text);
 }
 
 /* Toolbar: Search & Filters */
@@ -1138,6 +1238,31 @@ button:disabled {
 .ms-btn--primary:hover:not(:disabled) {
     background: var(--ms-accent-hover);
     border-color: var(--ms-accent-hover);
+}
+
+.ms-btn--secondary {
+    background: var(--ms-accent-soft);
+    border-color: var(--ms-accent-border);
+    color: var(--ms-accent-text);
+}
+
+.ms-btn--secondary:hover:not(:disabled) {
+    background: var(--ms-bg-hover);
+    border-color: var(--ms-accent);
+}
+
+.ms-btn--applied,
+.ms-btn[data-applied="true"] {
+    background: var(--ms-verified-bg);
+    border-color: var(--ms-verified-border);
+    color: var(--ms-verified-text);
+}
+
+.ms-btn--applied:hover:not(:disabled),
+.ms-btn[data-applied="true"]:hover:not(:disabled) {
+    background: var(--ms-verified-bg);
+    border-color: var(--ms-verified-dot);
+    color: var(--ms-verified-text);
 }
 
 .ms-btn--subtle {

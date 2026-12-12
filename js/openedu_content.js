@@ -9113,8 +9113,8 @@
                 if (ok && typeof ok.then === 'function') {
                     return ok.then(
                         (resolvedOk) => ({
-                            ok: Boolean(resolvedOk),
-                            appliedCount: question.applyResult?.applied ?? (resolvedOk ? 1 : 0),
+                            ok: resolvedOk === true,
+                            appliedCount: question.applyResult?.applied ?? (resolvedOk === true ? 1 : 0),
                             totalCount: question.applyResult?.total ?? 1
                         }),
                         () => ({
@@ -9124,18 +9124,95 @@
                         })
                     );
                 }
-                return {ok, appliedCount:question.applyResult?.applied ?? (ok ? 1 : 0), totalCount:question.applyResult?.total ?? 1};
+                const appliedOk = ok === true;
+                return {ok: appliedOk, appliedCount: question.applyResult?.applied ?? (appliedOk ? 1 : 0), totalCount: question.applyResult?.total ?? 1};
             },
-            onApplyAll: async () => {
-                const tasks = [];
-                for (const q of shadowQuestions) {
-                    const answers = getQuestionPresentationState(shadowStats[q.questionKey] || createEmptyStatsEntry()).verifiedAnswers;
-                    if (answers.length) {
-                        tasks.push(Promise.resolve(requestApplyAnswers(q, answers, 'set-all')).catch(() => false));
-                    }
+            onApplyQuestion: async ({questionId, answers, mode}) => {
+                const question = shadowQuestions.find(q => q.questionKey === questionId);
+                const list = Array.isArray(answers) ? answers.map(a => a?.original || a).filter(Boolean) : [];
+                if (!question || !list.length) return {ok:false, appliedCount:0, totalCount:Math.max(1, list.length)};
+                const payload = question.allowsMultipleAnswers ? list : [list[0]];
+                delete question.applyResult;
+                try {
+                    const resolvedOk = await Promise.resolve(requestApplyAnswers(question, payload, mode === 'add' ? 'add' : 'set-all'));
+                    const appliedOk = resolvedOk === true;
+                    return {
+                        ok: appliedOk,
+                        appliedCount: question.applyResult?.applied ?? (appliedOk ? payload.length : 0),
+                        totalCount: question.applyResult?.total ?? payload.length
+                    };
+                } catch (_) {
+                    return {
+                        ok: false,
+                        appliedCount: 0,
+                        totalCount: question.applyResult?.total ?? payload.length
+                    };
                 }
-                const settled = await Promise.allSettled(tasks);
-                return settled.every((r) => r.status === 'fulfilled' && r.value === true);
+            },
+            onApplyAll: async ({mode = 'verified'} = {}) => {
+                const isSuggestedMode = mode === 'suggested';
+                const uiQuestions = shadowStickUI?.getQuestions?.() || [];
+                const targets = [];
+                for (const q of shadowQuestions) {
+                    const entry = shadowStats[q.questionKey] || createEmptyStatsEntry();
+                    if (entry?.error) continue;
+                    const presentation = getQuestionPresentationState(entry);
+                    let candidateAnswers = [];
+                    if (!isSuggestedMode) {
+                        if (!presentation.isSimilar && presentation.verifiedAnswers.length > 0) {
+                            candidateAnswers = q.allowsMultipleAnswers ? presentation.verifiedAnswers : [presentation.verifiedAnswers[0]];
+                        }
+                    } else if (presentation.verifiedAnswers.length > 0) {
+                        candidateAnswers = q.allowsMultipleAnswers ? presentation.verifiedAnswers : [presentation.verifiedAnswers[0]];
+                    } else if (presentation.fallbackAnswers.length > 0) {
+                        candidateAnswers = q.allowsMultipleAnswers ? presentation.fallbackAnswers : [presentation.fallbackAnswers[0]];
+                    }
+                    if (!candidateAnswers.length) continue;
+                    const uiQuestion = uiQuestions.find(item => item.id === q.questionKey);
+                    const answerIds = uiQuestion
+                        ? uiQuestion.answers
+                            .filter(a => candidateAnswers.some(c => a.raw?.original === c || (c.answerKey && a.raw?.original?.answerKey === c.answerKey) || a.text === c.answerText))
+                            .map(a => a.id)
+                        : [];
+                    targets.push({question: q, answers: candidateAnswers, answerIds});
+                }
+
+                let appliedCount = 0;
+                let failedCount = 0;
+                const results = [];
+                for (const item of targets) {
+                    delete item.question.applyResult;
+                    let ok = false;
+                    try {
+                        const res = await Promise.resolve(requestApplyAnswers(item.question, item.answers, 'set-all'));
+                        ok = res === true;
+                    } catch (_) {
+                        ok = false;
+                    }
+                    if (ok) {
+                        appliedCount += 1;
+                    } else {
+                        failedCount += 1;
+                    }
+                    results.push({
+                        questionId: item.question.questionKey,
+                        ok,
+                        appliedCount: item.question.applyResult?.applied ?? (ok ? item.answers.length : 0),
+                        totalCount: item.question.applyResult?.total ?? item.answers.length,
+                        answerIds: item.answerIds
+                    });
+                }
+                return {
+                    ok: targets.length > 0 && failedCount === 0 && appliedCount === targets.length,
+                    appliedCount,
+                    totalCount: targets.length,
+                    failedCount,
+                    results
+                };
+            },
+            onScrollToQuestion: (q) => {
+                const question = shadowQuestions.find(item => item.questionKey === (q?.id || q?.questionKey));
+                if (question) requestScrollToQuestion(question);
             },
             onRefresh: refreshShadowStick,
             onRetry: refreshShadowStick,
@@ -9154,6 +9231,7 @@
         const models = shadowQuestions.map((q, index) => {
             const presentation = getQuestionPresentationState(shadowStats[q.questionKey] || createEmptyStatsEntry());
             return {id:q.questionKey, number:index+1, prompt:q.prompt || q.questionText || q.questionKey,
+                questionType: q.questionType || q.type || '',
                 allowsMultipleAnswers: Boolean(q.allowsMultipleAnswers),
                 hasExistingValue: Boolean(q.options?.some(o => o.selected)),
                 matchKind: presentation.matchKind,

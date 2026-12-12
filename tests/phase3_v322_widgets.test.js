@@ -36,6 +36,8 @@ function loadOpeneduHarness(bodyHtml, options = {}) {
     const scheduledCycles = [];
     const capturedBackendIssues = [];
 
+    w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+
     const files = [
         'platform_settings',
         'openedu_rules_client',
@@ -43,6 +45,7 @@ function loadOpeneduHarness(bodyHtml, options = {}) {
         'openedu_course_api',
         'openedu_parser',
         'openedu_unknown_capture',
+        ...(options.withStickUI ? ['ui/moodush_stick_ui'] : []),
         'openedu_content'
     ];
 
@@ -90,6 +93,8 @@ function loadOpeneduHarness(bodyHtml, options = {}) {
                     maybeAutoApplyVerifiedAnswers,
                     runOpeneduAutoActions,
                     renderInlineWands,
+                    renderShadowStick,
+                    ensureShadowStickUI,
                     buildQuestionCard,
                     areAnswersAppliedToQuestion,
                     installPageMonitors,
@@ -1147,5 +1152,126 @@ test('P1-B: Direct p.answer and textarea siblings before multi-blank wrapper-pro
     } finally {
         hA.dom.window.close();
         hB.dom.window.close();
+    }
+});
+
+// ============================================================================
+// 8. Stick UI v2 + OpenEdu adapter: Применить всё (async VideoErrorsApp) & clear labels
+// ============================================================================
+
+test('Stick UI Apply All awaits async VideoErrorsApp, reports honest applied/failed counts, and multi-answer question applies all verified via set-all with zero Добавить labels', async () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p_radio_ux">
+            <div class="problem">
+                <fieldset>
+                    <legend>Какой метод используется для проверки фальсифицируемости?</legend>
+                    <input type="radio" name="ux_radio" id="ux_r0" value="a"><label for="ux_r0">Критический эксперимент</label>
+                    <input type="radio" name="ux_radio" id="ux_r1" value="b"><label for="ux_r1">Интуитивное согласие</label>
+                </fieldset>
+            </div>
+        </div>
+        <div class="problems-wrapper" data-problem-id="p_multi_ux">
+            <div class="problem">
+                <fieldset>
+                    <legend>Выберите все верные признаки гибких навыков:</legend>
+                    <input type="checkbox" name="ux_cb" id="ux_c0" value="c0"><label for="ux_c0">Коммуникация</label>
+                    <input type="checkbox" name="ux_cb" id="ux_c1" value="c1"><label for="ux_c1">Работа в команде</label>
+                    <input type="checkbox" name="ux_cb" id="ux_c2" value="c2"><label for="ux_c2">Неверный пункт</label>
+                </fieldset>
+            </div>
+        </div>
+        ${buildF1464295Html()}`;
+
+    const h = loadOpeneduHarness(html, { suppressCycleRun: true, withStickUI: true });
+    try {
+        const questions = h.api.parseQuestions();
+        assert.equal(questions.length, 3, 'should parse radio + checkbox + VideoErrorsApp');
+        const qRadio = questions.find((q) => q.questionType === 'single_choice');
+        const qMulti = questions.find((q) => q.questionType === 'multiple_choice');
+        const qVideo = questions.find((q) => q.rawType === 'video_errors_app');
+        assert.ok(qRadio && qMulti && qVideo, 'must find all three distinct question types');
+
+        const validVideoJson = JSON.stringify([
+            { time: 18, type: 'Перебивание собеседника' },
+            { time: 64, type: 'Отсутствие зрительного контакта' }
+        ]);
+
+        // 1. Render with INVALID VideoErrorsApp payload -> Promise<false> must report 2 of 3 (ошибки: 1)
+        const statsWithBadVideo = {
+            [qRadio.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: 'r0', answerText: 'Критический эксперимент', count: 12 }]
+            },
+            [qMulti.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [
+                    { answerKey: 'c0', answerText: 'Коммуникация', count: 9 },
+                    { answerKey: 'c1', answerText: 'Работа в команде', count: 8 }
+                ],
+                incorrectAnswers: [
+                    { answerKey: 'c2', answerText: 'Неверный пункт', count: 4 }
+                ]
+            },
+            [qVideo.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: 'v_bad', answerText: 'not valid json', count: 3 }]
+            }
+        };
+
+        h.api.renderShadowStick(statsWithBadVideo, questions);
+        const ui = h.api.ensureShadowStickUI();
+        ui.openPanel();
+        const sr = ui.getShadowRoot();
+
+        // Zero "Добавить" on any button inside the Stick UI Shadow DOM
+        assert.ok(!sr.textContent.includes('Добавить'), 'Stick UI must not display "Добавить" anywhere');
+
+        const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
+        assert.equal(applyAllBtn.textContent, 'Применить всё (3)');
+
+        // Multi-choice card has group button Применить все верные (2) and individual "Выбрать" buttons
+        const multiCard = sr.querySelector(`[data-question-id="${qMulti.questionKey}"]`);
+        assert.equal(multiCard.querySelector('[data-testid="card-apply-question-btn"]').textContent, 'Применить все верные (2)');
+        assert.equal(multiCard.querySelector('[data-testid="apply-answer-btn"]').textContent, 'Выбрать');
+
+        // Click Apply All with bad VideoErrorsApp -> honest 2 of 3 (ошибки: 1)
+        applyAllBtn.click();
+        await new Promise((r) => setTimeout(r, 80));
+
+        const statusEl = sr.querySelector('[data-testid="apply-all-status"]');
+        assert.equal(statusEl.textContent, 'Применено 2 из 3 (ошибки: 1)');
+        assert.equal(statusEl.getAttribute('data-status'), 'partial');
+        assert.equal(h.w.document.getElementById('ux_r0').checked, true);
+        assert.equal(h.w.document.getElementById('ux_c0').checked, true);
+        assert.equal(h.w.document.getElementById('ux_c1').checked, true);
+        assert.equal(h.w.document.getElementById('ux_c2').checked, false);
+
+        // 2. Uncheck checkboxes and test per-question group button Применить все верные (2)
+        h.w.document.getElementById('ux_c0').checked = false;
+        h.w.document.getElementById('ux_c1').checked = false;
+        h.w.document.getElementById('ux_c2').checked = true;
+        multiCard.querySelector('[data-testid="card-apply-question-btn"]').click();
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(h.w.document.getElementById('ux_c0').checked, true);
+        assert.equal(h.w.document.getElementById('ux_c1').checked, true);
+        assert.equal(h.w.document.getElementById('ux_c2').checked, false, 'set-all clears wrong checkbox');
+
+        // 3. Now render with VALID VideoErrorsApp JSON -> Apply All reports ✓ Применено 3 из 3
+        const statsAllValid = Object.assign({}, statsWithBadVideo, {
+            [qVideo.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: 'v_ok', answerText: validVideoJson, count: 10 }]
+            }
+        });
+        h.api.renderShadowStick(statsAllValid, questions);
+        applyAllBtn.click();
+        await new Promise((r) => setTimeout(r, 80));
+
+        assert.equal(statusEl.textContent, '✓ Применено 3 из 3');
+        assert.equal(statusEl.getAttribute('data-status'), 'ok');
+        assert.equal(h.w.document.getElementById('input_f1464295_2_1').value, validVideoJson);
+    } finally {
+        h.w.MoodushStickUI?.getRegistry().getInstances().forEach((inst) => inst.destroy());
+        h.dom.window.close();
     }
 });
