@@ -1443,3 +1443,158 @@ test('P1 #2: Overlapping incorrectAnswers and fallbackAnswers never trigger Пр
         h.dom.window.close();
     }
 });
+
+test('P1 #2 (similar & course_fallback): verifiedAnswers overlapping incorrectAnswers are excluded from Применить подбор (N) and onApplyAll', async () => {
+    for (const matchSource of ['similar', 'course_fallback']) {
+        const html = `
+            <div class="problems-wrapper" data-problem-id="p_sim_bad">
+                <div class="problem">
+                    <fieldset>
+                        <legend>Похожий вопрос с неверным совпадением (${matchSource})</legend>
+                        <input type="radio" name="sim_r" id="sim_r0" value="bad"><label for="sim_r0">Wrong</label>
+                        <input type="radio" name="sim_r" id="sim_r1" value="alt"><label for="sim_r1">Other</label>
+                    </fieldset>
+                </div>
+            </div>
+            <div class="problems-wrapper" data-problem-id="p_safe_fb">
+                <div class="problem">
+                    <fieldset>
+                        <legend>Безопасный вопрос со статистикой выбора (${matchSource})</legend>
+                        <input type="radio" name="safe_r" id="safe_r0" value="good"><label for="safe_r0">Good</label>
+                        <input type="radio" name="safe_r" id="safe_r1" value="other"><label for="safe_r1">Other</label>
+                    </fieldset>
+                </div>
+            </div>`;
+
+        const h = loadOpeneduHarness(html, { suppressCycleRun: true, withStickUI: true });
+        try {
+            const questions = h.api.parseQuestions();
+            assert.equal(questions.length, 2);
+            const qBad = questions.find((q) => q.options.some((o) => o.answerText === 'Wrong'));
+            const qSafe = questions.find((q) => q.options.some((o) => o.answerText === 'Good'));
+            assert.ok(qBad && qSafe);
+
+            const applyCalls = [];
+            const origRequestApply = h.api.requestApplyAnswers;
+            h.api.setRequestApplyOverride((question, answers, mode) => {
+                applyCalls.push({
+                    questionKey: question.questionKey,
+                    texts: Array.from(answers, (a) => a.answerText),
+                    mode
+                });
+                return origRequestApply(question, answers, mode);
+            });
+
+            const stats = {
+                [qBad.questionKey]: {
+                    matchSource,
+                    verifiedAnswers: [{ answerKey: 'bad', answerText: 'Wrong', count: 6 }],
+                    incorrectAnswers: [{ answerKey: 'bad', answerText: 'Wrong', count: 2 }]
+                },
+                [qSafe.questionKey]: {
+                    matchSource: 'exact',
+                    verifiedAnswers: [],
+                    fallbackAnswers: [{ answerKey: 'good', answerText: 'Good', count: 5 }]
+                }
+            };
+
+            h.api.renderShadowStick(stats, questions);
+            const ui = h.api.ensureShadowStickUI();
+            ui.openPanel();
+            const sr = ui.getShadowRoot();
+
+            const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
+            assert.equal(applyAllBtn.disabled, false);
+            assert.equal(applyAllBtn.textContent, 'Применить подбор (1)', `${matchSource}: count N must be strictly 1`);
+
+            applyAllBtn.click();
+            await new Promise((r) => setTimeout(r, 40));
+
+            assert.equal(applyCalls.length, 1, `${matchSource}: onApplyAll must invoke apply strictly once`);
+            assert.equal(applyCalls[0].questionKey, qSafe.questionKey);
+            assert.deepEqual(applyCalls[0].texts, ['Good']);
+            assert.equal(h.w.document.getElementById('sim_r0').checked, false, `${matchSource}: Wrong must NOT be checked`);
+            assert.equal(h.w.document.getElementById('safe_r0').checked, true, `${matchSource}: Good must be checked`);
+            assert.equal(sr.querySelector('[data-testid="apply-all-status"]').textContent, '✓ Применено 1 из 1');
+            assert.equal(sr.querySelector('[data-testid="apply-all-status"]').getAttribute('data-status'), 'ok');
+        } finally {
+            h.w.MoodushStickUI?.getRegistry().getInstances().forEach((inst) => inst.destroy());
+            h.dom.window.close();
+        }
+    }
+});
+
+test('P1 #2 (mixed multi-answer similar/course_fallback): drops bad candidate overlapping incorrectAnswers and applies only good candidate', async () => {
+    for (const matchSource of ['similar', 'course_fallback']) {
+        const html = `
+            <div class="problems-wrapper" data-problem-id="p_multi_mixed">
+                <div class="problem">
+                    <fieldset>
+                        <legend>Множественный выбор со смешанными кандидатами (${matchSource})</legend>
+                        <input type="checkbox" name="mix_cb" id="mix_c0" value="bad"><label for="mix_c0">BadOption</label>
+                        <input type="checkbox" name="mix_cb" id="mix_c1" value="good"><label for="mix_c1">GoodOption</label>
+                        <input type="checkbox" name="mix_cb" id="mix_c2" value="other"><label for="mix_c2">OtherOption</label>
+                    </fieldset>
+                </div>
+            </div>`;
+
+        const h = loadOpeneduHarness(html, { suppressCycleRun: true, withStickUI: true });
+        try {
+            const [q] = h.api.parseQuestions();
+            assert.equal(q.allowsMultipleAnswers, true);
+
+            const applyCalls = [];
+            const origRequestApply = h.api.requestApplyAnswers;
+            h.api.setRequestApplyOverride((question, answers, mode) => {
+                applyCalls.push({ texts: Array.from(answers, (a) => a.answerText), mode });
+                return origRequestApply(question, answers, mode);
+            });
+
+            const stats = {
+                [q.questionKey]: {
+                    matchSource,
+                    verifiedAnswers: [
+                        { answerKey: 'bad', answerText: 'BadOption', count: 5 },
+                        { answerKey: 'good', answerText: 'GoodOption', count: 4 }
+                    ],
+                    incorrectAnswers: [
+                        { answerKey: 'bad', answerText: 'BadOption', count: 3 }
+                    ]
+                }
+            };
+
+            h.api.renderShadowStick(stats, [q]);
+            const ui = h.api.ensureShadowStickUI();
+            ui.openPanel();
+            const sr = ui.getShadowRoot();
+
+            const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
+            assert.equal(applyAllBtn.textContent, 'Применить подбор (1)');
+            applyAllBtn.click();
+            await new Promise((r) => setTimeout(r, 40));
+
+            assert.equal(applyCalls.length, 1);
+            assert.deepEqual(applyCalls[0].texts, ['GoodOption']);
+            assert.equal(h.w.document.getElementById('mix_c0').checked, false, `${matchSource}: BadOption must not be applied`);
+            assert.equal(h.w.document.getElementById('mix_c1').checked, true, `${matchSource}: GoodOption must be applied`);
+            assert.equal(sr.querySelector('[data-testid="apply-all-status"]').textContent, '✓ Применено 1 из 1');
+
+            // Also verify per-question popover group button applies ONLY GoodOption
+            h.w.document.getElementById('mix_c1').checked = false;
+            applyCalls.length = 0;
+            const anchor = h.w.document.querySelector('.problems-wrapper');
+            ui.openPopover(q.questionKey, anchor);
+            const popBtn = sr.querySelector('[data-testid="popover-apply-question-btn"]');
+            assert.equal(popBtn.textContent, '✓ Применено');
+            popBtn.click();
+            await new Promise((r) => setTimeout(r, 40));
+            assert.equal(applyCalls.length, 1);
+            assert.deepEqual(applyCalls[0].texts, ['GoodOption']);
+            assert.equal(h.w.document.getElementById('mix_c0').checked, false);
+            assert.equal(h.w.document.getElementById('mix_c1').checked, true);
+        } finally {
+            h.w.MoodushStickUI?.getRegistry().getInstances().forEach((inst) => inst.destroy());
+            h.dom.window.close();
+        }
+    }
+});

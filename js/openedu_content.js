@@ -9262,6 +9262,38 @@
         return list.filter((item) => !isKnownIncorrect(item));
     }
 
+    function getShadowQuestionSafeBuckets(presentation) {
+        const verifiedRaw = Array.isArray(presentation?.verifiedAnswers) ? presentation.verifiedAnswers : [];
+        const fallbackRaw = Array.isArray(presentation?.fallbackAnswers) ? presentation.fallbackAnswers : [];
+        const incorrectRaw = Array.isArray(presentation?.incorrectAnswers) ? presentation.incorrectAnswers : [];
+        return {
+            verified: presentation?.isSimilar
+                ? filterOutKnownIncorrectAnswers(verifiedRaw, incorrectRaw)
+                : verifiedRaw,
+            fallback: filterOutKnownIncorrectAnswers(fallbackRaw, incorrectRaw),
+            incorrect: incorrectRaw
+        };
+    }
+
+    function getShadowQuestionApplyCandidates(question, presentation, mode) {
+        if (!question || !presentation) {
+            return [];
+        }
+        const isSuggestedMode = mode === 'suggested';
+        const buckets = getShadowQuestionSafeBuckets(presentation);
+        if (!isSuggestedMode) {
+            if (presentation.isSimilar || !buckets.verified.length) {
+                return [];
+            }
+            return question.allowsMultipleAnswers ? buckets.verified : [buckets.verified[0]];
+        }
+        const pool = buckets.verified.length > 0 ? buckets.verified : buckets.fallback;
+        if (!pool.length) {
+            return [];
+        }
+        return question.allowsMultipleAnswers ? pool : [pool[0]];
+    }
+
     function ensureShadowStickUI() {
         if (!window.MoodushStickUI) return null;
         if (!shadowStickUI) shadowStickUI = window.MoodushStickUI.createMoodushStickUI({
@@ -9292,9 +9324,11 @@
             onApplyQuestion: async ({questionId, answers, mode, sourceMode}) => {
                 const question = shadowQuestions.find(q => q.questionKey === questionId);
                 let list = Array.isArray(answers) ? answers.map(a => a?.original || a).filter(Boolean) : [];
-                if (question && sourceMode === 'suggested') {
+                if (question) {
                     const presentation = getQuestionPresentationState(shadowStats[question.questionKey] || createEmptyStatsEntry());
-                    list = filterOutKnownIncorrectAnswers(list, presentation.incorrectAnswers);
+                    if (sourceMode === 'suggested' || presentation.isSimilar) {
+                        list = filterOutKnownIncorrectAnswers(list, presentation.incorrectAnswers);
+                    }
                 }
                 if (!question || !list.length) return {ok:false, appliedCount:0, totalCount:Math.max(1, list.length)};
                 const payload = question.allowsMultipleAnswers ? list : [list[0]];
@@ -9316,24 +9350,13 @@
                 }
             },
             onApplyAll: async ({mode = 'verified'} = {}) => {
-                const isSuggestedMode = mode === 'suggested';
                 const uiQuestions = shadowStickUI?.getQuestions?.() || [];
                 const targets = [];
                 for (const q of shadowQuestions) {
                     const entry = shadowStats[q.questionKey] || createEmptyStatsEntry();
                     if (entry?.error) continue;
                     const presentation = getQuestionPresentationState(entry);
-                    const safeFallbackAnswers = filterOutKnownIncorrectAnswers(presentation.fallbackAnswers, presentation.incorrectAnswers);
-                    let candidateAnswers = [];
-                    if (!isSuggestedMode) {
-                        if (!presentation.isSimilar && presentation.verifiedAnswers.length > 0) {
-                            candidateAnswers = q.allowsMultipleAnswers ? presentation.verifiedAnswers : [presentation.verifiedAnswers[0]];
-                        }
-                    } else if (presentation.verifiedAnswers.length > 0) {
-                        candidateAnswers = q.allowsMultipleAnswers ? presentation.verifiedAnswers : [presentation.verifiedAnswers[0]];
-                    } else if (safeFallbackAnswers.length > 0) {
-                        candidateAnswers = q.allowsMultipleAnswers ? safeFallbackAnswers : [safeFallbackAnswers[0]];
-                    }
+                    const candidateAnswers = getShadowQuestionApplyCandidates(q, presentation, mode);
                     if (!candidateAnswers.length) continue;
                     const uiQuestion = uiQuestions.find(item => item.id === q.questionKey);
                     const answerIds = uiQuestion
@@ -9397,12 +9420,7 @@
         shadowStats = stats || {};
         const models = shadowQuestions.map((q, index) => {
             const presentation = getQuestionPresentationState(shadowStats[q.questionKey] || createEmptyStatsEntry());
-            const safeFallbackAnswers = filterOutKnownIncorrectAnswers(presentation.fallbackAnswers, presentation.incorrectAnswers);
-            const buckets = {
-                verified: presentation.verifiedAnswers || [],
-                fallback: safeFallbackAnswers,
-                incorrect: presentation.incorrectAnswers || []
-            };
+            const buckets = getShadowQuestionSafeBuckets(presentation);
             return {id:q.questionKey, number:index+1, prompt:q.prompt || q.questionText || q.questionKey,
                 questionType: q.questionType || q.type || '',
                 allowsMultipleAnswers: Boolean(q.allowsMultipleAnswers),
