@@ -847,6 +847,8 @@
         return raw.replace(/([!"#$%&'()*+,./:;<=>?@[\\\]^`{|}~\s])/g, '\\$1');
     }
 
+    function getOpeneduBaseUrl() { return normalizeApiBaseUrl(); }
+
     function normalizeApiBaseUrl() {
         const raw = settings?.backend?.openedu?.apiBaseUrl || settings?.backend?.apiBaseUrl;
         if (typeof raw !== 'string') {
@@ -3046,7 +3048,8 @@
     }
 
     function matchingApps(root) {
-        return Array.from(root.querySelectorAll('.adv-app[data-type="MatchingTableVueApp"], .matching_table'));
+        return Array.from(root.querySelectorAll('.adv-app[data-type="MatchingTableVueApp"], .matching_table'))
+            .filter(node => !node.matches('.matching_table') || isLegacyMatchingTableNode(node));
     }
 
     function matchingQuestionRoot(app) {
@@ -3291,14 +3294,24 @@
         const container = root.closest(PROBLEM_BOUNDARY_SELECTOR);
         const scope = container instanceof HTMLElement ? container : doc;
         if (container && matchingApps(container).length > 1) {
-            const inside = findMatchingInputInSubtree(app, app, false);
+            const insideHost = app.querySelector('#matching_table_input');
+            const inside = (insideHost && findMatchingInputInSubtree(insideHost, app, false))
+                || findMatchingInputInSubtree(app, app, true)
+                || findMatchingInputInSubtree(app, app, false);
             if (inside) return inside;
             let cursor = app;
             while (cursor && cursor !== container) {
                 let next = cursor.nextElementSibling;
-                while (next && !next.matches('.adv-app, .matching_table') && !matchingApps(next).length) {
-                    const candidate = findMatchingInputInSubtree(next, app, false);
-                    if (candidate) return candidate;
+                while (next && !next.matches('.adv-app, .matching_table') && !next.querySelector('.adv-app, .matching_table')) {
+                    const host = next.matches('#matching_table_input') ? next : next.querySelector('#matching_table_input');
+                    const candidate = (host && findMatchingInputInSubtree(host, app, false))
+                        || findMatchingInputInSubtree(next, app, true)
+                        || findMatchingInputInSubtree(next, app, false);
+                    const isForeignQuestionWrapper = candidate?.type === 'text'
+                        && !candidate.closest('#matching_table_input')
+                        && Boolean(candidate.closest('.wrapper-problem-response, fieldset, .question, .subquestion')
+                            ?.querySelector('p:not(.answer), legend, .problem-group-label, label[for]'));
+                    if (candidate && !isForeignQuestionWrapper) return candidate;
                     next = next.nextElementSibling;
                 }
                 cursor = cursor.parentElement;
@@ -3543,9 +3556,12 @@
         const row = cell.parentElement;
         const cellIndex = getTableCellIndex(cell);
         const rowText = getTableRowHeaderText(row, cellIndex);
+        if (rowText) {
+            return rowText;
+        }
+
         const table = cell.closest('table');
-        const columnText = getTableColumnHeaderText(table, row, cellIndex);
-        return rowText && columnText ? rowText + ' / ' + columnText : rowText || columnText;
+        return getTableColumnHeaderText(table, row, cellIndex);
     }
 
     function getDragMatchingAnswerTitle(answerElement) {
@@ -5136,6 +5152,17 @@
     }
 
     function isQuestionCorrect(root) {
+        const boundary = root.closest(PROBLEM_BOUNDARY_SELECTOR);
+        if (boundary && matchingApps(boundary).length > 1 && (root.matches('.adv-app') || isLegacyMatchingTableNode(root))) {
+            let scope = root;
+            while (scope.parentElement && scope.parentElement !== boundary
+                && matchingApps(scope.parentElement).length === 1) scope = scope.parentElement;
+            const status = scope.querySelector('.status, .message, .feedback, .problem-results');
+            if (!status) return false;
+            if (status.matches('.status.correct, .feedback-hint-correct, [data-correct="true"]')) return true;
+            const text = normalizeText(textOf(status));
+            return isFullScoreText(text) || (!NEGATIVE_MARK_RE.test(text) && POSITIVE_MARK_RE.test(text));
+        }
         const exact = root.querySelector(
             '.status.correct, .feedback-hint-correct, .message .feedback-hint-correct, .problem-status-correct, [data-correct="true"]'
         );
@@ -6787,7 +6814,8 @@
             const id = label.getAttribute('for');
             const input = (id && block.querySelector('#' + escapeSelector(id)))
                 || label.querySelector('input[type="radio"], input[type="checkbox"]')
-                || label.parentElement?.querySelector('input[type="radio"], input[type="checkbox"]');
+                || (label.parentElement?.querySelectorAll('input[type="radio"], input[type="checkbox"]').length === 1
+                    ? label.parentElement.querySelector('input[type="radio"], input[type="checkbox"]') : null);
             if (input instanceof HTMLInputElement) candidates.add(input);
         }
         return candidates.size === 1 ? [...candidates][0] : null;
@@ -8606,7 +8634,7 @@
         }
 
         const checkboxApplied = [...selectedInputs].filter(i => i.checked).length;
-        const checkboxTotal = selectedInputs.size;
+        const checkboxTotal = Math.max(targets.length, countImportedAnswerTargets(answers));
         const anyDisabledCheckbox = [...selectedInputs].some(i => i.disabled && !i.checked);
         question.applyResult = {
             applied: checkboxApplied,
@@ -10037,21 +10065,23 @@
     async function syncShadowUpdateNotice() {
         const ui = shadowStickUI;
         const notice = window.MoodushUpdateNotice;
-        const visible = () => { const state = ui?.getState?.(); return state?.isOpen && !state.isHidden && !wandsHidden; };
+        const visible = () => { const state = ui?.getState?.(); return isTopFrame && !state?.inlineOnly && state?.isOpen && !state.isHidden && !wandsHidden; };
         if (!notice || typeof ui?.setUpdateInfo !== 'function' || !visible()) return;
         if (Date.now() - updateNoticeCheckedAt < 6 * 60 * 60 * 1000) {
             ui.setUpdateInfo(cachedUpdateNotice);
             return;
         }
         if (updateNoticePending) return;
-        if (typeof notice.checkForUpdate !== 'function') return;
+        if (typeof notice.checkForExtensionUpdate !== 'function' && typeof notice.checkForUpdate !== 'function') return;
         updateNoticePending = true;
         try {
-            const info = await notice.checkForUpdate();
+            const info = await (typeof notice.checkForExtensionUpdate === 'function'
+                ? notice.checkForExtensionUpdate({ baseUrl: getOpeneduBaseUrl(), currentVersion: getExtensionVersion(), storage: chrome?.storage?.local })
+                : notice.checkForUpdate());
             updateNoticeCheckedAt = Date.now();
             cachedUpdateNotice = info;
             if (visible()) ui.setUpdateInfo(info);
-        } catch (_) { /* Optional update service must not interrupt answers. */ }
+        } catch (_) { updateNoticeCheckedAt = Date.now() - 6 * 60 * 60 * 1000 + 5 * 60 * 1000; }
         finally { updateNoticePending = false; }
     }
 
@@ -10059,11 +10089,14 @@
         if (!window.MoodushStickUI) return null;
         if (!shadowStickUI) shadowStickUI = window.MoodushStickUI.createMoodushStickUI({
             subtitle: 'OpenEdu',
-            onDismissUpdate: () => {
+            onPanelToggle: (open) => { if (open) void syncShadowUpdateNotice(); },
+            onDismissUpdate: (version) => {
+                const targetVer = version || cachedUpdateNotice?.latestVersion || cachedUpdateNotice?.version || '';
                 cachedUpdateNotice = null;
-                window.MoodushUpdateNotice?.dismiss?.();
-                const state = shadowStickUI?.getState?.();
-                if (state?.isOpen && !state.isHidden && !wandsHidden) shadowStickUI?.setUpdateInfo?.(null);
+                shadowStickUI?.setUpdateInfo?.(null);
+                if (targetVer && window.MoodushUpdateNotice?.dismissExtensionUpdate) {
+                    void window.MoodushUpdateNotice.dismissExtensionUpdate(targetVer, chrome?.storage?.local);
+                }
             },
             inlineOnly: !isTopFrame,
             onApplyAnswer: ({questionId, answer, mode}) => {
@@ -12228,6 +12261,12 @@
         chrome.storage.onChanged.addListener(async (changes, areaName) => {
             if (areaName !== 'local') {
                 return;
+            }
+
+            const dismissed = changes.moodush_dismissed_update_version?.newValue;
+            if (dismissed && dismissed === (cachedUpdateNotice?.latestVersion || cachedUpdateNotice?.version)) {
+                cachedUpdateNotice = null;
+                shadowStickUI?.setUpdateInfo?.(null);
             }
 
             const hasSettingsChange = Object.prototype.hasOwnProperty.call(changes, window.ParamExtSettings.STORAGE_KEY);
