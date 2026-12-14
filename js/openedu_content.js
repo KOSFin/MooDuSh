@@ -10062,6 +10062,12 @@
     let updateNoticeCheckedAt = 0;
     let updateNoticePending = false;
     let cachedUpdateNotice = null;
+    let dismissedUpdateVersion = '';
+    function normalizeUpdateNoticeVersion(raw) {
+        return typeof raw === 'string' || typeof raw === 'number'
+            ? String(raw).trim().replace(/^v/i, '')
+            : '';
+    }
     async function syncShadowUpdateNotice() {
         const ui = shadowStickUI;
         const notice = window.MoodushUpdateNotice;
@@ -10075,12 +10081,27 @@
         if (typeof notice.checkForExtensionUpdate !== 'function' && typeof notice.checkForUpdate !== 'function') return;
         updateNoticePending = true;
         try {
+            const buildCfg = window.ParamExtBuildConfig || {};
             const info = await (typeof notice.checkForExtensionUpdate === 'function'
-                ? notice.checkForExtensionUpdate({ baseUrl: getOpeneduBaseUrl(), currentVersion: getExtensionVersion(), storage: chrome?.storage?.local })
+                ? notice.checkForExtensionUpdate({
+                    baseUrl: getOpeneduBaseUrl(),
+                    updateCheckUrl: buildCfg.updateCheckUrl || '',
+                    buildId: buildCfg.buildId || '',
+                    currentVersion: getExtensionVersion(),
+                    storage: chrome?.storage?.local
+                })
                 : notice.checkForUpdate());
-            updateNoticeCheckedAt = Date.now();
-            cachedUpdateNotice = info;
-            if (visible()) ui.setUpdateInfo(info);
+            const infoVer = normalizeUpdateNoticeVersion(info?.latestVersion || info?.version || '');
+            const isDismissedInFlight = Boolean(infoVer && dismissedUpdateVersion && dismissedUpdateVersion === infoVer);
+            if (!infoVer) {
+                updateNoticeCheckedAt = Date.now() - 6 * 60 * 60 * 1000 + 5 * 60 * 1000;
+                cachedUpdateNotice = null;
+                if (visible()) ui.setUpdateInfo(null);
+            } else {
+                updateNoticeCheckedAt = Date.now();
+                cachedUpdateNotice = isDismissedInFlight ? null : info;
+                if (visible()) ui.setUpdateInfo(cachedUpdateNotice);
+            }
         } catch (_) { updateNoticeCheckedAt = Date.now() - 6 * 60 * 60 * 1000 + 5 * 60 * 1000; }
         finally { updateNoticePending = false; }
     }
@@ -10091,7 +10112,10 @@
             subtitle: 'OpenEdu',
             onPanelToggle: (open) => { if (open) void syncShadowUpdateNotice(); },
             onDismissUpdate: (version) => {
-                const targetVer = version || cachedUpdateNotice?.latestVersion || cachedUpdateNotice?.version || '';
+                const targetVer = normalizeUpdateNoticeVersion(version || cachedUpdateNotice?.latestVersion || cachedUpdateNotice?.version || '');
+                if (targetVer) {
+                    dismissedUpdateVersion = targetVer;
+                }
                 cachedUpdateNotice = null;
                 shadowStickUI?.setUpdateInfo?.(null);
                 if (targetVer && window.MoodushUpdateNotice?.dismissExtensionUpdate) {
@@ -12263,10 +12287,14 @@
                 return;
             }
 
-            const dismissed = changes.moodush_dismissed_update_version?.newValue;
-            if (dismissed && dismissed === (cachedUpdateNotice?.latestVersion || cachedUpdateNotice?.version)) {
-                cachedUpdateNotice = null;
-                shadowStickUI?.setUpdateInfo?.(null);
+            if (Object.prototype.hasOwnProperty.call(changes, 'moodush_dismissed_update_version')) {
+                const dismissed = normalizeUpdateNoticeVersion(changes.moodush_dismissed_update_version?.newValue);
+                dismissedUpdateVersion = dismissed;
+                const cachedVer = normalizeUpdateNoticeVersion(cachedUpdateNotice?.latestVersion || cachedUpdateNotice?.version || '');
+                if (dismissed && (!cachedVer || dismissed === cachedVer)) {
+                    cachedUpdateNotice = null;
+                    shadowStickUI?.setUpdateInfo?.(null);
+                }
             }
 
             const hasSettingsChange = Object.prototype.hasOwnProperty.call(changes, window.ParamExtSettings.STORAGE_KEY);
@@ -12284,6 +12312,8 @@
                     || String(previousSettings?.backend?.openedu?.apiToken || '') !== String(settings?.backend?.openedu?.apiToken || '')
                     || String(previousSettings?.openedu?.backendVersion || 'v2') !== String(settings?.openedu?.backendVersion || 'v2');
                 if (backendChanged) {
+                    updateNoticeCheckedAt = 0;
+                    cachedUpdateNotice = null;
                     resetRemoteStatsState('backend_settings_changed');
                 }
                 clearSyncBlock();
