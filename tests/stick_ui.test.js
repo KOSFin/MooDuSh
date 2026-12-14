@@ -939,3 +939,92 @@ test('Hardening: background setQuestions during async onApplyQuestion preserves 
         ui.destroy();
     }
 });
+
+test('Stealth update notice bar renders strictly inside open .ms-panel, stays hidden when closed/hidden, and dismisses cleanly', () => {
+    const { document } = createDomEnv();
+    const dismissedVersions = [];
+
+    const ui = createMoodushStickUI({
+        document,
+        initialOpen: false,
+        onDismissUpdate: (version) => dismissedVersions.push(version)
+    });
+
+    try {
+        const sr = ui.getShadowRoot();
+        const panel = sr.querySelector('[data-testid="stick-panel"]');
+        const footer = sr.querySelector('.ms-footer');
+        const toggle = sr.querySelector('[data-testid="stick-toggle"]');
+        const restorePill = sr.querySelector('[data-testid="restore-wands-pill"]');
+        const updateBar = sr.querySelector('[data-testid="update-notice-bar"]');
+        const updateText = sr.querySelector('[data-testid="update-notice-text"]');
+        const updateLink = sr.querySelector('[data-testid="update-notice-link"]');
+        const updateDismiss = sr.querySelector('[data-testid="update-notice-dismiss"]');
+
+        assert.ok(updateBar, 'update notice bar exists inside shadow root');
+        assert.ok(panel.contains(updateBar), 'update bar must live strictly inside .ms-panel');
+        assert.ok(
+            Boolean(updateBar.compareDocumentPosition(footer) & document.DOCUMENT_POSITION_FOLLOWING),
+            'update bar must be rendered directly above .ms-footer'
+        );
+        assert.ok(!toggle.textContent.includes('Доступна'), 'FAB toggle must have zero update text');
+        assert.ok(!restorePill.textContent.includes('Доступна'), 'restore pill must have zero update text');
+
+        // Set valid update while panel is closed -> MUST remain invisible!
+        ui.setUpdateInfo({
+            available: true,
+            latestVersion: '3.2.4',
+            currentVersion: '3.2.3',
+            releaseUrl: 'https://github.com/KOSFin/MooDuSh/releases/tag/v3.2.4'
+        });
+        assert.equal(ui.getState().isOpen, false);
+        assert.equal(panel.getAttribute('data-open'), 'false');
+        assert.equal(updateBar.getAttribute('data-visible'), 'false');
+
+        // Open panel -> update bar becomes visible inside open panel
+        ui.openPanel();
+        assert.equal(ui.getState().isOpen, true);
+        assert.equal(updateBar.getAttribute('data-visible'), 'true');
+        assert.equal(updateText.textContent, 'Доступна v3.2.4');
+        assert.equal(updateLink.textContent, 'Скачать');
+        assert.equal(updateLink.getAttribute('href'), 'https://github.com/KOSFin/MooDuSh/releases/tag/v3.2.4');
+        assert.equal(updateLink.getAttribute('target'), '_blank');
+        assert.equal(updateLink.getAttribute('rel'), 'noopener noreferrer');
+
+        // Hide wands (stealth / exam mode) -> update bar MUST be hidden
+        ui.setHidden(true);
+        assert.equal(ui.isHidden(), true);
+        assert.equal(panel.getAttribute('data-hidden'), 'true');
+        assert.equal(updateBar.getAttribute('data-visible'), 'false');
+
+        // Restore wands while panel is open -> update bar visible again
+        ui.setHidden(false);
+        assert.equal(updateBar.getAttribute('data-visible'), 'true');
+
+        // Unsafe URLs are rejected
+        ui.setUpdateInfo({
+            available: true,
+            latestVersion: '3.2.5',
+            releaseUrl: 'javascript:alert(1)'
+        });
+        assert.equal(updateBar.getAttribute('data-visible'), 'false');
+
+        // Re-set valid update and click dismiss ×
+        ui.setUpdateInfo({
+            available: true,
+            latestVersion: '3.2.4',
+            releaseUrl: 'https://github.com/KOSFin/MooDuSh/releases/tag/v3.2.4'
+        });
+        assert.equal(updateBar.getAttribute('data-visible'), 'true');
+        updateDismiss.click();
+        assert.deepEqual(dismissedVersions, ['3.2.4']);
+        assert.equal(updateBar.getAttribute('data-visible'), 'false');
+
+        // Reopening panel does not resurrect dismissed bar
+        ui.closePanel();
+        ui.openPanel();
+        assert.equal(updateBar.getAttribute('data-visible'), 'false');
+    } finally {
+        ui.destroy();
+    }
+});

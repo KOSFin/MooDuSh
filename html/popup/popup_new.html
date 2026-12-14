@@ -25,6 +25,17 @@
             </div>
         </header>
 
+        <aside id="updateNoticeBanner" class="update-notice hidden" role="status" aria-live="polite" data-testid="popup-update-notice">
+            <div class="update-notice__copy">
+                <strong id="updateNoticeTitle" class="update-notice__title"></strong>
+                <span id="updateNoticeSub" class="update-notice__sub"></span>
+            </div>
+            <div class="update-notice__actions">
+                <a id="updateNoticeLink" class="update-notice__download" href="#" target="_blank" rel="noopener noreferrer">Скачать</a>
+                <button type="button" id="updateNoticeDismiss" class="update-notice__dismiss" aria-label="Скрыть уведомление для этой версии" title="Скрыть уведомление для этой версии">×</button>
+            </div>
+        </aside>
+
         <section id="privacyScreen" class="screen">
             <div class="screen-copy">
                 <span class="screen-kicker">Первый запуск</span>
@@ -195,7 +206,9 @@
     <script src="../../js/build_config.js"></script>
     <script src="../../js/platform_settings.js"></script>
     <script src="../../js/telemetry.js"></script>
-    <script src="../../js/openedu_rules_client.js"></script><script src="../../js/popup_new.js"></script>
+    <script src="../../js/openedu_rules_client.js"></script>
+    <script src="../../js/ui/moodush_update_notice.js"></script>
+    <script src="../../js/popup_new.js"></script>
 
 
 

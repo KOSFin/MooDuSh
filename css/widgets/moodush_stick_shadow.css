@@ -1277,6 +1277,79 @@ button:disabled {
     color: var(--ms-incorrect-text);
 }
 
+/* Subtle 1-line Update Notice Bar (strictly inside open .ms-panel, above .ms-footer) */
+.ms-update-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 30px;
+    padding: 5px 14px;
+    border-top: 1px solid var(--ms-accent-border);
+    background: var(--ms-accent-soft);
+    color: var(--ms-text);
+    font-size: 12px;
+    line-height: 1.25;
+    flex-shrink: 0;
+}
+
+.ms-update-bar[data-visible="false"] {
+    display: none !important;
+}
+
+.ms-update-bar__text {
+    font-weight: 600;
+    color: var(--ms-text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+}
+
+.ms-update-bar__sep {
+    color: var(--ms-text-secondary);
+    flex-shrink: 0;
+    user-select: none;
+}
+
+.ms-update-bar__link {
+    color: var(--ms-accent-text);
+    font-weight: 700;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    white-space: nowrap;
+    flex-shrink: 0;
+    border-radius: 4px;
+}
+
+.ms-update-bar__link:hover {
+    opacity: 0.85;
+}
+
+.ms-update-bar__link:focus-visible {
+    outline: none;
+    box-shadow: var(--ms-focus-ring);
+}
+
+.ms-update-bar__dismiss {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: var(--ms-radius-xs);
+    color: var(--ms-text-secondary);
+    font-size: 15px;
+    line-height: 1;
+    flex-shrink: 0;
+    transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.ms-update-bar__dismiss:hover {
+    background: var(--ms-bg-hover);
+    color: var(--ms-text);
+}
+
 /* Panel Footer */
 .ms-footer {
     padding: 9px 14px;

@@ -1304,6 +1304,79 @@ button:disabled {
     color: var(--ms-incorrect-text);
 }
 
+/* Subtle 1-line Update Notice Bar (strictly inside open .ms-panel, above .ms-footer) */
+.ms-update-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 30px;
+    padding: 5px 14px;
+    border-top: 1px solid var(--ms-accent-border);
+    background: var(--ms-accent-soft);
+    color: var(--ms-text);
+    font-size: 12px;
+    line-height: 1.25;
+    flex-shrink: 0;
+}
+
+.ms-update-bar[data-visible="false"] {
+    display: none !important;
+}
+
+.ms-update-bar__text {
+    font-weight: 600;
+    color: var(--ms-text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+}
+
+.ms-update-bar__sep {
+    color: var(--ms-text-secondary);
+    flex-shrink: 0;
+    user-select: none;
+}
+
+.ms-update-bar__link {
+    color: var(--ms-accent-text);
+    font-weight: 700;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    white-space: nowrap;
+    flex-shrink: 0;
+    border-radius: 4px;
+}
+
+.ms-update-bar__link:hover {
+    opacity: 0.85;
+}
+
+.ms-update-bar__link:focus-visible {
+    outline: none;
+    box-shadow: var(--ms-focus-ring);
+}
+
+.ms-update-bar__dismiss {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: var(--ms-radius-xs);
+    color: var(--ms-text-secondary);
+    font-size: 15px;
+    line-height: 1;
+    flex-shrink: 0;
+    transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.ms-update-bar__dismiss:hover {
+    background: var(--ms-bg-hover);
+    color: var(--ms-text);
+}
+
 /* Panel Footer */
 .ms-footer {
     padding: 9px 14px;
@@ -2000,6 +2073,31 @@ button:disabled {
         return 'Подставить этот ответ в задание';
     }
 
+    function sanitizeUpdateReleaseUrl(url) {
+        if (typeof url !== 'string') {
+            return '';
+        }
+        const trimmed = url.trim();
+        if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+            return '';
+        }
+        try {
+            const parsed = new URL(trimmed);
+            if (parsed.protocol !== 'https:') {
+                return '';
+            }
+            if (parsed.username || parsed.password) {
+                return '';
+            }
+            if (!parsed.hostname || !parsed.hostname.includes('.')) {
+                return '';
+            }
+            return parsed.href;
+        } catch (_) {
+            return '';
+        }
+    }
+
     function setTextIfChanged(el, nextText) {
         const value = String(nextText ?? '');
         if (el.textContent !== value) {
@@ -2044,6 +2142,7 @@ button:disabled {
      * @param {Function} [options.onScrollToQuestion] Callback when user clicks "К вопросу"
      * @param {Function} [options.onThemeChange] Callback when theme preference changes
      * @param {Function} [options.onPanelToggle] Callback when panel opens or closes
+     * @param {Function} [options.onDismissUpdate] Callback(version, ctx) when user dismisses update notice
      */
     function createMoodushStickUI(options) {
         const opts = options || {};
@@ -2103,6 +2202,7 @@ button:disabled {
         let isApplyingAll = false;
         let applyAllFeedback = null;
         let lastQuestionIdsSig = '';
+        let updateInfo = null;
 
         // Keyed DOM registries
         const cardMap = new Map();
@@ -2150,6 +2250,10 @@ button:disabled {
         let emptyBoxTitle = null;
         let emptyBoxDesc = null;
         let cardsContainerEl = null;
+        let updateNoticeBarEl = null;
+        let updateNoticeTextEl = null;
+        let updateNoticeLinkEl = null;
+        let updateNoticeDismissBtn = null;
         let footerEl = null;
         let footerHintEl = null;
         let hideWandsBtn = null;
@@ -2640,6 +2744,54 @@ button:disabled {
             bodyEl.appendChild(cardsContainerEl);
             panelEl.appendChild(bodyEl);
 
+            // Subtle 1-line Update Notice Bar (strictly inside open .ms-panel, above .ms-footer)
+            updateNoticeBarEl = doc.createElement('div');
+            updateNoticeBarEl.className = 'ms-update-bar';
+            updateNoticeBarEl.setAttribute('data-testid', 'update-notice-bar');
+            updateNoticeBarEl.setAttribute('data-visible', 'false');
+            updateNoticeBarEl.setAttribute('aria-hidden', 'true');
+            updateNoticeBarEl.setAttribute('role', 'status');
+            updateNoticeBarEl.setAttribute('aria-live', 'polite');
+
+            updateNoticeTextEl = doc.createElement('span');
+            updateNoticeTextEl.className = 'ms-update-bar__text';
+            updateNoticeTextEl.setAttribute('data-testid', 'update-notice-text');
+
+            const updateSepEl = doc.createElement('span');
+            updateSepEl.className = 'ms-update-bar__sep';
+            updateSepEl.setAttribute('aria-hidden', 'true');
+            updateSepEl.textContent = '·';
+
+            updateNoticeLinkEl = doc.createElement('a');
+            updateNoticeLinkEl.className = 'ms-update-bar__link';
+            updateNoticeLinkEl.setAttribute('data-testid', 'update-notice-link');
+            updateNoticeLinkEl.setAttribute('href', '#');
+            updateNoticeLinkEl.setAttribute('target', '_blank');
+            updateNoticeLinkEl.setAttribute('rel', 'noopener noreferrer');
+            updateNoticeLinkEl.textContent = 'Скачать';
+
+            updateNoticeDismissBtn = doc.createElement('button');
+            updateNoticeDismissBtn.type = 'button';
+            updateNoticeDismissBtn.className = 'ms-update-bar__dismiss';
+            updateNoticeDismissBtn.setAttribute('data-testid', 'update-notice-dismiss');
+            updateNoticeDismissBtn.setAttribute('aria-label', 'Скрыть уведомление для этой версии');
+            updateNoticeDismissBtn.setAttribute('title', 'Скрыть уведомление для этой версии');
+            updateNoticeDismissBtn.textContent = '×';
+            updateNoticeDismissBtn.addEventListener('click', () => {
+                const dismissedVersion = updateInfo ? updateInfo.latestVersion : '';
+                updateInfo = null;
+                renderUpdateNoticeBar();
+                if (dismissedVersion && typeof opts.onDismissUpdate === 'function') {
+                    opts.onDismissUpdate(dismissedVersion, { ui: api });
+                }
+            });
+
+            updateNoticeBarEl.appendChild(updateNoticeTextEl);
+            updateNoticeBarEl.appendChild(updateSepEl);
+            updateNoticeBarEl.appendChild(updateNoticeLinkEl);
+            updateNoticeBarEl.appendChild(updateNoticeDismissBtn);
+            panelEl.appendChild(updateNoticeBarEl);
+
             // Footer
             footerEl = doc.createElement('footer');
             footerEl.className = 'ms-footer';
@@ -2978,6 +3130,29 @@ button:disabled {
             setAttrIfChanged(toggleBtn, 'title', labelText);
         }
 
+        function renderUpdateNoticeBar() {
+            if (!updateNoticeBarEl || !updateNoticeTextEl || !updateNoticeLinkEl) {
+                return;
+            }
+            const shouldShow = Boolean(
+                updateInfo
+                && updateInfo.available
+                && updateInfo.latestVersion
+                && updateInfo.releaseUrl
+                && isOpen
+                && !isHidden
+                && !opts.inlineOnly
+            );
+            setAttrIfChanged(updateNoticeBarEl, 'data-visible', String(shouldShow));
+            setAttrIfChanged(updateNoticeBarEl, 'aria-hidden', String(!shouldShow));
+            if (shouldShow) {
+                setTextIfChanged(updateNoticeTextEl, 'Доступна v' + updateInfo.latestVersion);
+                setAttrIfChanged(updateNoticeLinkEl, 'href', updateInfo.releaseUrl);
+            } else {
+                setAttrIfChanged(updateNoticeLinkEl, 'href', '#');
+            }
+        }
+
         function renderVisibility() {
             if (!panelEl || !toggleBtn || !restorePillBtn || !popoverEl) {
                 return;
@@ -3000,6 +3175,8 @@ button:disabled {
                     rec.host.style.setProperty('display', isHidden ? 'none' : 'inline-flex', 'important');
                 }
             });
+
+            renderUpdateNoticeBar();
         }
 
         function createActionButton(label, testId, variant, onClick, disabled) {
@@ -4704,6 +4881,35 @@ button:disabled {
             return questions.slice();
         }
 
+        function setUpdateInfo(info) {
+            if (destroyed) {
+                return;
+            }
+            ensureMounted();
+            if (!info || typeof info !== 'object' || info.available !== true) {
+                updateInfo = null;
+                renderUpdateNoticeBar();
+                return;
+            }
+            const latestVersion = String(info.latestVersion || '').trim().replace(/^v/i, '');
+            const safeUrl = sanitizeUpdateReleaseUrl(info.releaseUrl);
+            if (!latestVersion || !safeUrl) {
+                updateInfo = null;
+                renderUpdateNoticeBar();
+                return;
+            }
+            updateInfo = {
+                available: true,
+                latestVersion,
+                currentVersion: String(info.currentVersion || '').trim().replace(/^v/i, ''),
+                releaseUrl: safeUrl,
+                requiredVersion: String(info.requiredVersion || '').trim().replace(/^v/i, ''),
+                isMandatory: Boolean(info.isMandatory),
+                dismissed: false
+            };
+            renderUpdateNoticeBar();
+        }
+
         function setFilter(filterId) {
             if (!filterButtons.has(filterId)) {
                 return;
@@ -4971,6 +5177,7 @@ button:disabled {
             isHidden: () => isHidden,
             setTheme,
             getTheme,
+            setUpdateInfo,
             setFilter,
             setSearch,
             ensureMounted,
@@ -4990,6 +5197,9 @@ button:disabled {
 
         // Initial mount & render
         ensureMounted();
+        if (opts.updateInfo) {
+            setUpdateInfo(opts.updateInfo);
+        }
         renderStateBanner();
         renderToggleState();
         renderVisibility();

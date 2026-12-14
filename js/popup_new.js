@@ -76,6 +76,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         statCompletions: $('statCompletions'),
         updateCheckBtn: $('updateCheckBtn'),
         updateStatus: $('updateStatus'),
+        updateNoticeBanner: $('updateNoticeBanner'),
+        updateNoticeTitle: $('updateNoticeTitle'),
+        updateNoticeSub: $('updateNoticeSub'),
+        updateNoticeLink: $('updateNoticeLink'),
+        updateNoticeDismiss: $('updateNoticeDismiss'),
         buildStatus: $('buildStatus'),
         btnSave: $('btnSave')
     };
@@ -84,6 +89,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     let setupOpenedFromApp = false;
     let saveTimer = 0;
     let startupEventsReported = false;
+    let activeUpdateVersion = '';
 
     refs.versionPill.textContent = 'v' + (manifest.version || 'unknown');
     if (refs.devVersion) {
@@ -139,7 +145,18 @@ document.addEventListener('DOMContentLoaded', async () => {
         await window.ParamExtOpeneduRules?.reset();
         await refreshRulesFromServer(true);
     });
-    chrome.storage.onChanged?.addListener((changes, area) => { if (area === 'local' && changes.openeduRulesCache) void updateRulesStatus(); });
+    chrome.storage.onChanged?.addListener((changes, area) => {
+        if (area !== 'local') {
+            return;
+        }
+        if (changes.openeduRulesCache) {
+            void updateRulesStatus();
+        }
+        const dismissedKey = window.MoodushUpdateNotice?.DISMISSED_STORAGE_KEY || 'moodush_dismissed_update_version';
+        if (changes[dismissedKey] && activeUpdateVersion && changes[dismissedKey].newValue === activeUpdateVersion) {
+            hideUpdateNoticeBanner();
+        }
+    });
     void updateRulesStatus();
     const configuredBotLink = String(buildConfig.botLink || 'https://t.me/paramext_bot').trim();
     const configuredTelegramChannelLink = String(buildConfig.telegramChannelLink || buildConfig.telegramLink || '').trim();
@@ -541,26 +558,67 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     }
 
-    async function checkUpdate() {
+    function hideUpdateNoticeBanner() {
+        activeUpdateVersion = '';
+        if (refs.updateNoticeBanner) {
+            refs.updateNoticeBanner.classList.add('hidden');
+        }
+    }
+
+    function renderUpdateNoticeBanner(info) {
+        if (!refs.updateNoticeBanner || !refs.updateNoticeTitle || !refs.updateNoticeSub || !refs.updateNoticeLink) {
+            return;
+        }
+        const updateApi = window.MoodushUpdateNotice;
+        const safeUrl = updateApi && info ? updateApi.sanitizeReleaseUrl(info.releaseUrl) : '';
+        if (!info || !info.available || !info.latestVersion || !safeUrl) {
+            hideUpdateNoticeBanner();
+            return;
+        }
+        activeUpdateVersion = info.latestVersion;
+        refs.updateNoticeTitle.textContent = 'Доступна версия v' + info.latestVersion;
+        refs.updateNoticeSub.textContent = 'Установлена v' + (info.currentVersion || manifest.version || '');
+        refs.updateNoticeLink.href = safeUrl;
+        refs.updateNoticeBanner.classList.remove('hidden');
+    }
+
+    async function checkUpdate(force = false) {
         const baseUrl = settings.backend.openedu.apiBaseUrl || defaultOpeneduUrl();
-        const url = (buildConfig.updateCheckUrl || (baseUrl + '/v2/update'))
-            + '?version=' + encodeURIComponent(manifest.version || '')
-            + '&build_id=' + encodeURIComponent(buildConfig.buildId || '');
+        const currentVersion = manifest.version || '';
+        const updateApi = window.MoodushUpdateNotice;
+
         refs.updateStatus.textContent = 'Проверка...';
         refs.updateStatus.classList.remove('online', 'offline');
-        try {
-            const response = await fetch(url, { cache: 'no-store' });
-            const data = await response.json();
-            if (data.updateRequired) {
-                refs.updateStatus.textContent = 'Доступна ' + (data.latestVersion || 'новая');
-                refs.updateStatus.classList.add('offline');
-            } else {
-                refs.updateStatus.textContent = 'Актуально';
-                refs.updateStatus.classList.add('online');
-            }
-        } catch (_) {
-            refs.updateStatus.textContent = 'Ошибка';
+
+        if (!updateApi || typeof updateApi.checkForExtensionUpdate !== 'function') {
+            hideUpdateNoticeBanner();
+            refs.updateStatus.textContent = 'Не проверено';
+            return;
+        }
+
+        const result = await updateApi.checkForExtensionUpdate({
+            baseUrl,
+            updateCheckUrl: buildConfig.updateCheckUrl || '',
+            buildId: buildConfig.buildId || '',
+            currentVersion,
+            force: Boolean(force)
+        });
+
+        renderUpdateNoticeBanner(result);
+
+        if (result.available && result.latestVersion) {
+            refs.updateStatus.textContent = 'Доступна v' + result.latestVersion;
             refs.updateStatus.classList.add('offline');
+        } else if (result.dismissed && result.latestVersion) {
+            refs.updateStatus.textContent = 'Доступна v' + result.latestVersion + ' (скрыто)';
+        } else if (result.latestVersion) {
+            refs.updateStatus.textContent = 'Актуально';
+            refs.updateStatus.classList.add('online');
+        } else {
+            refs.updateStatus.textContent = force ? 'Ошибка' : 'Не проверено';
+            if (force) {
+                refs.updateStatus.classList.add('offline');
+            }
         }
     }
 
@@ -713,7 +771,18 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     refs.btnSave.addEventListener('click', () => save('save-button', false));
     refs.statsRefreshBtn.addEventListener('click', refreshStats);
-    refs.updateCheckBtn.addEventListener('click', checkUpdate);
+    refs.updateCheckBtn.addEventListener('click', () => checkUpdate(true));
+    if (refs.updateNoticeDismiss) {
+        refs.updateNoticeDismiss.addEventListener('click', async () => {
+            const versionToDismiss = activeUpdateVersion;
+            hideUpdateNoticeBanner();
+            if (versionToDismiss && window.MoodushUpdateNotice) {
+                await window.MoodushUpdateNotice.dismissExtensionUpdate(versionToDismiss);
+                refs.updateStatus.textContent = 'Доступна v' + versionToDismiss + ' (скрыто)';
+                refs.updateStatus.classList.remove('online', 'offline');
+            }
+        });
+    }
     refs.btnStart.addEventListener('click', async () => {
         settings.moodle.autoSolving = true;
         await save('moodle-start', false);
