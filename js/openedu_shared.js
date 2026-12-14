@@ -648,6 +648,16 @@
         return normalizeMatchingText(values.join(' '));
     }
 
+    function isMatchingHeaderOnlyRow(row) {
+        if (!Array.isArray(row) || row.length === 0) {
+            return false;
+        }
+        if (row.some((cell) => cell && !cell.isFixed && cell.id)) {
+            return false;
+        }
+        return row.some((cell) => cell && cell.isFixed && matchingCellText(cell));
+    }
+
     function buildMatchingCellLabels(initialData) {
         const table = Array.isArray(initialData?.table) ? initialData.table : [];
         const labels = {};
@@ -658,7 +668,6 @@
         const headerRow = Array.isArray(table[0]) ? table[0] : [];
         const hasHeaderRow = headerRow.length > 0
             && !headerRow.some((cell) => cell && !cell.isFixed && cell.id);
-        const headerCells = hasHeaderRow ? headerRow : [];
         const startIndex = hasHeaderRow ? 1 : 0;
 
         table.forEach((row, rowIndex) => {
@@ -675,9 +684,17 @@
                     .filter((candidate) => candidate && candidate.isFixed)
                     .map(matchingCellText)
                     .filter(Boolean);
-                const columnHeader = headerCells.length > 0
-                    ? matchingCellText(headerCells[colIndex])
-                    : '';
+                let columnHeader = '';
+                for (let r = rowIndex - 1; r >= 0; r -= 1) {
+                    if (!isMatchingHeaderOnlyRow(table[r])) {
+                        continue;
+                    }
+                    const candidate = matchingCellText(table[r][colIndex]);
+                    if (candidate) {
+                        columnHeader = candidate;
+                        break;
+                    }
+                }
                 const parts = [];
                 if (rowFixed.length > 0) {
                     parts.push(rowFixed.join(' | '));

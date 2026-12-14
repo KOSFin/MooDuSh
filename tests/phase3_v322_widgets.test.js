@@ -795,7 +795,7 @@ test('P1-1: Mounted MatchingTableVueApp and VideoErrorsApp with hidden loadingsp
     }
 });
 
-test('P1-1: Stuck loadingspinner stops suppressing parsing and unknown-tasks capture after timeout deadline', async () => {
+test('P1-1: Stuck loadingspinner releases loading gate after 20s visible timeout without emitting garbage text_input or low_confidence for known MatchingTableVueApp', async () => {
     const html = `
         <div class="problems-wrapper" data-problem-id="p_stuck_spinner">
             <div class="problem">
@@ -827,17 +827,21 @@ test('P1-1: Stuck loadingspinner stops suppressing parsing and unknown-tasks cap
         await h.w.ParamExtOpeneduUnknownCapture.flush('unknown-tasks', cfg);
         assert.equal(sentUnknownPayloads.length, 0, 'stuck spinner must suppress capture before deadline');
 
-        // Advance past MAX_ADV_APP_LOAD_WAIT_MS (12000ms)
+        // Still waiting at 13s (< 20s visible budget)
         fakeNow += 13000;
-        assert.equal(h.api.isLoadingAdvApp(wrapper), false, 'stuck widget must time out after 12s');
+        assert.equal(h.api.isLoadingAdvApp(wrapper), true, 'widget still within 20s visible wait budget');
+
+        // Advance past MAX_ADV_APP_LOAD_WAIT_MS (20000ms)
+        fakeNow += 8000;
+        assert.equal(h.api.isLoadingAdvApp(wrapper), false, 'stuck widget must release loading gate after 20s visible time');
         assert.equal(h.api.hasAnyLoadingAdvApp(), false);
 
-        // Now parsing and low_confidence unknown capture are no longer suppressed forever!
+        // Even after timeout, visible loadingspinner on MatchingTableVueApp must NOT fall back into garbage text_input or low_confidence
         const parsedAfterTimeout = h.api.parseQuestions();
-        assert.equal(parsedAfterTimeout.length, 1);
+        assert.equal(parsedAfterTimeout.length, 0, 'backing text input must not be parsed as text_input while loadingspinner is still visible');
         await h.w.ParamExtOpeneduUnknownCapture.flush('unknown-tasks', cfg);
         const reasons = sentUnknownPayloads.flatMap((p) => (p.items || []).map((i) => i.reason));
-        assert.ok(reasons.includes('low_confidence'), `stuck widget must be captured after timeout, got reasons=${JSON.stringify(reasons)}`);
+        assert.equal(reasons.includes('low_confidence'), false, `stuck MatchingTableVueApp spinner must not emit low_confidence, got reasons=${JSON.stringify(reasons)}`);
     } finally {
         h.w.Date.now = realDateNow;
         h.dom.window.close();

@@ -1976,6 +1976,10 @@
             return null;
         }
 
+        if (boundary instanceof HTMLElement && (boundaryHasApp || hasMatchingValue)) {
+            return boundary;
+        }
+
         let current = control.parentElement;
         while (current && current !== current.ownerDocument.documentElement && current !== current.ownerDocument.body) {
             if (current instanceof HTMLElement && findMatchingTableAppInSubtree(current)) {
@@ -1987,7 +1991,7 @@
             current = current.parentElement;
         }
 
-        return boundary instanceof HTMLElement && (hasMatchingValue || boundaryHasApp) ? boundary : null;
+        return null;
     }
 
     function findTableQuestionRoot(control) {
@@ -2359,12 +2363,53 @@
     }
 
     const ADV_APP_LOADING_SPINNER_SELECTOR = '.loadingspinner, .initial-load-spinner';
-    const ADV_APP_RESYNC_DELAYS_MS = [450, 1000, 2000, 3500, 5000];
-    const MAX_ADV_APP_LOAD_WAIT_MS = 12000;
+    const ADV_APP_RESYNC_DELAYS_MS = [450, 1000, 2000, 3500, 5000, 5000, 5000];
+    const MAX_ADV_APP_LOAD_WAIT_MS = 20000;
     const advAppLoadingFirstSeenAt = globalThis.__PARAMEXT_ADV_APP_LOADING_SEEN || (globalThis.__PARAMEXT_ADV_APP_LOADING_SEEN = new WeakMap());
     let advAppResyncTimer = 0;
     let advAppResyncAttempts = 0;
     let advAppTimeoutFallbackScheduled = false;
+
+    function isDocumentHidden(node) {
+        const doc = node?.ownerDocument || (typeof document !== 'undefined' ? document : null);
+        return String(doc?.visibilityState || 'visible').toLowerCase() === 'hidden';
+    }
+
+    function advanceAdvAppLoadingTimer(app, now) {
+        const hidden = isDocumentHidden(app);
+        let state = advAppLoadingFirstSeenAt.get(app);
+        if (!state || typeof state !== 'object') {
+            if (typeof state === 'number') {
+                state = { visibleElapsedMs: Math.max(0, now - state), lastTickAt: now, wasVisible: !hidden };
+            } else {
+                state = { visibleElapsedMs: 0, lastTickAt: now, wasVisible: !hidden };
+            }
+            advAppLoadingFirstSeenAt.set(app, state);
+            return state;
+        }
+        const delta = Math.max(0, now - state.lastTickAt);
+        if (state.wasVisible && !hidden) {
+            state.visibleElapsedMs += delta;
+        }
+        state.lastTickAt = now;
+        state.wasVisible = !hidden;
+        return state;
+    }
+
+    function tickAllAdvAppLoadingTimers(now = Date.now()) {
+        const docs = getSearchDocuments();
+        for (const doc of docs) {
+            const apps = doc.querySelectorAll?.('.adv-app') || [];
+            for (const app of apps) {
+                if (app instanceof Element && !isAdvAppMountedElement(app)) {
+                    const dataType = String(app.getAttribute('data-type') || '').trim();
+                    if (hasVisibleLoadingSpinner(app) || dataType === 'MatchingTableVueApp' || dataType === 'VideoErrorsApp') {
+                        advanceAdvAppLoadingTimer(app, now);
+                    }
+                }
+            }
+        }
+    }
 
     function isNodeVisiblyDisplayed(node, stopAt) {
         let current = node;
@@ -2449,6 +2494,47 @@
         return Boolean(app.querySelector('table.matching-table, table.drag-table, table.conf-table, .dragAnswer, input:not([type="hidden"]), select, textarea, canvas, [draggable="true"]'));
     }
 
+    function isUnmountedKnownAdvAppWithSpinner(app) {
+        if (!(app instanceof Element) || !app.matches('.adv-app')) {
+            return false;
+        }
+        const dataType = String(app.getAttribute('data-type') || '').trim();
+        if (dataType !== 'MatchingTableVueApp' && dataType !== 'VideoErrorsApp') {
+            return false;
+        }
+        if (isAdvAppMountedElement(app)) {
+            return false;
+        }
+        return hasVisibleLoadingSpinner(app);
+    }
+
+    function hasUnmountedKnownAdvAppSpinner(node) {
+        if (!(node instanceof Element)) {
+            return false;
+        }
+        if (node.matches('.adv-app')) {
+            return isUnmountedKnownAdvAppWithSpinner(node);
+        }
+        if (Array.from(node.querySelectorAll('.adv-app')).some((app) => isUnmountedKnownAdvAppWithSpinner(app))) {
+            return true;
+        }
+        const ownApp = node.closest('.adv-app');
+        if (ownApp instanceof Element && isUnmountedKnownAdvAppWithSpinner(ownApp)) {
+            return true;
+        }
+        const isBackingTextOnly = (
+            node.matches('input[type="text"], textarea, .capa_inputtype, .wrapper-problem-response')
+            && !node.querySelector('input[type="radio"], input[type="checkbox"], select')
+        );
+        if (isBackingTextOnly) {
+            const boundary = node.closest('.problem') || node.closest(PROBLEM_BOUNDARY_SELECTOR);
+            if (boundary instanceof Element && boundary !== node && Array.from(boundary.querySelectorAll('.adv-app')).some((app) => isUnmountedKnownAdvAppWithSpinner(app))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     function isLoadingAdvAppElement(app, now = Date.now()) {
         if (!(app instanceof Element) || !app.matches('.adv-app')) {
             return false;
@@ -2465,12 +2551,8 @@
             advAppLoadingFirstSeenAt.delete(app);
             return false;
         }
-        let firstSeen = advAppLoadingFirstSeenAt.get(app);
-        if (typeof firstSeen !== 'number') {
-            firstSeen = now;
-            advAppLoadingFirstSeenAt.set(app, firstSeen);
-        }
-        if ((now - firstSeen) >= MAX_ADV_APP_LOAD_WAIT_MS) {
+        const state = advanceAdvAppLoadingTimer(app, now);
+        if (state.visibleElapsedMs >= MAX_ADV_APP_LOAD_WAIT_MS) {
             return false;
         }
         return true;
@@ -2520,6 +2602,9 @@
         if (cyclesStopped || advAppResyncTimer) {
             return;
         }
+        if (isDocumentHidden(document)) {
+            return;
+        }
         if (!hasAnyLoadingAdvApp()) {
             advAppResyncAttempts = 0;
             advAppTimeoutFallbackScheduled = false;
@@ -2531,6 +2616,10 @@
                 advAppResyncTimer = setTimeout(() => {
                     advAppResyncTimer = 0;
                     if (!cyclesStopped) {
+                        debugSync('adv_app_load_timeout', {
+                            source: String(source || 'adv-app-load-timeout'),
+                            maxWaitMs: MAX_ADV_APP_LOAD_WAIT_MS
+                        });
                         scheduleCycle(true, 'adv-app-load-timeout', { allowNetwork: true });
                     }
                 }, 500);
@@ -2542,6 +2631,9 @@
         advAppResyncTimer = setTimeout(() => {
             advAppResyncTimer = 0;
             if (cyclesStopped) {
+                return;
+            }
+            if (isDocumentHidden(document)) {
                 return;
             }
             if (!hasAnyLoadingAdvApp()) {
@@ -2820,6 +2912,41 @@
         return adj || '';
     }
 
+    function isMatchingTableVueDropCell(cell) {
+        if (!(cell instanceof HTMLTableCellElement)) {
+            return false;
+        }
+        if (cell.classList.contains('conf-header') || cell.classList.contains('conf-text')) {
+            return false;
+        }
+        if (
+            cell.classList.contains('conf-answers-place')
+            || cell.classList.contains('conf-inputable')
+            || cell.classList.contains('input-place')
+            || cell.getAttribute('data-problem-type') === 'answers'
+        ) {
+            return true;
+        }
+        const cellId = String(cell.id || '').trim();
+        if (cellId) {
+            if (cellId.startsWith('id_')) {
+                return true;
+            }
+            if (!cell.classList.contains('bg-grey-1') && !cell.querySelector('.answer:not([id])')) {
+                return true;
+            }
+        }
+        if (cell.classList.contains('bg-grey-1') || cell.querySelector('.answer:not([id])')) {
+            return false;
+        }
+        const clone = cell.cloneNode(true);
+        if (clone instanceof Element) {
+            clone.querySelectorAll('.answer[id], [data-problem-type="answer"][id]').forEach((n) => n.remove());
+            return collapseWhitespace(clone.textContent || '') === '';
+        }
+        return false;
+    }
+
     function isDomMatchingTableVueApp(node) {
         if (!(node instanceof HTMLElement)) {
             return false;
@@ -2829,8 +2956,9 @@
         if (!isMatchingApp) {
             return false;
         }
-        return Boolean(node.querySelector('table.matching-table td[id^="id_"], table.matching-table td.conf-answers-place[id]'))
-            && Boolean(node.querySelector('.answers .answer[id], td[id] .answer[id], [data-problem-type="answer"][id]'));
+        const hasDropCell = Array.from(node.querySelectorAll('table.matching-table td')).some((cell) => isMatchingTableVueDropCell(cell));
+        return hasDropCell
+            && Boolean(node.querySelector('.answers .answer[id], td .answer[id], [data-problem-type="answer"][id]'));
     }
 
     function findMatchingTableAppInSubtree(scope) {
@@ -2910,15 +3038,16 @@
         }
 
         const table = [];
-        Array.from(tableEl.rows || []).forEach((tr) => {
+        Array.from(tableEl.rows || []).forEach((tr, rowIndex) => {
             const row = [];
-            Array.from(tr.cells || []).forEach((cell) => {
+            Array.from(tr.cells || []).forEach((cell, colIndex) => {
                 const cellId = String(cell.id || '').trim();
                 const isDropCell = isLegacy
                     ? (Boolean(cellId) && cell.matches('td.conf-answers-place[id]'))
-                    : (Boolean(cellId) && (cellId.startsWith('id_') || cell.classList.contains('conf-answers-place') || cell.classList.contains('input-place') || cell.getAttribute('data-problem-type') === 'answers'));
+                    : isMatchingTableVueDropCell(cell);
                 if (isDropCell) {
-                    row.push({ isFixed: false, id: cellId });
+                    const effectiveCellId = cellId || ('cell_r' + String(rowIndex) + '_c' + String(colIndex));
+                    row.push({ isFixed: false, id: effectiveCellId });
                 } else {
                     const clone = cell.cloneNode(true);
                     clone.querySelectorAll('.conf-item, .answer[id], [data-problem-type="answer"]').forEach((n) => n.remove());
@@ -2933,7 +3062,7 @@
 
         const answerSelector = isLegacy
             ? '.conf-item.conf-draggable[id], .conf-item[id]'
-            : '.answers .answer[id], td[id] .answer[id], [data-problem-type="answer"][id]';
+            : '.answers .answer[id], td .answer[id], [data-problem-type="answer"][id]';
         const answers = [];
         const seenAnswerIds = new Set();
         app.querySelectorAll(answerSelector).forEach((el) => {
@@ -2983,25 +3112,42 @@
             return {};
         }
         const isLegacy = isLegacyMatchingTableNode(app);
-        const cellSelector = isLegacy
-            ? 'table.conf-table td.conf-answers-place[id]'
-            : 'table.matching-table td[id^="id_"], table.matching-table td.conf-answers-place[id]';
         const itemSelector = isLegacy
             ? '.conf-item.conf-draggable[id], .conf-item[id]'
             : '.answer[id], [data-problem-type="answer"][id]';
         const answerMap = {};
-        app.querySelectorAll(cellSelector).forEach((cell) => {
-            const cellId = String(cell.id || '').trim();
-            if (!cellId) {
-                return;
-            }
-            const ids = Array.from(cell.querySelectorAll(itemSelector))
-                .map((item) => String(item.id || '').trim())
-                .filter(Boolean);
-            if (ids.length > 0) {
-                answerMap[cellId] = ids;
-            }
-        });
+        if (isLegacy) {
+            app.querySelectorAll('table.conf-table td.conf-answers-place[id]').forEach((cell) => {
+                const cellId = String(cell.id || '').trim();
+                if (!cellId) {
+                    return;
+                }
+                const ids = Array.from(cell.querySelectorAll(itemSelector))
+                    .map((item) => String(item.id || '').trim())
+                    .filter(Boolean);
+                if (ids.length > 0) {
+                    answerMap[cellId] = ids;
+                }
+            });
+            return answerMap;
+        }
+        const tableEl = app.querySelector('table.matching-table');
+        if (tableEl instanceof HTMLTableElement) {
+            Array.from(tableEl.rows || []).forEach((tr, rowIndex) => {
+                Array.from(tr.cells || []).forEach((cell, colIndex) => {
+                    if (!isMatchingTableVueDropCell(cell)) {
+                        return;
+                    }
+                    const cellId = String(cell.id || '').trim() || ('cell_r' + String(rowIndex) + '_c' + String(colIndex));
+                    const ids = Array.from(cell.querySelectorAll(itemSelector))
+                        .map((item) => String(item.id || '').trim())
+                        .filter(Boolean);
+                    if (ids.length > 0) {
+                        answerMap[cellId] = ids;
+                    }
+                });
+            });
+        }
         return answerMap;
     }
 
@@ -3014,8 +3160,15 @@
             return null;
         }
 
+        const doc = root.ownerDocument || document;
+        const container = root.closest(PROBLEM_BOUNDARY_SELECTOR);
+        const scope = container instanceof HTMLElement ? container : doc;
+
         if (isLegacyMatchingTableNode(app)) {
-            const legacyInput = app.querySelector('#matching_table_input input[type="text"], #matching_table_input input[type="hidden"]');
+            const legacyInput = app.querySelector('#matching_table_input input[type="text"]')
+                || app.querySelector('#matching_table_input input[type="hidden"]')
+                || scope.querySelector('#matching_table_input input[type="text"]')
+                || scope.querySelector('#matching_table_input input[type="hidden"]');
             if (legacyInput instanceof HTMLInputElement) {
                 return legacyInput;
             }
@@ -3032,9 +3185,6 @@
             }
         }
 
-        const doc = root.ownerDocument || document;
-        const container = root.closest(PROBLEM_BOUNDARY_SELECTOR);
-        const scope = container instanceof HTMLElement ? container : doc;
         const docInputs = scope.querySelectorAll('input[type="text"], input[type="hidden"]');
         for (const input of docInputs) {
             if (!(input instanceof HTMLInputElement)) {
@@ -3042,6 +3192,23 @@
             }
             const parsed = parseOpenEduDataLiteral(input.value || '');
             if (parsed && typeof parsed === 'object' && parsed.answer && typeof parsed.answer === 'object') {
+                return input;
+            }
+        }
+
+        const preferredTextInputs = scope.querySelectorAll(
+            '.wrapper-problem-response .capa_inputtype input[type="text"], .capa_inputtype.textline input[type="text"], input[type="text"]'
+        );
+        for (const input of preferredTextInputs) {
+            if (!(input instanceof HTMLInputElement)) {
+                continue;
+            }
+            const name = String(input.name || '').trim();
+            const id = String(input.id || '').trim();
+            if (normalizeText(name) === 'problem_id' || normalizeText(id) === 'problem_id') {
+                continue;
+            }
+            if (name || id || input.closest('.textline, .capa_inputtype, .wrapper-problem-response')) {
                 return input;
             }
         }
@@ -3321,6 +3488,7 @@
 
     function getQuestionBlocks() {
         const seen = new WeakSet();
+        const matchingRoots = [];
         const result = [];
         const docs = getSearchDocuments();
 
@@ -3339,13 +3507,14 @@
                 if (!(container instanceof HTMLElement) || seen.has(container)) {
                     return;
                 }
-                if (isLoadingAdvApp(container)) {
+                if (isLoadingAdvApp(container) || hasUnmountedKnownAdvAppSpinner(container)) {
                     return;
                 }
                 if (!getMatchingTableData(container)) {
                     return;
                 }
                 seen.add(container);
+                matchingRoots.push(container);
                 result.push(container);
             });
 
@@ -3354,7 +3523,7 @@
                 if (!(container instanceof HTMLElement) || seen.has(container)) {
                     return;
                 }
-                if (isLoadingAdvApp(container)) {
+                if (isLoadingAdvApp(container) || hasUnmountedKnownAdvAppSpinner(container)) {
                     return;
                 }
                 if (!getVideoErrorsAppData(container)) {
@@ -3369,7 +3538,7 @@
                 if (!isQuestionControl(control)) {
                     return;
                 }
-                if (isLoadingAdvApp(control)) {
+                if (isLoadingAdvApp(control) || hasUnmountedKnownAdvAppSpinner(control)) {
                     return;
                 }
 
@@ -3377,7 +3546,13 @@
                 if (!(root instanceof HTMLElement) || seen.has(root)) {
                     return;
                 }
-                if (isLoadingAdvApp(root)) {
+                if (isLoadingAdvApp(root) || hasUnmountedKnownAdvAppSpinner(root)) {
+                    return;
+                }
+                if (
+                    matchingRoots.some((existing) => existing.contains(root) || root.contains(existing))
+                    && getMatchingTableData(root)
+                ) {
                     return;
                 }
 
@@ -3478,6 +3653,9 @@
             let nodes;
             try { nodes = root.querySelectorAll(selector); } catch (_) { continue; }
             for (const node of nodes) {
+                if (selector === 'p' && node instanceof Element && node.closest('.card-item')) {
+                    continue;
+                }
                 const prompt = normalizePromptCandidateText(promptTextOf(node));
                 if (prompt) {
                     return prompt;
@@ -3736,13 +3914,59 @@
         return '';
     }
 
+    function isDefaultUnsetInputValue(input, value) {
+        if (!(input instanceof HTMLInputElement)) {
+            return false;
+        }
+        const type = String(input.type || '').toLowerCase();
+        if (type !== 'checkbox' && type !== 'radio') {
+            return false;
+        }
+        return !input.hasAttribute('value') && normalizeText(value) === 'on';
+    }
+
+    function getCardItemOptionText(cardItem, label, input, mediaDescriptors) {
+        if (!(cardItem instanceof HTMLElement)) {
+            return '';
+        }
+        if (cardItem.querySelectorAll('input[type="checkbox"], input[type="radio"]').length !== 1) {
+            return '';
+        }
+        const clone = cardItem.cloneNode(true);
+        if (clone instanceof HTMLElement) {
+            clone.querySelectorAll(
+                PARAMEXT_WIDGET_SELECTOR
+                + ', script, style, noscript, template, link, meta'
+                + ', input, select, option, button'
+                + ', .status, .status-icon, .indicator-container, .sr'
+            ).forEach((node) => node.remove());
+            const cardText = normalizeQuestionOptionText(textOf(clone));
+            if (cardText) {
+                return cardText;
+            }
+        }
+        const descriptors = Array.isArray(mediaDescriptors) && mediaDescriptors.length > 0
+            ? mediaDescriptors
+            : collectOptionMediaDescriptors(cardItem);
+        const derived = typeof openeduShared.deriveOptionAnswerText === 'function'
+            ? openeduShared.deriveOptionAnswerText({
+                text: '',
+                ariaLabel: collapseWhitespace(label?.getAttribute?.('aria-label') || cardItem.getAttribute('aria-label') || ''),
+                title: collapseWhitespace(label?.getAttribute?.('title') || cardItem.getAttribute('title') || ''),
+                inputValue: input instanceof HTMLInputElement && input.hasAttribute('value') ? collapseWhitespace(input.value || '') : '',
+                mediaDescriptors: descriptors
+            })
+            : '';
+        return derived;
+    }
+
     function getTableControlAnswerText(root, control, fallbackIndex) {
         const doc = root?.ownerDocument || document;
         const inputId = control instanceof Element ? String(control.id || '').trim() : '';
         const label = inputId ? doc.querySelector('label[for="' + escapeSelector(inputId) + '"]') : control.closest('label');
         if (label instanceof HTMLElement) {
             const labelText = getOptionAnswerText(label, control, collectOptionMediaDescriptors(label));
-            if (labelText) {
+            if (labelText && !isDefaultUnsetInputValue(control, labelText)) {
                 return labelText;
             }
         }
@@ -3764,7 +3988,8 @@
         }
 
         if (control instanceof HTMLInputElement) {
-            return collapseWhitespace(control.value || control.name || control.id || ('option-' + String(fallbackIndex + 1)));
+            const explicitVal = control.hasAttribute('value') ? control.value : '';
+            return collapseWhitespace(explicitVal || control.name || control.id || ('option-' + String(fallbackIndex + 1)));
         }
 
         if (control instanceof HTMLSelectElement) {
@@ -3774,7 +3999,7 @@
         return '';
     }
 
-    function buildTabularInputOptions(root, usedKeys) {
+    function buildTabularInputOptions(root, usedKeys, capturedInputs) {
         if (!(root instanceof HTMLElement)) {
             return [];
         }
@@ -3800,14 +4025,18 @@
 
             const inputId = input.id || '';
             const inputName = String(input.name || '').trim();
+            const inputPath = buildElementPath(root, input);
             const groupKey = inputName
                 ? ('table:' + inputName)
                 : ('table:' + buildElementPath(root, input.closest('table') || root));
-            const dedupeKey = groupKey + '|' + (inputId || answerText);
+            const dedupeKey = groupKey + '|' + (inputId || inputPath || answerText);
             if (localUsedKeys.has(dedupeKey)) {
                 return;
             }
             localUsedKeys.add(dedupeKey);
+            if (capturedInputs instanceof WeakSet) {
+                capturedInputs.add(input);
+            }
 
             const label = inputId
                 ? (input.ownerDocument || document).querySelector('label[for="' + escapeSelector(inputId) + '"]')
@@ -3820,12 +4049,12 @@
                 selected: Boolean(input.checked),
                 correct: markedState === true,
                 incorrect: markedState === false,
-                answerAliases: [input.value || ''].filter(Boolean),
+                answerAliases: [input.hasAttribute('value') ? (input.value || '') : ''].filter(Boolean),
                 inputId,
                 inputName,
                 groupKey,
                 groupPath: '',
-                inputPath: buildElementPath(root, input),
+                inputPath,
                 inputType: input.type === 'checkbox' ? 'checkbox' : 'radio'
             });
         });
@@ -4248,8 +4477,36 @@
         return bestMatch || root;
     }
 
+    function resolveNamelessCheckboxGroup(root, input, groupPath) {
+        if (!(input instanceof HTMLInputElement) || input.type !== 'checkbox') {
+            return { groupPath, groupKey: '' };
+        }
+        const inputName = String(input.name || '').trim();
+        if (inputName || groupPath) {
+            return { groupPath, groupKey: '' };
+        }
+        const cardItem = input.closest('.card-item');
+        if (cardItem instanceof HTMLElement && cardItem.parentElement instanceof HTMLElement && root.contains(cardItem.parentElement)) {
+            const cardHost = cardItem.parentElement;
+            const siblingCardCheckboxes = Array.from(cardHost.querySelectorAll('.card-item input[type="checkbox"]'))
+                .filter((cb) => !String(cb.name || '').trim());
+            if (siblingCardCheckboxes.length >= 2) {
+                const hostPath = cardHost !== root ? buildElementPath(root, cardHost) : '';
+                return { groupPath: '', groupKey: 'cb:' + (hostPath || 'root') };
+            }
+        }
+        if (!input.closest('fieldset, .choicegroup, table')) {
+            const rootNamelessCheckboxes = Array.from(root.querySelectorAll('input[type="checkbox"]'))
+                .filter((cb) => !String(cb.name || '').trim() && !cb.closest('fieldset, .choicegroup, table'));
+            if (rootNamelessCheckboxes.length >= 2) {
+                return { groupPath: '', groupKey: 'cb:root' };
+            }
+        }
+        return { groupPath, groupKey: '' };
+    }
+
     function getAnswerOptions(root) {
-        if (isLoadingAdvApp(root)) {
+        if (isLoadingAdvApp(root) || hasUnmountedKnownAdvAppSpinner(root)) {
             return [];
         }
         const options = [];
@@ -4269,6 +4526,7 @@
         }
 
         const usedKeys = new Set();
+        const capturedInputs = new WeakSet();
 
         const selects = root.querySelectorAll('select');
         selects.forEach((select, sidx) => {
@@ -4347,7 +4605,7 @@
             });
         });
 
-        buildTabularInputOptions(root, usedKeys).forEach((option) => {
+        buildTabularInputOptions(root, usedKeys, capturedInputs).forEach((option) => {
             options.push(option);
         });
 
@@ -4355,10 +4613,18 @@
 
         const labelOptionsStartIndex = options.length;
         labels.forEach((label, idx) => {
-            const inputId = label.getAttribute('for') || '';
-            const input = inputId
-                ? root.querySelector('#' + escapeSelector(inputId))
+            const labelForId = label.getAttribute('for') || '';
+            let input = labelForId
+                ? root.querySelector('#' + escapeSelector(labelForId))
                 : label.querySelector('input[type="radio"], input[type="checkbox"]');
+
+            const cardItem = label.closest('.card-item');
+            if (!input && cardItem instanceof HTMLElement) {
+                const cardInputs = cardItem.querySelectorAll('input[type="radio"], input[type="checkbox"]');
+                if (cardInputs.length === 1) {
+                    input = cardInputs[0];
+                }
+            }
 
             if (input instanceof HTMLSelectElement) {
                 return;
@@ -4369,22 +4635,55 @@
                 return;
             }
 
+            // Skip inputs already captured (e.g. by buildTabularInputOptions).
+            if (input instanceof HTMLInputElement && capturedInputs.has(input)) {
+                return;
+            }
+
+            const inputId = input instanceof HTMLInputElement ? (input.id || labelForId) : labelForId;
             const groupContainer = getInputGroupContainer(root, input);
-            const groupPath = groupContainer && groupContainer !== root ? buildElementPath(root, groupContainer) : '';
+            let groupPath = groupContainer && groupContainer !== root ? buildElementPath(root, groupContainer) : '';
             const inputName = input instanceof HTMLInputElement ? String(input.name || '').trim() : '';
             const inputPath = input instanceof HTMLInputElement ? buildElementPath(root, input) : '';
-            const groupKey = groupPath
-                ? ('c:' + groupPath)
-                : (inputName ? ('n:' + inputName) : ('i:' + String(idx)));
+            const namelessGroup = resolveNamelessCheckboxGroup(root, input, groupPath);
+            groupPath = namelessGroup.groupPath;
+            const groupKey = namelessGroup.groupKey
+                || (groupPath
+                    ? ('c:' + groupPath)
+                    : (inputName ? ('n:' + inputName) : ('i:' + String(idx))));
 
-            const mediaDescriptors = collectOptionMediaDescriptors(label);
-            const answerText = getOptionAnswerText(label, input, mediaDescriptors);
+            const effectiveCardItem = (input instanceof Element ? input.closest('.card-item') : null)
+                || (cardItem instanceof HTMLElement ? cardItem : null);
+            const mediaDescriptors = collectOptionMediaDescriptors(effectiveCardItem || label);
+            let answerText = effectiveCardItem instanceof HTMLElement
+                ? getCardItemOptionText(effectiveCardItem, label, input, mediaDescriptors)
+                : '';
+            if (!answerText) {
+                answerText = getOptionAnswerText(label, input, mediaDescriptors);
+            }
             if (!answerText) {
                 return;
             }
-            // Standalone instruction labels are not answer choices. The same
-            // problem can be visited through both its select and hidden LMS input.
-            if (!input && isGenericQuestionInstructionText(answerText)) return;
+            // Standalone instruction/prompt labels without a paired choice input
+            // (e.g. <td><label>...</label></td> beside formulaequationinput or
+            // option-input select) are never answer choices.
+            if (!input) {
+                if (isGenericQuestionInstructionText(answerText)) {
+                    return;
+                }
+                const hasChoiceInputsInRoot = Boolean(root.querySelector('input[type="radio"], input[type="checkbox"]'));
+                if (!hasChoiceInputsInRoot && root.querySelector('input[type="text"], textarea, select')) {
+                    return;
+                }
+                const labelRow = label.closest('tr');
+                if (
+                    labelRow instanceof HTMLElement
+                    && labelRow.querySelector('input[type="text"], textarea, select')
+                    && !labelRow.querySelector('input[type="radio"], input[type="checkbox"]')
+                ) {
+                    return;
+                }
+            }
             const answerAliases = getOptionAnswerAliases(label, input, mediaDescriptors, answerText);
 
             const dedupeKey = groupKey + '|' + (inputId || inputPath || answerText);
@@ -4392,6 +4691,9 @@
                 return;
             }
             usedKeys.add(dedupeKey);
+            if (input instanceof HTMLInputElement) {
+                capturedInputs.add(input);
+            }
             const markedState = getOptionMarkedState(label, input);
 
             options.push({
@@ -4410,6 +4712,54 @@
                 _mediaDescriptors: mediaDescriptors,
                 _optionIndex: idx,
                 _inputNode: input instanceof HTMLInputElement ? input : null
+            });
+        });
+
+        // Capture any unlabelled .card-item checkboxes not paired with a <label>.
+        root.querySelectorAll('.card-item input[type="checkbox"], .card-item input[type="radio"]').forEach((input, cidx) => {
+            if (!(input instanceof HTMLInputElement) || capturedInputs.has(input)) {
+                return;
+            }
+            const cardItem = input.closest('.card-item');
+            if (!(cardItem instanceof HTMLElement)) {
+                return;
+            }
+            const inputId = input.id || '';
+            const inputName = String(input.name || '').trim();
+            const inputPath = buildElementPath(root, input);
+            const groupContainer = getInputGroupContainer(root, input);
+            let groupPath = groupContainer && groupContainer !== root ? buildElementPath(root, groupContainer) : '';
+            const namelessGroup = resolveNamelessCheckboxGroup(root, input, groupPath);
+            groupPath = namelessGroup.groupPath;
+            const groupKey = namelessGroup.groupKey
+                || (groupPath
+                    ? ('c:' + groupPath)
+                    : (inputName ? ('n:' + inputName) : ('cb:card:' + String(cidx))));
+            const mediaDescriptors = collectOptionMediaDescriptors(cardItem);
+            const answerText = getCardItemOptionText(cardItem, null, input, mediaDescriptors);
+            if (!answerText) {
+                return;
+            }
+            const dedupeKey = groupKey + '|' + (inputId || inputPath || answerText);
+            if (usedKeys.has(dedupeKey)) {
+                return;
+            }
+            usedKeys.add(dedupeKey);
+            capturedInputs.add(input);
+            const markedState = getOptionMarkedState(null, input);
+            options.push({
+                answerKey: buildAnswerKey(answerText, input, cidx),
+                answerText,
+                selected: Boolean(input.checked),
+                correct: markedState === true,
+                incorrect: markedState === false,
+                answerAliases: getOptionAnswerAliases(null, input, mediaDescriptors, answerText),
+                inputId,
+                inputName,
+                groupKey,
+                groupPath,
+                inputPath,
+                inputType: input.type || 'checkbox'
             });
         });
 
@@ -4532,11 +4882,14 @@
                     ? root.querySelector('label[for="' + escapeSelector(inputId) + '"]')
                     : input.closest('label');
                 const groupContainer = getInputGroupContainer(root, input);
-                const groupPath = groupContainer && groupContainer !== root ? buildElementPath(root, groupContainer) : '';
+                let groupPath = groupContainer && groupContainer !== root ? buildElementPath(root, groupContainer) : '';
                 const inputName = String(input.name || '').trim();
-                const groupKey = groupPath
-                    ? ('c:' + groupPath)
-                    : (inputName ? ('n:' + inputName) : ('i:' + String(idx)));
+                const namelessGroup = resolveNamelessCheckboxGroup(root, input, groupPath);
+                groupPath = namelessGroup.groupPath;
+                const groupKey = namelessGroup.groupKey
+                    || (groupPath
+                        ? ('c:' + groupPath)
+                        : (inputName ? ('n:' + inputName) : ('i:' + String(idx))));
                 const mediaDescriptors = collectOptionMediaDescriptors(label);
                 const answerText = getOptionAnswerText(label, input, mediaDescriptors);
                 if (!answerText) {
@@ -4556,7 +4909,8 @@
                     inputName,
                     groupKey,
                     groupPath,
-                    inputPath: buildElementPath(root, input)
+                    inputPath: buildElementPath(root, input),
+                    inputType: input.type || 'radio'
                 });
             });
         }
@@ -5132,12 +5486,36 @@
             cursor = parent;
         }
 
+        const firstOptForAnchor = Array.isArray(groupOptions) ? groupOptions[0] : null;
+        const innerControl = (firstOptForAnchor?.inputPath ? getElementByPath(block, firstOptForAnchor.inputPath) : null)
+            || block.querySelector('.wrapper-problem-response, input[type="text"], textarea, select');
+
         if (localBefore.length === 0) {
-            const cell = block.closest('td, th');
-            if (cell instanceof HTMLTableCellElement && cell.previousElementSibling instanceof HTMLTableCellElement) {
-                const cellText = normalizePromptCandidateText(cleanBoundedContextNodeText(cell.previousElementSibling));
-                if (cellText) {
-                    localBefore.push(cellText);
+            const cell = block.closest('td, th') || (innerControl instanceof Element ? innerControl.closest('td, th') : null);
+            if (cell instanceof HTMLTableCellElement) {
+                let prevCell = cell.previousElementSibling;
+                while (prevCell instanceof HTMLTableCellElement) {
+                    const cellText = normalizePromptCandidateText(cleanBoundedContextNodeText(prevCell))
+                        || normalizePromptLikeText(cleanBoundedContextNodeText(prevCell));
+                    if (cellText && !isPromptNoiseText(cellText) && !isGenericQuestionInstructionText(cellText)) {
+                        localBefore.unshift(cellText);
+                        break;
+                    }
+                    prevCell = prevCell.previousElementSibling;
+                }
+            }
+        }
+
+        if (localBefore.length === 0 && problemScope instanceof HTMLElement) {
+            const controlId = String(firstOptForAnchor?.inputId || innerControl?.id || '').trim();
+            if (controlId) {
+                const explicitLabel = problemScope.querySelector('label[for="' + escapeSelector(controlId) + '"]');
+                if (explicitLabel instanceof HTMLElement && !block.contains(explicitLabel)) {
+                    const lblText = normalizePromptCandidateText(cleanBoundedContextNodeText(explicitLabel))
+                        || normalizePromptLikeText(cleanBoundedContextNodeText(explicitLabel));
+                    if (lblText && !isPromptNoiseText(lblText) && !isGenericQuestionInstructionText(lblText)) {
+                        localBefore.push(lblText);
+                    }
                 }
             }
         }
@@ -5392,8 +5770,13 @@
                         expectedInputCount,
                     );
                 }
-                const promptAnchor = getElementByPath(root, first?.inputPath || first?.dragAnswerPath || first?.dragCellPath || '')
+                const rawPromptAnchor = getElementByPath(root, first?.inputPath || first?.dragAnswerPath || first?.dragCellPath || '')
                     || groupRoot;
+                const isMultiRowTableGroup = String(first?.groupKey || '').startsWith('table:')
+                    && new Set(groupOptions.map((o) => (o?.inputPath ? getElementByPath(root, o.inputPath)?.closest?.('tr') : null)).filter(Boolean)).size >= 2;
+                const promptAnchor = (isMultiRowTableGroup && rawPromptAnchor instanceof Element && rawPromptAnchor.closest('table'))
+                    ? rawPromptAnchor.closest('table')
+                    : rawPromptAnchor;
                 const promptAnswerTexts = groupOptions
                     .map((option) => sanitizeAnswerText(option.answerText))
                     .filter(Boolean);
@@ -5410,7 +5793,8 @@
                 const videoErrorsPrompt = getVideoErrorsAppData(groupRoot) ? getVideoErrorsAppPrompt(groupRoot) : '';
                 const isVideoErrorsGroup = groupOptions.length > 0 && groupOptions.every((option) => option.inputType === 'video-errors');
                 const isPureTextGroup = groupOptions.length > 0 && groupOptions.every((option) => option.inputType === 'text');
-                const prompt = sanitizeQuestionPromptText(
+                const isSelectGroup = groupOptions.length > 0 && groupOptions.every((option) => option.inputType === 'select');
+                let prompt = sanitizeQuestionPromptText(
                     (getMatchingTableData(groupRoot) ? getMatchingTablePrompt(groupRoot) : '')
                         || videoErrorsPrompt
                         || inlineInputPrompt
@@ -5420,6 +5804,41 @@
                         || fallbackPrompt,
                     promptAnswerTexts,
                 );
+                if ((!prompt || prompt.length < 4) && (isPureTextGroup || isSelectGroup) && !inlineInputPrompt) {
+                    const rescueAnchorBlock = (
+                        promptAnchor instanceof HTMLElement
+                            ? promptAnchor.closest('.wrapper-problem-response, .inputtype.option-input, td, th')
+                            : null
+                    ) || groupRoot;
+                    const rescueCtx = extractBoundedTextInputContext(rescueAnchorBlock, groupOptions);
+                    const rescueParts = [];
+                    const cleanRescuePart = (val) => collapseWhitespace(String(val || '').replace(/^[\s—–\-:]+/, ''));
+                    const pushRescuePart = (val) => {
+                        const cleaned = cleanRescuePart(val);
+                        if (!cleaned) return;
+                        const normVal = normalizeText(cleaned);
+                        if (!normVal) return;
+                        if (rescueParts.some((p) => normalizeText(p).includes(normVal))) return;
+                        if (rescueParts.length === 1 && normVal.includes(normalizeText(rescueParts[0]))) {
+                            rescueParts[0] = cleaned;
+                            return;
+                        }
+                        rescueParts.push(cleaned);
+                    };
+                    if (rescueCtx.stemText) {
+                        pushRescuePart(rescueCtx.stemText);
+                    }
+                    if (rescueCtx.localText) {
+                        pushRescuePart(rescueCtx.localText);
+                    }
+                    let rescued = collapseWhitespace(rescueParts.join(' — '));
+                    if (!rescued) {
+                        rescued = getAdjacentOpeneduContextPrompt(root);
+                    }
+                    if (rescued) {
+                        prompt = sanitizeQuestionPromptText(rescued, promptAnswerTexts);
+                    }
+                }
 
                 const scopedDomId = baseDomId + '::' + String(groupId || groupIndex);
                 const locationBucket = Math.round(((groupRoot.getBoundingClientRect().top || root.getBoundingClientRect().top || 0)) / 12);
@@ -5552,7 +5971,7 @@
             return Object.assign(question, enrichQuestionForV2(question));
         });
         for (const container of document.querySelectorAll('.problems-wrapper, [data-problem-id]')) {
-            if (isLoadingAdvApp(container)) {
+            if (isLoadingAdvApp(container) || hasUnmountedKnownAdvAppSpinner(container)) {
                 continue;
             }
             globalThis.ParamExtOpeneduUnknownCapture?.inspectParsed(container, parsedQuestions.filter(q => container === q.root || container.contains(q.root)), settings?.backend?.openedu);
@@ -6112,6 +6531,33 @@
             }
         }
 
+        const cardItems = block.querySelectorAll('.card-item');
+        for (const cardItem of cardItems) {
+            if (!(cardItem instanceof HTMLElement)) {
+                continue;
+            }
+            const cardInput = cardItem.querySelector('input[type="checkbox"], input[type="radio"]');
+            if (!(cardInput instanceof HTMLInputElement)) {
+                continue;
+            }
+            const cardText = normalizeText(getCardItemOptionText(cardItem, null, cardInput));
+            if (cardText && cardText === expectedText) {
+                return cardInput;
+            }
+        }
+
+        const tableInputs = block.querySelectorAll('table input[type="checkbox"], table input[type="radio"]');
+        for (let tidx = 0; tidx < tableInputs.length; tidx += 1) {
+            const tableInput = tableInputs[tidx];
+            if (!(tableInput instanceof HTMLInputElement)) {
+                continue;
+            }
+            const tableText = normalizeText(getTableControlAnswerText(block, tableInput, tidx));
+            if (tableText && tableText === expectedText) {
+                return tableInput;
+            }
+        }
+
         return null;
     }
 
@@ -6166,6 +6612,9 @@
         if (!(input instanceof HTMLInputElement)) {
             return;
         }
+        if (input.disabled) {
+            return;
+        }
 
         if (input.checked === checked) {
             return;
@@ -6175,6 +6624,18 @@
         // activation changes the property and emits the expected events once.
         // It also respects disabled controls instead of editing a closed problem.
         input.click();
+        if (input.checked === checked) {
+            return;
+        }
+
+        // Fallback for custom styled checkbox wrappers (e.g. label.checkbox-label
+        // or .card-item) where click handling is bound to the wrapping/associated label.
+        const doc = input.ownerDocument || document;
+        const associatedLabel = (input.id ? doc.querySelector('label[for="' + escapeSelector(input.id) + '"]') : null)
+            || input.closest('label');
+        if (associatedLabel instanceof HTMLElement) {
+            associatedLabel.click();
+        }
     }
 
     function dispatchAnswerMutationEvents(element) {
@@ -6358,7 +6819,12 @@
         const normalized = typeof openeduShared.normalizeMatchingText === 'function'
             ? openeduShared.normalizeMatchingText(decoded)
             : normalizeText(decoded);
-        return normalizeText(String(normalized || '').replace(/[«»“”„"']/g, '').replace(/\s*[:/|]\s*/g, ': '));
+        return normalizeText(
+            String(normalized || '')
+                .replace(/[«»“”„"']/g, '')
+                .replace(/\s*[:/|]\s*/g, ': ')
+                .replace(/(?::\s*){2,}/g, ': ')
+        );
     }
 
     function matchingTargetMatchesImportedText(target, rawText) {
@@ -6366,15 +6832,30 @@
         if (!expected) {
             return true;
         }
+        const loose = (val) => String(normalizeMatchingTargetKey(val) || '')
+            .replace(/[.,;!?…—–-]+/g, ' ')
+            .replace(/(?::\s*){2,}/g, ': ')
+            .replace(/\s+/g, ' ')
+            .trim();
+        const expectedLoose = loose(rawText);
 
-        const variants = [
+        const rowOnly = target?.cellLabel && String(target.cellLabel).includes(' / ')
+            ? String(target.cellLabel).split(' / ')[0].trim()
+            : '';
+        const rawVariants = [
             target?.answerText,
+            target?.answerText && typeof normalizeQuestionOptionText === 'function' ? normalizeQuestionOptionText(target.answerText) : '',
+            target?.answerText && typeof sanitizeAnswerText === 'function' ? sanitizeAnswerText(target.answerText) : '',
             target?.answerTitle,
             target?.cellLabel,
-            [target?.cellLabel, target?.answerTitle].filter(Boolean).join(': ')
-        ].map((value) => normalizeMatchingTargetKey(value)).filter(Boolean);
+            [target?.cellLabel, target?.answerTitle].filter(Boolean).join(': '),
+            rowOnly && target?.answerTitle ? (rowOnly + ': ' + target.answerTitle) : ''
+        ].filter(Boolean);
 
-        return variants.some((value) => value === expected);
+        return rawVariants.some((value) => (
+            normalizeMatchingTargetKey(value) === expected
+            || (expectedLoose && loose(value) === expectedLoose)
+        ));
     }
 
     function getMatchingCellInfo(initialData, cellId) {
@@ -6690,16 +7171,23 @@
         const itemSelector = '.conf-item[id], .answer[id], [data-problem-type="answer"][id]';
         if (mode === 'set-all' && bank instanceof HTMLElement) {
             const targetByAnswerId = new Map(targets.map((t) => [String(t.answerId || ''), String(t.cellId || '')]));
-            matchingData.app.querySelectorAll('table td[id] .conf-item[id], table td[id] .answer[id], table td[id] [data-problem-type="answer"][id]').forEach((item) => {
-                if (!(item instanceof HTMLElement)) {
-                    return;
-                }
-                const currentCell = item.closest('td[id]');
-                const expectedCellId = targetByAnswerId.get(String(item.id || ''));
-                if (!expectedCellId || (currentCell && currentCell.id !== expectedCellId)) {
-                    bank.appendChild(item);
-                }
-            });
+            const tableEl = matchingData.app.querySelector('table.conf-table, table.matching-table, table');
+            if (tableEl instanceof HTMLTableElement) {
+                Array.from(tableEl.rows || []).forEach((tr, rowIndex) => {
+                    Array.from(tr.cells || []).forEach((cell, colIndex) => {
+                        const cellId = String(cell.id || '').trim() || ('cell_r' + String(rowIndex) + '_c' + String(colIndex));
+                        cell.querySelectorAll(itemSelector).forEach((item) => {
+                            if (!(item instanceof HTMLElement)) {
+                                return;
+                            }
+                            const expectedCellId = targetByAnswerId.get(String(item.id || ''));
+                            if (!expectedCellId || cellId !== expectedCellId) {
+                                bank.appendChild(item);
+                            }
+                        });
+                    });
+                });
+            }
         }
 
         let movedCount = 0;
@@ -6742,6 +7230,7 @@
             || matchSource === 'course_fallback';
         const normLoose = (val) => String(normalizeMatchingTargetKey(val) || '')
             .replace(/[.,;!?…—–-]+/g, ' ')
+            .replace(/(?::\s*){2,}/g, ': ')
             .replace(/\s+/g, ' ')
             .trim();
 
@@ -6753,6 +7242,18 @@
         const byAnswerTitle = new Map();
         const duplicateAnswerTitles = new Set();
         const uniqueCellIds = new Set();
+
+        const addToIndex = (map, key, item) => {
+            if (!key) return;
+            let list = map.get(key);
+            if (!list) {
+                list = [];
+                map.set(key, list);
+            }
+            if (!list.includes(item)) {
+                list.push(item);
+            }
+        };
 
         candidates.forEach((candidate) => {
             const cellId = String(candidate.cellId || '').trim();
@@ -6768,31 +7269,27 @@
             item.cellLabel = String(candidate.cellLabel || '').trim();
             byKey.set('match:' + cellId + ':' + answerId, item);
 
-            const textKey = normalizeMatchingTargetKey(answerText);
-            if (!byText.has(textKey)) byText.set(textKey, []);
-            byText.get(textKey).push(item);
+            const normalizedOptionVariant = typeof normalizeQuestionOptionText === 'function'
+                ? normalizeQuestionOptionText(answerText)
+                : '';
+            const sanitizedVariant = typeof sanitizeAnswerText === 'function'
+                ? sanitizeAnswerText(answerText)
+                : '';
+            const textVariants = [
+                answerText,
+                item.cellLabel && item.answerTitle ? (item.cellLabel + ': ' + item.answerTitle) : '',
+                normalizedOptionVariant,
+                sanitizedVariant
+            ].filter(Boolean);
 
-            const pairKey = item.cellLabel && item.answerTitle
-                ? normalizeMatchingTargetKey(item.cellLabel + ': ' + item.answerTitle)
-                : textKey;
-            if (pairKey && pairKey !== textKey) {
-                if (!byText.has(pairKey)) byText.set(pairKey, []);
-                byText.get(pairKey).push(item);
-            }
-
-            const loosePairKey = normLoose(item.cellLabel && item.answerTitle ? (item.cellLabel + ': ' + item.answerTitle) : answerText);
-            if (loosePairKey) {
-                if (!byTextLoose.has(loosePairKey)) byTextLoose.set(loosePairKey, []);
-                byTextLoose.get(loosePairKey).push(item);
-            }
+            textVariants.forEach((variant) => {
+                addToIndex(byText, normalizeMatchingTargetKey(variant), item);
+                addToIndex(byTextLoose, normLoose(variant), item);
+            });
 
             if (item.cellLabel && item.cellLabel.includes(' / ') && item.answerTitle) {
                 const rowOnly = item.cellLabel.split(' / ')[0].trim();
-                const rowLooseKey = normLoose(rowOnly + ': ' + item.answerTitle);
-                if (rowLooseKey) {
-                    if (!byRowLoose.has(rowLooseKey)) byRowLoose.set(rowLooseKey, []);
-                    byRowLoose.get(rowLooseKey).push(item);
-                }
+                addToIndex(byRowLoose, normLoose(rowOnly + ': ' + item.answerTitle), item);
             }
 
             const answerTitleKey = normalizeMatchingTargetKey(item.answerTitle);
@@ -7023,11 +7520,13 @@
             ? Object.fromEntries(Object.entries(nextAnswer).map(([cellId, ids]) => [cellId, ids[0] || '']))
             : nextAnswer;
 
+        const isSinglePerCellVisual = isSingleStringFormat
+            || Boolean(matchingData.isLegacy && matchingData.app?.querySelector?.('.conf-all-answers.ones'));
         setNativeInputValue(matchingData.input, JSON.stringify({ answer: serializedAnswer }));
         matchingData.input.dispatchEvent(new Event('input', { bubbles: true }));
         matchingData.input.dispatchEvent(new Event('change', { bubbles: true }));
         matchingData.input.dispatchEvent(new Event('blur', { bubbles: true }));
-        const visualSynced = syncMatchingTableVisualAnswers(matchingData, targets, mode, isSingleStringFormat);
+        const visualSynced = syncMatchingTableVisualAnswers(matchingData, targets, mode, isSinglePerCellVisual);
         const persistedParsed = parseOpenEduDataLiteral(matchingData.input.value || '');
         const persisted = persistedParsed && typeof persistedParsed === 'object' && persistedParsed.answer && typeof persistedParsed.answer === 'object'
             ? persistedParsed.answer
@@ -11411,6 +11910,21 @@
                         return;
                     }
                 }
+            }
+        });
+
+        document.addEventListener('visibilitychange', () => {
+            const now = Date.now();
+            tickAllAdvAppLoadingTimers(now);
+            if (isDocumentHidden(document)) {
+                return;
+            }
+            if (hasAnyLoadingAdvApp(now)) {
+                advAppResyncAttempts = 0;
+                advAppTimeoutFallbackScheduled = false;
+                scheduleAdvAppResync('visibility-visible');
+            } else if (document.querySelector('.adv-app') && lastParsedQuestionCount === 0) {
+                scheduleCycle(true, 'visibility-visible', { allowNetwork: true });
             }
         });
 

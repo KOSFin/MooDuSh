@@ -180,7 +180,7 @@
             promptPreview: '', sanitizedDom: JSON.stringify(snapshot.tree), structureSummary: snapshot.structureSummary
         }, config);
     }
-    const MAX_ADV_APP_LOAD_WAIT_MS = 12000;
+    const MAX_ADV_APP_LOAD_WAIT_MS = 20000;
     const loadingSeenAt = root.__PARAMEXT_ADV_APP_LOADING_SEEN || (root.__PARAMEXT_ADV_APP_LOADING_SEEN = new WeakMap());
 
     function isNodeVisiblyDisplayed(node, stopAt) {
@@ -213,12 +213,60 @@
         return true;
     }
 
+    function isDocumentHidden(node) {
+        const doc = node?.ownerDocument || (typeof document !== 'undefined' ? document : null);
+        return String(doc?.visibilityState || 'visible').toLowerCase() === 'hidden';
+    }
+
+    function advanceAdvAppLoadingTimer(app, now) {
+        const hidden = isDocumentHidden(app);
+        let state = loadingSeenAt.get(app);
+        if (!state || typeof state !== 'object') {
+            if (typeof state === 'number') {
+                state = { visibleElapsedMs: Math.max(0, now - state), lastTickAt: now, wasVisible: !hidden };
+            } else {
+                state = { visibleElapsedMs: 0, lastTickAt: now, wasVisible: !hidden };
+            }
+            loadingSeenAt.set(app, state);
+            return state;
+        }
+        const delta = Math.max(0, now - state.lastTickAt);
+        if (state.wasVisible && !hidden) {
+            state.visibleElapsedMs += delta;
+        }
+        state.lastTickAt = now;
+        state.wasVisible = !hidden;
+        return state;
+    }
+
+    function isMatchingTableVueDropCell(cell) {
+        if (!cell || cell.nodeType !== 1 || !/^(?:TD|TH)$/.test(cell.tagName || '')) return false;
+        const cl = cell.classList;
+        if (cl && (cl.contains('conf-header') || cl.contains('conf-text'))) return false;
+        if (
+            (cl && (cl.contains('conf-answers-place') || cl.contains('conf-inputable') || cl.contains('input-place')))
+            || cell.getAttribute?.('data-problem-type') === 'answers'
+        ) {
+            return true;
+        }
+        const cellId = String(cell.id || '').trim();
+        if (cellId) {
+            if (cellId.startsWith('id_')) return true;
+            if (!(cl && cl.contains('bg-grey-1')) && !cell.querySelector?.('.answer:not([id])')) return true;
+        }
+        if ((cl && cl.contains('bg-grey-1')) || cell.querySelector?.('.answer:not([id])')) return false;
+        const clone = cell.cloneNode(true);
+        clone.querySelectorAll?.('.answer[id], [data-problem-type="answer"][id]').forEach((n) => n.remove());
+        return String(clone.textContent || '').replace(/\s+/g, ' ').trim() === '';
+    }
+
     function isAdvAppMounted(app) {
         const dataType = String(app.getAttribute?.('data-type') || '').trim();
         if (dataType === 'MatchingTableVueApp') {
+            const hasDropCell = Array.from(app.querySelectorAll?.('table.matching-table td') || []).some(isMatchingTableVueDropCell);
             if (
-                app.querySelector('table.matching-table td[id^="id_"], table.matching-table td.conf-answers-place[id]')
-                && app.querySelector('.answers .answer[id], td[id] .answer[id], [data-problem-type="answer"][id]')
+                hasDropCell
+                && app.querySelector('.answers .answer[id], td .answer[id], [data-problem-type="answer"][id]')
             ) {
                 return true;
             }
@@ -228,6 +276,24 @@
             return Boolean(app.querySelector('.video-error, .video-errors-find-block, .add-error-button, .error-time-input'));
         }
         return Boolean(app.querySelector('table.matching-table, table.drag-table, table.conf-table, .dragAnswer, input:not([type="hidden"]), select, textarea, canvas, [draggable="true"]'));
+    }
+
+    function isUnmountedKnownAdvAppWithSpinner(app) {
+        if (!app || typeof app.matches !== 'function' || !app.matches('.adv-app')) return false;
+        const dataType = String(app.getAttribute('data-type') || '').trim();
+        if (dataType !== 'MatchingTableVueApp' && dataType !== 'VideoErrorsApp') return false;
+        if (isAdvAppMounted(app)) return false;
+        const spinners = Array.from(app.querySelectorAll('.loadingspinner, .initial-load-spinner'));
+        return spinners.some((spinner) => isNodeVisiblyDisplayed(spinner, app));
+    }
+
+    function hasUnmountedKnownAdvAppSpinner(el) {
+        if (!el || typeof el.querySelectorAll !== 'function') return false;
+        if (typeof el.matches === 'function' && el.matches('.adv-app') && isUnmountedKnownAdvAppWithSpinner(el)) return true;
+        if (Array.from(el.querySelectorAll('.adv-app')).some(isUnmountedKnownAdvAppWithSpinner)) return true;
+        const boundary = typeof el.closest === 'function' ? el.closest('.problem, .problems-wrapper, [data-problem-id]') : null;
+        if (boundary && boundary !== el && Array.from(boundary.querySelectorAll('.adv-app')).some(isUnmountedKnownAdvAppWithSpinner)) return true;
+        return false;
     }
 
     function hasLoadingAdvApp(el, now = Date.now()) {
@@ -246,12 +312,8 @@
                 loadingSeenAt.delete(app);
                 return false;
             }
-            let firstSeen = loadingSeenAt.get(app);
-            if (typeof firstSeen !== 'number') {
-                firstSeen = now;
-                loadingSeenAt.set(app, firstSeen);
-            }
-            if ((now - firstSeen) >= MAX_ADV_APP_LOAD_WAIT_MS) {
+            const state = advanceAdvAppLoadingTimer(app, now);
+            if (state.visibleElapsedMs >= MAX_ADV_APP_LOAD_WAIT_MS) {
                 return false;
             }
             return true;
@@ -263,12 +325,12 @@
         return false;
     }
     function inspectParsed(el, questions, config) {
-        if (!el || hasLoadingAdvApp(el)) return;
+        if (!el || hasLoadingAdvApp(el) || hasUnmountedKnownAdvAppSpinner(el)) return;
         if (!questions?.length || questions.every(q => !q.options?.length)) {
             if (el.querySelector('input,select,textarea,iframe,canvas')) capture(el, 'parse_failed', config);
         } else for (const q of questions) {
             if (Number(q.parseConfidence) < 0.55) {
-                if (hasLoadingAdvApp(q.root || el)) continue;
+                if (hasLoadingAdvApp(q.root || el) || hasUnmountedKnownAdvAppSpinner(q.root || el)) continue;
                 capture(q.root || el, 'low_confidence', config);
             }
         }
