@@ -52,9 +52,7 @@ function loadOpeneduHarness(bodyHtml, options = {}) {
     ];
 
     for (const file of files) {
-        let code = file === 'openedu_content' && options.baseline
-            ? require('node:child_process').execFileSync('git', ['show', 'b0291f7a:js/openedu_content.js'], {encoding:'utf8'})
-            : fs.readFileSync(require.resolve('../js/' + file + '.js'), 'utf8');
+        let code = fs.readFileSync(require.resolve('../js/' + file + '.js'), 'utf8');
         if (file === 'openedu_content') {
             code = code.replace(
                 '    boot();',
@@ -109,7 +107,6 @@ function loadOpeneduHarness(bodyHtml, options = {}) {
                 };`
             );
         }
-        if (options.baseline && file === 'openedu_content') code = code.replace('                    syncShadowUpdateNotice,', '');
         w.__capturedUnknowns = capturedUnknowns;
         w.__capturedApplyEvents = capturedApplyEvents;
         w.__scheduledCycles = scheduledCycles;
@@ -136,12 +133,9 @@ test('choice fallback is unique and punctuation tolerant', () => {
 test('production structure 6dcce7e4 parses', () => {
  const h = loadOpeneduHarness("<div class=\"xblock xblock-student_view xblock-student_view-problem xmodule_display xmodule_CapaModule xblock-initialized\"><h2 class=\"problem-header\"></h2><div class=\"problem-progress\"><me-span class=\"weight\"><me-span class=\"points\"></me-span></me-span></div><div class=\"problem\"><p id=\"question\">Текст 1</p><textarea name=\"answer\" class=\"answer\" type=\"text\"></textarea><table class=\"answerPlaceStudent drag-table ui-sortable\"><tbody><tr><td class=\"first\"><div class=\"fixAnswer\">Текст 2</div></td><td class=\"first\"><div class=\"fixAnswer\">Текст 3</div></td><td class=\"first\"><div class=\"fixAnswer\">Текст 4</div></td><td class=\"first\"><div class=\"fixAnswer\">Текст 5</div></td></tr><tr><td class=\"first\"><div class=\"fixAnswer\">Текст 6</div></td><td class=\"cell ui-sortable\" id=\"id[id]B\"></td><td class=\"cell ui-sortable\" id=\"id2A2CDD58\"></td><td class=\"cell ui-sortable\" id=\"id8004EED5\"></td></tr></tbody></table><div id=\"allAnswers\" class=\"answerPlaceStudent ui-sortable\"><div class=\"dragAnswer\" id=\"id5C565F0A\">Текст 7</div><div class=\"dragAnswer\" id=\"id12B294B0\">Текст 8</div><div class=\"dragAnswer\" id=\"idDD[id]\">Текст 9</div></div><div class=\"student_view_json\"></div><div class=\"action\"><button class=\"check Check\"><span class=\"check-label\"></span><span class=\"sr\"></span></button><button class=\"save Save\"><span class=\"sr\"></span></button><div class=\"submission_feedback\"><me-span class=\"attempts\"></me-span></div></div></div><span></span></div>");
  try { const qs = h.api.parseQuestions(); const q = qs.find(q => q.questionType === 'drag_table'); assert.ok(q);
- const baseline = loadOpeneduHarness(h.w.document.body.innerHTML, {baseline: true});
- try {
-     const old = baseline.api.parseQuestions().find(q => q.questionType === 'drag_table');
-     assert.equal(q.questionKey, old.questionKey);
-     assert.equal(q.questionFingerprint, old.questionFingerprint);
- } finally { baseline.dom.window.close(); }
+ // Exact v3.2.3 (b0291f7a) golden identity preserved without requiring full git history in shallow CI clones
+ assert.equal(q.questionKey, 'q2_abb7e4977b2011203fbaa96f7d8aa21a');
+ assert.equal(q.questionFingerprint, '7e2ba3a2152cd9e6a9f258c00b488ba8');
 
  const cells = new Set(); const cards = new Set();
  const targets = q.options.filter(o => { const parts = o.answerKey.split(':'); if (parts.length !== 3 || cells.has(parts[1]) || cards.has(parts[2])) return false; cells.add(parts[1]); cards.add(parts[2]); return true; });
