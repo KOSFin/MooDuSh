@@ -1332,41 +1332,34 @@ class Database:
 
     async def _backfill_prompt_norms(self) -> None:
         assert self.pool is not None
-        async with self.pool.acquire() as conn, conn.transaction():
-            await conn.execute("SET LOCAL lock_timeout = '1000ms'")
-            # Reset broken values left by the old SQL backfill (Cyrillic was
-            # stripped, leaving whitespace-only strings like ' ').
-            await conn.execute(
-                """
-                UPDATE openedu_questions
-                SET prompt_norm = ''
-                WHERE prompt_norm != '' AND btrim(prompt_norm) = ''
-                """
-            )
-
+        async with self.pool.acquire() as conn:
+            # Include whitespace-only values produced by the old SQL backfill.
+            # Read and normalize before opening the short write transaction.
             rows = await conn.fetch(
-                "SELECT test_key, question_key, prompt FROM openedu_questions WHERE prompt_norm = '' AND prompt != ''"
+                """
+                SELECT test_key, question_key, prompt, prompt_norm
+                FROM openedu_questions
+                WHERE (prompt_norm = '' AND prompt != '')
+                   OR (prompt_norm != '' AND btrim(prompt_norm) = '')
+                LIMIT 5000
+                """
             )
-            if not rows:
-                return
-
-            updates = [
-                (normalize_prompt(row['prompt']), row['test_key'], row['question_key'])
-                for row in rows
-            ]
-            # Filter out rows where normalization yields empty string.
-            updates = [u for u in updates if u[0]]
-
+            updates = []
+            for row in rows:
+                prompt_norm = normalize_prompt(row['prompt'])
+                if prompt_norm or row['prompt_norm']:
+                    updates.append((prompt_norm, row['test_key'], row['question_key']))
             if updates:
-                await conn.executemany(
-                    "UPDATE openedu_questions SET prompt_norm = $1 WHERE test_key = $2 AND question_key = $3",
-                    updates,
-                )
+                async with conn.transaction():
+                    await conn.execute("SET LOCAL lock_timeout = '1000ms'")
+                    await conn.executemany(
+                        "UPDATE openedu_questions SET prompt_norm = $1 WHERE test_key = $2 AND question_key = $3",
+                        updates,
+                    )
 
     async def _backfill_question_fingerprints(self) -> None:
         assert self.pool is not None
-        async with self.pool.acquire() as conn, conn.transaction():
-            await conn.execute("SET LOCAL lock_timeout = '1000ms'")
+        async with self.pool.acquire() as conn:
             rows = await conn.fetch(
                 """
                 SELECT
@@ -1380,6 +1373,7 @@ class Database:
                     AND s.question_key = q.question_key
                 WHERE q.question_fingerprint = ''
                 GROUP BY q.test_key, q.question_key, q.prompt
+                LIMIT 5000
                 """
             )
             if not rows:
@@ -1396,10 +1390,12 @@ class Database:
                 updates.append((fingerprint, row['test_key'], row['question_key']))
 
             if updates:
-                await conn.executemany(
-                    "UPDATE openedu_questions SET question_fingerprint = $1 WHERE test_key = $2 AND question_key = $3",
-                    updates,
-                )
+                async with conn.transaction():
+                    await conn.execute("SET LOCAL lock_timeout = '1000ms'")
+                    await conn.executemany(
+                        "UPDATE openedu_questions SET question_fingerprint = $1 WHERE test_key = $2 AND question_key = $3",
+                        updates,
+                    )
 
     async def _sanitize_openedu_questions(self, limit: int = 10000) -> int:
         assert self.pool is not None
@@ -1517,8 +1513,7 @@ class Database:
 
     async def _backfill_answer_norms(self) -> None:
         assert self.pool is not None
-        async with self.pool.acquire() as conn, conn.transaction():
-            await conn.execute("SET LOCAL lock_timeout = '1000ms'")
+        async with self.pool.acquire() as conn:
             rows = await conn.fetch(
                 """
                 SELECT test_key, question_key, answer_key, answer_text
@@ -1541,14 +1536,16 @@ class Database:
                     )
                 )
             if updates:
-                await conn.executemany(
-                    """
-                    UPDATE openedu_answer_stats
-                    SET answer_norm = $1
-                    WHERE test_key = $2 AND question_key = $3 AND answer_key = $4
-                    """,
-                    updates,
-                )
+                async with conn.transaction():
+                    await conn.execute("SET LOCAL lock_timeout = '1000ms'")
+                    await conn.executemany(
+                        """
+                        UPDATE openedu_answer_stats
+                        SET answer_norm = $1
+                        WHERE test_key = $2 AND question_key = $3 AND answer_key = $4
+                        """,
+                        updates,
+                    )
 
     def _pick_answer_text(self, current: str, candidate: str) -> str:
         current_text = sanitize_answer_text(current)
@@ -2223,10 +2220,12 @@ class Database:
         )
 
         async with self.pool.acquire() as conn:
-            if await conn.fetchrow("SELECT 1 FROM openedu_attempts WHERE fingerprint = $1", fingerprint):
+            if fingerprint and await conn.fetchrow(
+                "SELECT 1 FROM openedu_attempts WHERE fingerprint = $1 AND fingerprint != ''", fingerprint,
+            ):
                 return
             async with conn.transaction():
-                if not await conn.fetchval(
+                if fingerprint and not await conn.fetchval(
                     "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
                     'openedu_attempt:' + fingerprint,
                 ):
@@ -2780,7 +2779,9 @@ class Database:
         )
 
         async with self.pool.acquire() as conn:
-            if await conn.fetchrow("SELECT 1 FROM openedu_v2_attempts WHERE fingerprint = $1", fingerprint):
+            if fingerprint and await conn.fetchrow(
+                "SELECT 1 FROM openedu_v2_attempts WHERE fingerprint = $1 AND fingerprint != ''", fingerprint,
+            ):
                 return {'accepted': 0, 'quarantined': 0, 'duplicate': 1}
             prepared_questions = []
             actor_hash = hashlib.sha256(actor_key.encode('utf-8')).hexdigest()
@@ -2856,7 +2857,7 @@ class Database:
                 async with conn.transaction():
                     # The partial unique index is on fingerprint alone, across all tests.
                     # Never wait for an uncommitted duplicate's index tuple.
-                    if not await conn.fetchval(
+                    if fingerprint and not await conn.fetchval(
                         "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
                         'openedu_v2_attempt:' + fingerprint,
                     ):

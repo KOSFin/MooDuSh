@@ -169,3 +169,102 @@ def test_candidate_placeholder_alignment():
             candidates.append(sql)
             assert set(map(int, re.findall(r'\$(\d+)', sql))) == set(range(1, len(node.args)))
     assert len(candidates) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('version', ['v1', 'v2'])
+async def test_empty_fingerprint_skips_duplicate_arbitration(monkeypatch, version):
+    conn = FakeConnection()
+    db = Database()
+    db.pool = FakePool(conn)
+    monkeypatch.setattr(db, '_compute_attempt_fingerprint', lambda *args, **kwargs: '')
+    request = payload()
+    request['questions'] = []
+    method = db.upsert_openedu_v2_attempt if version == 'v2' else db.upsert_openedu_attempt
+    result = await method(request)
+    assert not any('SELECT 1 FROM openedu' in sql for sql, _ in conn.fetchrowed)
+    assert not any('pg_try_advisory_xact_lock' in sql for sql, _ in conn.fetchvaled)
+    table = 'openedu_v2_attempts' if version == 'v2' else 'openedu_attempts'
+    assert any('INSERT INTO '+table in sql for sql, _ in conn.fetchvaled)
+    if version == 'v2':
+        assert result['duplicate'] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('method,table', [
+    ('upsert_openedu_attempt', 'openedu_attempts'),
+    ('upsert_openedu_v2_attempt', 'openedu_v2_attempts'),
+])
+async def test_precheck_explicitly_matches_partial_index(method, table):
+    conn = FakeConnection(lambda op, sql, args: {'exists': 1} if op == 'fetchrow' else None)
+    db = Database()
+    db.pool = FakePool(conn)
+    await getattr(db, method)(payload())
+    assert conn.fetchrowed[0][0] == f"SELECT 1 FROM {table} WHERE fingerprint = $1 AND fingerprint != ''"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('method,normalizer,row', [
+    ('_backfill_prompt_norms', 'normalize_prompt',
+     {'test_key': 't', 'question_key': 'q', 'prompt': 'Текст вопроса', 'prompt_norm': ''}),
+    ('_backfill_question_fingerprints', 'compute_question_fingerprint',
+     {'test_key': 't', 'question_key': 'q', 'prompt': 'Текст вопроса', 'answer_texts': ['Ответ']}),
+    ('_backfill_answer_norms', 'normalize_answer_text',
+     {'test_key': 't', 'question_key': 'q', 'answer_key': 'a', 'answer_text': 'Ответ'}),
+])
+@pytest.mark.parametrize('mode', ['empty', 'update', 'unchanged'])
+async def test_backfill_prepares_outside_short_transaction(monkeypatch, method, normalizer, row, mode):
+    conn = StatefulConnection()
+    original_handler = conn._handler
+
+    def handler(op, sql, args):
+        if op == 'fetch':
+            assert not conn.active
+            assert 'LIMIT 5000' in sql
+            return [] if mode == 'empty' else [row]
+        if op == 'execute':
+            assert conn.active
+        return original_handler(op, sql, args)
+
+    conn._handler = handler
+    batches = []
+
+    async def batch(sql, rows):
+        assert conn.active
+        assert sql.strip().startswith('UPDATE ')
+        batches.append((sql, rows))
+
+    def normalize(*args):
+        assert not conn.active
+        return '' if mode == 'unchanged' else 'normalized'
+
+    monkeypatch.setattr('app.database.'+normalizer, normalize)
+    monkeypatch.setattr(conn, 'executemany', batch)
+    db = Database()
+    db.pool = FakePool(conn)
+    await getattr(db, method)()
+    assert conn.begins == (1 if mode == 'update' else 0)
+    assert len(batches) == (1 if mode == 'update' else 0)
+    if batches:
+        assert batches[0][1][0][0] == 'normalized'
+    assert not conn.active
+
+
+@pytest.mark.asyncio
+async def test_backfill_resets_legacy_whitespace_prompt_norm():
+    conn = StatefulConnection()
+    conn._handler = lambda op, sql, args: [
+        {'test_key': 't', 'question_key': 'q', 'prompt': '', 'prompt_norm': ' '},
+    ] if op == 'fetch' else None
+    batches = []
+
+    async def batch(sql, rows):
+        assert conn.active
+        batches.extend(rows)
+
+    conn.executemany = batch
+    db = Database()
+    db.pool = FakePool(conn)
+    await db._backfill_prompt_norms()
+    assert batches == [('', 't', 'q')]
+    assert not conn.active
