@@ -86,7 +86,7 @@ def test_slow_sql_warning(monkeypatch, caplog):
 def test_fanout_and_group_cleanup_guards():
     import inspect
     query = inspect.getsource(Database.query_openedu_v2_stats)
-    assert query.count('ORDER BY completed_count DESC, updated_at DESC LIMIT 250') == 2
+    assert query.count('ORDER BY completed_count DESC, updated_at DESC LIMIT 250') == 4
     for method in (Database.upsert_openedu_v2_attempt, Database.recover_v2_quarantine):
         source = inspect.getsource(method)
         assert 'incorrect_key_list = [] if is_group_graded else' in source

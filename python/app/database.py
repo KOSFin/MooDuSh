@@ -2223,7 +2223,14 @@ class Database:
         )
 
         async with self.pool.acquire() as conn:
+            if await conn.fetchrow("SELECT 1 FROM openedu_attempts WHERE fingerprint = $1", fingerprint):
+                return
             async with conn.transaction():
+                if not await conn.fetchval(
+                    "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
+                    'openedu_attempt:' + fingerprint,
+                ):
+                    return
                 await conn.execute(
                     """
                     INSERT INTO openedu_tests (test_key, host, path, title, updated_at)
@@ -2775,6 +2782,26 @@ class Database:
         async with self.pool.acquire() as conn:
             if await conn.fetchrow("SELECT 1 FROM openedu_v2_attempts WHERE fingerprint = $1", fingerprint):
                 return {'accepted': 0, 'quarantined': 0, 'duplicate': 1}
+            prepared_questions = []
+            actor_hash = hashlib.sha256(actor_key.encode('utf-8')).hexdigest()
+            for original in ordered_questions:
+                question = dict(original)
+                entries = self._dedupe_v2_answer_entries(
+                    question.get('answers', []), self._pick_answer_text,
+                )
+                prepared = self._prepare_v2_question_for_storage(question, entries, completed=completed)
+                question['prompt'] = prepared['prompt_raw']
+                question['questionType'] = prepared['question_type']
+                reason = self._v2_question_quarantine_reason(
+                    question, prepared['answer_texts'],
+                    prompt_synthesized=prepared['prompt_synthesized'], completed=completed,
+                )
+                question_fp = str(question.get('questionFingerprint') or '') or compute_question_fingerprint(
+                    prepared['prompt_raw'], prepared['answer_texts'],
+                )
+                report = self._safe_json({'question': question, 'client': client, 'actorHash': actor_hash}) if reason else ''
+                prepared_questions.append((question, entries, prepared, reason, question_fp, report))
+
             hierarchy_cache: dict[str, set[tuple[str, ...]]] = {
                 'courses': set(),
                 'chapters': set(),
@@ -2827,6 +2854,13 @@ class Database:
 
             with self._sql_timer("upsert_openedu_v2_attempt_transaction"):
                 async with conn.transaction():
+                    # The partial unique index is on fingerprint alone, across all tests.
+                    # Never wait for an uncommitted duplicate's index tuple.
+                    if not await conn.fetchval(
+                        "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
+                        'openedu_v2_attempt:' + fingerprint,
+                    ):
+                        return {'accepted': 0, 'quarantined': 0, 'duplicate': 1}
                     inserted_attempt = await conn.fetchval(
                         """
                         INSERT INTO openedu_v2_attempts
@@ -2850,35 +2884,19 @@ class Database:
                     if not inserted_attempt:
                         return {'accepted': 0, 'quarantined': 0, 'duplicate': 1}
 
-                    for question in ordered_questions:
+                    for question, raw_answer_entries, prepared_q, quarantine_reason, question_fp, report in prepared_questions:
                         question_key = str(question.get('questionKey') or '').strip()
                         if not question_key:
                             continue
 
                         course = question.get('course') or {}
-                        answers = question.get('answers', [])
-                        raw_answer_entries = self._dedupe_v2_answer_entries(answers, self._pick_answer_text)
-                        prepared_q = self._prepare_v2_question_for_storage(
-                            question,
-                            raw_answer_entries,
-                            completed=completed,
-                        )
                         question_type = prepared_q['question_type']
                         answer_texts = prepared_q['answer_texts']
                         prompt_raw = prepared_q['prompt_raw']
                         prompt_norm = prepared_q['prompt_norm']
                         prompt_synthesized = prepared_q['prompt_synthesized']
-                        question['prompt'] = prompt_raw
-                        question['questionType'] = question_type
-                        quarantine_reason = self._v2_question_quarantine_reason(
-                            question,
-                            answer_texts,
-                            prompt_synthesized=prompt_synthesized,
-                            completed=completed,
-                        )
                         if quarantine_reason:
                             quarantined += 1
-                            actor_hash = hashlib.sha256(actor_key.encode('utf-8')).hexdigest()
                             await conn.execute(
                                 """
                                 INSERT INTO openedu_v2_parse_reports
@@ -2895,7 +2913,7 @@ class Database:
                                 str(client.get('parserVersion') or ''),
                                 str(question.get('parserSource') or ''),
                                 float(question.get('parseConfidence') or 0),
-                                self._safe_json({'question': question, 'client': client, 'actorHash': actor_hash}),
+                                report,
                             )
                             continue
 
@@ -2992,7 +3010,7 @@ class Database:
                             prompt_raw,
                             prompt_norm,
                             question_type,
-                            str(question.get('questionFingerprint') or '') or compute_question_fingerprint(prompt_raw, answer_texts),
+                            question_fp,
                             str(client.get('extensionVersion') or ''),
                             str(client.get('buildId') or ''),
                             str(client.get('parserVersion') or ''),
@@ -3009,13 +3027,30 @@ class Database:
                         verified_contributions += len(verified_increment_keys)
                         stored_selected_key_list = merge_key_order(selected_key_list, list(previous_state['selected_answer_keys'] or []) if previous_state else [])
 
-                        for entry in raw_answer_entries:
+                        answer_rows = []
+                        for entry in sorted(raw_answer_entries, key=lambda entry: entry['answer_key']):
                             selected_inc = 1 if entry['answer_key'] in selected_increment_keys else 0
                             verified_inc = 1 if entry['answer_key'] in verified_increment_keys else 0
                             incorrect_inc = 1 if entry['answer_key'] in incorrect_increment_keys else 0
                             if selected_inc == 0 and verified_inc == 0 and incorrect_inc == 0 and not (is_group_graded and entry['answer_key'] in prev_verified):
                                 continue
-                            await conn.execute(
+                            answer_rows.append((
+                                context['testKey'],
+                                question_key,
+                                entry['answer_key'],
+                                entry['answer_text'],
+                                entry['answer_norm'],
+                                entry['answer_fingerprint'],
+                                str(client.get('extensionVersion') or ''),
+                                str(client.get('buildId') or ''),
+                                str(client.get('parserVersion') or ''),
+                                verified_inc,
+                                incorrect_inc,
+                                selected_inc,
+                                is_group_graded,
+                            ))
+                        if answer_rows:
+                            await conn.executemany(
                                 """
                                 INSERT INTO openedu_v2_answers
                                     (test_key, question_key, answer_key, answer_text, answer_norm, answer_fingerprint,
@@ -3033,19 +3068,7 @@ class Database:
                                               fallback_count = openedu_v2_answers.fallback_count + EXCLUDED.fallback_count,
                                               updated_at = NOW()
                                 """,
-                                context['testKey'],
-                                question_key,
-                                entry['answer_key'],
-                                entry['answer_text'],
-                                entry['answer_norm'],
-                                entry['answer_fingerprint'],
-                                str(client.get('extensionVersion') or ''),
-                                str(client.get('buildId') or ''),
-                                str(client.get('parserVersion') or ''),
-                                verified_inc,
-                                incorrect_inc,
-                                selected_inc,
-                                is_group_graded,
+                                answer_rows,
                             )
 
                         await conn.execute(
@@ -3710,9 +3733,9 @@ class Database:
                                        COALESCE(SUM(a.fallback_count), 0) AS fallback_sum,
                                        q.updated_at
                                 FROM (
-                            SELECT * FROM openedu_v2_questions WHERE course_id = ANY($1::text[]) AND course_id != '' AND question_fingerprint != '' AND question_fingerprint = ANY($2::text[])
+                            (SELECT * FROM openedu_v2_questions WHERE course_id = ANY($1::text[]) AND course_id != '' AND question_fingerprint != '' AND question_fingerprint = ANY($2::text[]) ORDER BY completed_count DESC, updated_at DESC LIMIT 250)
                             UNION ALL
-                            SELECT * FROM openedu_v2_questions WHERE course_id = ANY($1::text[]) AND course_id != '' AND prompt_norm != '' AND md5(prompt_norm) = ANY($4::text[]) AND prompt_norm = ANY($3::text[]) AND NOT (question_fingerprint != '' AND question_fingerprint = ANY($2::text[]))
+                            (SELECT * FROM openedu_v2_questions WHERE course_id = ANY($1::text[]) AND course_id != '' AND prompt_norm != '' AND md5(prompt_norm) = ANY($4::text[]) AND prompt_norm = ANY($3::text[]) AND NOT (question_fingerprint != '' AND question_fingerprint = ANY($2::text[])) ORDER BY completed_count DESC, updated_at DESC LIMIT 250)
                         ) q
                         JOIN openedu_v2_answers a ON a.test_key = q.test_key AND a.question_key = q.question_key
                                 GROUP BY q.course_id, q.test_key, q.question_key, q.question_type, q.question_fingerprint, q.prompt_norm, q.completed_count, q.updated_at

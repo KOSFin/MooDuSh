@@ -39,6 +39,10 @@ class FakeConnection:
                 return res
         return 'OK 1'
 
+    async def executemany(self, sql, args):
+        for row in args:
+            await self.execute(sql, *row)
+
     async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
         self.fetched.append((sql, args))
         if self._handler:
