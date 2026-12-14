@@ -10060,13 +10060,21 @@
     }
 
     let updateNoticeCheckedAt = 0;
-    let updateNoticePending = false;
+    let updateNoticePending = null;
     let cachedUpdateNotice = null;
     let dismissedUpdateVersion = '';
+    let updateNoticeEpoch = 0;
     function normalizeUpdateNoticeVersion(raw) {
         return typeof raw === 'string' || typeof raw === 'number'
             ? String(raw).trim().replace(/^v/i, '')
             : '';
+    }
+    function resetUpdateNoticeCache() {
+        updateNoticeEpoch += 1;
+        updateNoticePending = null;
+        cachedUpdateNotice = null;
+        updateNoticeCheckedAt = 0;
+        shadowStickUI?.setUpdateInfo?.(null);
     }
     async function syncShadowUpdateNotice() {
         const ui = shadowStickUI;
@@ -10079,7 +10087,8 @@
         }
         if (updateNoticePending) return;
         if (typeof notice.checkForExtensionUpdate !== 'function' && typeof notice.checkForUpdate !== 'function') return;
-        updateNoticePending = true;
+        const reqEpoch = updateNoticeEpoch;
+        updateNoticePending = reqEpoch || true;
         try {
             const buildCfg = window.ParamExtBuildConfig || {};
             const info = await (typeof notice.checkForExtensionUpdate === 'function'
@@ -10091,6 +10100,7 @@
                     storage: chrome?.storage?.local
                 })
                 : notice.checkForUpdate());
+            if (reqEpoch !== updateNoticeEpoch) return;
             const infoVer = normalizeUpdateNoticeVersion(info?.latestVersion || info?.version || '');
             const isDismissedInFlight = Boolean(infoVer && dismissedUpdateVersion && dismissedUpdateVersion === infoVer);
             if (!infoVer) {
@@ -10102,8 +10112,15 @@
                 cachedUpdateNotice = isDismissedInFlight ? null : info;
                 if (visible()) ui.setUpdateInfo(cachedUpdateNotice);
             }
-        } catch (_) { updateNoticeCheckedAt = Date.now() - 6 * 60 * 60 * 1000 + 5 * 60 * 1000; }
-        finally { updateNoticePending = false; }
+        } catch (_) {
+            if (reqEpoch !== updateNoticeEpoch) return;
+            updateNoticeCheckedAt = Date.now() - 6 * 60 * 60 * 1000 + 5 * 60 * 1000;
+        }
+        finally {
+            if (reqEpoch === updateNoticeEpoch) {
+                updateNoticePending = null;
+            }
+        }
     }
 
     function ensureShadowStickUI() {
@@ -12312,9 +12329,9 @@
                     || String(previousSettings?.backend?.openedu?.apiToken || '') !== String(settings?.backend?.openedu?.apiToken || '')
                     || String(previousSettings?.openedu?.backendVersion || 'v2') !== String(settings?.openedu?.backendVersion || 'v2');
                 if (backendChanged) {
-                    updateNoticeCheckedAt = 0;
-                    cachedUpdateNotice = null;
+                    resetUpdateNoticeCache();
                     resetRemoteStatsState('backend_settings_changed');
+                    void syncShadowUpdateNotice();
                 }
                 clearSyncBlock();
                 consecutiveCycleFailures = 0;

@@ -979,3 +979,182 @@ test('E2E no-mock integration: real openedu_content.js + moodush_stick_ui.js + m
         openeduDom2.window.close();
     }
 });
+
+test('Race condition: backendChanged during in-flight checkForExtensionUpdate discards stale backend A response and fetches backend B', async () => {
+    const repoRoot = path.join(__dirname, '..');
+    const store = {
+        paramExtPlatformSettingsV2: {
+            activePlatform: 'openedu',
+            onboarding: { privacyAccepted: true, allowTechnicalDataCollection: false, completed: true, moodleOnly: false },
+            backend: {
+                openedu: { apiBaseUrl: 'https://backend-a.example.com/api', apiToken: 'tok-a', requestTimeoutMs: 4000 }
+            },
+            openedu: { mode: 'stick', backendVersion: 'v2' }
+        }
+    };
+    const listeners = new Set();
+    const local = {
+        get(keys, cb) {
+            let value;
+            if (typeof keys === 'string') {
+                value = Object.prototype.hasOwnProperty.call(store, keys) ? { [keys]: store[keys] } : {};
+            } else if (Array.isArray(keys)) {
+                value = {};
+                keys.forEach((k) => {
+                    if (Object.prototype.hasOwnProperty.call(store, k)) value[k] = store[k];
+                });
+            } else {
+                value = Object.assign({}, store);
+            }
+            if (typeof cb === 'function') cb(value);
+            return Promise.resolve(value);
+        },
+        set(values, cb) {
+            const changes = {};
+            Object.keys(values || {}).forEach((k) => {
+                changes[k] = { oldValue: store[k], newValue: values[k] };
+                store[k] = values[k];
+            });
+            if (typeof cb === 'function') cb();
+            if (Object.keys(changes).length > 0) {
+                listeners.forEach((fn) => {
+                    try { fn(changes, 'local'); } catch (_) {}
+                });
+            }
+            return Promise.resolve();
+        }
+    };
+
+    const updateRequests = [];
+    let resolveBackendA = null;
+    let resolveBackendB = null;
+
+    const pageHtml = `<!doctype html><html lang="ru"><body>
+        <div class="xblock xblock-student_view xblock-student_view-problem xmodule_display xmodule_CapaModule xblock-initialized">
+            <div class="problem" id="problem_race_1">
+                <p>Тест гонки смены backend</p>
+                <fieldset><label><input type="radio" name="choice_race" value="opt1">Вариант 1</label></fieldset>
+            </div>
+        </div>
+    </body></html>`;
+    const dom = new JSDOM(pageHtml, {
+        runScripts: 'outside-only',
+        url: 'https://courses.openedu.ru/courses/course-v1:TEST+101+2026/xblock/block-v1:TEST+101+2026+type@vertical+block@race1/handler/xmodule_handler',
+        pretendToBeVisual: true
+    });
+    const w = dom.window;
+
+    try {
+        w.chrome = {
+            runtime: {
+                getManifest: () => ({ version: '3.2.3' }),
+                getURL: (p) => p,
+                sendMessage: (_m, cb) => { if (typeof cb === 'function') cb({}); return Promise.resolve({}); },
+                onMessage: { addListener: () => {} },
+                lastError: null
+            },
+            storage: {
+                local,
+                onChanged: {
+                    addListener: (fn) => listeners.add(fn),
+                    removeListener: (fn) => listeners.delete(fn)
+                }
+            },
+            tabs: { query: (_q, cb) => cb([]) }
+        };
+        w.fetch = (url) => {
+            const s = String(url);
+            if (s.includes('/v2/update')) {
+                updateRequests.push(s);
+                if (s.startsWith('https://backend-a.example.com/api')) {
+                    return new Promise((resolve) => { resolveBackendA = resolve; });
+                }
+                if (s.startsWith('https://backend-b.example.com/api')) {
+                    return new Promise((resolve) => { resolveBackendB = resolve; });
+                }
+            }
+            if (s.includes('/v2/openedu/solutions/query')) {
+                return Promise.resolve({ ok: true, status: 200, json: async () => ({ solutions: {} }) });
+            }
+            return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+        };
+        w.AbortController = globalThis.AbortController;
+        w.TextEncoder = TextEncoder;
+        w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+
+        for (const rel of [
+            'js/build_config.js',
+            'js/platform_settings.js',
+            'js/openedu_rules_client.js',
+            'js/openedu_shared.js',
+            'js/openedu_course_api.js',
+            'js/openedu_parser.js',
+            'js/openedu_debug_overlay.js',
+            'js/ui/moodush_update_notice.js',
+            'js/ui/moodush_stick_ui.js',
+            'js/openedu_reminders.js',
+            'js/openedu_unknown_capture.js',
+            'js/openedu_content.js'
+        ]) {
+            w.eval(fs.readFileSync(path.join(repoRoot, rel), 'utf8'));
+        }
+
+        await new Promise((r) => setTimeout(r, 100));
+        const sr = w.document.querySelector('[data-moodush-host="root"]').shadowRoot;
+        const toggle = sr.querySelector('.ms-toggle');
+        const updateBar = sr.querySelector('[data-testid="update-notice-bar"]');
+
+        // 1. Open panel -> starts in-flight fetch to backend A
+        toggle.click();
+        await new Promise((r) => setTimeout(r, 50));
+        assert.equal(typeof resolveBackendA, 'function', 'request to backend A started');
+        assert.equal(updateRequests.length, 1);
+
+        // 2. While backend A fetch is still in flight, switch settings to backend B
+        await local.set({
+            paramExtPlatformSettingsV2: {
+                activePlatform: 'openedu',
+                onboarding: { privacyAccepted: true, allowTechnicalDataCollection: false, completed: true, moodleOnly: false },
+                backend: {
+                    openedu: { apiBaseUrl: 'https://backend-b.example.com/api', apiToken: 'tok-b', requestTimeoutMs: 4000 }
+                },
+                openedu: { mode: 'stick', backendVersion: 'v2' }
+            }
+        });
+        await new Promise((r) => setTimeout(r, 60));
+
+        // 3. Stale backend A now resolves with 3.2.4 -> MUST NOT display 3.2.4 and MUST NOT block backend B!
+        resolveBackendA({
+            ok: true,
+            status: 200,
+            json: async () => ({
+                updateRequired: true,
+                latestVersion: '3.2.4',
+                releaseUrl: 'https://github.com/KOSFin/MooDuSh/releases/tag/v3.2.4'
+            })
+        });
+        await new Promise((r) => setTimeout(r, 50));
+
+        assert.equal(updateBar.getAttribute('data-visible'), 'false', 'stale backend A response must NOT display v3.2.4');
+        assert.equal(typeof resolveBackendB, 'function', 'fresh request to backend B must NOT be blocked by pending/stale backend A');
+        assert.equal(updateRequests.filter((u) => u.startsWith('https://backend-b.example.com/api')).length, 1);
+
+        // 4. Fresh backend B resolves with 3.2.5 -> displays v3.2.5 cleanly!
+        resolveBackendB({
+            ok: true,
+            status: 200,
+            json: async () => ({
+                updateRequired: true,
+                latestVersion: '3.2.5',
+                releaseUrl: 'https://github.com/KOSFin/MooDuSh/releases/tag/v3.2.5'
+            })
+        });
+        await new Promise((r) => setTimeout(r, 50));
+
+        assert.equal(updateBar.getAttribute('data-visible'), 'true');
+        assert.equal(sr.querySelector('[data-testid="update-notice-text"]').textContent, 'Доступна v3.2.5');
+        assert.equal(sr.querySelector('[data-testid="update-notice-link"]').href, 'https://github.com/KOSFin/MooDuSh/releases/tag/v3.2.5');
+    } finally {
+        dom.window.close();
+    }
+});
