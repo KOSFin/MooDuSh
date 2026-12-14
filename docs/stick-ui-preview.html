@@ -2391,11 +2391,11 @@ button:disabled {
     }
 
     function sanitizeUpdateReleaseUrl(url) {
-        if (typeof url !== 'string') {
+        if (typeof url !== 'string' || /[\u0000-\u001f\u007f]/.test(url)) {
             return '';
         }
         const trimmed = url.trim();
-        if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+        if (!trimmed) {
             return '';
         }
         try {
@@ -2403,10 +2403,17 @@ button:disabled {
             if (parsed.protocol !== 'https:') {
                 return '';
             }
-            if (parsed.username || parsed.password) {
+            if (parsed.username || parsed.password || parsed.port) {
                 return '';
             }
-            if (!parsed.hostname || !parsed.hostname.includes('.')) {
+            if (parsed.hostname.toLowerCase() !== 'github.com') {
+                return '';
+            }
+            if (/%2f|%5c|\\/i.test(parsed.pathname)) {
+                return '';
+            }
+            const lowerPath = parsed.pathname.toLowerCase();
+            if (lowerPath !== '/kosfin/moodush' && !lowerPath.startsWith('/kosfin/moodush/')) {
                 return '';
             }
             return parsed.href;

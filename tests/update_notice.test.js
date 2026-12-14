@@ -79,22 +79,42 @@ test('compareVersions handles semver, v-prefixes, prereleases, and garbage safel
     assert.equal(compareVersions(null, undefined), 0);
 });
 
-test('sanitizeReleaseUrl allows only safe https: URLs and blocks javascript:, data:, http:', () => {
+test('sanitizeReleaseUrl enforces official KOSFin/MooDuSh GitHub allowlist and rejects control chars before trim', () => {
     assert.equal(
         sanitizeReleaseUrl('https://github.com/KOSFin/MooDuSh/releases/tag/v3.2.4'),
         'https://github.com/KOSFin/MooDuSh/releases/tag/v3.2.4'
+    );
+    assert.equal(
+        sanitizeReleaseUrl('https://github.com/KOSFin/MooDuSh'),
+        'https://github.com/KOSFin/MooDuSh'
+    );
+    assert.equal(
+        sanitizeReleaseUrl('https://GITHUB.COM/kosfin/moodush/releases/latest'),
+        'https://github.com/kosfin/moodush/releases/latest'
     );
     assert.equal(
         sanitizeReleaseUrl('  https://github.com/KOSFin/MooDuSh/releases/latest  '),
         'https://github.com/KOSFin/MooDuSh/releases/latest'
     );
 
+    // Control characters checked BEFORE trim()
+    assert.equal(sanitizeReleaseUrl('\nhttps://github.com/KOSFin/MooDuSh/releases/latest\n'), '');
+    assert.equal(sanitizeReleaseUrl('\thttps://github.com/KOSFin/MooDuSh/releases/latest'), '');
+    assert.equal(sanitizeReleaseUrl('https://github.com/KOSFin/MooDuSh\n/evil'), '');
+
+    // Third-party / phishing hosts & wrong repos strictly rejected
+    assert.equal(sanitizeReleaseUrl('https://evil.com/payload'), '');
+    assert.equal(sanitizeReleaseUrl('https://github.com/KOSFin/MooDuSh-evil/releases/tag/v3.2.4'), '');
+    assert.equal(sanitizeReleaseUrl('https://github.com/KOSFin/MooDuSh/../other/repo'), '');
+    assert.equal(sanitizeReleaseUrl('https://github.com/other/MooDuSh/releases/latest'), '');
+    assert.equal(sanitizeReleaseUrl('https://github.com:8443/KOSFin/MooDuSh/releases/latest'), '');
+
+    // Unsafe schemes, userinfo, malformed inputs
     assert.equal(sanitizeReleaseUrl('javascript:alert(1)'), '');
     assert.equal(sanitizeReleaseUrl('JAVASCRIPT:alert(1)'), '');
     assert.equal(sanitizeReleaseUrl('data:text/html,<script>alert(1)</script>'), '');
     assert.equal(sanitizeReleaseUrl('http://github.com/KOSFin/MooDuSh/releases/tag/v3.2.4'), '');
     assert.equal(sanitizeReleaseUrl('https://user:pass@github.com/KOSFin/MooDuSh/releases'), '');
-    assert.equal(sanitizeReleaseUrl('https://github.com/KOSFin/MooDuSh\n/evil'), '');
     assert.equal(sanitizeReleaseUrl('file:///etc/passwd'), '');
     assert.equal(sanitizeReleaseUrl('/relative/path'), '');
     assert.equal(sanitizeReleaseUrl(''), '');
@@ -502,4 +522,189 @@ test('Popup displays subtle update banner, dismisses per-version, respects 6h ca
     } finally {
         dom2.window.close();
     }
+});
+
+test('Race condition: dismissExtensionUpdate during in-flight fetch returns { available: false, dismissed: true }', async () => {
+    const storage = createPromiseStorage();
+    let resolveFetch;
+    const fetchPromise = new Promise((resolve) => {
+        resolveFetch = resolve;
+    });
+
+    const checkPromise = checkForExtensionUpdate({
+        baseUrl: 'https://paramext.ruka.me/api',
+        currentVersion: '3.2.3',
+        storage,
+        fetchImpl: () => fetchPromise
+    });
+
+    // Wait a tick so checkForExtensionUpdate has completed initial storageGet and is awaiting fetch
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Another tab/popup dismisses 3.2.4 while fetch is still in flight
+    await dismissExtensionUpdate('3.2.4', storage);
+
+    // Now fetch resolves with 3.2.4
+    resolveFetch({
+        ok: true,
+        json: async () => ({
+            updateRequired: true,
+            latestVersion: '3.2.4',
+            releaseUrl: 'https://github.com/KOSFin/MooDuSh/releases/tag/v3.2.4'
+        })
+    });
+
+    const result = await checkPromise;
+    assert.equal(result.available, false);
+    assert.equal(result.dismissed, true);
+    assert.equal(result.latestVersion, '3.2.4');
+});
+
+test('Popup storage.onChanged dismissal during in-flight fetch keeps banner hidden once fetch resolves', async () => {
+    const repoRoot = path.join(__dirname, '..');
+    const html = fs.readFileSync(path.join(repoRoot, 'html/popup/popup_new.html'), 'utf8');
+    const store = {
+        paramExtPlatformSettingsV2: {
+            activePlatform: 'openedu',
+            onboarding: { privacyAccepted: true, completed: true, moodleOnly: false },
+            backend: {
+                openedu: { apiBaseUrl: 'https://paramext.ruka.me/api', apiToken: 'tok-test' }
+            }
+        }
+    };
+    const changeListeners = [];
+    let resolveUpdateFetch;
+    const dom = new JSDOM(html, { runScripts: 'outside-only', url: 'https://extension.invalid/' });
+    const w = dom.window;
+
+    try {
+        w.chrome = {
+            runtime: {
+                getManifest: () => ({ version: '3.2.3' }),
+                getURL: (s) => s,
+                sendMessage: async () => ({}),
+                lastError: null
+            },
+            storage: {
+                local: {
+                    get: (key, cb) => {
+                        let value;
+                        if (typeof key === 'string') {
+                            value = Object.prototype.hasOwnProperty.call(store, key) ? { [key]: store[key] } : {};
+                        } else if (Array.isArray(key)) {
+                            value = {};
+                            key.forEach((k) => {
+                                if (Object.prototype.hasOwnProperty.call(store, k)) value[k] = store[k];
+                            });
+                        } else {
+                            value = Object.assign({}, store);
+                        }
+                        if (typeof cb === 'function') cb(value);
+                        return Promise.resolve(value);
+                    },
+                    set: (o, cb) => {
+                        Object.assign(store, o);
+                        if (typeof cb === 'function') cb();
+                        return Promise.resolve();
+                    },
+                    remove: async (k) => { delete store[k]; }
+                },
+                onChanged: {
+                    addListener: (fn) => { changeListeners.push(fn); }
+                }
+            },
+            tabs: { query: (_q, cb) => cb([]) }
+        };
+        w.fetch = (url) => {
+            if (String(url).includes('/v2/update')) {
+                return new Promise((resolve) => {
+                    resolveUpdateFetch = resolve;
+                });
+            }
+            return Promise.resolve({ ok: true, status: 200, json: async () => ({ stats: {} }) });
+        };
+
+        for (const rel of ['js/build_config.js', 'js/platform_settings.js', 'js/openedu_rules_client.js', 'js/ui/moodush_update_notice.js', 'js/popup_new.js']) {
+            w.eval(fs.readFileSync(path.join(repoRoot, rel), 'utf8'));
+        }
+
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(typeof resolveUpdateFetch, 'function', 'popup started /v2/update fetch');
+
+        // Simulate external onChanged notification BEFORE fetch resolves (even if storage read races)
+        changeListeners.forEach((fn) => fn({ [DISMISSED_STORAGE_KEY]: { newValue: '3.2.4' } }, 'local'));
+
+        resolveUpdateFetch({
+            ok: true,
+            status: 200,
+            json: async () => ({
+                updateRequired: true,
+                latestVersion: '3.2.4',
+                releaseUrl: 'https://github.com/KOSFin/MooDuSh/releases/tag/v3.2.4'
+            })
+        });
+        await new Promise((r) => setTimeout(r, 50));
+
+        assert.equal(w.document.getElementById('updateNoticeBanner').classList.contains('hidden'), true);
+    } finally {
+        dom.window.close();
+    }
+});
+
+test('Hardening: AbortController timeout (50ms) and schema-invalid JSON ({} / []) do not write to storage', async () => {
+    let storageWrites = 0;
+    const baseStorage = createPromiseStorage();
+    const trackedStorage = {
+        get: (keys) => baseStorage.get(keys),
+        set: async (vals) => {
+            storageWrites += 1;
+            return baseStorage.set(vals);
+        }
+    };
+
+    // 1. Real AbortController timeout on hanging fetch
+    let aborted = false;
+    const timedOut = await checkForExtensionUpdate({
+        baseUrl: 'https://paramext.ruka.me/api',
+        currentVersion: '3.2.3',
+        storage: trackedStorage,
+        timeoutMs: 50,
+        fetchImpl: (_url, init) => new Promise((_resolve, reject) => {
+            init.signal.addEventListener('abort', () => {
+                aborted = true;
+                const err = new Error('The operation was aborted');
+                err.name = 'AbortError';
+                reject(err);
+            });
+        })
+    });
+    assert.equal(aborted, true, 'AbortController signal aborted hanging fetch');
+    assert.equal(timedOut.available, false);
+    assert.equal(storageWrites, 0, 'timeout must not write to cache');
+
+    // 2. Schema-invalid {} (missing boolean updateRequired) -> no cache write
+    const emptyObj = await checkForExtensionUpdate({
+        baseUrl: 'https://paramext.ruka.me/api',
+        currentVersion: '3.2.3',
+        storage: trackedStorage,
+        fetchImpl: async () => ({
+            ok: true,
+            json: async () => ({})
+        })
+    });
+    assert.equal(emptyObj.available, false);
+    assert.equal(storageWrites, 0, 'schema-invalid {} must not write to cache');
+
+    // 3. Schema-invalid [] -> no cache write
+    const arrayPayload = await checkForExtensionUpdate({
+        baseUrl: 'https://paramext.ruka.me/api',
+        currentVersion: '3.2.3',
+        storage: trackedStorage,
+        fetchImpl: async () => ({
+            ok: true,
+            json: async () => ([])
+        })
+    });
+    assert.equal(arrayPayload.available, false);
+    assert.equal(storageWrites, 0, 'schema-invalid [] must not write to cache');
 });

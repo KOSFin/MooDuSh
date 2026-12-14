@@ -90,6 +90,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     let saveTimer = 0;
     let startupEventsReported = false;
     let activeUpdateVersion = '';
+    let dismissedUpdateVersion = '';
+
+    function normalizeUpdateVersion(raw) {
+        return typeof raw === 'string' || typeof raw === 'number'
+            ? String(raw).trim().replace(/^v/i, '')
+            : '';
+    }
 
     refs.versionPill.textContent = 'v' + (manifest.version || 'unknown');
     if (refs.devVersion) {
@@ -153,8 +160,14 @@ document.addEventListener('DOMContentLoaded', async () => {
             void updateRulesStatus();
         }
         const dismissedKey = window.MoodushUpdateNotice?.DISMISSED_STORAGE_KEY || 'moodush_dismissed_update_version';
-        if (changes[dismissedKey] && activeUpdateVersion && changes[dismissedKey].newValue === activeUpdateVersion) {
-            hideUpdateNoticeBanner();
+        if (changes[dismissedKey]) {
+            dismissedUpdateVersion = normalizeUpdateVersion(changes[dismissedKey].newValue);
+            const currentActive = activeUpdateVersion;
+            if (currentActive && dismissedUpdateVersion === currentActive) {
+                hideUpdateNoticeBanner();
+                refs.updateStatus.textContent = 'Доступна v' + currentActive + ' (скрыто)';
+                refs.updateStatus.classList.remove('online', 'offline');
+            }
         }
     });
     void updateRulesStatus();
@@ -567,19 +580,21 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     function renderUpdateNoticeBanner(info) {
         if (!refs.updateNoticeBanner || !refs.updateNoticeTitle || !refs.updateNoticeSub || !refs.updateNoticeLink) {
-            return;
+            return false;
         }
         const updateApi = window.MoodushUpdateNotice;
         const safeUrl = updateApi && info ? updateApi.sanitizeReleaseUrl(info.releaseUrl) : '';
-        if (!info || !info.available || !info.latestVersion || !safeUrl) {
+        const latestVersion = normalizeUpdateVersion(info?.latestVersion);
+        if (!info || !info.available || !latestVersion || !safeUrl || (dismissedUpdateVersion && dismissedUpdateVersion === latestVersion)) {
             hideUpdateNoticeBanner();
-            return;
+            return false;
         }
-        activeUpdateVersion = info.latestVersion;
-        refs.updateNoticeTitle.textContent = 'Доступна версия v' + info.latestVersion;
+        activeUpdateVersion = latestVersion;
+        refs.updateNoticeTitle.textContent = 'Доступна версия v' + latestVersion;
         refs.updateNoticeSub.textContent = 'Установлена v' + (info.currentVersion || manifest.version || '');
         refs.updateNoticeLink.href = safeUrl;
         refs.updateNoticeBanner.classList.remove('hidden');
+        return true;
     }
 
     async function checkUpdate(force = false) {
@@ -604,14 +619,20 @@ document.addEventListener('DOMContentLoaded', async () => {
             force: Boolean(force)
         });
 
-        renderUpdateNoticeBanner(result);
+        const latestVersion = normalizeUpdateVersion(result.latestVersion);
+        const dismissedExternally = Boolean(latestVersion && dismissedUpdateVersion && dismissedUpdateVersion === latestVersion);
+        const effectiveResult = dismissedExternally
+            ? Object.assign({}, result, { available: false, dismissed: true })
+            : result;
 
-        if (result.available && result.latestVersion) {
-            refs.updateStatus.textContent = 'Доступна v' + result.latestVersion;
+        renderUpdateNoticeBanner(effectiveResult);
+
+        if (effectiveResult.available && effectiveResult.latestVersion) {
+            refs.updateStatus.textContent = 'Доступна v' + effectiveResult.latestVersion;
             refs.updateStatus.classList.add('offline');
-        } else if (result.dismissed && result.latestVersion) {
-            refs.updateStatus.textContent = 'Доступна v' + result.latestVersion + ' (скрыто)';
-        } else if (result.latestVersion) {
+        } else if (effectiveResult.dismissed && effectiveResult.latestVersion) {
+            refs.updateStatus.textContent = 'Доступна v' + effectiveResult.latestVersion + ' (скрыто)';
+        } else if (effectiveResult.latestVersion) {
             refs.updateStatus.textContent = 'Актуально';
             refs.updateStatus.classList.add('online');
         } else {
@@ -775,6 +796,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (refs.updateNoticeDismiss) {
         refs.updateNoticeDismiss.addEventListener('click', async () => {
             const versionToDismiss = activeUpdateVersion;
+            if (versionToDismiss) {
+                dismissedUpdateVersion = normalizeUpdateVersion(versionToDismiss);
+            }
             hideUpdateNoticeBanner();
             if (versionToDismiss && window.MoodushUpdateNotice) {
                 await window.MoodushUpdateNotice.dismissExtensionUpdate(versionToDismiss);

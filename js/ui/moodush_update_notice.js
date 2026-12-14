@@ -110,15 +110,16 @@
     }
 
     /**
-     * Strictly allows safe https: release URLs (e.g. https://github.com/KOSFin/MooDuSh/...).
-     * Blocks javascript:, data:, http:, credentials, control characters, and malformed URLs.
+     * Strictly allows safe https: URLs pointing to the official KOSFin/MooDuSh GitHub repo.
+     * Checks control characters BEFORE trim(); blocks javascript:, data:, http:, userinfo,
+     * non-standard ports, and any third-party hosts/repos.
      */
     function sanitizeReleaseUrl(url) {
-        if (typeof url !== 'string') {
+        if (typeof url !== 'string' || /[\u0000-\u001f\u007f]/.test(url)) {
             return '';
         }
         const trimmed = url.trim();
-        if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+        if (!trimmed) {
             return '';
         }
         try {
@@ -126,10 +127,17 @@
             if (parsed.protocol !== 'https:') {
                 return '';
             }
-            if (parsed.username || parsed.password) {
+            if (parsed.username || parsed.password || parsed.port) {
                 return '';
             }
-            if (!parsed.hostname || !parsed.hostname.includes('.')) {
+            if (parsed.hostname.toLowerCase() !== 'github.com') {
+                return '';
+            }
+            if (/%2f|%5c|\\/i.test(parsed.pathname)) {
+                return '';
+            }
+            const lowerPath = parsed.pathname.toLowerCase();
+            if (lowerPath !== '/kosfin/moodush' && !lowerPath.startsWith('/kosfin/moodush/')) {
                 return '';
             }
             return parsed.href;
@@ -288,7 +296,10 @@
     }
 
     async function fetchJsonWithTimeout(fetchFn, url, timeoutMs) {
-        const ms = Math.max(500, Number(timeoutMs) || DEFAULT_TIMEOUT_MS);
+        const parsedTimeout = Number(timeoutMs);
+        const ms = Number.isFinite(parsedTimeout) && parsedTimeout > 0
+            ? parsedTimeout
+            : DEFAULT_TIMEOUT_MS;
         let controller = null;
         let timer = null;
         try {
@@ -309,7 +320,10 @@
                 return null;
             }
             const data = await response.json();
-            return data && typeof data === 'object' ? data : null;
+            if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.updateRequired !== 'boolean') {
+                return null;
+            }
+            return data;
         } catch (_) {
             return null;
         } finally {
@@ -391,7 +405,10 @@
             }
         });
 
-        return evaluateUpdatePayload(normalizedPayload, cleanCurrent, dismissedVersion);
+        const freshStored = await storageGet(storage, [DISMISSED_STORAGE_KEY]);
+        const freshDismissedVersion = normalizeVersionString(freshStored[DISMISSED_STORAGE_KEY]);
+
+        return evaluateUpdatePayload(normalizedPayload, cleanCurrent, freshDismissedVersion);
     }
 
     async function dismissExtensionUpdate(version, customStorage) {

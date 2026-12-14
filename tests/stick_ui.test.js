@@ -1001,13 +1001,20 @@ test('Stealth update notice bar renders strictly inside open .ms-panel, stays hi
         ui.setHidden(false);
         assert.equal(updateBar.getAttribute('data-visible'), 'true');
 
-        // Unsafe URLs are rejected
-        ui.setUpdateInfo({
-            available: true,
-            latestVersion: '3.2.5',
-            releaseUrl: 'javascript:alert(1)'
-        });
-        assert.equal(updateBar.getAttribute('data-visible'), 'false');
+        // Unsafe, third-party, or control-char URLs are strictly rejected
+        for (const badUrl of [
+            'javascript:alert(1)',
+            'https://evil.com/payload',
+            '\nhttps://github.com/KOSFin/MooDuSh/releases/latest\n',
+            'https://github.com/KOSFin/MooDuSh-evil/releases/tag/v3.2.5'
+        ]) {
+            ui.setUpdateInfo({
+                available: true,
+                latestVersion: '3.2.5',
+                releaseUrl: badUrl
+            });
+            assert.equal(updateBar.getAttribute('data-visible'), 'false', 'must reject URL: ' + JSON.stringify(badUrl));
+        }
 
         // Re-set valid update and click dismiss ×
         ui.setUpdateInfo({
