@@ -641,8 +641,31 @@
         return state;
     }
 
+    function hasMatchingTableStaticNonCardText(cell) {
+        const clone = cell.cloneNode(true);
+        if (!clone || typeof clone.querySelectorAll !== 'function') {
+            return false;
+        }
+        clone.querySelectorAll('.answer[id], [data-problem-type="answer"][id]').forEach((n) => n.remove());
+        return collapseWhitespace(clone.textContent || '') !== '';
+    }
+
+    function isMatchingTableVueHeaderCell(cell) {
+        if (!cell || cell.nodeType !== 1) {
+            return false;
+        }
+        if (String(cell.tagName || '').toUpperCase() === 'TH') {
+            return true;
+        }
+        const cl = cell.classList;
+        if (cl && (cl.contains('conf-header') || cl.contains('conf-text') || cl.contains('bg-grey-1'))) {
+            return true;
+        }
+        return Boolean(cell.querySelector?.('.answer:not([id])'));
+    }
+
     function isMatchingTableVueDropCell(cell) {
-        if (!cell || cell.nodeType !== 1 || !/^(?:TD|TH)$/.test(cell.tagName || '')) {
+        if (!cell || cell.nodeType !== 1 || String(cell.tagName || '').toUpperCase() !== 'TD') {
             return false;
         }
         const cl = cell.classList;
@@ -655,17 +678,36 @@
         ) {
             return true;
         }
-        const cellId = String(cell.id || '').trim();
-        if (cellId) {
-            if (cellId.startsWith('id_')) return true;
-            if (!(cl && cl.contains('bg-grey-1')) && !cell.querySelector?.('.answer:not([id])')) return true;
-        }
-        if ((cl && cl.contains('bg-grey-1')) || cell.querySelector?.('.answer:not([id])')) {
+        if (isMatchingTableVueHeaderCell(cell)) {
             return false;
         }
-        const clone = cell.cloneNode(true);
-        clone.querySelectorAll?.('.answer[id], [data-problem-type="answer"][id]').forEach((n) => n.remove());
-        return collapseWhitespace(clone.textContent || '') === '';
+        if (hasMatchingTableStaticNonCardText(cell)) {
+            return false;
+        }
+        const row = cell.parentElement;
+        const rowCells = row && String(row.tagName || '').toUpperCase() === 'TR'
+            ? Array.from(row.cells || [])
+            : [];
+        const rowIsHeaderOnly = rowCells.length > 0
+            && rowCells.every((c) => isMatchingTableVueHeaderCell(c) || hasMatchingTableStaticNonCardText(c));
+        if (rowIsHeaderOnly) {
+            return false;
+        }
+        const cellId = String(cell.id || '').trim();
+        if (/^id_/.test(cellId)) {
+            return true;
+        }
+        const rowClasses = String(row?.className || '');
+        const cellClasses = String(cell.className || '');
+        const hasMatrixDropHint = /\bh\d+\b/.test(rowClasses) || /\bw\d+\b/.test(cellClasses);
+        if (!hasMatrixDropHint) {
+            return false;
+        }
+        return rowCells.length > 0 && rowCells.every((c) => (
+            String(c.tagName || '').toUpperCase() === 'TD'
+            && !isMatchingTableVueHeaderCell(c)
+            && !hasMatchingTableStaticNonCardText(c)
+        ));
     }
 
     function isAdvAppMountedElement(app) {

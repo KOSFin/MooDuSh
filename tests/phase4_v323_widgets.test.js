@@ -87,6 +87,8 @@ function loadOpeneduHarness(bodyHtml, options = {}) {
                 window.__test = {
                     parseQuestions,
                     getMatchingTableData,
+                    getMatchingTableInput,
+                    isMatchingTableVueDropCell,
                     resolveMatchingTargets,
                     applyMatchingTableAnswers,
                     applyAnswersToQuestion,
@@ -1026,6 +1028,158 @@ test('Fix 1B (9ff9fa5b): 3-column MatchingTableVueApp with multi-card drop cells
         assert.ok(h.w.document.getElementById('id_ZOsI9WCG').contains(h.w.document.getElementById('id_coVykFNL')));
         assert.ok(h.w.document.getElementById('id_WYuKTvFm').contains(h.w.document.getElementById('id_VKYvtqWH')));
         assert.equal(h.capturedUnknowns.length, 0);
+    } finally {
+        h.dom.window.close();
+    }
+});
+
+// ============================================================================
+// 7. Codex Cross-Review Regressions (P1 #1, P1 #2, P2)
+// ============================================================================
+
+test('Review P1 #1: getMatchingTableInput selects empty hidden backing input instead of unrelated text input with user value "42"', () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p_review_p1_1">
+            <div class="problem">
+                <div class="adv-app" data-type="MatchingTableVueApp">
+                    <div>
+                        <p>Соотнесите категорию и карточку</p>
+                        <table class="matching-table">
+                            <tr>
+                                <td class="bg-grey-1 w50"><div class="answer"><p><strong>Категория 1</strong></p></div></td>
+                            </tr>
+                            <tr class="h250">
+                                <td id="id_cell1" class="w50"></td>
+                            </tr>
+                        </table>
+                        <div class="answers bg-white h50">
+                            <div id="id_card1" class="answer bg-grey-1 shadow-1"><p>Карточка 1</p></div>
+                        </div>
+                    </div>
+                </div>
+                <input type="hidden" id="backing" value="">
+                <div class="other-question">
+                    <p>Сколько будет 6 * 7?</p>
+                    <input type="text" id="unrelated" value="42">
+                </div>
+            </div>
+        </div>`;
+
+    const h = loadOpeneduHarness(html, { suppressCycleRun: true });
+    try {
+        const problem = h.w.document.querySelector('.problem');
+        const backing = h.w.document.getElementById('backing');
+        const unrelated = h.w.document.getElementById('unrelated');
+
+        const selectedInput = h.api.getMatchingTableInput(problem);
+        assert.equal(selectedInput, backing, 'must select adjacent empty hidden #backing, never #unrelated text input');
+
+        const questions = h.api.parseQuestions();
+        const matchingQ = questions.find((q) => q.questionType === 'drag_table');
+        assert.ok(matchingQ, 'matching table question must be parsed');
+
+        const ok = h.api.applyAnswersToQuestion(matchingQ, [{ answerText: 'Категория 1: Карточка 1' }], 'set-all');
+        assert.equal(ok, true);
+        assert.deepEqual(JSON.parse(backing.value), { answer: { id_cell1: ['id_card1'] } });
+        assert.equal(unrelated.value, '42', 'unrelated text question value must remain untouched');
+    } finally {
+        h.dom.window.close();
+    }
+});
+
+test('Review P1 #2: two independent nameless checkbox groups in one .problem parse as 2 separate questions and set-all on first does not touch second', () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p_review_p1_2">
+            <div class="problem">
+                <p>First question?</p>
+                <div class="group-one">
+                    <input type="checkbox" id="a"><label for="a">One</label>
+                    <input type="checkbox" id="b"><label for="b">Two</label>
+                </div>
+                <p>Second question?</p>
+                <div class="group-two">
+                    <input type="checkbox" id="c"><label for="c">Three</label>
+                    <input type="checkbox" id="d"><label for="d">Four</label>
+                </div>
+            </div>
+        </div>`;
+
+    const h = loadOpeneduHarness(html, { suppressCycleRun: true });
+    try {
+        const questions = h.api.parseQuestions();
+        assert.equal(questions.length, 2, `expected 2 independent questions, got ${questions.length}: ${JSON.stringify(questions.map((q) => q.prompt))}`);
+        const [q1, q2] = questions;
+        assert.equal(q1.questionType, 'multiple_choice');
+        assert.equal(q2.questionType, 'multiple_choice');
+        assert.equal(q1.prompt, 'First question?');
+        assert.equal(q2.prompt, 'Second question?');
+        assert.notEqual(q1.questionKey, q2.questionKey);
+        assert.deepEqual([...q1.options.map((o) => o.answerText)], ['One', 'Two']);
+        assert.deepEqual([...q2.options.map((o) => o.answerText)], ['Three', 'Four']);
+
+        // Pre-check an option in the second question and verify set-all on first does NOT touch it
+        const cbC = h.w.document.getElementById('c');
+        cbC.checked = true;
+        const ok1 = h.api.applyAnswersToQuestion(q1, [{ answerText: 'One' }], 'set-all');
+        assert.equal(ok1, true);
+        assert.equal(h.w.document.getElementById('a').checked, true);
+        assert.equal(h.w.document.getElementById('b').checked, false);
+        assert.equal(cbC.checked, true, 'set-all on First question must NOT uncheck Second question');
+        assert.equal(h.w.document.getElementById('d').checked, false);
+
+        const ok2 = h.api.applyAnswersToQuestion(q2, [{ answerText: 'Four' }], 'set-all');
+        assert.equal(ok2, true);
+        assert.equal(cbC.checked, false);
+        assert.equal(h.w.document.getElementById('d').checked, true);
+        assert.equal(h.w.document.getElementById('a').checked, true, 'set-all on Second question must NOT uncheck First question');
+    } finally {
+        h.dom.window.close();
+    }
+});
+
+test('Review P2: isMatchingTableVueDropCell rejects TH, decorative/text cells, and bare empty cells while accepting 8dd0b346 and .conf-answers-place drop cells', () => {
+    const html = `
+        <table class="matching-table">
+            <tr>
+                <th id="id_header">Header</th>
+                <td id="decoration">Decorative text</td>
+                <td id="id_static">Static text</td>
+                <td></td>
+            </tr>
+            <tr>
+                <td class="bg-grey-1 w50"><div class="answer"><p><strong>Квадрант 1</strong></p></div></td>
+                <td class="bg-grey-1 w50"><div class="answer"><p><strong>Квадрант 2</strong></p></div></td>
+            </tr>
+            <tr class="h250">
+                <td id="id_drop1" class="w50"></td>
+                <td class="w50"></td>
+            </tr>
+            <tr>
+                <td class="conf-text conf-header">Строка</td>
+                <td id="id_std" class="conf-answers-place conf-inputable input-place"></td>
+            </tr>
+        </table>`;
+
+    const h = loadOpeneduHarness(html, { suppressCycleRun: true });
+    try {
+        const doc = h.w.document;
+        const thHeader = doc.getElementById('id_header');
+        const tdDecoration = doc.getElementById('decoration');
+        const tdStaticId = doc.getElementById('id_static');
+        const bareEmptyTd = doc.querySelector('tr:first-child td:last-child');
+        const greyHeaderTd = doc.querySelector('td.bg-grey-1.w50');
+        const dropWithId = doc.getElementById('id_drop1');
+        const dropMatrixIdless = doc.querySelector('tr.h250 td.w50:last-child');
+        const dropStandard = doc.getElementById('id_std');
+
+        assert.equal(h.api.isMatchingTableVueDropCell(thHeader), false, 'TH must never be a drop cell');
+        assert.equal(h.api.isMatchingTableVueDropCell(tdDecoration), false, 'decorative text TD must not be a drop cell');
+        assert.equal(h.api.isMatchingTableVueDropCell(tdStaticId), false, 'TD with id_ and static text must not be a drop cell');
+        assert.equal(h.api.isMatchingTableVueDropCell(bareEmptyTd), false, 'random empty TD in non-matrix row must not be a drop cell');
+        assert.equal(h.api.isMatchingTableVueDropCell(greyHeaderTd), false, 'bg-grey-1 header cell must not be a drop cell');
+        assert.equal(h.api.isMatchingTableVueDropCell(dropWithId), true, '8dd0b346 drop cell with id_ and w50 must be accepted');
+        assert.equal(h.api.isMatchingTableVueDropCell(dropMatrixIdless), true, '8dd0b346 id-less drop cell in tr.h250 must be accepted');
+        assert.equal(h.api.isMatchingTableVueDropCell(dropStandard), true, 'standard .conf-answers-place drop cell must be accepted');
     } finally {
         h.dom.window.close();
     }
