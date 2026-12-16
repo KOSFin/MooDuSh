@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from html import escape
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote, urlencode
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -16,6 +18,23 @@ if TYPE_CHECKING:
     from .database import Database
 
 logger = logging.getLogger(__name__)
+
+RELEASE_URL = 'https://github.com/KOSFin/MooDuSh/releases/latest'
+SHARE_URL = 'https://t.me/share/url?' + urlencode({
+    'url': RELEASE_URL,
+    'text': 'Попробуй MooDuSh — проверенные ответы для OpenEdu и Moodle. Новости — @moodush_news',
+}, quote_via=quote)
+
+START_KEYBOARD = InlineKeyboardMarkup(inline_keyboard=[
+    [
+        InlineKeyboardButton(text='Скачать расширение', url=RELEASE_URL),
+        InlineKeyboardButton(text='Моя статистика', callback_data='my_stats'),
+    ],
+    [
+        InlineKeyboardButton(text='Поделиться', url=SHARE_URL),
+        InlineKeyboardButton(text='Канал новостей', url='https://t.me/moodush_news'),
+    ],
+])
 
 router = Router()
 _db: Database | None = None
@@ -67,6 +86,10 @@ async def _safe_callback_answer(callback: CallbackQuery, text: str | None = None
 @router.message(Command('start'))
 async def cmd_start(message: Message) -> None:
     assert _db is not None
+    if message.chat.type != 'private':
+        await _safe_answer(message, 'Чтобы получить личный токен, напиши мне /start в личном чате.')
+        return
+
     tg_id = message.from_user.id
     username = message.from_user.username or ''
     first_name = message.from_user.first_name or ''
@@ -75,19 +98,36 @@ async def cmd_start(message: Message) -> None:
     if not user:
         user = await _db.create_user(tg_id, username, first_name)
 
-    token = user['api_token']
     await _safe_answer(
         message,
-        f"Добро пожаловать в MooDuSh!\n\n"
-        f"Ваш персональный токен:\n<code>{token}</code>\n\n"
-        f"<b>Как настроить:</b>\n"
-        f"1. Откройте расширение MooDuSh\n"
-        f"2. Нажмите на раздел «Настройки API» внизу страницы\n"
-        f"3. Перейдите в раздел OpenEdu\n"
-        f"4. Вставьте токен в поле «Bearer токен»\n"
-        f"5. Нажмите «Проверить API» для проверки подключения",
+        "Привет! Я бот <b>MooDuSh</b>.\nРасширение показывает проверенные ответы для OpenEdu и Moodle.\n\n"
+        f"Твой личный токен:\n<code>{escape(user['api_token'])}</code>\n\n"
+        "Скопируй токен выше и вставь его в окно расширения MooDuSh",
         parse_mode='HTML',
+        reply_markup=START_KEYBOARD,
     )
+
+
+@router.callback_query(F.data == 'my_stats')
+async def cb_my_stats(callback: CallbackQuery) -> None:
+    try:
+        # Keep the callback responsive even if the connection pool stalls.
+        async with asyncio.timeout(3):
+            assert _db is not None
+            user = await _db.get_user_by_telegram_id(callback.from_user.id)
+            stats = await _db.get_user_public_stats(user['id'] if user else None)
+    except Exception:
+        logger.warning('Telegram personal statistics unavailable')
+        text = 'Не удалось загрузить статистику. Попробуй чуть позже.'
+    else:
+        text = (
+            "Твоя статистика в OpenEdu\n\n"
+            f"Тестов: {stats['tests']}\n"
+            f"Вопросов: {stats['questions']}\n"
+            f"Правильных ответов: {stats['completions']}\n"
+            f"Попыток: {stats['attempts']}"
+        )
+    await _safe_callback_answer(callback, text, show_alert=True)
 
 
 @router.message(Command('token'))
