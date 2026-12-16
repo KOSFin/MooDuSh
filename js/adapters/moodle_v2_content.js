@@ -201,6 +201,19 @@
                     message: result.undo ? 'Вставлено' : 'Проверьте поля и введите ответ вручную',
                 };
             }
+            const isSupportedMoodleQuizPath = () => {
+                try {
+                    const pathname = String(win?.location?.pathname || new URL(doc.URL).pathname || '');
+                    return /\/mod\/quiz\/(?:attempt|review)\.php$/i.test(pathname);
+                } catch {
+                    return false;
+                }
+            };
+            function onPopState() {
+                if (!isSupportedMoodleQuizPath() || doc.URL !== url) {
+                    controller.abort();
+                }
+            }
             function ensureMoodleCaptureClient() {
                 if (captureClient) {
                     captureClient.connect();
@@ -223,6 +236,10 @@
                     frameSyncId: 'moodle-top',
                     rpcHandlers: {
                         async PREPARE_LOCAL_TARGET(payload) {
+                            if (signal.aborted || !isSupportedMoodleQuizPath() || doc.URL !== url) {
+                                controller.abort();
+                                return { ok: false, reason: 'unsupported_url', message: 'Скриншот доступен только на странице теста' };
+                            }
                             const ref = payload?.questionRef || {};
                             const target =
                                 (ref.id ? questions.get(ref.id) : null) ||
@@ -276,6 +293,10 @@
                 return captureClient;
             }
             async function onScreenshotQuestion(question) {
+                if (!isSupportedMoodleQuizPath() || doc.URL !== url) {
+                    controller.abort();
+                    return { ok: false, reason: 'unsupported_url', message: 'Скриншот доступен только на странице теста' };
+                }
                 const id = question?.questionId ?? question?.id ?? question?.question?.id;
                 const target = questions.get(id);
                 const api = root.MoodushScreenshot;
@@ -517,6 +538,7 @@
             });
             if (stage === 'attempt')
                 for (const event of ['change', 'input']) doc.addEventListener(event, edited, true);
+            win.addEventListener('popstate', onPopState);
             signal.addEventListener(
                 'abort',
                 () => {
@@ -528,6 +550,7 @@
                     if (activeUI?.ui === ui) activeUI = undefined;
                     ui?.destroy();
                     undos.clear();
+                    win.removeEventListener('popstate', onPopState);
                     doc.removeEventListener('keydown', onKey, true);
                     for (const event of ['change', 'input']) doc.removeEventListener(event, edited, true);
                 },

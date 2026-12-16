@@ -305,25 +305,32 @@ function callCaptureFrameRpc(entry, rpcAction, payload, timeoutMs = 2200) {
     });
 }
 
-function resolveCapturePlatform(tabUrl, requestedPlatform) {
+function resolveCapturePlatform(tabUrl) {
     const rawUrl = String(tabUrl || '').trim();
-    if (rawUrl) {
-        try {
-            const parsed = new URL(rawUrl);
-            const host = String(parsed.hostname || '').toLowerCase();
-            if (host === 'openedu.ru' || host.endsWith('.openedu.ru')) {
-                return 'openedu';
-            }
-            if (/\/mod\/quiz\/(?:attempt|review)\.php/i.test(parsed.pathname || '')) {
-                return 'moodle';
-            }
-        } catch (_) {}
+    if (!rawUrl) {
+        return null;
     }
-    return requestedPlatform === 'moodle' ? 'moodle' : 'openedu';
+    try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            return null;
+        }
+        const host = String(parsed.hostname || '').toLowerCase();
+        if (host === 'openedu.ru' || host.endsWith('.openedu.ru')) {
+            return 'openedu';
+        }
+        if (/\/mod\/quiz\/(?:attempt|review)\.php$/i.test(parsed.pathname || '')) {
+            return 'moodle';
+        }
+    } catch (_) {}
+    return null;
 }
 
 async function isScreenshotOptedInForPlatform(platformKey) {
-    const key = platformKey === 'moodle' ? 'moodle' : 'openedu';
+    if (platformKey !== 'openedu' && platformKey !== 'moodle') {
+        return false;
+    }
+    const key = platformKey;
     const data = await getLocalStorage([PARAMEXT_SETTINGS_KEY]);
     const stored = data?.[PARAMEXT_SETTINGS_KEY];
     if (!stored || typeof stored !== 'object') {
@@ -356,8 +363,11 @@ async function handleTrustedCaptureRequest(initiatorEntry, msg) {
         return { ok: false, reason: 'inactive_tab', message: 'Вкладка не активна' };
     }
 
-    // 2. Strict platform binding + opt-in verification directly from chrome.storage.local
-    const platformKey = resolveCapturePlatform(activeTab.url, msg?.platform || initiatorEntry.platform);
+    // 2. Strict platform binding solely by recognized active tab HTTP(S) URL + opt-in verification
+    const platformKey = resolveCapturePlatform(activeTab.url);
+    if (!platformKey) {
+        return { ok: false, reason: 'unsupported_url', message: 'Скриншот доступен только на странице теста' };
+    }
     const optedIn = await isScreenshotOptedInForPlatform(platformKey);
     if (!optedIn) {
         return { ok: false, reason: 'not_opted_in', message: 'Кнопка скриншота отключена в настройках' };
@@ -488,10 +498,13 @@ async function handleTrustedCaptureRequest(initiatorEntry, msg) {
             return { ok: false, reason: 'not_visible', message: 'Вопрос вне видимой области' };
         }
 
-        // Re-verify tab is still active & belongs to same window right before captureVisibleTab
+        // Re-verify tab is still active, belongs to same window, and remains on the same supported platform URL
         const tabBeforeShot = await getTabById(tabId);
         if (!tabBeforeShot || tabBeforeShot.active !== true || tabBeforeShot.windowId !== windowId) {
             return { ok: false, reason: 'inactive_tab', message: 'Вкладка не активна' };
+        }
+        if (resolveCapturePlatform(tabBeforeShot.url) !== platformKey) {
+            return { ok: false, reason: 'url_changed', message: 'Адрес страницы изменился' };
         }
 
         captureRes = await captureVisibleTabPng(windowId);

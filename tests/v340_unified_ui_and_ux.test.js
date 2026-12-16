@@ -998,7 +998,7 @@ test('v3.4.0 #7c: background_worker.js moodush.capture.v1 enforces sender/active
     const connectListeners = [];
     const messageListeners = [];
     const captureCalls = [];
-    let activeTabState = { id: 10, windowId: 42, active: true };
+    let activeTabState = { id: 10, windowId: 42, active: true, url: 'https://apps.openedu.ru/learning/course/course-v1:URFU+TEST+2026/s1' };
     let storageState = {
         paramExtPlatformSettingsV2: {
             platforms: { openedu: { enabled: true } },
@@ -1009,6 +1009,7 @@ test('v3.4.0 #7c: background_worker.js moodush.capture.v1 enforces sender/active
     const drawCalls = [];
     const sandbox = {
         self: null,
+        URL,
         addEventListener() {},
         importScripts() {},
         setTimeout,

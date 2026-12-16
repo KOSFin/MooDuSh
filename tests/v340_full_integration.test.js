@@ -424,10 +424,219 @@ test('v3.4.0 integration #4: moodle_v2_content wires real MoodushStickUI, real M
         msgListeners.forEach((fn) => fn({ type: 'MOODUSH_SHOW_STICK' }, {}, (r) => { showRes = r; }));
         assert.equal(showRes?.ok, true);
         assert.equal(rootHost.shadowRoot.querySelector('[data-testid="stick-panel"]').getAttribute('data-open'), 'true');
+
+        // P1 content guard: History API pushState off /mod/quiz/attempt.php rejects screenshot & unmounts UI (0 port requests, clipboard untouched)!
+        let clipboardWrites = 0;
+        const prevClipboard = w.navigator.clipboard;
+        Object.defineProperty(w.navigator, 'clipboard', {
+            configurable: true,
+            value: { write: async () => { clipboardWrites++; } }
+        });
+        const postedBefore = capPort.posted.length;
+        w.history.pushState({}, '', '/learn/course/view.php?id=42');
+        const camBtn = rootHost.shadowRoot.querySelector('[data-testid="screenshot-question-btn"]');
+        assert.ok(camBtn);
+        // Fire trusted-like direct handler check via button click (content guard runs before port call)
+        camBtn.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 25));
+        assert.equal(
+            capPort.posted.slice(postedBefore).filter((m) => m.type === 'CAPTURE_QUESTION').length,
+            0,
+            'History API navigation off quiz path must send 0 CAPTURE_QUESTION requests'
+        );
+        assert.equal(clipboardWrites, 0, 'clipboard must stay untouched after History API navigation off quiz path');
+        assert.equal(w.document.querySelector('[data-moodush-host="root"]'), null, 'Moodle V2 UI unmounts when URL leaves quiz path');
+        if (prevClipboard !== undefined) {
+            Object.defineProperty(w.navigator, 'clipboard', { configurable: true, value: prevClipboard });
+        }
     } finally {
         ctrl?.dispose();
         globalThis.MoodushStickUI = prevStick;
         globalThis.MoodushScreenshot = prevShot;
         dom.window.close();
     }
+});
+
+// =============================================================================
+// 5. P1 strict URL binding in background_worker.js (missing/malformed/unsupported/suffix/mid-capture URL change)
+// =============================================================================
+test('v3.4.0 integration #5: moodush.capture.v1 rejects missing, malformed, unsupported, suffix-bypass, and mid-capture changed URLs with 0 captureVisibleTab calls', async () => {
+    const connectListeners = [];
+    const captureCalls = [];
+    let storageReads = 0;
+    const storageData = {
+        paramExtPlatformSettingsV2: SettingsFacade.normalizeSettings({
+            platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
+            openedu: { displayMode: 'sidebar', screenshotButtonEnabled: true },
+            moodle: { providerMode: 'moodush', displayMode: 'sidebar', collectEnabled: true, screenshotButtonEnabled: true }
+        })
+    };
+    let activeTab = { id: 33, windowId: 9, active: true, url: '' };
+    let mutateTabUrlDuringPrepare = null;
+
+    const sandbox = {
+        self: null,
+        globalThis: null,
+        URL,
+        AbortController,
+        setTimeout,
+        clearTimeout,
+        btoa: (str) => Buffer.from(str, 'binary').toString('base64'),
+        atob: (str) => Buffer.from(str, 'base64').toString('binary'),
+        Blob: globalThis.Blob,
+        createImageBitmap: async () => ({ width: 2000, height: 1400, close() {} }),
+        OffscreenCanvas: class MockOffscreenCanvas {
+            constructor(w, h) { this.width = w; this.height = h; }
+            getContext() { return { drawImage() {} }; }
+            async convertToBlob() {
+                return { arrayBuffer: async () => new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]).buffer };
+            }
+        },
+        addEventListener() {},
+        fetch: async () => ({ ok: true, status: 200, headers: { get: () => null }, text: async () => '{}', json: async () => ({}) }),
+        importScripts(...files) {
+            for (const f of files) {
+                if (f === 'background.js') continue;
+                vm.runInContext(fs.readFileSync(path.join(REPO, 'js', f), 'utf8'), ctx);
+            }
+        },
+        chrome: {
+            runtime: {
+                id: 'moodush-strict-url-id',
+                lastError: null,
+                getURL: (p) => 'chrome-extension://moodush-strict-url-id' + p,
+                onInstalled: { addListener() {} },
+                onStartup: { addListener() {} },
+                onConnect: { addListener(fn) { connectListeners.push(fn); } },
+                onMessage: { addListener() {} }
+            },
+            storage: {
+                local: {
+                    get(keys, cb) {
+                        storageReads++;
+                        const out = {};
+                        const list = Array.isArray(keys) ? keys : [keys];
+                        for (const k of list) if (k in storageData) out[k] = JSON.parse(JSON.stringify(storageData[k]));
+                        if (cb) cb(out);
+                        return Promise.resolve(out);
+                    },
+                    set(items, cb) {
+                        Object.assign(storageData, JSON.parse(JSON.stringify(items)));
+                        if (cb) cb();
+                        return Promise.resolve();
+                    }
+                }
+            },
+            tabs: {
+                create() {},
+                query(_q, cb) { cb([]); },
+                get(id, cb) { cb(id === activeTab.id ? Object.assign({}, activeTab) : null); },
+                update() {},
+                onRemoved: { addListener() {} },
+                captureVisibleTab(winId, _opts, cb) {
+                    captureCalls.push(winId);
+                    cb('data:image/png;base64,iVBORw0KGgo=');
+                }
+            },
+            windows: { update() {} }
+        }
+    };
+    sandbox.self = sandbox;
+    sandbox.globalThis = sandbox;
+    const ctx = vm.createContext(sandbox);
+    vm.runInContext(fs.readFileSync(path.join(REPO, 'js/background_worker.js'), 'utf8'), ctx);
+
+    // Direct function contract checks
+    assert.equal(sandbox.resolveCapturePlatform(''), null);
+    assert.equal(sandbox.resolveCapturePlatform(undefined), null);
+    assert.equal(sandbox.resolveCapturePlatform('not-a-url'), null);
+    assert.equal(sandbox.resolveCapturePlatform('chrome-extension://abc/mod/quiz/attempt.php'), null);
+    assert.equal(sandbox.resolveCapturePlatform('file:///learn/mod/quiz/attempt.php'), null);
+    assert.equal(sandbox.resolveCapturePlatform('https://elearn.urfu.ru/learn/course/view.php?id=42'), null);
+    assert.equal(sandbox.resolveCapturePlatform('https://elearn.urfu.ru/learn/mod/quiz/attempt.phpfoo'), null);
+    assert.equal(sandbox.resolveCapturePlatform('https://elearn.urfu.ru/learn/mod/quiz/review.php/extra'), null);
+    assert.equal(sandbox.resolveCapturePlatform('https://elearn.urfu.ru/learn/mod/quiz/attempt.php?attempt=237&cmid=731'), 'moodle');
+    assert.equal(sandbox.resolveCapturePlatform('https://elearn.urfu.ru/learn/mod/quiz/review.php?attempt=237'), 'moodle');
+    assert.equal(sandbox.resolveCapturePlatform('https://apps.openedu.ru/learning/course/x'), 'openedu');
+    assert.equal(sandbox.resolveCapturePlatform('https://openedu.ru/course/x'), 'openedu');
+    assert.equal(await sandbox.isScreenshotOptedInForPlatform(null), false, 'null platform never falls back to openedu');
+    assert.equal(await sandbox.isScreenshotOptedInForPlatform('unknown'), false, 'unknown platform never falls back to openedu');
+
+    // Connect capture port
+    const msgListeners = [];
+    const discListeners = [];
+    const received = [];
+    const capPort = {
+        name: 'moodush.capture.v1',
+        sender: { id: 'moodush-strict-url-id', tab: { id: 33, windowId: 9 }, frameId: 0 },
+        received,
+        disconnect() { discListeners.forEach((fn) => fn()); },
+        postMessage(m) {
+            received.push(m);
+            if (m.type === 'CAPTURE_RPC') {
+                if (m.action === 'HIDE_UI') {
+                    msgListeners.forEach((fn) => fn({ type: 'CAPTURE_RPC_REPLY', callId: m.callId, result: { ok: true } }));
+                } else if (m.action === 'PREPARE_LOCAL_TARGET') {
+                    if (mutateTabUrlDuringPrepare !== null) {
+                        activeTab = Object.assign({}, activeTab, { url: mutateTabUrlDuringPrepare });
+                        mutateTabUrlDuringPrepare = null;
+                    }
+                    msgListeners.forEach((fn) => fn({
+                        type: 'CAPTURE_RPC_REPLY',
+                        callId: m.callId,
+                        result: { ok: true, rect: { left: 40, top: 100, width: 620, height: 180 }, viewport: { width: 1200, height: 800 }, dpr: 2, stickyTop: 60 }
+                    }));
+                }
+            }
+        },
+        onMessage: { addListener(fn) { msgListeners.push(fn); } },
+        onDisconnect: { addListener(fn) { discListeners.push(fn); } },
+        send(m) { msgListeners.forEach((fn) => fn(m)); }
+    };
+    connectListeners.forEach((fn) => fn(capPort));
+    capPort.send({ type: 'CAPTURE_REGISTER', frameSyncId: 'moodle-top', platform: 'moodle' });
+
+    const runCapture = async (reqId, platformArg) => {
+        capPort.send({ type: 'CAPTURE_QUESTION', requestId: reqId, platform: platformArg, target: { mode: 'local', questionRef: { id: 'q1' } } });
+        for (let i = 0; i < 40; i++) {
+            await new Promise((r) => setTimeout(r, 5));
+            const m = received.find((x) => x.type === 'CAPTURE_QUESTION_RESULT' && x.requestId === reqId);
+            if (m) return m.result;
+        }
+        throw new Error('capture timeout: ' + reqId);
+    };
+
+    // 1..5: Missing, malformed, non-http, unsupported course view, and suffix bypass — rejected BEFORE reading storage & with 0 captures!
+    const badUrls = [
+        ['missing-empty', ''],
+        ['missing-undef', undefined],
+        ['malformed', 'http://[invalid'],
+        ['non-http', 'chrome-extension://moodush-strict-url-id/mod/quiz/attempt.php'],
+        ['course-view-claim-moodle', 'https://elearn.urfu.ru/learn/course/view.php?id=42', 'moodle'],
+        ['course-view-claim-openedu', 'https://elearn.urfu.ru/learn/course/view.php?id=42', 'openedu'],
+        ['suffix-bypass', 'https://elearn.urfu.ru/learn/mod/quiz/attempt.phpfoo', 'moodle']
+    ];
+    for (const [label, url, claimed] of badUrls) {
+        activeTab = { id: 33, windowId: 9, active: true, url };
+        const readsBefore = storageReads;
+        const res = await runCapture('bad-' + label, claimed || 'moodle');
+        assert.equal(res.ok, false, label + ' must be rejected');
+        assert.equal(res.reason, 'unsupported_url', label + ' must return unsupported_url');
+        assert.equal(storageReads, readsBefore, label + ' must reject before reading opt-in permissions');
+        assert.equal(captureCalls.length, 0, label + ' must never call captureVisibleTab');
+    }
+
+    // 6: Mid-capture URL change via History API / navigation during PREPARE_LOCAL_TARGET -> url_changed, 0 captureVisibleTab calls, UI restored in finally!
+    activeTab = { id: 33, windowId: 9, active: true, url: 'https://elearn.urfu.ru/learn/mod/quiz/attempt.php?attempt=237&cmid=731' };
+    mutateTabUrlDuringPrepare = 'https://elearn.urfu.ru/learn/course/view.php?id=42';
+    const restoreCountBefore = received.filter((m) => m.type === 'CAPTURE_RESTORE_UI').length;
+    const changedRes = await runCapture('mid-capture-nav', 'moodle');
+    assert.equal(changedRes.ok, false);
+    assert.equal(changedRes.reason, 'url_changed');
+    assert.equal(captureCalls.length, 0, 'mid-capture URL change must prevent captureVisibleTab');
+    assert.equal(
+        received.filter((m) => m.type === 'CAPTURE_RESTORE_UI').length,
+        restoreCountBefore + 1,
+        'CAPTURE_RESTORE_UI must still be dispatched in finally after url_changed abort'
+    );
 });
