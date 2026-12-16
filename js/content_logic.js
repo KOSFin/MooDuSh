@@ -12,7 +12,7 @@
     const appliedQueueItems = new WeakSet();
     let appliedFallbackWithoutItems = false;
     const MAX_AUTO_SOLVE_WAIT_ATTEMPTS = 20;
-    const seenControls = new WeakSet();
+    const lastKnownControlValue = new WeakMap();
     const autoFilledControls = new WeakSet();
     const protectedControls = new Map();
     const protectedRadioGroups = new Map();
@@ -386,6 +386,78 @@
             && (!checks.length || checks.some(e => e.checked));
     }
 
+    function readControlState(el) {
+        if (!el) return null;
+        if (el.type === 'checkbox') {
+            return { kind: 'checkbox', checked: Boolean(el.checked) };
+        }
+        if (el.type === 'radio') {
+            return { kind: 'radio', checked: Boolean(el.checked) };
+        }
+        if (el.tagName === 'SELECT') {
+            return { kind: 'select', selectedIndex: el.selectedIndex, value: String(el.value ?? '') };
+        }
+        return { kind: 'value', value: String(el.value ?? '') };
+    }
+
+    function isControlStateEqual(a, b) {
+        if (!a || !b || a.kind !== b.kind) return false;
+        if (a.kind === 'checkbox' || a.kind === 'radio') {
+            return a.checked === b.checked;
+        }
+        if (a.kind === 'select') {
+            return a.selectedIndex === b.selectedIndex && a.value === b.value;
+        }
+        return a.value === b.value;
+    }
+
+    function isControlStateNonEmpty(state) {
+        if (!state) return false;
+        if (state.kind === 'checkbox' || state.kind === 'radio') return Boolean(state.checked);
+        if (state.kind === 'select') return state.selectedIndex > 0;
+        return String(state.value || '').trim().length > 0;
+    }
+
+    function isControlProtected(el) {
+        if (!el) return false;
+        if (protectedControls.has(el)) return true;
+        if (el.type === 'radio') {
+            const q = typeof el.closest === 'function' ? el.closest('.que') : null;
+            const byGroup = q ? protectedRadioGroups.get(q) : null;
+            if (byGroup && byGroup.has(String(el.name || ''))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function restoreSingleProtectedControl(el) {
+        if (!el || !el.isConnected) return;
+        const entry = protectedControls.get(el);
+        if (entry) {
+            if (entry.kind === 'checkbox') {
+                if (Boolean(el.checked) !== entry.checked) el.checked = entry.checked;
+            } else if (entry.kind === 'select') {
+                if (el.selectedIndex !== entry.selectedIndex) el.selectedIndex = entry.selectedIndex;
+            } else if (el.value !== entry.value) {
+                el.value = entry.value;
+            }
+            return;
+        }
+        if (el.type === 'radio') {
+            const q = typeof el.closest === 'function' ? el.closest('.que') : null;
+            const byGroup = q ? protectedRadioGroups.get(q) : null;
+            const stateMap = byGroup ? byGroup.get(String(el.name || '')) : null;
+            if (stateMap) {
+                for (const [radio, checked] of stateMap.entries()) {
+                    if (radio && radio.isConnected && Boolean(radio.checked) !== checked) {
+                        radio.checked = checked;
+                    }
+                }
+            }
+        }
+    }
+
     function recordProtectedRadioGroup(q, groupName) {
         if (!q || typeof q.querySelectorAll !== 'function') return;
         const key = String(groupName || '');
@@ -402,18 +474,27 @@
         radios.forEach((r) => {
             stateMap.set(r, Boolean(r.checked));
             autoFilledControls.delete(r);
+            lastKnownControlValue.set(r, readControlState(r));
         });
         byGroup.set(key, stateMap);
     }
 
+    function refreshLastKnownControlValues() {
+        if (typeof document === 'undefined' || !document) return;
+        document.querySelectorAll('.que input:not([type="hidden"]), .que textarea, .que select').forEach((el) => {
+            if (el.disabled) return;
+            lastKnownControlValue.set(el, readControlState(el));
+        });
+    }
+
     /**
-     * P1-5: Per-control manual-input provenance scanner.
-     * Classifies each newly-seen control individually BEFORE our queue touches it:
-     * pre-filled controls are recorded in protectedControls / protectedRadioGroups,
-     * whereas empty controls and autoFilledControls are NEVER protected against
-     * subsequent items from our own ParamExtMoodleAutoInsert queue.
+     * P1-5: Per-control live provenance synchronization.
+     * Compares every control's live DOM state against lastKnownControlValue BEFORE each
+     * queue item runs — detecting both pre-populated HTML values AND silent late external
+     * assignments (e.g. `input.value = 'MANUAL_X'` without input/change events), while
+     * never treating values written by our own ParamExtMoodleAutoInsert queue as manual.
      */
-    function scanInitialManualControls() {
+    function syncExternalControlChanges() {
         if (typeof document === 'undefined' || !document) return;
         const questions = Array.from(document.querySelectorAll('.que'));
         questions.forEach((q) => {
@@ -425,37 +506,51 @@
                 radioGroups.get(key).push(r);
             });
             radioGroups.forEach((groupRadios, groupName) => {
-                const hasUnseen = groupRadios.some((r) => !seenControls.has(r));
-                if (!hasUnseen) return;
-                groupRadios.forEach((r) => seenControls.add(r));
-                const anyPreCheckedManual = groupRadios.some((r) => r.checked && !autoFilledControls.has(r));
-                if (anyPreCheckedManual) {
+                let anyNewOrChanged = false;
+                groupRadios.forEach((r) => {
+                    const live = readControlState(r);
+                    const prev = lastKnownControlValue.get(r);
+                    if (!prev || !isControlStateEqual(prev, live)) {
+                        anyNewOrChanged = true;
+                        lastKnownControlValue.set(r, live);
+                        if (prev) autoFilledControls.delete(r);
+                    }
+                });
+                if (!anyNewOrChanged) return;
+                const anyManualChecked = groupRadios.some((r) => r.checked && !autoFilledControls.has(r));
+                if (anyManualChecked) {
                     recordProtectedRadioGroup(q, groupName);
                 }
             });
 
             const controls = Array.from(q.querySelectorAll('textarea, input[type="text"], input[type="number"], select, input[type="checkbox"]')).filter((e) => !e.disabled);
             controls.forEach((el) => {
-                if (seenControls.has(el)) return;
-                seenControls.add(el);
-                if (autoFilledControls.has(el)) return;
-                if (el.type === 'checkbox') {
-                    if (el.checked) {
-                        protectedControls.set(el, { kind: 'checkbox', checked: true });
+                const live = readControlState(el);
+                const prev = lastKnownControlValue.get(el);
+                if (!prev) {
+                    lastKnownControlValue.set(el, live);
+                    if (!autoFilledControls.has(el) && isControlStateNonEmpty(live)) {
+                        protectedControls.set(el, live);
                     }
-                } else if (el.tagName === 'SELECT') {
-                    if (el.selectedIndex > 0) {
-                        protectedControls.set(el, { kind: 'select', selectedIndex: el.selectedIndex, value: el.value });
+                    return;
+                }
+                if (!isControlStateEqual(prev, live)) {
+                    // External change detected (including silent `.value = ...` without events)!
+                    lastKnownControlValue.set(el, live);
+                    autoFilledControls.delete(el);
+                    if (live.kind === 'checkbox') {
+                        protectedControls.set(el, live);
+                    } else if (isControlStateNonEmpty(live)) {
+                        protectedControls.set(el, live);
+                    } else {
+                        protectedControls.delete(el);
                     }
-                } else if (String(el.value || '').trim().length > 0) {
-                    protectedControls.set(el, { kind: 'value', value: el.value });
                 }
             });
         });
     }
 
     function handleUserControlEdit(event) {
-        if (isApplyingQueueItem) return;
         const el = event && event.target;
         if (!el || typeof el.matches !== 'function') return;
         if (!el.matches('textarea, input[type="text"], input[type="number"], select, input[type="checkbox"], input[type="radio"]')) {
@@ -463,22 +558,37 @@
         }
         const q = typeof el.closest === 'function' ? el.closest('.que') : null;
         if (!q) return;
-        seenControls.add(el);
+
+        // Capture-phase protection: if our own queue callback dispatches input/change on an
+        // already-protected manual control, restore its protected value and suppress the
+        // spurious event BEFORE page listeners see the clobbered value!
+        if (isApplyingQueueItem) {
+            if (isControlProtected(el)) {
+                restoreSingleProtectedControl(el);
+                if (typeof event.stopImmediatePropagation === 'function') {
+                    event.stopImmediatePropagation();
+                }
+            }
+            return;
+        }
+
+        const live = readControlState(el);
+        lastKnownControlValue.set(el, live);
         autoFilledControls.delete(el);
         if (el.type === 'radio') {
             recordProtectedRadioGroup(q, el.name || '');
         } else if (el.type === 'checkbox') {
-            protectedControls.set(el, { kind: 'checkbox', checked: Boolean(el.checked) });
-        } else if (el.tagName === 'SELECT') {
-            if (el.selectedIndex > 0) {
-                protectedControls.set(el, { kind: 'select', selectedIndex: el.selectedIndex, value: el.value });
-            } else {
-                protectedControls.delete(el);
-            }
-        } else if (String(el.value || '').trim().length > 0) {
-            protectedControls.set(el, { kind: 'value', value: el.value });
+            protectedControls.set(el, live);
+        } else if (isControlStateNonEmpty(live)) {
+            protectedControls.set(el, live);
         } else {
             protectedControls.delete(el);
+        }
+
+        // If the page is currently in the resumed wait loop after a clear and the user just
+        // restored full page completion, arm the single transition immediately.
+        if (tabAutoSolving && settings.enabled && settings.mode === 'autoSolve' && autoSolveTimer === null && autoSolveQueueTimer !== null && hasAnsweredDataOnPage()) {
+            scheduleAutoSolveNextPage(moodleRuntimeGeneration);
         }
     }
 
@@ -491,13 +601,8 @@
         const states = [];
         if (typeof document === 'undefined' || !document) return states;
         document.querySelectorAll('.que input:not([type="hidden"]), .que textarea, .que select').forEach((el) => {
-            if (el.disabled || protectedControls.has(el)) return;
-            states.push({
-                el,
-                value: el.value,
-                checked: Boolean(el.checked),
-                selectedIndex: el.tagName === 'SELECT' ? el.selectedIndex : undefined
-            });
+            if (el.disabled || isControlProtected(el)) return;
+            states.push({ el, state: readControlState(el) });
         });
         return states;
     }
@@ -505,16 +610,12 @@
     function markAutoFilledChanges(beforeStates) {
         beforeStates.forEach((entry) => {
             const el = entry.el;
-            if (!el || !el.isConnected || protectedControls.has(el)) return;
-            const changed = (el.type === 'radio' || el.type === 'checkbox')
-                ? (Boolean(el.checked) !== entry.checked)
-                : (el.tagName === 'SELECT'
-                    ? (el.selectedIndex !== entry.selectedIndex)
-                    : (el.value !== entry.value));
-            if (changed) {
-                seenControls.add(el);
+            if (!el || !el.isConnected || isControlProtected(el)) return;
+            const after = readControlState(el);
+            if (!isControlStateEqual(entry.state, after)) {
                 autoFilledControls.add(el);
             }
+            lastKnownControlValue.set(el, after);
         });
     }
 
@@ -535,6 +636,7 @@
             } else if (el.value !== entry.value) {
                 el.value = entry.value;
             }
+            lastKnownControlValue.set(el, readControlState(el));
         }
         for (const [q, byGroup] of protectedRadioGroups.entries()) {
             if (!q || !q.isConnected) {
@@ -546,6 +648,9 @@
                     if (radio && radio.isConnected && Boolean(radio.checked) !== checked) {
                         radio.checked = checked;
                     }
+                    if (radio && radio.isConnected) {
+                        lastKnownControlValue.set(radio, readControlState(radio));
+                    }
                 }
             }
         }
@@ -553,8 +658,8 @@
 
     /**
      * P1-5: Apply only newly-arrived items from window.ParamExtMoodleAutoInsert.items,
-     * ensuring each callback executes at most once, protecting manually-filled controls
-     * individually (never per-question), and never treating auto-filled controls as manual.
+     * syncing external/silent manual changes immediately before EACH item, suppressing
+     * spurious events on protected controls, and never treating auto-filled controls as manual.
      */
     function applyPendingQueuedAnswersForAutoSolve() {
         if (!settings.enabled) {
@@ -562,9 +667,9 @@
         }
         const api = window.ParamExtMoodleAutoInsert;
         if (!api) {
+            syncExternalControlChanges();
             return 0;
         }
-        scanInitialManualControls();
         if (Array.isArray(api.items)) {
             let appliedCount = 0;
             for (let i = 0; i < api.items.length; i += 1) {
@@ -572,6 +677,7 @@
                 if (typeof item !== 'function' || appliedQueueItems.has(item)) {
                     continue;
                 }
+                syncExternalControlChanges();
                 appliedQueueItems.add(item);
                 const beforeStates = captureUnprotectedControlStates();
                 isApplyingQueueItem = true;
@@ -585,10 +691,12 @@
                 }
                 restoreProtectedControls();
                 markAutoFilledChanges(beforeStates);
+                refreshLastKnownControlValues();
             }
             return appliedCount;
         }
         if (typeof api.apply === 'function' && !appliedFallbackWithoutItems) {
+            syncExternalControlChanges();
             const beforeStates = captureUnprotectedControlStates();
             isApplyingQueueItem = true;
             let count = 0;
@@ -599,11 +707,13 @@
             }
             restoreProtectedControls();
             markAutoFilledChanges(beforeStates);
+            refreshLastKnownControlValues();
             if (count > 0) {
                 appliedFallbackWithoutItems = true;
             }
             return count;
         }
+        syncExternalControlChanges();
         return 0;
     }
 
@@ -653,6 +763,11 @@
                     clearTimeout(autoSolveTimer);
                     autoSolveTimer = null;
                 }
+                // P1-5: Page became incomplete during the armed transition window (e.g. user cleared
+                // a field to edit it). Resume the bounded wait loop instead of leaving tabAutoSolving
+                // stuck with no active loop: if user finishes editing within budget, schedule 1 transition;
+                // if budget expires while still incomplete, pause cleanly in both content and worker (STOP).
+                runTabAutoSolveStep(0, expectedGen);
                 return;
             }
             scheduleQueueDrainWhileArmed(expectedGen);
@@ -683,6 +798,8 @@
             }
             if (hasAnsweredDataOnPage()) {
                 clickNextButton();
+            } else {
+                runTabAutoSolveStep(0, gen);
             }
         }, 3500);
         scheduleQueueDrainWhileArmed(gen);
@@ -698,7 +815,7 @@
         if (expectedGen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
             return;
         }
-        scanInitialManualControls();
+        syncExternalControlChanges();
         applyPendingQueuedAnswersForAutoSolve();
         if (expectedGen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
             return;
@@ -914,7 +1031,7 @@
         }
     });
 
-    scanInitialManualControls();
+    syncExternalControlChanges();
     const bootSeq = storageSyncSeq;
     const bootGen = moodleRuntimeGeneration;
     await loadSettings();

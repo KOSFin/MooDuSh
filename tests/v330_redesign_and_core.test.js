@@ -2723,3 +2723,393 @@ test('Round-4 P1-5: composite .que Moodle handles (1) 2 ready checkboxes, (2) 2 
         })()
     ]);
 });
+
+test('Round-5 #1: oldest settings-only migration preserves allowTechnicalDataCollection=false, V2=false vs settings=true keeps policy page open, and write error stays open with alert', async () => {
+    const vm = require('node:vm');
+    const EXT_ID = 'moodush-ext-r5';
+    const sharedStore = {};
+    const workerV2SetLog = [];
+    const clientV2SetLog = [];
+    const onConnectListeners = [];
+    const ppHtml = fs.readFileSync(path.join(REPO, 'html/privacy_policy/index.html'), 'utf8');
+
+    function makeStorage(logTarget) {
+        return {
+            get(keys, cb) {
+                const res = {};
+                const list = Array.isArray(keys) ? keys : (typeof keys === 'string' ? [keys] : Object.keys(sharedStore));
+                for (const k of list) {
+                    if (Object.prototype.hasOwnProperty.call(sharedStore, k)) {
+                        res[k] = JSON.parse(JSON.stringify(sharedStore[k]));
+                    }
+                }
+                setTimeout(() => cb && cb(res), 1);
+            },
+            set(items, cb) {
+                if (Object.prototype.hasOwnProperty.call(items || {}, SettingsFacade.STORAGE_KEY)) {
+                    logTarget.push(JSON.parse(JSON.stringify(items[SettingsFacade.STORAGE_KEY])));
+                }
+                setTimeout(() => {
+                    for (const [k, v] of Object.entries(items || {})) {
+                        sharedStore[k] = JSON.parse(JSON.stringify(v));
+                    }
+                    cb && cb();
+                }, 1);
+            },
+            remove(keys, cb) {
+                const list = Array.isArray(keys) ? keys : [keys];
+                setTimeout(() => {
+                    for (const k of list) delete sharedStore[k];
+                    cb && cb();
+                }, 1);
+            }
+        };
+    }
+
+    function createPortPair(name) {
+        const cMsgs = [];
+        const cDisc = [];
+        const sMsgs = [];
+        const sDisc = [];
+        let closed = false;
+        const clientPort = {
+            name,
+            postMessage(msg) {
+                if (closed) throw new Error('closed');
+                const cloned = JSON.parse(JSON.stringify(msg));
+                setTimeout(() => { if (!closed) sMsgs.forEach((fn) => fn(cloned)); }, 0);
+            },
+            disconnect() { if (!closed) { closed = true; setTimeout(() => sDisc.forEach((fn) => fn()), 0); } },
+            onMessage: { addListener: (fn) => cMsgs.push(fn) },
+            onDisconnect: { addListener: (fn) => cDisc.push(fn) }
+        };
+        const serverPort = {
+            name,
+            sender: { id: EXT_ID },
+            postMessage(msg) {
+                if (closed) throw new Error('closed');
+                const cloned = JSON.parse(JSON.stringify(msg));
+                setTimeout(() => { if (!closed) cMsgs.forEach((fn) => fn(cloned)); }, 0);
+            },
+            disconnect() { if (!closed) { closed = true; setTimeout(() => cDisc.forEach((fn) => fn()), 0); } },
+            onMessage: { addListener: (fn) => sMsgs.push(fn) },
+            onDisconnect: { addListener: (fn) => sDisc.push(fn) }
+        };
+        return { clientPort, serverPort };
+    }
+
+    const workerCtx = vm.createContext({
+        console, setTimeout, clearTimeout, URL, addEventListener: () => {},
+        AbortController: globalThis.AbortController,
+        fetch: async () => ({ ok: true, status: 200, text: async () => '{}', headers: { get: () => '' } }),
+        importScripts: (...files) => {
+            for (const f of files) {
+                if (f === 'background.js' || f === 'reminders_background.js') continue;
+                vm.runInContext(fs.readFileSync(path.join(REPO, 'js', f), 'utf8'), workerCtx);
+            }
+        },
+        chrome: {
+            runtime: {
+                id: EXT_ID, getURL: (p) => p,
+                onInstalled: { addListener() {} }, onStartup: { addListener() {} },
+                onMessage: { addListener() {} },
+                onConnect: { addListener: (fn) => onConnectListeners.push(fn) },
+                lastError: null
+            },
+            storage: { local: makeStorage(workerV2SetLog) },
+            tabs: { create: () => {}, query: (_q, cb) => cb([]), update: () => {}, onRemoved: { addListener() {} } }
+        }
+    });
+    workerCtx.self = workerCtx;
+    workerCtx.globalThis = workerCtx;
+    vm.runInContext(fs.readFileSync(path.join(REPO, 'js/background_worker.js'), 'utf8'), workerCtx);
+
+    // Part A: First run with ONLY oldest `settings` key (no paramExtSettings, no V2)
+    sharedStore.settings = { privacyPolicyAcceptedByUser: true, allowTechnicalDataCollection: false };
+    const popupCtx = vm.createContext({
+        console, setTimeout, clearTimeout, URL,
+        chrome: {
+            runtime: {
+                id: EXT_ID, lastError: null,
+                connect: ({ name }) => {
+                    const pair = createPortPair(name);
+                    onConnectListeners.forEach((fn) => fn(pair.serverPort));
+                    return pair.clientPort;
+                }
+            },
+            storage: { local: makeStorage(clientV2SetLog) }
+        }
+    });
+    popupCtx.window = popupCtx;
+    popupCtx.globalThis = popupCtx;
+    vm.runInContext(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'), popupCtx);
+
+    const migrated = await popupCtx.MoodushSettingsFacade.getSettings();
+    assert.equal(migrated.onboarding.privacyAccepted, true, 'Part A: oldest settings consent migrated into V2');
+    assert.equal(migrated.onboarding.allowTechnicalDataCollection, false, 'Part A: opt-out of technical telemetry preserved');
+    assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].onboarding.privacyAccepted, true);
+    assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].onboarding.allowTechnicalDataCollection, false);
+    assert.equal(sharedStore[SettingsFacade.LEGACY_KEY].privacyPolicyAcceptedByUser, true);
+    assert.equal(sharedStore[SettingsFacade.LEGACY_KEY].allowTechnicalDataCollection, false);
+    assert.equal(clientV2SetLog.length, 0, 'Part A: 0 direct client V2 writes');
+
+    // Part B: Divergence V2=false while oldest `settings=true` -> privacy policy MUST NOT auto-close!
+    sharedStore[SettingsFacade.STORAGE_KEY] = SettingsFacade.normalizeSettings({
+        onboarding: { privacyAccepted: false, allowTechnicalDataCollection: false, completed: false, moodleOnly: false }
+    });
+    sharedStore.settings = { privacyPolicyAcceptedByUser: true, allowTechnicalDataCollection: false };
+    const domB = new JSDOM(ppHtml, { runScripts: 'outside-only', url: `chrome-extension://${EXT_ID}/html/privacy_policy/index.html` });
+    const wB = domB.window;
+    let closedB = false;
+    wB.close = () => { closedB = true; };
+    wB.chrome = {
+        runtime: {
+            id: EXT_ID, lastError: null,
+            connect: ({ name }) => {
+                const pair = createPortPair(name);
+                onConnectListeners.forEach((fn) => fn(pair.serverPort));
+                return pair.clientPort;
+            }
+        },
+        storage: { local: makeStorage(clientV2SetLog) }
+    };
+    try {
+        wB.eval(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'));
+        wB.eval(fs.readFileSync(path.join(REPO, 'js/privacy_policy_bridge.js'), 'utf8'));
+        wB.document.dispatchEvent(new wB.Event('DOMContentLoaded'));
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(closedB, false, 'Part B: must NOT auto-close when V2.privacyAccepted is false even if old settings=true');
+        assert.equal(wB.document.getElementById('technicalConsent').checked, false, 'Part B: respects saved allowTechnicalDataCollection=false');
+
+        // User explicitly clicks Accept -> saves via worker port and THEN closes!
+        wB.document.getElementById('acceptBtn').click();
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(closedB, true, 'Part B: closes after explicit accept succeeds');
+        assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].onboarding.privacyAccepted, true);
+        assert.equal(clientV2SetLog.length, 0);
+    } finally {
+        domB.window.close();
+    }
+
+    // Part C: Port write error on explicit Accept -> stays open, re-enables button, shows visible alert!
+    const domC = new JSDOM(ppHtml, { runScripts: 'outside-only', url: `chrome-extension://${EXT_ID}/html/privacy_policy/index.html` });
+    const wC = domC.window;
+    let closedC = false;
+    wC.close = () => { closedC = true; };
+    wC.chrome = {
+        runtime: {
+            id: EXT_ID, lastError: null,
+            connect: () => {
+                const disc = [];
+                return {
+                    postMessage: () => setTimeout(() => disc.forEach((fn) => fn()), 5),
+                    disconnect() {},
+                    onMessage: { addListener() {} },
+                    onDisconnect: { addListener: (fn) => disc.push(fn) }
+                };
+            }
+        },
+        storage: { local: makeStorage(clientV2SetLog) }
+    };
+    sharedStore[SettingsFacade.STORAGE_KEY].onboarding.privacyAccepted = false;
+    try {
+        wC.eval(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'));
+        wC.eval(fs.readFileSync(path.join(REPO, 'js/privacy_policy_bridge.js'), 'utf8'));
+        wC.document.dispatchEvent(new wC.Event('DOMContentLoaded'));
+        await new Promise((r) => setTimeout(r, 20));
+        const btn = wC.document.getElementById('acceptBtn');
+        btn.click();
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(closedC, false, 'Part C: must NOT close window when consent write fails');
+        assert.equal(btn.disabled, false, 'Part C: acceptBtn re-enabled for retry');
+        const errEl = wC.document.getElementById('consentError');
+        assert.ok(errEl && errEl.getAttribute('role') === 'alert' && errEl.textContent.trim().length > 0, 'Part C: visible alert shown on failure');
+    } finally {
+        domC.window.close();
+    }
+});
+
+test('Round-5 #2: silent late manual assignment (input1.value = MANUAL_X at 300ms without input/change events) is protected and suppresses spurious input(A)', async () => {
+    const initial = SettingsFacade.normalizeSettings({
+        platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
+        moodle: { mode: 'autoSolve', nextButtonText: 'Следующая страница' }
+    });
+    const mock = createMockStorage({ [SettingsFacade.STORAGE_KEY]: initial });
+    const dom = new JSDOM(`<!doctype html><body><div class="que">
+        <input id="t1" type="text" value=""><input id="t2" type="text" value="">
+    </div><input type="submit" value="Следующая страница"></body>`, {
+        runScripts: 'outside-only',
+        url: 'https://moodle.example.edu/mod/quiz/attempt.php?attempt=94&page=2'
+    });
+    const w = dom.window;
+    let nextClicks = 0;
+    const pageEventLog = [];
+    w.document.querySelector('input[type="submit"]').addEventListener('click', () => { nextClicks += 1; });
+    w.document.getElementById('t1').addEventListener('input', (e) => pageEventLog.push(`t1:input(${e.target.value})`));
+    w.document.getElementById('t1').addEventListener('change', (e) => pageEventLog.push(`t1:change(${e.target.value})`));
+    w.document.getElementById('t2').addEventListener('input', (e) => pageEventLog.push(`t2:input(${e.target.value})`));
+
+    const api = { items: [], apply() { this.items.forEach((fn) => fn()); return this.items.length; } };
+    w.ParamExtMoodleAutoInsert = api;
+    w.chrome = {
+        runtime: {
+            onMessage: { addListener() {} },
+            sendMessage: (msg, cb) => {
+                if (msg?.type === 'MOODUSH_MOODLE_AUTOSOLVE_STATE' && msg.action === 'get') {
+                    cb && cb({ ok: true, active: true, tabId: 94, attemptId: msg.attemptId });
+                    return;
+                }
+                cb && cb({ ok: true, active: false });
+            },
+            lastError: null
+        },
+        storage: { local: mock.local, onChanged: mock.onChanged }
+    };
+
+    try {
+        // 1. Load content_logic.js while BOTH fields are empty!
+        w.eval(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'));
+        w.eval(fs.readFileSync(path.join(REPO, 'js/platform_settings.js'), 'utf8'));
+        w.eval(fs.readFileSync(path.join(REPO, 'js/content_logic.js'), 'utf8'));
+
+        // 2. After 300ms, assign MANUAL_X directly WITHOUT input/change events, then push A (0ms) and B (+380ms)
+        await new Promise((r) => setTimeout(r, 300));
+        w.document.getElementById('t1').value = 'MANUAL_X';
+        api.items.push(() => {
+            const el = w.document.getElementById('t1');
+            el.value = 'A';
+            el.dispatchEvent(new w.Event('input', { bubbles: true }));
+            el.dispatchEvent(new w.Event('change', { bubbles: true }));
+        });
+
+        await new Promise((r) => setTimeout(r, 380));
+        assert.equal(w.document.getElementById('t1').value, 'MANUAL_X', 'silent late MANUAL_X must survive item A');
+        api.items.push(() => {
+            const el = w.document.getElementById('t2');
+            el.value = 'B';
+            el.dispatchEvent(new w.Event('input', { bubbles: true }));
+        });
+
+        await new Promise((r) => setTimeout(r, 4050));
+        assert.deepEqual(
+            [w.document.getElementById('t1').value, w.document.getElementById('t2').value],
+            ['MANUAL_X', 'B'],
+            'final values must be ["MANUAL_X", "B"]'
+        );
+        assert.equal(pageEventLog.some((e) => e.includes('t1:input(A)') || e.includes('t1:change(A)')), false, 'spurious input(A)/change(A) on protected t1 must be suppressed before page listeners');
+        assert.ok(pageEventLog.includes('t2:input(B)'), 'unprotected t2 still dispatches input(B) normally');
+        assert.equal(nextClicks, 1, 'exactly 1 transition');
+    } finally {
+        dom.window.close();
+    }
+});
+
+test('Round-5 #3: clearing a field during armed transition resumes bounded wait (re-entering EDIT transitions once; leaving empty pauses both content and worker)', async () => {
+    const initial = SettingsFacade.normalizeSettings({
+        platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
+        moodle: { mode: 'autoSolve', nextButtonText: 'Следующая страница' }
+    });
+    const mock = createMockStorage({ [SettingsFacade.STORAGE_KEY]: initial });
+
+    function bootEditPage(attemptId) {
+        const dom = new JSDOM(`<!doctype html><body><div class="que">
+            <input id="t1" type="text" value="MANUAL_X"><input id="t2" type="text" value="">
+        </div><input type="submit" value="Следующая страница"></body>`, {
+            runScripts: 'outside-only',
+            url: `https://moodle.example.edu/mod/quiz/attempt.php?attempt=${attemptId}&page=2`
+        });
+        const w = dom.window;
+        let nextClicks = 0;
+        let msgListener = null;
+        let workerActive = true;
+        w.document.querySelector('input[type="submit"]').addEventListener('click', () => { nextClicks += 1; });
+        const api = {
+            items: [
+                () => { w.document.getElementById('t1').value = 'A'; },
+                () => { w.document.getElementById('t2').value = 'B'; }
+            ],
+            apply() { this.items.forEach((fn) => fn()); return this.items.length; }
+        };
+        w.ParamExtMoodleAutoInsert = api;
+        w.chrome = {
+            runtime: {
+                onMessage: { addListener: (fn) => { msgListener = fn; } },
+                sendMessage: (msg, cb) => {
+                    if (msg?.type === 'MOODUSH_MOODLE_AUTOSOLVE_STATE') {
+                        if (msg.action === 'stop') workerActive = false;
+                        if (msg.action === 'start') workerActive = true;
+                        cb && cb({ ok: true, active: workerActive, tabId: attemptId, attemptId: msg.attemptId });
+                        return;
+                    }
+                    cb && cb({ ok: true });
+                },
+                lastError: null
+            },
+            storage: { local: mock.local, onChanged: mock.onChanged }
+        };
+        w.eval(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'));
+        w.eval(fs.readFileSync(path.join(REPO, 'js/platform_settings.js'), 'utf8'));
+        w.eval(fs.readFileSync(path.join(REPO, 'js/content_logic.js'), 'utf8'));
+        return {
+            dom,
+            w,
+            getNextClicks: () => nextClicks,
+            isWorkerActive: () => workerActive,
+            ping: () => {
+                let res = null;
+                msgListener({ type: 'MOODUSH_PING_TAB' }, {}, (r) => { res = r; });
+                return res;
+            }
+        };
+    }
+
+    await Promise.all([
+        // Branch A: clear field 2 at 850ms, re-enter 'EDIT' 450ms later -> ["MANUAL_X", "EDIT"] + 1 transition
+        (async () => {
+            const p = bootEditPage(95);
+            try {
+                await new Promise((r) => setTimeout(r, 850));
+                assert.equal(p.w.document.getElementById('t2').value, 'B');
+                const t2 = p.w.document.getElementById('t2');
+                t2.value = '';
+                t2.dispatchEvent(new p.w.Event('input', { bubbles: true }));
+
+                // Wait 450ms (longer than 150ms drain tick so timer cancels and enters bounded wait loop)
+                await new Promise((r) => setTimeout(r, 450));
+                assert.equal(p.getNextClicks(), 0);
+                t2.value = 'EDIT';
+                t2.dispatchEvent(new p.w.Event('input', { bubbles: true }));
+
+                // Wait past the newly armed 3500ms transition timer
+                await new Promise((r) => setTimeout(r, 3900));
+                assert.deepEqual(
+                    [p.w.document.getElementById('t1').value, p.w.document.getElementById('t2').value],
+                    ['MANUAL_X', 'EDIT'],
+                    'Branch A: edited values preserved'
+                );
+                assert.equal(p.getNextClicks(), 1, 'Branch A: exactly 1 transition after re-entering EDIT');
+            } finally {
+                p.dom.window.close();
+            }
+        })(),
+
+        // Branch B: clear field 2 at 850ms and leave empty -> pauses cleanly after budget expires
+        (async () => {
+            const p = bootEditPage(96);
+            try {
+                await new Promise((r) => setTimeout(r, 850));
+                const t2 = p.w.document.getElementById('t2');
+                t2.value = '';
+                t2.dispatchEvent(new p.w.Event('input', { bubbles: true }));
+
+                // Wait past 150ms detection + 20 * 200ms = 4000ms bounded wait budget
+                await new Promise((r) => setTimeout(r, 4550));
+                assert.equal(p.getNextClicks(), 0, 'Branch B: never transitions when field remains empty');
+                assert.equal(p.ping().autoSolving, false, 'Branch B: content PING reports autoSolving=false after budget expires');
+                assert.equal(p.isWorkerActive(), false, 'Branch B: worker received STOP and cleared active attempt');
+            } finally {
+                p.dom.window.close();
+            }
+        })()
+    ]);
+});

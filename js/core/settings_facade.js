@@ -9,6 +9,7 @@
 
     const STORAGE_KEY = 'paramExtPlatformSettingsV2';
     const LEGACY_KEY = 'paramExtSettings';
+    const OLD_SETTINGS_KEY = 'settings';
     const SETTINGS_PORT_NAME = 'moodush.settings.v3';
     const WORKER_PORT_TIMEOUT_MS = 10000;
     const PRIVATE_OPENEDU_CACHE_KEYS = [
@@ -831,36 +832,52 @@
     }
 
     /**
-     * P1-11: Pure conversion of legacy paramExtSettings object to V2 structure.
+     * P1-11: Pure conversion of legacy paramExtSettings and/or oldest `settings` key to V2 structure.
      * Performs ZERO storage writes so callers never race with worker mutations.
      */
-    function convertLegacyToV2(legacy) {
-        if (!legacy || typeof legacy !== 'object') {
+    function convertLegacyToV2(legacy, oldSettings) {
+        const hasLegacy = Boolean(legacy && typeof legacy === 'object');
+        const hasOld = Boolean(oldSettings && typeof oldSettings === 'object');
+        if (!hasLegacy && !hasOld) {
             return null;
         }
         const migrated = createDefaultSettings();
-        if (legacy.mode === 'wand' || legacy.mode === 'autoInsert' || legacy.mode === 'autoSolve') {
-            migrated.moodle.mode = legacy.mode;
+        if (hasLegacy) {
+            if (legacy.mode === 'wand' || legacy.mode === 'autoInsert' || legacy.mode === 'autoSolve') {
+                migrated.moodle.mode = legacy.mode;
+            }
+            if (typeof legacy.wandKey === 'string' && legacy.wandKey.trim().length > 0) {
+                migrated.moodle.wandHotkey = normalizeToggleHotkey(legacy.wandKey.trim(), migrated.moodle.wandHotkey);
+            }
+            if (typeof legacy.insertKey === 'string' && legacy.insertKey.trim().length > 0) {
+                migrated.moodle.insertHotkey = legacy.insertKey.trim();
+            }
+            if (Object.prototype.hasOwnProperty.call(legacy, 'autoInsertOnLoad')) {
+                migrated.moodle.autoInsertOnLoad = legacy.autoInsertOnLoad !== false;
+            }
+            if (typeof legacy.nextBtnText === 'string' && legacy.nextBtnText.trim().length > 0) {
+                migrated.moodle.nextButtonText = legacy.nextBtnText.trim();
+            }
+            if (typeof legacy.moodleEnabled === 'boolean') {
+                migrated.platforms.moodle.enabled = legacy.moodleEnabled;
+            }
         }
-        if (typeof legacy.wandKey === 'string' && legacy.wandKey.trim().length > 0) {
-            migrated.moodle.wandHotkey = normalizeToggleHotkey(legacy.wandKey.trim(), migrated.moodle.wandHotkey);
+
+        const privacyAccepted = Boolean(
+            (hasLegacy && legacy.privacyPolicyAcceptedByUser)
+            || (hasOld && oldSettings.privacyPolicyAcceptedByUser)
+        );
+        let allowTechnical = true;
+        if (hasLegacy && Object.prototype.hasOwnProperty.call(legacy, 'allowTechnicalDataCollection')) {
+            allowTechnical = legacy.allowTechnicalDataCollection !== false;
+        } else if (hasOld && Object.prototype.hasOwnProperty.call(oldSettings, 'allowTechnicalDataCollection')) {
+            allowTechnical = oldSettings.allowTechnicalDataCollection !== false;
         }
-        if (typeof legacy.insertKey === 'string' && legacy.insertKey.trim().length > 0) {
-            migrated.moodle.insertHotkey = legacy.insertKey.trim();
-        }
-        if (Object.prototype.hasOwnProperty.call(legacy, 'autoInsertOnLoad')) {
-            migrated.moodle.autoInsertOnLoad = legacy.autoInsertOnLoad !== false;
-        }
-        if (typeof legacy.nextBtnText === 'string' && legacy.nextBtnText.trim().length > 0) {
-            migrated.moodle.nextButtonText = legacy.nextBtnText.trim();
-        }
-        if (typeof legacy.moodleEnabled === 'boolean') {
-            migrated.platforms.moodle.enabled = legacy.moodleEnabled;
-        }
-        migrated.onboarding.privacyAccepted = Boolean(legacy.privacyPolicyAcceptedByUser);
-        migrated.onboarding.allowTechnicalDataCollection = legacy.allowTechnicalDataCollection !== false;
+        migrated.onboarding.privacyAccepted = privacyAccepted;
+        migrated.onboarding.allowTechnicalDataCollection = allowTechnical;
         migrated.onboarding.moodleOnly = false;
-        if (legacy.backend && typeof legacy.backend === 'object') {
+
+        if (hasLegacy && legacy.backend && typeof legacy.backend === 'object') {
             const openPair = sanitizeBackendPair(legacy.backend.apiBaseUrl, legacy.backend.apiToken, getDefaultOpeneduApiBaseUrl());
             const moodlePair = sanitizeBackendPair(legacy.backend.apiBaseUrl, legacy.backend.apiToken, getDefaultMoodleApiBaseUrl());
             migrated.backend.openedu.apiBaseUrl = openPair.apiBaseUrl;
@@ -885,11 +902,12 @@
 
     /**
      * Pure read of latest settings from storage (NEVER performs storageSet!).
-     * If V2 does not exist yet, computes the migrated/default view in memory so mutations
-     * write only one final snapshot and reads delegate initialization to worker ensureMigrated.
+     * If V2 does not exist yet, computes the migrated/default view in memory from
+     * `paramExtSettings` and/or oldest `settings` key so mutations write only one
+     * final snapshot and reads delegate initialization to worker ensureMigrated.
      */
     async function readLatestSettingsRaw(overrideStorage) {
-        const payload = await storageGet([STORAGE_KEY, LEGACY_KEY], overrideStorage);
+        const payload = await storageGet([STORAGE_KEY, LEGACY_KEY, OLD_SETTINGS_KEY], overrideStorage);
         if (payload[STORAGE_KEY]) {
             return {
                 settings: normalizeSettings(payload[STORAGE_KEY]),
@@ -898,15 +916,14 @@
             };
         }
         const legacy = payload[LEGACY_KEY];
-        if (legacy && typeof legacy === 'object') {
-            const migrated = convertLegacyToV2(legacy);
-            if (migrated) {
-                return {
-                    settings: migrated,
-                    legacyInStore: legacy,
-                    hadV2: false
-                };
-            }
+        const oldSettings = payload[OLD_SETTINGS_KEY];
+        const migrated = convertLegacyToV2(legacy, oldSettings);
+        if (migrated) {
+            return {
+                settings: migrated,
+                legacyInStore: legacy || null,
+                hadV2: false
+            };
         }
         const defaults = createDefaultSettings();
         return {
@@ -919,10 +936,11 @@
     /**
      * P1-11: Serialized idempotent V2 initialization. Re-checks V2 inside the FIFO queue;
      * if V2 already exists, performs ZERO storageSet writes and returns existing V2.
+     * Incorporates both `paramExtSettings` and oldest `settings` key when creating V2.
      */
     async function ensureMigratedLocal(overrideStorage) {
         return enqueueMutation(overrideStorage, async () => {
-            const payload = await storageGet([STORAGE_KEY, LEGACY_KEY], overrideStorage);
+            const payload = await storageGet([STORAGE_KEY, LEGACY_KEY, OLD_SETTINGS_KEY], overrideStorage);
             if (payload[STORAGE_KEY]) {
                 return {
                     ok: true,
@@ -930,10 +948,8 @@
                     settings: normalizeSettings(payload[STORAGE_KEY])
                 };
             }
-            const legacy = payload[LEGACY_KEY];
-            const migrated = (legacy && typeof legacy === 'object')
-                ? (convertLegacyToV2(legacy) || createDefaultSettings())
-                : createDefaultSettings();
+            const migrated = convertLegacyToV2(payload[LEGACY_KEY], payload[OLD_SETTINGS_KEY])
+                || createDefaultSettings();
             await storageSet({
                 [STORAGE_KEY]: migrated,
                 [LEGACY_KEY]: toLegacySettings(migrated)
@@ -955,14 +971,13 @@
         const opts = params && typeof params === 'object' ? params : {};
         const allowTechnical = opts.allowTechnicalDataCollection !== false;
         return enqueueMutation(overrideStorage, async () => {
-            const payload = await storageGet([STORAGE_KEY, LEGACY_KEY, 'settings'], overrideStorage);
+            const payload = await storageGet([STORAGE_KEY, LEGACY_KEY, OLD_SETTINGS_KEY], overrideStorage);
             let current;
             if (payload[STORAGE_KEY]) {
                 current = normalizeSettings(payload[STORAGE_KEY]);
-            } else if (payload[LEGACY_KEY] && typeof payload[LEGACY_KEY] === 'object') {
-                current = convertLegacyToV2(payload[LEGACY_KEY]) || createDefaultSettings();
             } else {
-                current = createDefaultSettings();
+                current = convertLegacyToV2(payload[LEGACY_KEY], payload[OLD_SETTINGS_KEY])
+                    || createDefaultSettings();
             }
             const draft = deepClone(current);
             draft.onboarding.privacyAccepted = true;
@@ -972,14 +987,14 @@
                 && (draft.onboarding.moodleOnly || draft.backend?.openedu?.apiToken)
             );
             const normalized = normalizeSettings(draft);
-            const oldSettings = Object.assign({}, payload.settings || {}, {
+            const oldSettings = Object.assign({}, payload[OLD_SETTINGS_KEY] || {}, {
                 privacyPolicyAcceptedByUser: true,
                 allowTechnicalDataCollection: allowTechnical
             });
             await storageSet({
                 [STORAGE_KEY]: normalized,
                 [LEGACY_KEY]: toLegacySettings(normalized),
-                settings: oldSettings
+                [OLD_SETTINGS_KEY]: oldSettings
             }, overrideStorage);
             return {
                 ok: true,
