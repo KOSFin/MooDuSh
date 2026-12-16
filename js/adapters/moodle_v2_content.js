@@ -129,6 +129,7 @@
             let ui,
                 observer,
                 timer,
+                urlChangeAbortTimer,
                 captureClient = null,
                 running = false,
                 dirty = false;
@@ -214,6 +215,13 @@
                     controller.abort();
                 }
             }
+            function scheduleDeferredUrlAbort() {
+                clearTimeout(urlChangeAbortTimer);
+                urlChangeAbortTimer = setTimeout(() => {
+                    urlChangeAbortTimer = null;
+                    if (!signal.aborted) controller.abort();
+                }, 250);
+            }
             function ensureMoodleCaptureClient() {
                 if (captureClient) {
                     captureClient.connect();
@@ -237,8 +245,12 @@
                     rpcHandlers: {
                         async PREPARE_LOCAL_TARGET(payload) {
                             if (signal.aborted || !isSupportedMoodleQuizPath() || doc.URL !== url) {
-                                controller.abort();
-                                return { ok: false, reason: 'unsupported_url', message: 'Скриншот доступен только на странице теста' };
+                                scheduleDeferredUrlAbort();
+                                return {
+                                    ok: false,
+                                    reason: doc.URL !== url ? 'url_changed' : 'unsupported_url',
+                                    message: doc.URL !== url ? 'Адрес страницы изменился' : 'Скриншот доступен только на странице теста',
+                                };
                             }
                             const ref = payload?.questionRef || {};
                             const target =
@@ -271,13 +283,13 @@
                                     await api.waitTwoFrames(win);
                                 }
                                 if (signal.aborted || !isSupportedMoodleQuizPath() || doc.URL !== url) {
-                                    controller.abort();
+                                    scheduleDeferredUrlAbort();
                                     return { ok: false, reason: 'url_changed', message: 'Адрес страницы изменился' };
                                 }
                                 r = target.node.getBoundingClientRect();
                             }
                             if (signal.aborted || !isSupportedMoodleQuizPath() || doc.URL !== url) {
-                                controller.abort();
+                                scheduleDeferredUrlAbort();
                                 return { ok: false, reason: 'url_changed', message: 'Адрес страницы изменился' };
                             }
                             return {
@@ -325,7 +337,7 @@
                                 message: 'Скриншот доступен только по клику пользователя',
                             };
                         }
-                        return portClient.captureQuestionViaPort({
+                        const res = await portClient.captureQuestionViaPort({
                             isTrusted: true,
                             target: {
                                 mode: 'local',
@@ -335,6 +347,15 @@
                                 },
                             },
                         });
+                        if (
+                            res?.reason === 'url_changed' ||
+                            res?.reason === 'unsupported_url' ||
+                            !isSupportedMoodleQuizPath() ||
+                            doc.URL !== url
+                        ) {
+                            controller.abort();
+                        }
+                        return res;
                     }
                     if (typeof api?.captureQuestionScreenshot === 'function')
                         return api.captureQuestionScreenshot({ targetElement: target.node });
@@ -551,6 +572,8 @@
                 'abort',
                 () => {
                     clearTimeout(timer);
+                    clearTimeout(urlChangeAbortTimer);
+                    urlChangeAbortTimer = null;
                     observer.disconnect();
                     client.dispose();
                     captureClient?.disconnect();

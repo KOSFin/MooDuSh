@@ -648,3 +648,250 @@ test('v3.4.0 integration #5: moodush.capture.v1 rejects missing, malformed, unsu
         );
     }
 });
+
+// =============================================================================
+// 6. P2 end-to-end real adapter PREPARE_LOCAL_TARGET + real SW + real MoodushScreenshot port client:
+//    mid-scroll History API URL change delivers exact reason='url_changed' immediately (never 6s capture_timeout),
+//    and unexpected disconnect() settles pending requests immediately with reason='port_disconnected'
+// =============================================================================
+test('v3.4.0 integration #6: real adapter PREPARE_LOCAL_TARGET mid-scroll URL change returns exact url_changed immediately & disconnect() settles pending immediately', async () => {
+    const MoodleContent = require(path.join(REPO, 'js/adapters/moodle_v2_content.js'));
+    const MoodushStickUI = require(path.join(REPO, 'js/ui/moodush_stick_ui.js'));
+    const MoodushScreenshot = require(path.join(REPO, 'js/ui/moodush_screenshot.js'));
+
+    // Part A: Real background_worker.js <-> real moodle_v2_content.js + MoodushScreenshot over bidirectional port
+    for (const [label, nextPath] of [
+        ['attempt-237-to-238', '/learn/mod/quiz/attempt.php?attempt=238&cmid=731'],
+        ['attempt-to-review', '/learn/mod/quiz/review.php?attempt=237&cmid=731']
+    ]) {
+        const html = fs.readFileSync(path.join(REPO, 'tests/fixtures/moodle_3_attempt.html'), 'utf8');
+        const dom = new JSDOM(html, { url: 'https://elearn.urfu.ru/learn/mod/quiz/attempt.php?attempt=237&cmid=731' });
+        const w = dom.window;
+        if (!w.crypto?.subtle) Object.defineProperty(w, 'crypto', { value: globalThis.crypto });
+        w.requestAnimationFrame = (cb) => setTimeout(cb, 0);
+
+        const swConnectListeners = [];
+        const captureCalls = [];
+        const storageData = {
+            paramExtPlatformSettingsV2: SettingsFacade.normalizeSettings({
+                platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
+                backend: { openedu: { apiBaseUrl: 'https://paramext.ruka.me/api', apiToken: 'TOK-P2' } },
+                openedu: { displayMode: 'sidebar', screenshotButtonEnabled: false },
+                moodle: { providerMode: 'moodush', displayMode: 'sidebar', collectEnabled: true, screenshotButtonEnabled: true }
+            })
+        };
+
+        const swSandbox = {
+            self: null,
+            globalThis: null,
+            URL,
+            AbortController,
+            setTimeout,
+            clearTimeout,
+            btoa: (str) => Buffer.from(str, 'binary').toString('base64'),
+            atob: (str) => Buffer.from(str, 'base64').toString('binary'),
+            Blob: globalThis.Blob,
+            fetch: async () => ({ ok: true, status: 200, headers: { get: () => null }, text: async () => '{}', json: async () => ({}) }),
+            createImageBitmap: async () => ({ width: 2000, height: 1400, close() {} }),
+            OffscreenCanvas: class MockOffscreenCanvas {
+                constructor(ww, hh) { this.width = ww; this.height = hh; }
+                getContext() { return { drawImage() {} }; }
+                async convertToBlob() { return { arrayBuffer: async () => new Uint8Array([137, 80, 78, 71]).buffer }; }
+            },
+            addEventListener() {},
+            importScripts(...files) {
+                for (const f of files) {
+                    if (f === 'background.js') continue;
+                    vm.runInContext(fs.readFileSync(path.join(REPO, 'js', f), 'utf8'), swCtx);
+                }
+            },
+            chrome: {
+                runtime: {
+                    id: 'moodush-p2-id',
+                    lastError: null,
+                    getURL: (p) => 'chrome-extension://moodush-p2-id' + p,
+                    onInstalled: { addListener() {} },
+                    onStartup: { addListener() {} },
+                    onConnect: { addListener(fn) { swConnectListeners.push(fn); } },
+                    onMessage: { addListener() {} }
+                },
+                storage: {
+                    local: {
+                        get(keys, cb) {
+                            const out = {};
+                            const list = Array.isArray(keys) ? keys : [keys];
+                            for (const k of list) if (k in storageData) out[k] = JSON.parse(JSON.stringify(storageData[k]));
+                            if (cb) cb(out);
+                            return Promise.resolve(out);
+                        },
+                        set(items, cb) {
+                            Object.assign(storageData, JSON.parse(JSON.stringify(items)));
+                            if (cb) cb();
+                            return Promise.resolve();
+                        }
+                    }
+                },
+                tabs: {
+                    create() {},
+                    query(_q, cb) { cb([]); },
+                    get(id, cb) { cb(id === 44 ? { id: 44, windowId: 11, active: true, url: w.location.href } : null); },
+                    update() {},
+                    onRemoved: { addListener() {} },
+                    captureVisibleTab(winId, _opts, cb) {
+                        captureCalls.push(winId);
+                        cb('data:image/png;base64,iVBORw0KGgo=');
+                    }
+                },
+                windows: { update() {} }
+            }
+        };
+        swSandbox.self = swSandbox;
+        swSandbox.globalThis = swSandbox;
+        const swCtx = vm.createContext(swSandbox);
+        vm.runInContext(fs.readFileSync(path.join(REPO, 'js/background_worker.js'), 'utf8'), swCtx);
+
+        // Bidirectional in-memory port pair bridging content <-> SW
+        const createPortPair = (name) => {
+            const cMsg = [], cDisc = [], sMsg = [], sDisc = [];
+            let closed = false;
+            const clientPort = {
+                name,
+                postMessage(m) {
+                    if (closed) return;
+                    const copy = JSON.parse(JSON.stringify(m));
+                    setTimeout(() => { if (!closed) sMsg.forEach((fn) => fn(copy)); }, 0);
+                },
+                disconnect() {
+                    if (closed) return;
+                    closed = true;
+                    sDisc.forEach((fn) => fn());
+                },
+                onMessage: { addListener(fn) { cMsg.push(fn); } },
+                onDisconnect: { addListener(fn) { cDisc.push(fn); } }
+            };
+            const swPort = {
+                name,
+                sender: { id: 'moodush-p2-id', tab: { id: 44, windowId: 11 }, frameId: 0 },
+                postMessage(m) {
+                    if (closed) return;
+                    const copy = JSON.parse(JSON.stringify(m));
+                    setTimeout(() => { if (!closed) cMsg.forEach((fn) => fn(copy)); }, 0);
+                },
+                disconnect() {
+                    if (closed) return;
+                    closed = true;
+                    cDisc.forEach((fn) => fn());
+                },
+                onMessage: { addListener(fn) { sMsg.push(fn); } },
+                onDisconnect: { addListener(fn) { sDisc.push(fn); } }
+            };
+            swConnectListeners.forEach((fn) => fn(swPort));
+            return clientPort;
+        };
+
+        const mockContentChrome = {
+            runtime: {
+                id: 'moodush-p2-id',
+                connect: ({ name }) => createPortPair(name),
+                onMessage: { addListener() {}, removeListener() {} }
+            },
+            storage: {
+                local: {
+                    get: async (k) => {
+                        const out = {};
+                        const list = Array.isArray(k) ? k : [k];
+                        for (const key of list) if (key in storageData) out[key] = JSON.parse(JSON.stringify(storageData[key]));
+                        return out;
+                    },
+                    set: async (v) => Object.assign(storageData, JSON.parse(JSON.stringify(v)))
+                },
+                onChanged: { addListener() {}, removeListener() {} }
+            }
+        };
+
+        // Place first question off-screen (top = -250) so PREPARE_LOCAL_TARGET triggers auto-scroll,
+        // and mutate History API URL during scrollTo (exact Astra reproducer!)
+        const firstQue = w.document.querySelector('.que');
+        firstQue.getBoundingClientRect = () => ({ left: 40, top: -250, right: 660, bottom: -50, width: 620, height: 200 });
+        w.scrollTo = () => {
+            w.history.pushState({}, '', nextPath);
+        };
+
+        let capturedOnScreenshot = null;
+        let clipboardWrites = 0;
+        Object.defineProperty(w.navigator, 'clipboard', {
+            configurable: true,
+            value: { write: async () => { clipboardWrites++; } }
+        });
+
+        const prevStick = globalThis.MoodushStickUI;
+        const prevShot = globalThis.MoodushScreenshot;
+        globalThis.MoodushStickUI = MoodushStickUI;
+        globalThis.MoodushScreenshot = MoodushScreenshot;
+
+        let ctrl;
+        try {
+            ctrl = await MoodleContent.start({
+                document: w.document,
+                chrome: mockContentChrome,
+                facade: SettingsFacade,
+                loadLegacy: async () => { throw new Error('legacy forbidden'); },
+                createClient: () => ({ send: async () => [], dispose() {} }),
+                createUI: (opts) => {
+                    capturedOnScreenshot = opts.onScreenshotQuestion;
+                    return MoodushStickUI.createMoodushStickUI(opts);
+                }
+            });
+            await new Promise((r) => setTimeout(r, 40));
+            assert.equal(typeof capturedOnScreenshot, 'function');
+
+            const t0 = Date.now();
+            const res = await capturedOnScreenshot({ id: 's1', isTrusted: true });
+            const elapsedMs = Date.now() - t0;
+
+            assert.equal(res.ok, false, label + ' must fail');
+            assert.equal(res.reason, 'url_changed', label + ' must return exact reason url_changed (never capture_timeout/port_disconnected)');
+            assert.ok(elapsedMs < 1500, label + ' must settle immediately without 6s timeout, got ' + elapsedMs + 'ms');
+            assert.equal(captureCalls.length, 0, label + ' must make 0 captureVisibleTab calls');
+            assert.equal(clipboardWrites, 0, label + ' must leave clipboard untouched');
+            assert.equal(w.document.querySelectorAll('[data-moodush-capturing="true"]').length, 0, label + ' must leave 0 hidden hosts');
+            assert.equal(w.document.querySelector('[data-moodush-host="root"]'), null, label + ' must unmount UI cleanly');
+        } finally {
+            ctrl?.dispose();
+            globalThis.MoodushStickUI = prevStick;
+            globalThis.MoodushScreenshot = prevShot;
+            dom.window.close();
+        }
+    }
+
+    // Part B: Direct MoodushScreenshot disconnect() settles pending requests immediately with port_disconnected (not 6s capture_timeout)
+    const domB = new JSDOM('<!doctype html><html><body></body></html>', { url: 'https://elearn.urfu.ru/learn/mod/quiz/attempt.php?attempt=1' });
+    try {
+        const silentChrome = {
+            runtime: {
+                connect: () => ({
+                    postMessage() {},
+                    disconnect() {},
+                    onMessage: { addListener() {} },
+                    onDisconnect: { addListener() {} }
+                })
+            }
+        };
+        const client = MoodushScreenshot.createCapturePortClient({
+            document: domB.window.document,
+            window: domB.window,
+            chrome: silentChrome,
+            platform: 'moodle'
+        });
+        const t0 = Date.now();
+        const pendingPromise = client.captureQuestionViaPort({ isTrusted: true, target: { mode: 'local' } });
+        client.disconnect();
+        const res = await pendingPromise;
+        const elapsedMs = Date.now() - t0;
+        assert.equal(res.ok, false);
+        assert.equal(res.reason, 'port_disconnected');
+        assert.ok(elapsedMs < 500, 'disconnect() must settle pending immediately, got ' + elapsedMs + 'ms');
+    } finally {
+        domB.window.close();
+    }
+});

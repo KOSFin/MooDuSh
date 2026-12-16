@@ -592,6 +592,19 @@
                 try { port.disconnect(); } catch (_) {}
                 port = null;
             }
+            if (pendingRequests.size > 0) {
+                const pendingList = Array.from(pendingRequests.values());
+                pendingRequests.clear();
+                pendingList.forEach((pending) => {
+                    try {
+                        pending.resolve({
+                            ok: false,
+                            reason: 'port_disconnected',
+                            message: 'Не удалось снять экран вкладки'
+                        });
+                    } catch (_) {}
+                });
+            }
         }
 
         // Eagerly register this frame with the worker so multi-frame HIDE_UI / child RPC works immediately.
