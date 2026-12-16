@@ -13,12 +13,22 @@
         const chrome = deps.chrome || root.chrome;
         const fetcher = deps.fetch || root.fetch.bind(root);
         const key = root.MoodushSettingsFacade?.STORAGE_KEY || 'paramExtPlatformSettingsV2';
-        const trusted = deps.trustedOrigin || 'https://paramext.ruka.me';
+        const configured =
+            deps.trustedOrigin || root.ParamExtBuildConfig?.openeduApiBaseUrl || 'https://paramext.ruka.me';
+        let trusted;
+        try {
+            trusted = new URL(configured).origin;
+        } catch {
+            // Invalid build configuration must not silently authorize another origin.
+            trusted = null;
+        }
 
         async function handle({ op, payload }, host, signal) {
             if (!paths.has(op) || payload?.scope?.siteHost !== host || payload.scope.platform !== 'moodle')
                 return { ok: false, status: 400 };
             const settings = (await chrome.storage.local.get(key))[key];
+            if (settings?.platforms?.moodle?.enabled === false || settings?.moodle?.enabled === false)
+                return { ok: false, status: 400, authError: false, code: 'disabled' };
             // Only the first-party credential pair. Never fall back to the legacy Moodle origin.
             const backend = settings?.backend?.openedu;
             const token = backend?.apiToken?.trim();
@@ -31,11 +41,9 @@
             }
             if (
                 base.protocol !== 'https:' ||
-                base.origin !== trusted ||
+                (base.origin !== trusted && deps.allowCustomHttpsOrigin !== true) ||
                 base.username ||
-                base.password ||
-                settings.platforms?.moodle?.enabled === false ||
-                settings.moodle?.enabled === false
+                base.password
             )
                 return { ok: false, status: 403, authError: true };
             const policy = settings.moodle || {};
@@ -59,6 +67,17 @@
                 cache: 'no-store',
             };
             if (op === 'rules') {
+                if (
+                    typeof payload.profileVersion !== 'string' ||
+                    !/^[a-zA-Z0-9_.+-]{1,64}$/.test(payload.profileVersion)
+                )
+                    return { ok: false, status: 400 };
+                const tag = payload.ifNoneMatch ?? payload.etag;
+                if (tag != null) {
+                    if (typeof tag !== 'string' || tag.length > 512 || /[\r\n]/.test(tag))
+                        return { ok: false, status: 400 };
+                    init.headers['If-None-Match'] = tag;
+                }
                 url.search = new URLSearchParams({
                     platform: 'moodle',
                     siteHost: host,
@@ -81,7 +100,24 @@
                 const ms = /^\d+$/.test(after) ? Number(after) * 1000 : Date.parse(after) - Date.now();
                 return { ok: false, status, retryAfterMs: Math.max(0, ms || 0) };
             }
-            if (status === 422) return { ok: false, status, detail: (await response.json()).detail };
+            if (status === 422) {
+                try {
+                    return { ok: false, status, detail: (await response.json()).detail };
+                } catch {
+                    return { ok: false, status };
+                }
+            }
+            if (op === 'rules' && (response.ok || status === 304)) {
+                const etag =
+                    response.headers.get('ETag') || (status === 304 ? init.headers['If-None-Match'] : null);
+                return {
+                    ok: true,
+                    status,
+                    etag,
+                    notModified: status === 304,
+                    data: status === 304 ? null : await response.json(),
+                };
+            }
             if (!response.ok) return { ok: false, status };
             return { ok: true, status, data: await response.json() };
         }
@@ -100,7 +136,7 @@
                 !sender.tab ||
                 !/^https?:$/.test(url.protocol) ||
                 (sender.origin && sender.origin !== url.origin) ||
-                (sender.frameId ?? 0) !== 0
+                sender.frameId !== 0
             )
                 return port.disconnect();
             const host = url.hostname.replace(/\.$/, '') + (url.port ? ':' + url.port : '');
@@ -128,7 +164,13 @@
                 } finally {
                     clearTimeout(timer);
                 }
-                if (pending.delete(id)) port.postMessage({ id, ...result });
+                if (pending.delete(id)) {
+                    try {
+                        port.postMessage({ id, ...result });
+                    } catch {
+                        /* The tab disconnected while the response was being delivered. */
+                    }
+                }
             });
         }
         chrome.runtime.onConnect.addListener(connect);

@@ -5,14 +5,17 @@
         MAX = 240 * 1024;
     const bytes = (value) => new TextEncoder().encode(JSON.stringify(value)).length;
     const error = (status) => Object.assign(new Error('LMS request failed'), { status });
-    function chunks(batch) {
+    function chunks(batch, oversized = () => {}) {
         const groups = [];
         let part = [],
             size = bytes({ ...batch, items: [] });
         const overhead = size;
         for (const item of batch.items) {
             const length = bytes(item);
-            if (overhead + length > MAX) throw error(413);
+            if (overhead + length > MAX) {
+                oversized(item);
+                continue;
+            }
             if (part.length === 50 || size + length + Number(!!part.length) > MAX) {
                 groups.push(part);
                 part = [];
@@ -45,7 +48,8 @@
             stopped = 0,
             tail = Promise.resolve();
         const life = new AbortController();
-        const sent = new Map();
+        const writes = new Map(),
+            queries = new Map();
         function rpc(op, payload, signal) {
             signal.throwIfAborted();
             return new Promise((resolve, reject) => {
@@ -99,9 +103,18 @@
                     }
                     throw e;
                 }
-                if (response.ok) return response.data;
+                if (response.ok) {
+                    if (op === 'rules')
+                        return {
+                            data: response.data,
+                            etag: response.etag,
+                            status: response.status,
+                            notModified: response.status === 304,
+                        };
+                    return response.data;
+                }
                 const { status } = response;
-                if (status === 401 || status === 403) {
+                if (status === 401 || (status === 403 && response.authError !== false)) {
                     stopped = status;
                     port?.disconnect();
                     port = null;
@@ -118,12 +131,20 @@
             signal.throwIfAborted();
             if (stopped) throw error(stopped);
             if (op === 'rules') return request(op, payload, signal);
-            const disk = (await storage?.get(CACHE).catch(() => null))?.[CACHE];
+            const persistent = ['attempts', 'unknown_tasks', 'apply_events'].includes(op);
+            const sent = persistent ? writes : queries;
+            const disk = persistent ? (await storage?.get(CACHE).catch(() => null))?.[CACHE] : null;
             if (Array.isArray(disk))
                 for (const pair of disk.slice(-2000)) {
                     if (!Array.isArray(pair)) continue;
                     const [k, t] = pair;
-                    if (typeof k === 'string' && Number.isFinite(t) && t <= Date.now()) sent.set(k, t);
+                    if (
+                        typeof k === 'string' &&
+                        /^(attempts|unknown_tasks|apply_events):/.test(k) &&
+                        Number.isFinite(t) &&
+                        t <= Date.now()
+                    )
+                        sent.set(k, t);
                 }
             for (const [k, t] of sent) if (!(t > Date.now() - DAY)) sent.delete(k);
             const keys = new Map(),
@@ -138,13 +159,17 @@
                 unique.add(key);
                 items.push(dto);
             }
-            const results = [];
+            const results = new Map();
+            function oversized(item) {
+                results.set(item, { ref: item.ref, status: 'oversized' });
+            }
             async function send(part) {
                 let data;
                 try {
                     data = await request(op, { ...payload, items: part }, signal);
                 } catch (e) {
-                    if (e.status !== 413 || part.length === 1) throw e;
+                    if (e.status !== 413) throw e;
+                    if (part.length === 1) return oversized(part[0]);
                     const mid = Math.floor(part.length / 2);
                     await send(part.slice(0, mid));
                     await send(part.slice(mid));
@@ -169,13 +194,13 @@
                         ].includes(result.status)
                     )
                         sent.set(keys.get(part[i]), Date.now());
-                    results.push(result);
+                    results.set(part[i], result);
                 });
                 while (sent.size > 2000) sent.delete(sent.keys().next().value);
-                await storage?.set({ [CACHE]: [...sent] }).catch(() => {});
+                if (persistent) await storage?.set({ [CACHE]: [...sent] }).catch(() => {});
             }
-            for (const part of chunks({ ...payload, items })) await send(part);
-            return results;
+            for (const part of chunks({ ...payload, items }, oversized)) await send(part);
+            return items.map((item) => results.get(item));
         }
         return {
             send(op, payload, { signal } = {}) {

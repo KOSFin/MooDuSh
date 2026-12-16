@@ -303,12 +303,13 @@ test('worker checks sender, origin, operation, fixed trusted route, status mappi
             });
         },
     });
-    const sender = { id: 'ours', tab: { id: 5 }, url: url('attempt') };
+    const sender = { id: 'ours', frameId: 0, tab: { id: 5 }, url: url('attempt') };
     for (const override of [
         { id: 'other' },
         { url: 'file:///tmp/x' },
         { tab: null },
         { frameId: 2 },
+        { frameId: undefined },
         { origin: 'https://other.edu' },
     ]) {
         const bad = port(() => {});
@@ -370,7 +371,7 @@ test('chunks account for UTF-8 envelope, 413 split, retry jitter, cache survives
         chunks(parser.batch(scope, items(101))).map((c) => c.length),
         [50, 50, 1],
     );
-    assert.throws(() => chunks(parser.batch(scope, [{ name: 'a'.repeat(240 * 1024) }])), { status: 413 });
+    assert.deepEqual(chunks(parser.batch(scope, [{ name: 'a'.repeat(240 * 1024) }])), []);
     const disk = storage(),
         waits = [],
         sizes = [];
@@ -402,7 +403,12 @@ test('chunks account for UTF-8 envelope, 413 split, retry jitter, cache survives
     assert.deepEqual(await client.send('attempts', a), []);
     client.dispose();
     const next = createClient(deps);
+    assert.equal((await next.send('query', data)).length, 4);
     assert.deepEqual(await next.send('query', data), []);
+    assert.deepEqual(
+        disk.data['moodush.v3.sent_fingerprints'].map(([key]) => key),
+        ['attempts:same'],
+    );
     assert.deepEqual(await next.send('attempts', a), []);
     next.dispose();
 });
@@ -443,7 +449,10 @@ async function mount(doc, moodle, connected = true, overrides = {}) {
         loaded = [],
         uis = [];
     const raw = { moodle, backend: { openedu: { hasToken: connected } } };
-    const chrome = { storage: { local: storage({ [settingsKey]: raw }), onChanged: event() } };
+    const chrome = {
+        runtime: { onMessage: event() },
+        storage: { local: storage({ [settingsKey]: raw }), onChanged: event() },
+    };
     let closed = 0;
     const instance = await content.start({
         chrome,
@@ -453,6 +462,7 @@ async function mount(doc, moodle, connected = true, overrides = {}) {
             dispose: () => closed++,
             send: async (op, data) => {
                 ops.push({ op, data });
+                if (overrides.failOnce && ops.length === 1) throw new Error('503');
                 if (overrides.auth) {
                     onAuthError(401);
                     throw new Error('401');
@@ -487,7 +497,7 @@ test('auto is shadow for base and mixed, exclusive UI for advanced, disabled and
     const hybrid = await mount(doc, {});
     assert.equal(hybrid.uis.length, 0);
     assert.equal(hybrid.ops[0].data.items[0].mode, 'shadow');
-    assert.deepEqual(hybrid.loaded, ['js/commons.js', 'js/quiz_attempt.js']);
+    assert.deepEqual(hybrid.loaded, ['js/commons.js', 'js/quiz_attempt.js', 'js/content_logic.js']);
     assert.equal(hybrid.chrome.storage.local.data['moodush.v3.moodle.drafts'].length, 1);
     const first = doc.querySelector('.que');
     first.classList.replace('notyetanswered', 'correct');
@@ -550,7 +560,13 @@ test('MooDuSh UI, telemetry, stealth, screenshot opt-in, Undo, settings teardown
     assert.equal(m.loaded.length, 0);
     const [{ ui, options }] = m.uis;
     assert.equal(options.inlineOnly, false);
-    assert.ok(doc.querySelector('[data-moodush-host=capture]'));
+    assert.equal(doc.querySelector('[data-moodush-host=capture]'), null);
+    assert.equal(options.displayMode, 'sidebar');
+    assert.equal(options.screenshotButtonEnabled, true);
+    assert.deepEqual(await options.onScreenshotQuestion({ questionId: 's1' }), {
+        ok: false,
+        reason: 'unavailable',
+    });
     doc.body.dispatchEvent(
         new doc.defaultView.KeyboardEvent('keydown', { code: 'KeyS', altKey: true, bubbles: true }),
     );
@@ -637,13 +653,15 @@ test('review pseudonym survives reloads, revoked consent and provider changes st
 });
 test('bounded cache purges expired keys and unknown tasks never include private text', async () => {
     const key = 'moodush.v3.sent_fingerprints';
-    const disk = storage({ [key]: Array.from({ length: 2000 }, (_, i) => ['query:' + i, Date.now()]) });
+    const disk = storage({
+        [key]: Array.from({ length: 2000 }, (_, i) => ['unknown_tasks:' + i, Date.now()]),
+    });
     disk.data[key][0][1] = Date.now() - 86400001;
     const client = createClient({ storage: disk, connect: () => mock(success) });
     assert.equal(
         (
             await client.send(
-                'query',
+                'unknown_tasks',
                 parser.batch(scope, [
                     { ref: 'a', eventId: '0' },
                     { ref: 'b', eventId: '1' },
@@ -684,4 +702,411 @@ test('multi-answer reference is uniquely decomposed, and unbound prose never cre
     ]);
     q.node.classList.remove('correct');
     assert.deepEqual(parser.extractReviewEvidence(q), []);
+});
+
+test('academic titles in prompts, options, matching rows and widgets survive privacy filtering', async () => {
+    const phrases = [
+        'Central Processing Unit',
+        'Hypertext Transfer Protocol',
+        'New South Wales',
+        'Лев Николаевич Толстой',
+        'Уральский Федеральный Университет',
+        'Конституция Российской Федерации',
+    ];
+    const choice = fixture('3').querySelector('.multichoice');
+    for (const phrase of phrases) {
+        choice.querySelector('.qtext').textContent = phrase;
+        choice.querySelector('label').textContent = phrase;
+        const info = choice.ownerDocument.createElement('span');
+        info.className = 'info';
+        info.textContent = 'PRIVATE';
+        choice.querySelector('.qtext').append(info);
+        const q = await parser.parseQuestion(choice);
+        assert.equal(q.question.segments[0], phrase);
+        assert.ok(q.question.options.includes(phrase));
+    }
+    const match = fixture('4').querySelector('.match');
+    match.querySelector('.text').textContent = phrases[2];
+    match.querySelector('option[value="1"]').textContent = phrases[3];
+    const q = await parser.parseQuestion(match);
+    assert.ok(q.question.segments.includes(phrases[2]));
+    assert.ok(q.question.options.includes(phrases[3]));
+    const doc = fixture('urfu');
+    for (const [selector, phrase] of [
+        ['.draghome', phrases[4]],
+        ['.sortablelist li', phrases[5]],
+    ]) {
+        const el = doc.querySelector(selector);
+        el.textContent = phrase;
+        assert.ok((await parser.parseQuestion(el.closest('.que'))).question.options.includes(phrase));
+    }
+});
+test('question media removes only usage and slot while keeping origin, context, area and item boundaries', async () => {
+    async function parse(src, stage = 'attempt') {
+        const node = fixture('4', stage).querySelector('.numerical');
+        node.querySelector('img').src = src;
+        return parser.parseQuestion(node);
+    }
+    for (const prefix of ['', '/moodle']) {
+        const path = prefix + '/pluginfile.php/33/question/questiontext/';
+        const first = await parse(path + '50001/1/77/charts/grid.png?token=PRIVATE');
+        const second = await parse(path + '50002/3/77/charts/grid.png?signature=OTHER', 'review');
+        assert.equal(first.question.questionKey, second.question.questionKey);
+        assert.ok(first.question.segments[0].includes(path + '77/charts/grid.png'));
+        assert.notEqual(
+            first.question.questionKey,
+            (await parse(path + '50002/3/78/charts/grid.png')).question.questionKey,
+        );
+        assert.equal(
+            (await parse('https://b.edu' + path + '50001/1/77/grid.png')).unknown.reason,
+            'parse_failed',
+        );
+    }
+});
+test('localized truefalse references, independent state fallback and explicit conflicts', async () => {
+    const doc = fixture('3', 'review');
+    const q = await parser.parseQuestion(doc.querySelector('.truefalse'));
+    const right = doc.createElement('div');
+    right.className = 'rightanswer';
+    q.node.querySelector('.outcome').append(right);
+    const grade = q.node.querySelector('.grade');
+    for (const [text, truth] of [
+        ["The correct answer is 'True'.", true],
+        ["The correct answer is 'False'.", false],
+        ['Правильный ответ: «Верно».', true],
+        ['Правильный ответ: «Неверно».', false],
+        ['The correct answer is: "False".', false],
+    ]) {
+        right.textContent = text;
+        q.node.classList.toggle('correct', truth);
+        q.node.classList.toggle('incorrect', !truth);
+        grade.textContent = truth ? '1 / 1' : '0 / 1';
+        const evidence = parser.extractReviewEvidence(q);
+        assert.deepEqual(evidence[0], {
+            scope: 'question',
+            kind: 'rightanswer',
+            verdict: 'correct',
+            response: String(truth),
+        });
+        assert.equal(evidence[1].verdict, truth ? 'correct' : 'incorrect');
+    }
+    right.textContent = 'See course notes';
+    assert.deepEqual(parser.extractReviewEvidence(q), [
+        { scope: 'question', kind: 'state', verdict: 'incorrect' },
+    ]);
+    q.node.classList.replace('incorrect', 'correct');
+    grade.textContent = '1 / 1';
+    assert.deepEqual(parser.extractReviewEvidence(q), [
+        { scope: 'question', kind: 'grade', verdict: 'correct', grade: 1 },
+    ]);
+    right.textContent = "The correct answer is 'False'.";
+    assert.deepEqual(parser.extractReviewEvidence(q), []);
+    const free = await parser.parseQuestion(fixture('4', 'review').querySelector('.shortanswer'));
+    free.node.querySelector('.outcome').append(right);
+    for (const text of ['Unexpected prose', 'The correct answer is: Ab C']) {
+        right.textContent = text;
+        assert.equal(parser.extractReviewEvidence(free)[0].kind, 'grade');
+    }
+});
+test('inline Cloze without qtext replaces each shuffled answer block with one slot', async () => {
+    async function parse(stage) {
+        const node = fixture('urfu', stage).querySelector('.multianswer');
+        const choices = stage === 'review' ? ['Beta', 'Alpha'] : ['Alpha', 'Beta'];
+        const group = (kind) =>
+            choices
+                .map(
+                    (name, i) =>
+                        `<span class="r${i}"><input type="${kind}" id="${kind}${i}" name="q2:1_${kind}${kind === 'checkbox' ? '_choice' + i : ''}"><label for="${kind}${i}">${name}</label></span>`,
+                )
+                .join('');
+        node.querySelector('.formulation').innerHTML =
+            `Значение: <span class="subquestion"><span class="answer">${group('radio')}</span></span> и <span class="subquestion">${group('checkbox')}</span>`;
+        return parser.parseQuestion(node);
+    }
+    const a = await parse('attempt'),
+        b = await parse('review');
+    assert.equal(a.question.segments[0], 'Значение: □ и □');
+    assert.equal(a.question.questionKey, b.question.questionKey);
+    assert.deepEqual(a.question.options, ['Alpha', 'Beta']);
+});
+test('scope prefers non-empty cmid in the Moodle quiz form and rejects genuine conflicts', () => {
+    const doc = fixture('3');
+    doc.body.insertAdjacentHTML('beforeend', '<form><input name="cmid" value="  "></form>');
+    assert.deepEqual(parser.extractScope(doc.URL, doc), scope);
+    doc.querySelector('body > form input').value = '999';
+    assert.deepEqual(parser.extractScope(doc.URL, doc), scope);
+    doc.querySelector('#responseform input[name=cmid]').value = '888';
+    assert.equal(parser.extractScope(doc.URL, doc), null);
+});
+
+// A pair of independent Port endpoints keeps client requests and worker replies separate.
+function workerPair(settings, options = {}) {
+    const chrome = {
+        runtime: { id: 'ours', onConnect: event(), onMessage: event() },
+        storage: { local: storage({ [settingsKey]: settings }), onChanged: event() },
+    };
+    const replies = [];
+    const stop = registerLmsV3WorkerPort({ chrome, ...options });
+    function connect() {
+        const client = port((msg) => worker.onMessage.emit(msg));
+        const worker = port((msg) => {
+            replies.push(msg);
+            return client.onMessage.emit(msg);
+        });
+        worker.sender = { id: 'ours', url: url('attempt'), tab: { id: 5 }, frameId: 0 };
+        client.disconnect = () => worker.onDisconnect.emit();
+        chrome.runtime.onConnect.emit(worker);
+        return client;
+    }
+    return { chrome, connect, replies, stop };
+}
+function connectedSettings() {
+    return {
+        moodle: { providerMode: 'moodush' },
+        platforms: { moodle: { enabled: true } },
+        meta: { connectionRevision: 0 },
+        backend: {
+            openedu: { apiToken: 'worker', hasToken: true, apiBaseUrl: 'https://paramext.ruka.me/api' },
+        },
+    };
+}
+test('in-flight disabled policy response permits same-revision re-enable without reloading the document', async () => {
+    const settings = connectedSettings();
+    let fetches = 0;
+    const pair = workerPair(settings, {
+        fetch: async (_, init) => {
+            fetches++;
+            return Response.json({
+                results: JSON.parse(init.body).items.map(({ ref }) => ({ ref, status: 'miss' })),
+            });
+        },
+    });
+    const { chrome, connect, replies } = pair;
+    const local = chrome.storage.local,
+        original = local.get;
+    let started, resume;
+    const pending = new Promise((resolve) => {
+        started = resolve;
+    });
+    const release = new Promise((resolve) => {
+        resume = resolve;
+    });
+    let settingsReads = 0;
+    local.get = async (key) => {
+        if (key === settingsKey && ++settingsReads === 2) {
+            started();
+            await release;
+        }
+        return original(key);
+    };
+    const doc = fixture('3');
+    const mounting = content.start({
+        chrome,
+        document: doc,
+        createClient: (deps) => createClient({ ...deps, connect }),
+        createUI: require('../js/ui/moodush_stick_ui').createMoodushStickUI,
+    });
+    await pending;
+    settings.platforms.moodle.enabled = false;
+    resume();
+    const instance = await mounting;
+    assert.deepEqual(replies[0], { id: 1, ok: false, status: 400, code: 'disabled', authError: false });
+    assert.equal(fetches, 0);
+    const changed = () => chrome.storage.onChanged.emit({ [settingsKey]: { newValue: settings } }, 'local');
+    await changed();
+    assert.equal(doc.querySelector('[data-moodush-host]'), null);
+    settings.platforms.moodle.enabled = true;
+    await changed();
+    assert.equal(fetches, 1);
+    assert.ok(doc.querySelector('[data-moodush-host]'));
+    instance.dispose();
+    settings.moodle.enabled = false;
+    settings.backend.openedu.apiToken = '';
+    const client = createClient({ connect });
+    await assert.rejects(client.send('query', parser.batch(scope, items(1))), {
+        status: 400,
+        authError: false,
+        code: 'disabled',
+    });
+    client.dispose();
+    pair.stop();
+});
+test('non-auth 403 leaves queue usable and local/server oversized results isolate just one ref', async () => {
+    let calls = 0,
+        auth = 0;
+    const client = createClient({
+        onAuthError: () => auth++,
+        connect: () =>
+            mock((msg) => {
+                calls++;
+                if (calls === 1) return { ok: false, status: 403, authError: false };
+                assert.ok(msg.payload.items.every((item) => item.ref !== 'r1'));
+                if (msg.payload.items.some((item) => item.ref === 'r2')) return { ok: false, status: 413 };
+                return success(msg);
+            }),
+    });
+    await assert.rejects(client.send('query', parser.batch(scope, items(1))), { status: 403 });
+    assert.equal(auth, 0);
+    const list = items(4);
+    list[1].segments = ['漢'.repeat(82000)];
+    const results = await client.send('query', parser.batch(scope, list));
+    assert.deepEqual(
+        results.map((x) => [x.ref, x.status]),
+        [
+            ['r0', 'accepted'],
+            ['r1', 'oversized'],
+            ['r2', 'oversized'],
+            ['r3', 'accepted'],
+        ],
+    );
+    client.dispose();
+});
+test('build origin, custom HTTPS policy, rules validation, ETag 304 and non-JSON 422', async (t) => {
+    const old = globalThis.ParamExtBuildConfig;
+    globalThis.ParamExtBuildConfig = { openeduApiBaseUrl: 'https://school.example:8443/api' };
+    t.after(() => {
+        if (old === undefined) delete globalThis.ParamExtBuildConfig;
+        else globalThis.ParamExtBuildConfig = old;
+    });
+    const settings = connectedSettings();
+    settings.backend.openedu.apiBaseUrl = globalThis.ParamExtBuildConfig.openeduApiBaseUrl;
+    let calls = 0;
+    const fetch = async (url, init) => {
+        calls++;
+        if (init.method === 'POST') return new Response('bad gateway', { status: 422 });
+        if (init.headers['If-None-Match'] === '"v1"') return new Response(null, { status: 304 });
+        return Response.json({ revision: 1 }, { headers: { ETag: '"v1"' } });
+    };
+    const pair = workerPair(settings, { fetch });
+    const client = createClient({ connect: pair.connect });
+    for (const version of [42, undefined, 'bad value'])
+        await assert.rejects(client.send('rules', { scope, profileVersion: version }), { status: 400 });
+    assert.equal(calls, 0);
+    const request = { scope, profileVersion: 'moodle-v2' };
+    const rules = await client.send('rules', request);
+    assert.equal(rules.etag, '"v1"');
+    assert.equal(rules.data.revision, 1);
+    assert.deepEqual(await client.send('rules', { ...request, ifNoneMatch: rules.etag }), {
+        status: 304,
+        etag: rules.etag,
+        data: null,
+        notModified: true,
+    });
+    await assert.rejects(client.send('query', parser.batch(scope, items(1))), { status: 422 });
+    client.dispose();
+    pair.stop();
+    for (const config of [{ trustedOrigin: 'https://private.example' }, { allowCustomHttpsOrigin: true }]) {
+        const self = workerPair(settings, { fetch, ...config });
+        const custom = createClient({ connect: self.connect });
+        settings.backend.openedu.apiBaseUrl = 'https://private.example/api';
+        assert.equal((await custom.send('rules', request)).status, 200);
+        settings.backend.openedu.apiBaseUrl = 'http://private.example/api';
+        await assert.rejects(custom.send('rules', request), { status: 403 });
+        custom.dispose();
+        self.stop();
+    }
+});
+test('worker tolerates a closed port when delivering a response', async () => {
+    const pair = workerPair(connectedSettings(), { fetch: async () => Response.json({ results: [] }) });
+    const worker = port(() => {
+        throw new Error('disconnected');
+    });
+    worker.sender = { id: 'ours', url: url('attempt'), tab: { id: 5 }, frameId: 0 };
+    await pair.chrome.runtime.onConnect.emit(worker);
+    await worker.onMessage.emit({ id: 9, op: 'query', payload: parser.batch(scope, items(1)) });
+    pair.stop();
+});
+async function popup(m, type) {
+    const replies = [];
+    await m.chrome.runtime.onMessage.emit({ type }, {}, (x) => replies.push(x));
+    return replies;
+}
+test('popup restore for sidebar/popover, single legacy owner, screenshot delegate and hotkey isolation', async (t) => {
+    const old = globalThis.MoodushScreenshot;
+    t.after(() => {
+        if (old === undefined) delete globalThis.MoodushScreenshot;
+        else globalThis.MoodushScreenshot = old;
+    });
+    for (const displayMode of ['sidebar', 'popover']) {
+        const doc = fixture('3'),
+            m = await mount(doc, { providerMode: 'moodush', displayMode, screenshotButtonEnabled: true });
+        const [{ ui, options }] = m.uis;
+        const key = (target) =>
+            target.dispatchEvent(
+                new doc.defaultView.KeyboardEvent('keydown', {
+                    code: 'KeyS',
+                    altKey: true,
+                    composed: true,
+                    bubbles: true,
+                }),
+            );
+        const host = doc.createElement('div');
+        doc.body.append(host);
+        const input = doc.createElement('input');
+        host.attachShadow({ mode: 'open' }).append(input);
+        key(input);
+        assert.equal(ui.isHidden(), false);
+        host.setAttribute('contenteditable', 'true');
+        key(host);
+        assert.equal(ui.isHidden(), false);
+        host.setAttribute('contenteditable', 'false');
+        key(host);
+        assert.deepEqual(await popup(m, 'MOODUSH_PING_TAB'), [
+            { ok: true, platform: 'moodle', host: 'a.edu', enabled: true, canShow: true, hidden: true },
+        ]);
+        const opened = [];
+        ui.setOpen = (value) => opened.push(value);
+        assert.deepEqual(await popup(m, 'MOODUSH_SHOW_STICK'), [{ ok: true }]);
+        assert.equal(ui.isHidden(), false);
+        assert.deepEqual(opened, displayMode === 'sidebar' ? [true] : []);
+        const node = doc.querySelector('.que');
+        globalThis.MoodushScreenshot = { captureQuestionElement: (el) => ({ ok: el === node }) };
+        assert.deepEqual(await options.onScreenshotQuestion({ questionId: 's1' }), { ok: true });
+        globalThis.MoodushScreenshot = {
+            captureQuestionScreenshot: ({ targetElement }) => ({ ok: targetElement === node }),
+        };
+        assert.deepEqual(await options.onScreenshotQuestion({ id: 's1' }), { ok: true });
+        m.instance.dispose();
+        assert.equal(m.chrome.runtime.onMessage.listeners.size, 0);
+        assert.deepEqual(await options.onScreenshotQuestion({ id: 's1' }), {
+            ok: false,
+            reason: 'unavailable',
+        });
+    }
+    for (const providerMode of ['syncshare', 'auto']) {
+        const m = await mount(fixture('3'), { providerMode });
+        assert.deepEqual(m.loaded, ['js/commons.js', 'js/quiz_attempt.js', 'js/content_logic.js']);
+        assert.deepEqual(await popup(m, 'MOODUSH_PING_TAB'), []);
+        assert.deepEqual(await popup(m, 'MOODUSH_SHOW_STICK'), []);
+        m.instance.dispose();
+    }
+    for (const field of ['hotkey', 'wandHotkey'])
+        for (const value of ['Escape', 'esc', 'Alt+ESC'])
+            assert.equal(gate.publicOptions({ moodle: { [field]: value } }).hotkey, 'Alt+KeyS');
+});
+test('failed query retries on scan and settings listener survives a transient draft read failure', async () => {
+    const doc = fixture('3'),
+        m = await mount(doc, { providerMode: 'moodush' }, true, { failOnce: true });
+    const change = async () => {
+        doc.querySelector('.que').classList.toggle('refreshed');
+        await pause(350);
+    };
+    assert.equal(m.ops.length, 1);
+    await change();
+    assert.equal(m.ops.length, 2);
+    await change();
+    assert.equal(m.ops.length, 2);
+    const { local, onChanged } = m.chrome.storage,
+        read = local.get;
+    const reload = () => onChanged.emit({ [settingsKey]: { newValue: local.data[settingsKey] } }, 'local');
+    local.get = async () => {
+        throw new Error('storage unavailable');
+    };
+    await reload();
+    assert.equal(onChanged.listeners.size, 1);
+    local.get = read;
+    await reload();
+    assert.equal(m.ops.length, 3);
+    assert.equal(m.uis.length, 2);
+    m.instance.dispose();
 });

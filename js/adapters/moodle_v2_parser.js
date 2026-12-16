@@ -168,7 +168,13 @@
         }
         if (doc.body.dataset.courseid) courses.add(doc.body.dataset.courseid);
         if (doc.body.dataset.cmid) tests.add(doc.body.dataset.cmid);
-        for (const field of all(doc, 'form input[name="cmid"]:not([type=password])')) tests.add(field.value);
+        const formIds = all(doc, 'form input[name="cmid"]:not([type=password])').filter((field) =>
+            field.value.trim(),
+        );
+        const quizIds = formIds.filter((field) =>
+            field.closest('form#responseform,form[action*="attempt.php"]'),
+        );
+        for (const field of quizIds.length ? quizIds : formIds) tests.add(field.value.trim());
         for (const a of all(
             doc,
             '.breadcrumb a[href],.breadcrumb-item a[href],#page-navbar a[href],nav[aria-label*="breadcrumb" i] a[href]',
@@ -219,14 +225,36 @@
         typeof s === 'string' &&
         !!s.trim() &&
         s.length <= 4096 &&
-        !/(?:^|\s)\p{Lu}\p{Ll}+\s+\p{Lu}\p{Ll}+\s+\p{Lu}\p{Ll}+(?:\s|$)/u.test(s) &&
         !/[\0]|(?:sesskey|user_?id|password|cookie|token|signature)\s*[:=]|[\w.+-]+@[\w.-]+\.[a-z]+/iu.test(
             s,
         );
+    // Capitalized academic terms are common in prompts and fixed options.
+    const validInput = (s) =>
+        valid(s) && !/(?:^|\s)\p{Lu}\p{Ll}+\s+\p{Lu}\p{Ll}+\s+\p{Lu}\p{Ll}+(?:\s|$)/u.test(s);
     function ensure(ok) {
         if (!ok) throw new Error('Unsupported or ambiguous Moodle controls');
     }
-    function readText(node) {
+    function readText(node, clozeFields = null) {
+        // Inline Cloze can contain the entire choice group inside the stem.
+        // Its labels already belong to the sorted option schema, not the prompt.
+        const groupByNode = new Map(),
+            emitted = new Set();
+        if (Array.isArray(clozeFields))
+            for (const f of clozeFields) {
+                if (!['radio', 'checkbox'].includes(f.kind)) continue;
+                for (const input of f.elements) {
+                    groupByNode.set(input, f);
+                    for (const label of input.labels || []) groupByNode.set(label, f);
+                    const block = input.closest('.answer,.subquestion');
+                    if (
+                        block &&
+                        block !== node &&
+                        node.contains(block) &&
+                        all(block, 'select,input:not([type=hidden])').every((el) => f.elements.includes(el))
+                    )
+                        groupByNode.set(block, f);
+                }
+            }
         const atoms = [];
         function walk(n) {
             if (n.nodeType === 3) return n.data;
@@ -234,10 +262,16 @@
                 n.nodeType !== 1 ||
                 n.matches(
                     own +
-                        ',.answernumber,.accesshide,.sr-only,.visually-hidden,.feedback,.feedbackspan,.icon,.specificfeedback,.userpicture,.fullname,.usertext,.userinitials,.username,[data-userid],a[href*="/user/"],.qtype_multichoice_clearchoice,.MathJax_Preview,.MJX_Assistive_MathML,style,textarea,button,[hidden],.sortablelist',
+                        ',.info,.profile,.answernumber,.accesshide,.sr-only,.visually-hidden,.feedback,.feedbackspan,.icon,.specificfeedback,.userpicture,.fullname,.usertext,.userinitials,.username,[data-userid],a[href*="/user/"],.qtype_multichoice_clearchoice,.MathJax_Preview,.MJX_Assistive_MathML,style,textarea,button,[hidden],.sortablelist',
                 )
             )
                 return '';
+            const group = groupByNode.get(n);
+            if (group) {
+                if (emitted.has(group)) return '';
+                emitted.add(group);
+                return ' □ ';
+            }
             if (n !== node && n.matches('.draghome,.drag')) return '';
             if (n.matches('select,input:not([type=hidden]),.drop')) return ' □ ';
             if (n.matches('img')) {
@@ -247,7 +281,13 @@
                         /^https?:$/.test(path.protocol) &&
                         !/token|signature|sesskey|\/user\//i.test(path.pathname),
                 );
-                return ' [img:' + path.pathname + '] ';
+                // Question usages and slot numbers vary per attempt. Keep the installation,
+                // context, file area, stable item id and full relative path.
+                const resource = path.pathname.replace(
+                    /(\/pluginfile\.php\/\d+\/question\/[a-zA-Z0-9_-]+\/)\d+\/\d+\/(?=\d+\/.+)/,
+                    '$1',
+                );
+                return ' [img:' + resource + '] ';
             }
             if (n.matches('.katex,.MathJax,.MathJax_Display,mjx-container,math,script[type^="math/tex"]')) {
                 const tex = n.matches('script')
@@ -319,7 +359,7 @@
     function valueOf(f) {
         if (f.kind === 'drag') return f.options.get(f.el.value) || null;
         if (f.kind === 'order') return all(f.el, ':scope > li').map(readText);
-        if (!f.options.size) return valid(f.el.value) ? normalize(f.el.value) : null;
+        if (!f.options.size) return validInput(f.el.value) ? normalize(f.el.value) : null;
         const selected = [...f.options]
             .filter(([, n]) => n.selected || n.checked)
             .map(([v]) => v)
@@ -343,7 +383,7 @@
                 (el) =>
                     !el.closest(
                         own +
-                            ',.qtype_multichoice_clearchoice,.feedbackspan,[hidden],.d-none,[aria-hidden=true]',
+                            ',.info,.profile,[data-userid],.qtype_multichoice_clearchoice,.feedbackspan,[hidden],.d-none,[aria-hidden=true]',
                     ) &&
                     !/password|sesskey|user_?id|fullname|firstname|lastname|email|cookie|token/i.test(
                         el.name || '',
@@ -463,10 +503,9 @@
         if (!supported.includes(qtype)) return { unknown: await unknown(node, qtype, ref, 'unsupported') };
         try {
             const box = node.querySelector('.formulation');
-            const segments = [
-                readText(box.querySelector('.qtext') || (slotTypes.includes(qtype) ? box : null)),
-            ];
             const fields = controls(box, qtype);
+            const stem = box.querySelector('.qtext') || (slotTypes.includes(qtype) ? box : null);
+            const segments = [readText(stem, qtype === 'multianswer' ? fields : null)];
             const slots = [],
                 schema = [],
                 values = new Set();
@@ -545,12 +584,27 @@
             }
             return entries.length === slots.length ? map : null;
         }
-        const text = readText(el).replace(
+        const prose = readText(el);
+        if (qtype === 'truefalse') {
+            const label = prose
+                .replace(/^(?:(?:the )?correct answer(?: is)?|правильный ответ)(?=\s|:)\s*:?\s*/iu, '')
+                .replace(/\.$/, '')
+                .trim()
+                .replace(/^(?:'([^']+)'|"([^"]+)"|«([^»]+)»|“([^”]+)”)$/u, '$1$2$3$4')
+                .trim();
+            return boolean(label);
+        }
+        const text = prose.replace(
             /^(?:the )?(?:correct answers?(?: (?:is|are))?|правильны[ей] ответ[ы]?)\s*:\s*/iu,
             '',
         );
         if (!valid(text)) return null;
-        if (qtype === 'truefalse') return boolean(text);
+        if (qtype === 'shortanswer') {
+            if (text === prose || /[*\n]/.test(text)) return null;
+            // Moodle collapses whitespace in prose. Preserve the exact graded input.
+            if (typeof q.selected === 'string' && clean(q.selected) === text && q.selected !== text)
+                return null;
+        }
         if (qtype === 'ordering' || multi) {
             const answers = entries.length ? entries.map(readText) : listedAnswers(text, options);
             if (!answers.length) return null;
@@ -613,16 +667,19 @@
             try {
                 response = reference(q, refs[0]);
             } catch {
-                return [];
+                response = null;
             }
-            if (response == null) return [];
-            const same = canonical(response) === canonical(selected);
-            if (
-                selected !== null &&
-                ((state && same !== (state === 'correct')) || (grade !== null && same !== (grade === 1)))
-            )
-                return [];
-            evidence.push({ scope, kind: 'rightanswer', verdict: 'correct', response });
+            // An unrecognized reference gives no evidence, but an independently
+            // graded selection remains valid unless a parsed reference contradicts it.
+            if (response != null) {
+                const same = canonical(response) === canonical(selected);
+                if (
+                    selected !== null &&
+                    ((state && same !== (state === 'correct')) || (grade !== null && same !== (grade === 1)))
+                )
+                    return [];
+                evidence.push({ scope, kind: 'rightanswer', verdict: 'correct', response });
+            }
         }
         if (selected !== null && state === 'correct' && grade === 1)
             evidence.push({ scope, kind: 'grade', verdict: 'correct', grade });

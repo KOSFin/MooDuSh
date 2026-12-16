@@ -30,17 +30,20 @@
     function publicOptions(raw = {}, facade = root.MoodushSettingsFacade) {
         const safe = facade?.toPublicSettings?.(raw);
         const m = raw.moodle || {};
+        const hotkey = [m.hotkey, m.wandHotkey].find(
+            (k) => typeof k === 'string' && k.trim() && !/(?:^|\+)\s*esc(?:ape)?\s*$/i.test(k),
+        );
         return {
             enabled: raw.platforms?.moodle?.enabled !== false && m.enabled !== false,
             providerMode: ['syncshare', 'moodush'].includes(m.providerMode) ? m.providerMode : 'auto',
             displayMode: m.displayMode === 'sidebar' ? 'sidebar' : 'popover',
-            hotkey: m.hotkey || m.wandHotkey || 'Alt+KeyS',
+            hotkey: hotkey || 'Alt+KeyS',
             collectEnabled: m.collectEnabled,
             screenshotButtonEnabled: m.screenshotButtonEnabled === true,
             connected: !!(safe?.backend?.openedu?.hasToken ?? raw.backend?.openedu?.hasToken),
         };
     }
-    // Legacy is an immediate webpack entry point. Remove BOTH static registrations on
+    // Legacy is an immediate webpack entry point. Remove all three static registrations on
     // attempt/review. Only import the packaged modules after the decision is final.
     function createGate(load = (path) => import(root.chrome.runtime.getURL(path))) {
         let claimed, commons;
@@ -56,6 +59,9 @@
                     if (signal.aborted) return 'none';
                     claimed = 'legacy';
                     await load('js/quiz_attempt.js');
+                    // Once the entry point has run, its companion owns legacy hotkeys,
+                    // disabled-state cleanup and popup replies for this document.
+                    await load('js/content_logic.js');
                 } catch {
                     // A failed import must neither create a second UI nor prevent collection.
                     return 'none';

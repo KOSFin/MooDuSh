@@ -18,57 +18,6 @@
                 .join('\n');
         return value;
     }
-    // Explicit user gesture, browser picker and local clipboard only. Never upload an image.
-    function camera(doc, signal) {
-        const win = doc.defaultView;
-        const button = doc.createElement('button');
-        button.type = 'button';
-        button.textContent = '📷';
-        button.title = 'Скопировать снимок выбранной вкладки';
-        button.dataset.moodushHost = 'capture';
-        button.style.cssText = 'position:fixed;right:16px;bottom:80px;z-index:2147483646';
-        button.onclick = async () => {
-            let stream;
-            const stop = () => stream?.getTracks().forEach((t) => t.stop());
-            try {
-                stream = await win.navigator.mediaDevices.getDisplayMedia({
-                    video: { displaySurface: 'browser' },
-                    audio: false,
-                    preferCurrentTab: true,
-                });
-                signal.throwIfAborted();
-                signal.addEventListener('abort', stop, { once: true });
-                const video = doc.createElement('video');
-                video.srcObject = stream;
-                video.muted = true;
-                await video.play();
-                const canvas = doc.createElement('canvas');
-                canvas.width = video.videoWidth;
-                canvas.height = video.videoHeight;
-                canvas.getContext('2d').drawImage(video, 0, 0);
-                stop();
-                const blob = await new Promise((resolve) => canvas.toBlob(resolve));
-                signal.throwIfAborted();
-                await win.navigator.clipboard.write([new win.ClipboardItem({ 'image/png': blob })]);
-                button.title = 'Снимок скопирован';
-            } catch {
-                button.title = 'Не удалось скопировать снимок';
-            } finally {
-                stop();
-                signal.removeEventListener('abort', stop);
-            }
-        };
-        doc.body.append(button);
-        signal.addEventListener(
-            'abort',
-            () => {
-                button.onclick = null;
-                button.remove();
-            },
-            { once: true },
-        );
-        return button;
-    }
     async function start(deps = {}) {
         const doc = deps.document || root.document,
             win = doc.defaultView;
@@ -79,15 +28,47 @@
         const claim = gate.createGate(deps.loadLegacy);
         let session,
             disposed = false,
-            deniedRevision;
+            deniedRevision,
+            enabled = false,
+            legacyActive = false,
+            activeUI;
+        function openSidebar(ui) {
+            if (typeof ui.setOpen === 'function') ui.setOpen(true);
+            else ui.openPanel();
+        }
+        function onMessage(message, _sender, reply) {
+            // Item 130 content_logic answers these messages itself on legacy pages.
+            if (legacyActive || typeof reply !== 'function') return;
+            const canShow = enabled && !!activeUI;
+            if (message?.type === 'MOODUSH_PING_TAB') {
+                reply({
+                    ok: true,
+                    platform: 'moodle',
+                    host: win.location.host,
+                    enabled,
+                    canShow,
+                    hidden: canShow && activeUI.ui.isHidden(),
+                });
+            } else if (message?.type === 'MOODUSH_SHOW_STICK') {
+                if (canShow) {
+                    activeUI.ui.setHidden(false);
+                    if (activeUI.mode === 'sidebar') openSidebar(activeUI.ui);
+                }
+                reply({ ok: canShow });
+            }
+        }
         function dispose() {
             disposed = true;
             chrome.storage.onChanged?.removeListener(changed);
+            chrome.runtime?.onMessage?.removeListener(onMessage);
             win.removeEventListener('pagehide', dispose);
             session?.abort();
         }
         function changed(changes, area) {
-            if (area === 'local' && changes[key]) restart(changes[key].newValue || {}).catch(dispose);
+            if (area === 'local' && changes[key])
+                return restart(changes[key].newValue || {}).catch(() => {
+                    // A failed storage read must leave the settings subscription alive.
+                });
         }
         async function restart(raw) {
             session?.abort();
@@ -97,7 +78,8 @@
             const opts = gate.publicOptions(raw, facade);
             const revision = raw?.meta?.connectionRevision || 0;
             if (deniedRevision === revision) opts.connected = false;
-            if (!opts.enabled) return;
+            enabled = opts.enabled;
+            if (!enabled) return;
             const url = doc.URL,
                 stage = parser.matchPage(url, doc);
             if (!stage) return;
@@ -111,6 +93,7 @@
             const initial = shouldParse ? await parser.parseQuestions(doc) : [];
             if (signal.aborted || doc.URL !== url) return;
             const owner = await claim(stage, doc, opts, signal);
+            if (owner === 'legacy') legacyActive = true;
             const uiOwner = owner === 'moodush' && stage === 'attempt';
             if (signal.aborted || !opts.connected || (!collect && !uiOwner)) return;
             const readDrafts = async () => recent((await storage.get(DRAFTS))[DRAFTS]);
@@ -130,6 +113,7 @@
             const client = (deps.createClient || transport.createClient)({
                 storage,
                 onAuthError: () => {
+                    if (signal.aborted) return;
                     deniedRevision = revision;
                     controller.abort();
                 },
@@ -137,7 +121,6 @@
             let ui,
                 observer,
                 timer,
-                capture,
                 running = false,
                 dirty = false;
             const questions = new Map(),
@@ -160,7 +143,11 @@
                     e.repeat ||
                     e.isComposing ||
                     e.defaultPrevented ||
-                    e.target.closest?.('input,textarea,select,[contenteditable]')
+                    (e.composedPath?.() || [e.target]).some((node) =>
+                        node.matches?.(
+                            'input,textarea,select,[contenteditable]:not([contenteditable="false"])',
+                        ),
+                    )
                 )
                     return;
                 const matches =
@@ -169,7 +156,6 @@
                 if (matches) {
                     e.preventDefault();
                     ui.setHidden(!ui.isHidden());
-                    if (capture) capture.hidden = ui.isHidden();
                 }
             }
             async function apply({ questionId, answer }) {
@@ -204,13 +190,33 @@
                     message: result.undo ? 'Вставлено' : 'Проверьте поля и введите ответ вручную',
                 };
             }
+            async function onScreenshotQuestion(question) {
+                const id = question?.questionId ?? question?.id ?? question?.question?.id;
+                const target = questions.get(id);
+                const api = root.MoodushScreenshot;
+                if (
+                    opts.screenshotButtonEnabled &&
+                    !signal.aborted &&
+                    target?.node.isConnected &&
+                    (!question.questionKey || question.questionKey === target.question.questionKey)
+                ) {
+                    if (typeof api?.captureQuestionElement === 'function')
+                        return api.captureQuestionElement(target.node);
+                    if (typeof api?.captureQuestionScreenshot === 'function')
+                        return api.captureQuestionScreenshot({ targetElement: target.node });
+                }
+                return { ok: false, reason: 'unavailable' };
+            }
             function render() {
                 if (!uiOwner) return;
                 if (!ui) {
                     const factory = deps.createUI || root.MoodushStickUI.createMoodushStickUI;
                     ui = factory({
                         document: doc,
+                        displayMode: opts.displayMode,
                         inlineOnly: opts.displayMode === 'popover',
+                        screenshotButtonEnabled: opts.screenshotButtonEnabled,
+                        onScreenshotQuestion,
                         hotkeyHint: opts.hotkey,
                         onApplyAnswer: apply,
                         onUndo: ({ undoToken }) => {
@@ -219,8 +225,8 @@
                             return !!undo?.();
                         },
                     });
-                    if (opts.displayMode === 'sidebar') ui.openPanel();
-                    if (opts.screenshotButtonEnabled) capture = camera(doc, signal);
+                    activeUI = { ui, mode: opts.displayMode };
+                    if (opts.displayMode === 'sidebar') openSidebar(ui);
                     doc.addEventListener('keydown', onKey, true);
                 }
                 ui.setQuestions(
@@ -278,7 +284,7 @@
                     if (stage === 'attempt' && queried.get(q.ref) !== id) {
                         hits.delete(q.ref);
                         queries.push(parser.queryItem(q, uiOwner ? 'stick' : 'shadow'));
-                        queried.set(q.ref, id);
+                        queried.delete(q.ref);
                     }
                     if (collect) {
                         const item = await parser.attemptItem(q, stage, ref);
@@ -307,11 +313,14 @@
                 send('unknown_tasks', unknown).catch(() => {});
                 const [query] = await Promise.allSettled([queryPromise]);
                 check();
-                if (uiOwner && query.status === 'fulfilled') {
+                if (query.status === 'fulfilled') {
                     for (const hit of query.value) {
                         const q = questions.get(hit.ref),
                             a = hit.answers?.[0];
+                        if (q && ['hit', 'miss', 'ambiguous'].includes(hit.status))
+                            queried.set(q.ref, q.ref + q.question.questionKey);
                         if (
+                            uiOwner &&
                             q &&
                             hit.status === 'hit' &&
                             ['exact', 'fingerprint'].includes(hit.matchSource) &&
@@ -389,6 +398,7 @@
                     clearTimeout(timer);
                     observer.disconnect();
                     client.dispose();
+                    if (activeUI?.ui === ui) activeUI = undefined;
                     ui?.destroy();
                     undos.clear();
                     doc.removeEventListener('keydown', onKey, true);
@@ -399,12 +409,13 @@
             await scan(initial);
         }
         win.addEventListener('pagehide', dispose);
+        chrome.runtime?.onMessage?.addListener(onMessage);
         chrome.storage.onChanged?.addListener(changed);
         try {
             const raw = (await storage.get(key))[key];
             if (!session) await restart(raw || {});
         } catch {
-            dispose();
+            // Recover on the next settings update.
         }
         return { dispose };
     }
