@@ -973,7 +973,15 @@ test('P1-11: rapid toggleOpenedu + toggleMoodle preserves both clicks (false/fal
         w.document.getElementById('toggleOpenedu').click();
         w.document.getElementById('toggleMoodle').click();
 
-        await new Promise((r) => setTimeout(r, 180));
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline) {
+            const cur = mock.store[SettingsFacade.STORAGE_KEY];
+            const updatesReady = sentMessages.some((m) => m.target === 'tab' && m.message?.type === 'SETTINGS_UPDATED');
+            if (cur?.platforms?.openedu?.enabled === false && cur?.platforms?.moodle?.enabled === false && updatesReady) {
+                break;
+            }
+            await new Promise((r) => setTimeout(r, 15));
+        }
         const stored = mock.store[SettingsFacade.STORAGE_KEY];
         assert.equal(stored.platforms.openedu.enabled, false, 'first click (OpenEdu off) preserved');
         assert.equal(stored.platforms.moodle.enabled, false, 'second click (Moodle off) preserved');

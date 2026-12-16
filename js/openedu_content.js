@@ -613,7 +613,7 @@
                     frameCount: topFrameIframeSnapshots.size
                 });
                 const combined = getTopFrameCombinedState(topFrameLocalStats, topFrameLocalQuestions);
-                renderStick(combined.stats, combined.questions);
+                renderStick(combined.stats, combined.questions, { isCombined: true });
             } else if (event.data.type === 'PARAMEXT_OPENEDU_OPEN_PANEL') {
                 showStickPanel({ forceOpen: true, propagate: true });
                 const targetKey = String(event.data.questionId || event.data.questionKey || '').trim();
@@ -742,7 +742,8 @@
                         reason: String(extra.reason || ''),
                         frameUndoToken: String(extra.frameUndoToken || ''),
                         replacedExisting: Boolean(extra.replacedExisting),
-                        appliedTargets: Array.isArray(extra.appliedTargets) ? extra.appliedTargets : []
+                        appliedTargets: Array.isArray(extra.appliedTargets) ? extra.appliedTargets : [],
+                        appliedAnswerIds: Array.isArray(extra.appliedAnswerIds) ? extra.appliedAnswerIds : []
                     }, '*');
                 } catch (_) {}
             };
@@ -770,11 +771,15 @@
             }
 
             if (question) {
+                const block = locateQuestionBlock(question);
+                if (event.data.isBulkApply === true && block && (getDragMatchingTableData(block) || (typeof getVideoErrorsAppData === 'function' && getVideoErrorsAppData(block)))) {
+                    replyToApplySource(false, { skipped: true, reason: 'unsupported_bulk_widget', applied: 0, total: Math.max(1, answers.length) });
+                    return;
+                }
                 if (event.data.skipIfAnswered === true && questionHasAnyUserAnswer(question)) {
                     replyToApplySource(false, { skipped: true, reason: 'already_answered', applied: 0, total: Math.max(1, answers.length) });
                     return;
                 }
-                const block = locateQuestionBlock(question);
                 const expectedSig = typeof event.data.expectedStateSignature === 'string' ? event.data.expectedStateSignature : '';
                 if (event.data.requireStateSignature === true && !expectedSig) {
                     replyToApplySource(false, { skipped: true, reason: 'missing_state_signature', applied: 0, total: Math.max(1, answers.length) });
@@ -784,6 +789,25 @@
                     const liveSig = captureQuestionControlStateSignature(block);
                     if (liveSig !== expectedSig) {
                         replyToApplySource(false, { skipped: true, reason: 'user_modified', applied: 0, total: Math.max(1, answers.length) });
+                        return;
+                    }
+                }
+                const expectedTargetFp = typeof event.data.expectedTargetFingerprint === 'string' ? event.data.expectedTargetFingerprint : '';
+                if (expectedTargetFp) {
+                    const childStatsEntry = lastMergedStatsByQuestion && lastMergedStatsByQuestion[question.questionKey]
+                        ? lastMergedStatsByQuestion[question.questionKey]
+                        : null;
+                    if (childStatsEntry) {
+                        const childPresentation = getQuestionPresentationState(childStatsEntry);
+                        const childLivePlan = inspectQuestionVerifiedPlan(question, childPresentation, childStatsEntry);
+                        if (childLivePlan.isLocked || childLivePlan.alreadyMatchesVerified || childLivePlan.verifiedTargetsFingerprint !== expectedTargetFp) {
+                            replyToApplySource(false, { skipped: true, reason: 'plan_changed', applied: 0, total: Math.max(1, answers.length) });
+                            return;
+                        }
+                    }
+                    const payloadFp = buildVerifiedTargetsFingerprint(answers);
+                    if (payloadFp && payloadFp !== expectedTargetFp) {
+                        replyToApplySource(false, { skipped: true, reason: 'plan_changed', applied: 0, total: Math.max(1, answers.length) });
                         return;
                     }
                 }
@@ -825,7 +849,8 @@
                         total: question.applyResult?.total ?? Math.max(1, answers.length),
                         frameUndoToken,
                         replacedExisting: Boolean(preSnapshot?.hadExisting),
-                        appliedTargets: Array.isArray(question.applyResult?.appliedTargets) ? question.applyResult.appliedTargets : []
+                        appliedTargets: Array.isArray(question.applyResult?.appliedTargets) ? question.applyResult.appliedTargets : [],
+                        appliedAnswerIds: Array.isArray(question.applyResult?.appliedAnswerIds) ? question.applyResult.appliedAnswerIds : []
                     });
                 })();
                 return;
@@ -5918,16 +5943,17 @@
     }
 
     function findPreservedStatsEntry(question, previousStatsByQuestion, previousQuestions) {
-        if (!question || !previousStatsByQuestion || !Array.isArray(previousQuestions) || previousQuestions.length === 0) {
+        if (!question || !previousStatsByQuestion) {
             return null;
         }
 
-        const previousQuestion = findQuestionByReference(previousQuestions, question);
-        if (!previousQuestion) {
-            return null;
+        let previousEntry = question.questionKey ? previousStatsByQuestion[question.questionKey] : null;
+        if (!previousEntry && Array.isArray(previousQuestions) && previousQuestions.length > 0) {
+            const previousQuestion = findQuestionByReference(previousQuestions, question);
+            if (previousQuestion) {
+                previousEntry = previousStatsByQuestion[previousQuestion.questionKey];
+            }
         }
-
-        const previousEntry = previousStatsByQuestion[previousQuestion.questionKey];
         if (!previousEntry) {
             return null;
         }
@@ -5938,6 +5964,32 @@
         }
 
         return preserved;
+    }
+
+    function canonicalizeAnswerStatsWithQuestion(items, question) {
+        const list = Array.isArray(items) ? items : [];
+        if (!list.length || !Array.isArray(question?.options) || !question.options.length) {
+            return list;
+        }
+        const optionsByKey = new Map();
+        question.options.forEach((opt) => {
+            const k = String(opt?.answerKey || '').trim().toLowerCase();
+            if (!k) return;
+            if (!optionsByKey.has(k)) optionsByKey.set(k, []);
+            optionsByKey.get(k).push(opt);
+        });
+        return list.map((item) => {
+            if (!item || typeof item !== 'object') return item;
+            if (getAnswerSlotQualifier(item)) return item;
+            const k = String(item.answerKey || '').trim().toLowerCase();
+            if (!k) return item;
+            const matches = optionsByKey.get(k);
+            if (!matches || matches.length !== 1) return item;
+            const matchedOpt = matches[0];
+            const optSlot = getAnswerSlotQualifier(matchedOpt);
+            if (!optSlot) return item;
+            return copyAnswerSlotMetadata(matchedOpt, Object.assign({}, item));
+        });
     }
 
     function mergeStatsByQuestion(remoteStatsByQuestion, localStatsByQuestion, questions, previousStatsByQuestion, previousQuestions) {
@@ -5952,11 +6004,11 @@
                 ? localStatsByQuestion[key]
                 : null;
 
-            const remoteVerified = normalizeAnswerStatsList(remote.verifiedAnswers);
-            const remoteIncorrect = normalizeAnswerStatsList(remote.incorrectAnswers);
-            const remoteFallback = normalizeAnswerStatsList(remote.fallbackAnswers);
-            const localVerified = normalizeAnswerStatsList(local?.verifiedAnswers);
-            const localIncorrect = normalizeAnswerStatsList(local?.incorrectAnswers);
+            const remoteVerified = canonicalizeAnswerStatsWithQuestion(normalizeAnswerStatsList(remote.verifiedAnswers), question);
+            const remoteIncorrect = canonicalizeAnswerStatsWithQuestion(normalizeAnswerStatsList(remote.incorrectAnswers), question);
+            const remoteFallback = canonicalizeAnswerStatsWithQuestion(normalizeAnswerStatsList(remote.fallbackAnswers), question);
+            const localVerified = canonicalizeAnswerStatsWithQuestion(normalizeAnswerStatsList(local?.verifiedAnswers), question);
+            const localIncorrect = canonicalizeAnswerStatsWithQuestion(normalizeAnswerStatsList(local?.incorrectAnswers), question);
             const hasRemoteAnswers = remoteVerified.length > 0 || remoteIncorrect.length > 0 || remoteFallback.length > 0;
 
             if (remote.status === "isolated") { merged[key] = buildMergedStatsEntry(remote, false); return; }
@@ -7336,7 +7388,8 @@
             reason: String(data.reason || ''),
             frameUndoToken: String(data.frameUndoToken || ''),
             replacedExisting: Boolean(data.replacedExisting),
-            appliedTargets: Array.isArray(data.appliedTargets) ? data.appliedTargets : []
+            appliedTargets: Array.isArray(data.appliedTargets) ? data.appliedTargets : [],
+            appliedAnswerIds: Array.isArray(data.appliedAnswerIds) ? data.appliedAnswerIds : []
         };
         if (record.targetFrameId) {
             if (respFrameId !== record.targetFrameId) {
@@ -7438,7 +7491,9 @@
         const skipIfAnswered = Boolean(extraOptions?.skipIfAnswered);
         const detailed = Boolean(extraOptions?.detailed);
         const expectedStateSignature = typeof extraOptions?.expectedStateSignature === 'string' ? extraOptions.expectedStateSignature : '';
+        const expectedTargetFingerprint = typeof extraOptions?.expectedTargetFingerprint === 'string' ? extraOptions.expectedTargetFingerprint : '';
         const requireStateSignature = Boolean(extraOptions?.requireStateSignature);
+        const isBulkApply = Boolean(extraOptions?.isBulkApply);
 
         if (question.fromVirtualContent || (isTopFrame && question.fromIframe)) {
             return isTopFrame
@@ -7455,7 +7510,9 @@
                     mode: typeof mode === 'string' ? mode : 'add',
                     skipIfAnswered,
                     expectedStateSignature,
+                    expectedTargetFingerprint,
                     requireStateSignature,
+                    isBulkApply,
                     frameId: question.frameId || ''
                 }, { detailed })
                 : false;
@@ -7756,7 +7813,8 @@
                 return;
             }
             seen.add(key);
-            resolved.push(matched);
+            const uiAnswerId = typeof target?._uiAnswerId === 'string' ? target._uiAnswerId : '';
+            resolved.push(uiAnswerId ? Object.assign({}, matched, { _uiAnswerId: uiAnswerId }) : matched);
         });
 
         return resolved;
@@ -7822,7 +7880,8 @@
                 return;
             }
             usedKeys.add(match.answerKey);
-            resolved.push(match);
+            const uiAnswerId = typeof target?._uiAnswerId === 'string' ? target._uiAnswerId : '';
+            resolved.push(uiAnswerId ? Object.assign({}, match, { _uiAnswerId: uiAnswerId }) : match);
         });
 
         return resolved;
@@ -8831,7 +8890,8 @@
                         answerKey: t.answerKey || '',
                         answerText: t.answerText || '',
                         inputId: t.inputId || '',
-                        inputName: t.inputName || ''
+                        inputName: t.inputName || '',
+                        uiAnswerId: t._uiAnswerId || ''
                     });
                 });
             }
@@ -8851,7 +8911,13 @@
             : (appliedCount > 0
                 ? 'partial_apply'
                 : (disabledSelects > 0 && disabledSelects === targetsBySelect.size ? 'disabled_controls' : 'no_targets_matched'));
-        question.applyResult = { applied: appliedCount, total: expectedSelects, failureReason: selectFailureReason, appliedTargets };
+        question.applyResult = {
+            applied: appliedCount,
+            total: expectedSelects,
+            failureReason: selectFailureReason,
+            appliedTargets,
+            appliedAnswerIds: appliedTargets.map((t) => t.uiAnswerId).filter(Boolean)
+        };
         if (appliedCount !== question.applyResult.total) {
             debugSync('apply_answers_failed', {
                 reason: 'select_option_not_found',
@@ -9319,7 +9385,8 @@
                     answerText: value,
                     inputId: input.id || '',
                     inputName: input.name || '',
-                    orderIndex: index
+                    orderIndex: index,
+                    uiAnswerId: target?._uiAnswerId || ''
                 });
             });
             const textFailureReason = applied === textInputs.length
@@ -9329,7 +9396,13 @@
                     : (invalidNumberCount > 0 && invalidNumberCount === nonEmptyRequested
                         ? 'invalid_number'
                         : (disabledCount > 0 && disabledCount === nonEmptyRequested ? 'disabled_controls' : 'no_targets_matched')));
-            question.applyResult = { applied, total: textInputs.length, failureReason: textFailureReason, appliedTargets };
+            question.applyResult = {
+                applied,
+                total: textInputs.length,
+                failureReason: textFailureReason,
+                appliedTargets,
+                appliedAnswerIds: appliedTargets.map((t) => t.uiAnswerId).filter(Boolean)
+            };
             debugSync('apply_text_result', question.applyResult);
             return applied === textInputs.length;
         }
@@ -9369,16 +9442,19 @@
                 : (inputs.length === 0
                     ? 'missing_input'
                     : (applied === 0 && anyDisabledUnchecked ? 'disabled_controls' : (applied > 0 ? 'partial_apply' : 'no_targets_matched')));
+            const radioAppliedTargets = appliedPairs.map(({ target }) => ({
+                answerKey: target.answerKey || '',
+                answerText: target.answerText || '',
+                inputId: target.inputId || '',
+                inputName: target.inputName || '',
+                uiAnswerId: target._uiAnswerId || ''
+            }));
             question.applyResult = {
                 applied,
                 total,
                 failureReason,
-                appliedTargets: appliedPairs.map(({ target }) => ({
-                    answerKey: target.answerKey || '',
-                    answerText: target.answerText || '',
-                    inputId: target.inputId || '',
-                    inputName: target.inputName || ''
-                }))
+                appliedTargets: radioAppliedTargets,
+                appliedAnswerIds: radioAppliedTargets.map((t) => t.uiAnswerId).filter(Boolean)
             };
             notifyQuestionAnswerChanged(block, inputs[0] || null);
             return question.applyResult.applied === question.applyResult.total;
@@ -9401,13 +9477,15 @@
             if (!input.disabled && !input.checked) input.click();
             input.dispatchEvent(new Event('input', { bubbles: true }));
             const applied = Number(input.checked);
+            const singleAppliedTargets = applied === 1
+                ? [{ answerKey: targets[0]?.answerKey || '', answerText: targets[0]?.answerText || '', inputId: targets[0]?.inputId || '', uiAnswerId: targets[0]?._uiAnswerId || '' }]
+                : [];
             question.applyResult = {
                 applied,
                 total: 1,
                 failureReason: applied === 1 ? '' : (input.disabled ? 'disabled_controls' : 'no_targets_matched'),
-                appliedTargets: applied === 1
-                    ? [{ answerKey: targets[0]?.answerKey || '', answerText: targets[0]?.answerText || '', inputId: targets[0]?.inputId || '' }]
-                    : []
+                appliedTargets: singleAppliedTargets,
+                appliedAnswerIds: singleAppliedTargets.map((t) => t.uiAnswerId).filter(Boolean)
             };
             input.dispatchEvent(new Event('change', { bubbles: true }));
             input.dispatchEvent(new Event('blur', { bubbles: true }));
@@ -9473,20 +9551,23 @@
                 : (checkboxApplied === 0 && anyDisabledTarget
                     ? 'disabled_controls'
                     : (checkboxApplied > 0 ? 'partial_apply' : 'no_targets_matched')));
+        const checkboxAppliedTargets = checkedTargetInputs.map((input) => {
+            const t = targetByInput.get(input);
+            return {
+                answerKey: t?.answerKey || '',
+                answerText: t?.answerText || '',
+                inputId: t?.inputId || input.id || '',
+                inputName: t?.inputName || input.name || '',
+                uiAnswerId: t?._uiAnswerId || ''
+            };
+        });
         question.applyResult = {
             applied: checkboxApplied,
             total: checkboxTotal,
             extraRemaining: extraStillChecked.length,
             failureReason,
-            appliedTargets: checkedTargetInputs.map((input) => {
-                const t = targetByInput.get(input);
-                return {
-                    answerKey: t?.answerKey || '',
-                    answerText: t?.answerText || '',
-                    inputId: t?.inputId || input.id || '',
-                    inputName: t?.inputName || input.name || ''
-                };
-            })
+            appliedTargets: checkboxAppliedTargets,
+            appliedAnswerIds: checkboxAppliedTargets.map((t) => t.uiAnswerId).filter(Boolean)
         };
         for (const input of selectedInputs) { input.dispatchEvent(new Event('input', { bubbles: true })); input.dispatchEvent(new Event('change', { bubbles: true })); input.dispatchEvent(new Event('blur', { bubbles: true })); }
         notifyQuestionAnswerChanged(block, selectedInputs.values().next().value || null);
@@ -10117,6 +10198,30 @@
         };
     }
 
+    function videoErrorsHasVisibleUserInput(videoData) {
+        if (!videoData) return false;
+        const rawBacking = String(videoData.input?.value || '').trim();
+        if (rawBacking.length > 0) {
+            const parsedVideo = typeof validateVideoErrorsPayload === 'function'
+                ? validateVideoErrorsPayload(rawBacking)
+                : null;
+            // Any non-empty backing JSON that is either valid non-empty OR unrecognized/corrupt -> conservatively answered!
+            if (parsedVideo === null || (Array.isArray(parsedVideo) && parsedVideo.length > 0)) {
+                return true;
+            }
+        }
+        if (videoData.app instanceof HTMLElement) {
+            if (typeof extractVideoErrorsDomEntries === 'function' && extractVideoErrorsDomEntries(videoData.app).length > 0) {
+                return true;
+            }
+            const ranges = Array.from(videoData.app.querySelectorAll('.video-error input[type="range"]'));
+            if (ranges.some((r) => Number(r.value) > 0)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     function questionHasAnyUserAnswer(question) {
         const block = locateQuestionBlock(question);
         if (!(block instanceof HTMLElement)) {
@@ -10130,10 +10235,7 @@
 
         const videoData = typeof getVideoErrorsAppData === 'function' ? getVideoErrorsAppData(block) : null;
         if (videoData) {
-            const parsedVideo = typeof validateVideoErrorsPayload === 'function'
-                ? validateVideoErrorsPayload(String(videoData.input?.value || ''))
-                : null;
-            return Array.isArray(parsedVideo) && parsedVideo.length > 0;
+            return videoErrorsHasVisibleUserInput(videoData);
         }
 
         if (block.querySelector('input[type="radio"]:checked, input[type="checkbox"]:checked')) {
@@ -11103,9 +11205,24 @@
 
     function getAnswerSlotQualifier(item) {
         if (!item || typeof item !== 'object') return '';
-        const explicit = item.slotKey ?? item.fieldKey ?? item.matchingCellId ?? item.inputId ?? item.inputName ?? item.rowKey ?? item.rowId ?? item.rowIndex ?? item.position ?? '';
-        const explicitStr = String(explicit).trim().toLowerCase();
-        if (explicitStr) return explicitStr;
+        const fields = [
+            item.slotKey,
+            item.fieldKey,
+            item.matchingCellId,
+            item.inputId,
+            item.inputName,
+            item.rowKey,
+            item.rowId,
+            item.rowIndex,
+            item.position
+        ];
+        for (let i = 0; i < fields.length; i += 1) {
+            const val = fields[i];
+            if (val !== undefined && val !== null) {
+                const str = String(val).trim().toLowerCase();
+                if (str) return str;
+            }
+        }
         if (item.orderIndex !== undefined && item.orderIndex !== null && Number.isFinite(Number(item.orderIndex))) {
             return 'ord:' + String(Number(item.orderIndex));
         }
@@ -11118,7 +11235,8 @@
 
     function deduplicateAnswersWithinBucket(list) {
         const result = [];
-        const seenSlotKeys = new Set();
+        const seenSlotKeys = new Map();
+        const seenByBareKey = new Map();
         const seenSlotTextEntries = new Map();
         for (const item of (Array.isArray(list) ? list : [])) {
             if (!item) continue;
@@ -11127,7 +11245,25 @@
             const normText = normalizeAnswerDedupeText(item?.answerText ?? item?.text ?? '');
             const slotKeyId = key ? (slot + '::' + key) : '';
             const slotTextId = normText ? (slot + '::' + normText) : '';
-            if (slotKeyId && seenSlotKeys.has(slotKeyId)) continue;
+            if (slotKeyId && seenSlotKeys.has(slotKeyId)) {
+                const existing = seenSlotKeys.get(slotKeyId);
+                existing.count = Math.max(Number(existing.count || 0), Number(item.count || 0));
+                continue;
+            }
+            // If same non-empty answerKey appears once with a slot and once without a slot, merge into one entry!
+            if (key && seenByBareKey.has(key)) {
+                const bareMatches = seenByBareKey.get(key);
+                const compatible = bareMatches.find((m) => !m.slot || !slot);
+                if (compatible && (bareMatches.length === 1 || !slot)) {
+                    compatible.entry.count = Math.max(Number(compatible.entry.count || 0), Number(item.count || 0));
+                    if (!compatible.slot && slot) {
+                        copyAnswerSlotMetadata(item, compatible.entry);
+                        compatible.slot = slot;
+                        seenSlotKeys.set(slot + '::' + key, compatible.entry);
+                    }
+                    continue;
+                }
+            }
             if (slotTextId && seenSlotTextEntries.has(slotTextId)) {
                 const existingKeys = seenSlotTextEntries.get(slotTextId);
                 // Only collapse by text within a bucket if either item lacks an answerKey or shares a key.
@@ -11136,22 +11272,36 @@
                     continue;
                 }
             }
-            if (slotKeyId) seenSlotKeys.add(slotKeyId);
+            const cloned = Object.assign({}, item);
+            if (slotKeyId) seenSlotKeys.set(slotKeyId, cloned);
+            if (key) {
+                if (!seenByBareKey.has(key)) seenByBareKey.set(key, []);
+                seenByBareKey.get(key).push({ slot, entry: cloned });
+            }
             if (slotTextId) {
                 if (!seenSlotTextEntries.has(slotTextId)) {
                     seenSlotTextEntries.set(slotTextId, new Set());
                 }
                 seenSlotTextEntries.get(slotTextId).add(key);
             }
-            result.push(item);
+            result.push(cloned);
         }
         return result;
     }
 
     function getShadowQuestionSafeBuckets(presentation, question) {
-        const verifiedRaw = Array.isArray(presentation?.verifiedAnswers) ? presentation.verifiedAnswers : [];
-        const fallbackRaw = Array.isArray(presentation?.fallbackAnswers) ? presentation.fallbackAnswers : [];
-        const incorrectRaw = Array.isArray(presentation?.incorrectAnswers) ? presentation.incorrectAnswers : [];
+        const verifiedRaw = canonicalizeAnswerStatsWithQuestion(
+            Array.isArray(presentation?.verifiedAnswers) ? presentation.verifiedAnswers : [],
+            question
+        );
+        const fallbackRaw = canonicalizeAnswerStatsWithQuestion(
+            Array.isArray(presentation?.fallbackAnswers) ? presentation.fallbackAnswers : [],
+            question
+        );
+        const incorrectRaw = canonicalizeAnswerStatsWithQuestion(
+            Array.isArray(presentation?.incorrectAnswers) ? presentation.incorrectAnswers : [],
+            question
+        );
         // 1. Exclude known incorrect answers from candidates (preserves Item 99 for similar/course_fallback).
         const verifiedSafe = deduplicateAnswersWithinBucket(filterOutKnownIncorrectAnswers(verifiedRaw, incorrectRaw));
         const fallbackSafeRaw = filterOutKnownIncorrectAnswers(fallbackRaw, incorrectRaw);
@@ -11342,29 +11492,13 @@
                 return base;
             }
 
-            // Drag matching widget: full semantic snapshot/restore/order-compare is not guaranteed -> exclude from bulk write
-            if (getDragMatchingTableData(block)) {
+            // Complex widgets without 100% guaranteed full semantic snapshot/restore/compare:
+            // explicitly exclude BOTH DragMatchingTable AND VideoErrorsApp from ALL bulk operations!
+            if (getDragMatchingTableData(block) || (typeof getVideoErrorsAppData === 'function' && getVideoErrorsAppData(block))) {
                 base.isLocked = true;
+                base.unsupportedForBulk = true;
                 base.reason = 'unsupported_bulk_widget';
                 base.canApplyEmpty = false;
-                base.canReplaceFilled = false;
-                return base;
-            }
-
-            // VideoErrorsApp: allow empty bulk apply (async apply verified by readback), never blindly replace filled without full Undo
-            const videoData = typeof getVideoErrorsAppData === 'function' ? getVideoErrorsAppData(block) : null;
-            if (videoData) {
-                if (!videoData.input || videoData.input.disabled) {
-                    base.isLocked = true;
-                    base.reason = 'disabled_controls';
-                    return base;
-                }
-                const parsedVideo = typeof validateVideoErrorsPayload === 'function'
-                    ? validateVideoErrorsPayload(String(videoData.input.value || ''))
-                    : null;
-                base.hasExistingValue = Array.isArray(parsedVideo) && parsedVideo.length > 0;
-                base.alreadyMatchesVerified = areVideoErrorsAnswersApplied(block, verifiedTargets);
-                base.canApplyEmpty = !base.hasExistingValue && !base.alreadyMatchesVerified;
                 base.canReplaceFilled = false;
                 return base;
             }
@@ -11511,6 +11645,16 @@
                 return base;
             }
         } else if (question.fromIframe) {
+            const isUnsupportedIframeWidget = question.rawType === 'video_errors_app'
+                || (Array.isArray(question.options) && question.options.some((o) => o && (o.inputType === 'video-errors' || o.inputType === 'drag-table' || o.inputType === 'drag-order')));
+            if (isUnsupportedIframeWidget) {
+                base.isLocked = true;
+                base.unsupportedForBulk = true;
+                base.reason = 'unsupported_bulk_widget';
+                base.canApplyEmpty = false;
+                base.canReplaceFilled = false;
+                return base;
+            }
             const childSig = typeof question.stateSignature === 'string' ? question.stateSignature : '';
             base.stateSignature = childSig;
             if (typeof question.hasExistingValue === 'boolean') {
@@ -11900,7 +12044,7 @@
         const run = () => {
             shadowModelRefreshTimer = null;
             if (!isOpeneduPlatformEnabled() || !shadowStickUI || !shadowQuestions.length) return;
-            renderShadowStick(shadowStats, shadowQuestions);
+            renderShadowStick(shadowStats, shadowQuestions, { isCombined: shadowQuestions.some((q) => q && q.fromIframe) });
         };
         if (delayMs <= 0) {
             run();
@@ -12040,7 +12184,61 @@
         return false;
     }
 
-    function resolveAppliedUiAnswerIds(uiQuestion, candidateAnswers, appliedTargets, appliedOk, appliedCount, totalCount) {
+    function getStatsEntryForShadowQuestion(q) {
+        if (!q) return createEmptyStatsEntry();
+        const key = String(q.questionKey || '');
+        if (!key) return createEmptyStatsEntry();
+        if (isTopFrame && q.fromIframe) {
+            const frameId = String(q.frameId || '').trim();
+            if (frameId && topFrameIframeSnapshots.has(frameId)) {
+                const snapStats = topFrameIframeSnapshots.get(frameId)?.stats;
+                if (snapStats && typeof snapStats === 'object' && Object.prototype.hasOwnProperty.call(snapStats, key)) {
+                    return snapStats[key] || createEmptyStatsEntry();
+                }
+                return createEmptyStatsEntry();
+            }
+            if (topFrameIframeStats && Object.prototype.hasOwnProperty.call(topFrameIframeStats, key)) {
+                return topFrameIframeStats[key] || createEmptyStatsEntry();
+            }
+        }
+        if (isTopFrame && !q.fromIframe && topFrameLocalStats && Object.prototype.hasOwnProperty.call(topFrameLocalStats, key)) {
+            return topFrameLocalStats[key] || createEmptyStatsEntry();
+        }
+        return shadowStats[key] || createEmptyStatsEntry();
+    }
+
+    function attachUiAnswerIdsToTargets(targets, uiQuestion, normalizedAnswers) {
+        const list = Array.isArray(targets) ? targets : [];
+        if (Array.isArray(normalizedAnswers) && normalizedAnswers.length === list.length) {
+            return list.map((t, idx) => {
+                const uiId = normalizedAnswers[idx]?.id ? String(normalizedAnswers[idx].id) : '';
+                if (!uiId) return t;
+                return Object.assign({}, typeof t === 'object' && t ? t : { answerText: String(t ?? '') }, { _uiAnswerId: uiId });
+            });
+        }
+        const usable = (uiQuestion && Array.isArray(uiQuestion.answers))
+            ? uiQuestion.answers.filter((a) => a && a.source !== 'incorrect')
+            : [];
+        if (!usable.length) return list;
+        const usedIds = new Set();
+        return list.map((t) => {
+            const match = usable.find((a) => !usedIds.has(a.id) && matchUiAnswerToTarget(a, t));
+            if (!match) return t;
+            usedIds.add(match.id);
+            return Object.assign({}, typeof t === 'object' && t ? t : { answerText: String(t ?? '') }, { _uiAnswerId: String(match.id) });
+        });
+    }
+
+    function resolveAppliedUiAnswerIds(uiQuestion, candidateAnswers, appliedTargets, appliedOk, appliedCount, totalCount, directAppliedIds) {
+        if (Array.isArray(directAppliedIds) && directAppliedIds.length > 0) {
+            return Array.from(new Set(directAppliedIds.map(String).filter(Boolean)));
+        }
+        if (Array.isArray(appliedTargets) && appliedTargets.length > 0) {
+            const directFromTargets = appliedTargets.map((t) => String(t?.uiAnswerId || '')).filter(Boolean);
+            if (directFromTargets.length > 0) {
+                return Array.from(new Set(directFromTargets));
+            }
+        }
         if (!uiQuestion || !Array.isArray(uiQuestion.answers)) return [];
         const usableAnswers = uiQuestion.answers.filter((a) => a && a.source !== 'incorrect');
         if (Array.isArray(appliedTargets) && appliedTargets.length > 0) {
@@ -12172,16 +12370,22 @@
             onUndo: ({ undoToken } = {}) => {
                 return executeUndoRecord(undoToken);
             },
-            onApplyQuestion: async ({questionId, questionKey, frameId, domId, instanceKey, answers, mode}) => {
+            onApplyQuestion: async ({questionId, questionKey, frameId, domId, instanceKey, answers, normalizedAnswers, mode}) => {
                 if (!isOpeneduPlatformEnabled()) return {ok:false, appliedCount:0, totalCount:1, appliedAnswerIds: [], undoToken: ''};
                 const question = findShadowQuestionByUiRef({ questionId, questionKey, frameId, domId, instanceKey });
-                let list = Array.isArray(answers) ? answers.map(a => a?.original || a).filter(Boolean) : [];
+                const rawPairs = (Array.isArray(answers) ? answers : []).map((a, idx) => {
+                    const orig = a?.original || a;
+                    const uiId = normalizedAnswers?.[idx]?.id || a?.id || '';
+                    return orig ? (uiId ? Object.assign({}, orig, { _uiAnswerId: String(uiId) }) : orig) : null;
+                }).filter(Boolean);
+                let list = rawPairs;
                 if (question) {
-                    const presentation = getQuestionPresentationState(shadowStats[question.questionKey] || createEmptyStatsEntry());
+                    const presentation = getQuestionPresentationState(getStatsEntryForShadowQuestion(question));
                     list = filterOutKnownIncorrectAnswers(list, presentation.incorrectAnswers);
                 }
                 if (!question || !list.length) return {ok:false, appliedCount:0, totalCount:Math.max(1, list.length), appliedAnswerIds: [], undoToken: ''};
-                const payload = question.allowsMultipleAnswers ? list : [list[0]];
+                const uiQuestion = shadowStickUI?.getQuestions?.().find((item) => item.id === questionId || (item.instanceKey && item.instanceKey === getQuestionInstanceKey(question)) || item.id === question.questionKey);
+                const payload = attachUiAnswerIdsToTargets(question.allowsMultipleAnswers ? list : [list[0]], uiQuestion);
                 const preSnapshot = captureQuestionDomSnapshot(question);
                 delete question.applyResult;
                 const isIframeTarget = Boolean(question.fromVirtualContent || (isTopFrame && question.fromIframe));
@@ -12200,6 +12404,9 @@
                     const appliedTargets = isObj
                         ? (Array.isArray(resolved.appliedTargets) ? resolved.appliedTargets : [])
                         : (Array.isArray(question.applyResult?.appliedTargets) ? question.applyResult.appliedTargets : []);
+                    const directAppliedIds = isObj
+                        ? (Array.isArray(resolved.appliedAnswerIds) ? resolved.appliedAnswerIds : [])
+                        : (Array.isArray(question.applyResult?.appliedAnswerIds) ? question.applyResult.appliedAnswerIds : []);
                     let undoToken = '';
                     if (isObj && resolved.frameUndoToken) {
                         undoToken = saveUndoSnapshotRecord({
@@ -12214,8 +12421,7 @@
                             undoToken = saveUndoSnapshotRecord({ kind: 'single', snapshot: preSnapshot });
                         }
                     }
-                    const uiQuestion = shadowStickUI?.getQuestions?.().find((item) => item.id === questionId || (item.instanceKey && item.instanceKey === getQuestionInstanceKey(question)) || item.id === question.questionKey);
-                    const appliedAnswerIds = resolveAppliedUiAnswerIds(uiQuestion, payload, appliedTargets, appliedOk, appliedCount, totalCount);
+                    const appliedAnswerIds = resolveAppliedUiAnswerIds(uiQuestion, payload, appliedTargets, appliedOk, appliedCount, totalCount, directAppliedIds);
                     if (appliedOk || appliedCount > 0) {
                         scheduleShadowModelRefresh(0);
                     }
@@ -12254,7 +12460,7 @@
                             preSkippedCount += 1;
                             continue;
                         }
-                        const entry = shadowStats[q.questionKey] || createEmptyStatsEntry();
+                        const entry = getStatsEntryForShadowQuestion(q);
                         if (entry?.error) {
                             preSkippedCount += 1;
                             continue;
@@ -12262,7 +12468,7 @@
                         const presentation = getQuestionPresentationState(entry);
                         const livePlan = inspectQuestionVerifiedPlan(q, presentation, entry);
                         if (mode === 'verified') {
-                            if (!livePlan.hasVerified || livePlan.isLocked || livePlan.alreadyMatchesVerified) {
+                            if (!livePlan.hasVerified || livePlan.isLocked || livePlan.unsupportedForBulk || livePlan.alreadyMatchesVerified) {
                                 preSkippedCount += 1;
                                 continue;
                             }
@@ -12292,30 +12498,33 @@
                         }
                         const instKey = getQuestionInstanceKey(q);
                         const uiQuestion = uiQuestions.find((item) => (planned.questionId && item.id === planned.questionId) || item.instanceKey === instKey || item.id === q.questionKey);
+                        const taggedAnswers = attachUiAnswerIdsToTargets(candidateAnswers, uiQuestion);
                         targets.push({
                             question: q,
                             uiQuestion,
                             uiQuestionId: uiQuestion?.id || planned.questionId || q.questionKey,
-                            answers: candidateAnswers,
+                            answers: taggedAnswers,
                             expectedStateSignature: planned.stateSignature || livePlan.stateSignature || '',
                             expectedTargetsFingerprint: planned.targetAnswersFingerprint || livePlan.verifiedTargetsFingerprint || ''
                         });
                     }
                 } else {
                     for (const q of shadowQuestions) {
-                        const entry = shadowStats[q.questionKey] || createEmptyStatsEntry();
+                        const entry = getStatsEntryForShadowQuestion(q);
                         if (entry?.error) continue;
                         const presentation = getQuestionPresentationState(entry);
                         const livePlan = inspectQuestionVerifiedPlan(q, presentation, entry);
+                        if (livePlan.unsupportedForBulk) continue;
                         const candidateAnswers = getShadowQuestionApplyCandidates(q, presentation, mode, { replaceFilled: allowReplace });
                         if (!candidateAnswers.length) continue;
                         const instKey = getQuestionInstanceKey(q);
                         const uiQuestion = uiQuestions.find((item) => item.instanceKey === instKey || item.id === q.questionKey);
+                        const taggedAnswers = attachUiAnswerIdsToTargets(candidateAnswers, uiQuestion);
                         targets.push({
                             question: q,
                             uiQuestion,
                             uiQuestionId: uiQuestion?.id || q.questionKey,
-                            answers: candidateAnswers,
+                            answers: taggedAnswers,
                             expectedStateSignature: livePlan.stateSignature || '',
                             expectedTargetsFingerprint: livePlan.verifiedTargetsFingerprint || ''
                         });
@@ -12333,11 +12542,11 @@
                     if (!isRuntimeCurrent(applyGen, applyConn)) {
                         break;
                     }
-                    const entry = shadowStats[item.question.questionKey] || createEmptyStatsEntry();
+                    const entry = getStatsEntryForShadowQuestion(item.question);
                     const presentation = getQuestionPresentationState(entry);
                     const livePlan = inspectQuestionVerifiedPlan(item.question, presentation, entry);
                     if (mode === 'verified') {
-                        if (livePlan.isLocked || livePlan.alreadyMatchesVerified) {
+                        if (livePlan.isLocked || livePlan.unsupportedForBulk || livePlan.alreadyMatchesVerified) {
                             skippedCount += 1;
                             continue;
                         }
@@ -12363,13 +12572,16 @@
                     let itemApplied = 0;
                     let itemTotal = item.answers.length;
                     let itemAppliedTargets = [];
+                    let itemDirectIds = [];
                     try {
                         const res = await Promise.resolve(
                             requestApplyAnswers(item.question, item.answers, 'set-all', 'manual', undefined, {
                                 skipIfAnswered: !allowReplace && mode !== 'suggested',
                                 detailed: isIframeTarget,
                                 expectedStateSignature: item.expectedStateSignature || '',
-                                requireStateSignature: allowReplace && isIframeTarget && mode === 'verified'
+                                expectedTargetFingerprint: item.expectedTargetsFingerprint || '',
+                                requireStateSignature: allowReplace && isIframeTarget && mode === 'verified',
+                                isBulkApply: true
                             })
                         );
                         const isObj = Boolean(res && typeof res === 'object');
@@ -12380,6 +12592,9 @@
                         itemAppliedTargets = isObj
                             ? (Array.isArray(res.appliedTargets) ? res.appliedTargets : [])
                             : (Array.isArray(item.question.applyResult?.appliedTargets) ? item.question.applyResult.appliedTargets : []);
+                        itemDirectIds = isObj
+                            ? (Array.isArray(res.appliedAnswerIds) ? res.appliedAnswerIds : [])
+                            : (Array.isArray(item.question.applyResult?.appliedAnswerIds) ? item.question.applyResult.appliedAnswerIds : []);
                         if (isObj && res.frameUndoToken) {
                             batchUndoEntries.push({
                                 kind: 'iframe',
@@ -12416,7 +12631,8 @@
                         itemAppliedTargets,
                         ok,
                         itemApplied,
-                        itemTotal
+                        itemTotal,
+                        itemDirectIds
                     );
                     results.push({
                         questionId: item.uiQuestionId,
@@ -12468,7 +12684,7 @@
         return shadowStickUI;
     }
 
-    function renderShadowStick(stats, questions) {
+    function renderShadowStick(stats, questions, renderOpts) {
         if (!isOpeneduPlatformEnabled()) return;
         const ui = ensureShadowStickUI();
         if (!ui) return;
@@ -12476,12 +12692,21 @@
         if (typeof ui.setShowFallbackStats === 'function') {
             ui.setShowFallbackStats(showFallback);
         }
+        const isCombinedCall = Boolean(renderOpts && renderOpts.isCombined === true);
         if (isTopFrame) {
             const incoming = Array.isArray(questions) ? questions : [];
             const incomingLocals = incoming.filter((q) => q && !q.fromIframe);
-            if (incomingLocals.length > 0) {
+            if (!isCombinedCall && incomingLocals.length > 0) {
                 topFrameLocalQuestions = incomingLocals;
-                topFrameLocalStats = Object.assign({}, topFrameLocalStats || {}, stats || {});
+                const localKeys = new Set(incomingLocals.map((q) => String(q.questionKey || '')).filter(Boolean));
+                const nextLocalStats = {};
+                const srcStats = stats && typeof stats === 'object' ? stats : {};
+                localKeys.forEach((k) => {
+                    if (Object.prototype.hasOwnProperty.call(srcStats, k)) {
+                        nextLocalStats[k] = srcStats[k];
+                    }
+                });
+                topFrameLocalStats = nextLocalStats;
             } else if (!incoming.length && topFrameIframeQuestions?.length) {
                 questions = topFrameIframeQuestions;
                 stats = topFrameIframeStats;
@@ -12495,7 +12720,7 @@
             keyCounts.set(k, (keyCounts.get(k) || 0) + 1);
         });
         const models = shadowQuestions.map((q, index) => {
-            const entry = shadowStats[q.questionKey] || createEmptyStatsEntry();
+            const entry = getStatsEntryForShadowQuestion(q);
             const presentation = getQuestionPresentationState(entry);
             const buckets = getShadowQuestionSafeBuckets(presentation, q);
             const plan = inspectQuestionVerifiedPlan(q, presentation, entry);
@@ -13349,8 +13574,8 @@
         return card;
     }
 
-    function renderStick(statsByQuestion, questions) {
-        if (window.MoodushStickUI) { renderShadowStick(statsByQuestion, questions); return; }
+    function renderStick(statsByQuestion, questions, renderOpts) {
+        if (window.MoodushStickUI) { renderShadowStick(statsByQuestion, questions, renderOpts); return; }
         if (!stickBody) {
             return;
         }
@@ -13613,6 +13838,7 @@
                 const plan = inspectQuestionVerifiedPlan(question, presentation, entry);
                 return {
                     questionKey: question.questionKey,
+                    rawType: question.rawType || '',
                     frameId: frameSyncId,
                     domId: question.domId,
                     correct: question.correct,
@@ -13818,7 +14044,7 @@
                     topFrameLocalStats = {};
                     setStickOnline(false, onlineState.text);
                     const combined = getTopFrameCombinedState(topFrameLocalStats, topFrameLocalQuestions);
-                    renderStick(combined.stats, combined.questions);
+                    renderStick(combined.stats, combined.questions, { isCombined: true });
                 } else {
                     syncIframeStateToTop({}, questions, onlineState);
                 }
@@ -13867,7 +14093,7 @@
                         topFrameLocalStats = mergedStatsByQuestion;
                         setStickOnline(false, onlineState.text);
                         const combined = getTopFrameCombinedState(topFrameLocalStats, topFrameLocalQuestions);
-                        renderStick(combined.stats, combined.questions);
+                        renderStick(combined.stats, combined.questions, { isCombined: true });
                     } else {
                         syncIframeStateToTop(mergedStatsByQuestion, questions, onlineState);
                     }
@@ -13922,7 +14148,7 @@
                     topFrameLocalStats = mergedStatsByQuestion;
                     setStickOnline(false, onlineState.text);
                     const combined = getTopFrameCombinedState(topFrameLocalStats, topFrameLocalQuestions);
-                    renderStick(combined.stats, combined.questions);
+                    renderStick(combined.stats, combined.questions, { isCombined: true });
                 } else {
                     syncIframeStateToTop(mergedStatsByQuestion, questions, onlineState);
                 }
@@ -14130,7 +14356,7 @@
                 topFrameLocalStats = mergedStatsByQuestion;
                 setStickOnline(onlineState.online, onlineState.text);
                 const combined = getTopFrameCombinedState(topFrameLocalStats, topFrameLocalQuestions);
-                renderStick(combined.stats, combined.questions);
+                renderStick(combined.stats, combined.questions, { isCombined: true });
             } else {
                 syncIframeStateToTop(mergedStatsByQuestion, questions, onlineState);
             }

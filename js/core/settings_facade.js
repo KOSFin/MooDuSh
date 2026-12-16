@@ -909,22 +909,30 @@
      * `paramExtSettings` and/or oldest `settings` key so mutations write only one
      * final snapshot and reads delegate initialization to worker ensureMigrated.
      */
+    function applyStandaloneStickCollapsedMode(obj, standaloneMode, rawHasExplicitCollapsedMode) {
+        if (standaloneMode !== 'strip' && standaloneMode !== 'hidden') {
+            return obj;
+        }
+        if (rawHasExplicitCollapsedMode) {
+            return obj;
+        }
+        return Object.assign({}, obj || {}, {
+            openedu: Object.assign({}, obj?.openedu || {}, { collapsedMode: standaloneMode })
+        });
+    }
+
+    function hasExplicitCollapsedMode(rawObj) {
+        const mode = rawObj?.openedu?.collapsedMode ?? rawObj?.openedu?.stickCollapsedMode ?? rawObj?.stickCollapsedMode;
+        return mode === 'strip' || mode === 'hidden';
+    }
+
     async function readLatestSettingsRaw(overrideStorage) {
         const payload = await storageGet([STORAGE_KEY, LEGACY_KEY, OLD_SETTINGS_KEY, 'stickCollapsedMode'], overrideStorage);
-        const applyLegacyCollapsedMode = (obj) => {
-            const rawLegacyMode = payload.stickCollapsedMode;
-            if ((rawLegacyMode === 'strip' || rawLegacyMode === 'hidden')
-                && obj && typeof obj === 'object'
-                && !(obj.openedu && (obj.openedu.collapsedMode === 'strip' || obj.openedu.collapsedMode === 'hidden'))) {
-                return Object.assign({}, obj, {
-                    openedu: Object.assign({}, obj.openedu || {}, { collapsedMode: rawLegacyMode })
-                });
-            }
-            return obj;
-        };
+        const standaloneMode = payload.stickCollapsedMode;
         if (payload[STORAGE_KEY]) {
+            const explicitV2 = hasExplicitCollapsedMode(payload[STORAGE_KEY]);
             return {
-                settings: normalizeSettings(applyLegacyCollapsedMode(payload[STORAGE_KEY])),
+                settings: normalizeSettings(applyStandaloneStickCollapsedMode(payload[STORAGE_KEY], standaloneMode, explicitV2)),
                 legacyInStore: payload[LEGACY_KEY] || null,
                 hadV2: true
             };
@@ -933,13 +941,14 @@
         const oldSettings = payload[OLD_SETTINGS_KEY];
         const migrated = convertLegacyToV2(legacy, oldSettings);
         if (migrated) {
+            const explicitLegacy = hasExplicitCollapsedMode(legacy);
             return {
-                settings: normalizeSettings(applyLegacyCollapsedMode(migrated)),
+                settings: normalizeSettings(applyStandaloneStickCollapsedMode(migrated, standaloneMode, explicitLegacy)),
                 legacyInStore: legacy || null,
                 hadV2: false
             };
         }
-        const defaults = normalizeSettings(applyLegacyCollapsedMode(createDefaultSettings()));
+        const defaults = normalizeSettings(applyStandaloneStickCollapsedMode(createDefaultSettings(), standaloneMode, false));
         return {
             settings: defaults,
             legacyInStore: null,
@@ -950,20 +959,26 @@
     /**
      * P1-11: Serialized idempotent V2 initialization. Re-checks V2 inside the FIFO queue;
      * if V2 already exists, performs ZERO storageSet writes and returns existing V2.
-     * Incorporates both `paramExtSettings` and oldest `settings` key when creating V2.
+     * Incorporates `paramExtSettings`, oldest `settings`, and standalone `stickCollapsedMode` when creating V2.
      */
     async function ensureMigratedLocal(overrideStorage) {
         return enqueueMutation(overrideStorage, async () => {
-            const payload = await storageGet([STORAGE_KEY, LEGACY_KEY, OLD_SETTINGS_KEY], overrideStorage);
+            const payload = await storageGet([STORAGE_KEY, LEGACY_KEY, OLD_SETTINGS_KEY, 'stickCollapsedMode'], overrideStorage);
+            const standaloneMode = payload.stickCollapsedMode;
             if (payload[STORAGE_KEY]) {
+                const explicitV2 = hasExplicitCollapsedMode(payload[STORAGE_KEY]);
                 return {
                     ok: true,
                     migrated: false,
-                    settings: normalizeSettings(payload[STORAGE_KEY])
+                    settings: normalizeSettings(applyStandaloneStickCollapsedMode(payload[STORAGE_KEY], standaloneMode, explicitV2))
                 };
             }
-            const migrated = convertLegacyToV2(payload[LEGACY_KEY], payload[OLD_SETTINGS_KEY])
-                || createDefaultSettings();
+            const legacy = payload[LEGACY_KEY];
+            const base = convertLegacyToV2(legacy, payload[OLD_SETTINGS_KEY]);
+            const explicitLegacy = Boolean(base) && hasExplicitCollapsedMode(legacy);
+            const migrated = normalizeSettings(
+                applyStandaloneStickCollapsedMode(base || createDefaultSettings(), standaloneMode, explicitLegacy)
+            );
             await storageSet({
                 [STORAGE_KEY]: migrated,
                 [LEGACY_KEY]: toLegacySettings(migrated)
@@ -985,13 +1000,15 @@
         const opts = params && typeof params === 'object' ? params : {};
         const allowTechnical = opts.allowTechnicalDataCollection !== false;
         return enqueueMutation(overrideStorage, async () => {
-            const payload = await storageGet([STORAGE_KEY, LEGACY_KEY, OLD_SETTINGS_KEY], overrideStorage);
+            const payload = await storageGet([STORAGE_KEY, LEGACY_KEY, OLD_SETTINGS_KEY, 'stickCollapsedMode'], overrideStorage);
+            const standaloneMode = payload.stickCollapsedMode;
             let current;
             if (payload[STORAGE_KEY]) {
-                current = normalizeSettings(payload[STORAGE_KEY]);
+                current = normalizeSettings(applyStandaloneStickCollapsedMode(payload[STORAGE_KEY], standaloneMode, hasExplicitCollapsedMode(payload[STORAGE_KEY])));
             } else {
-                current = convertLegacyToV2(payload[LEGACY_KEY], payload[OLD_SETTINGS_KEY])
-                    || createDefaultSettings();
+                const legacy = payload[LEGACY_KEY];
+                const base = convertLegacyToV2(legacy, payload[OLD_SETTINGS_KEY]);
+                current = normalizeSettings(applyStandaloneStickCollapsedMode(base || createDefaultSettings(), standaloneMode, Boolean(base) && hasExplicitCollapsedMode(legacy)));
             }
             const draft = deepClone(current);
             draft.onboarding.privacyAccepted = true;

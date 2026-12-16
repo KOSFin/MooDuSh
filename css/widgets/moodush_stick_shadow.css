@@ -175,6 +175,15 @@ a:focus-visible {
 /* @shared-tokens-end */
 
 /* @inline-trigger-start */
+/* Inline host spacing & layout (declared after :host { all: initial !important } so 6px gap is preserved in Chromium) */
+:host([data-moodush-inline-host]) {
+    display: inline-flex !important;
+    vertical-align: middle !important;
+    margin: 0 0 0 6px !important;
+    margin-inline-start: 6px !important;
+    line-height: 1 !important;
+}
+
 /* High-contrast, always-readable inline wand pill next to question prompt */
 .ms-inline-trigger {
     appearance: none;

@@ -1238,24 +1238,32 @@ test('Stick UI Apply All awaits async VideoErrorsApp, reports honest applied/fai
         assert.ok(!sr.textContent.includes('Добавить'), 'Stick UI must not display "Добавить" anywhere');
 
         const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
-        assert.equal(applyAllBtn.textContent, 'Применить пустые (3)');
+        // P0-1: VideoErrorsApp is excluded from bulk Apply All (only radio + multi-choice are bulk-applied).
+        assert.equal(applyAllBtn.textContent, 'Применить пустые (2)');
 
         // Multi-choice card has compact group button Все верные (2) and direct-click answer rows
         const multiCard = sr.querySelector(`[data-question-id="${qMulti.questionKey}"]`);
         assert.equal(multiCard.querySelector('[data-testid="card-apply-question-btn"]').textContent, 'Все верные (2)');
         assert.ok(multiCard.querySelector('[data-testid="apply-answer-btn"]').textContent.trim().length > 0);
 
-        // Click Apply All with bad VideoErrorsApp -> honest 2 of 3 (ошибки: 1)
+        // Click Apply All -> inserts the 2 eligible questions and leaves VideoErrorsApp untouched; header shows honest "Нет доступных" (NOT fake "Всё вставлено")!
         applyAllBtn.click();
         await new Promise((r) => setTimeout(r, 80));
 
         const statusEl = sr.querySelector('[data-testid="apply-all-status"]');
-        assert.equal(statusEl.textContent, 'Вставлено 2 из 3 (ошибки: 1)');
-        assert.equal(statusEl.getAttribute('data-status'), 'partial');
+        assert.equal(statusEl.textContent, '✓ Вставлено 2');
+        assert.equal(statusEl.getAttribute('data-status'), 'ok');
+        assert.equal(applyAllBtn.textContent, 'Нет доступных');
         assert.equal(h.w.document.getElementById('ux_r0').checked, true);
         assert.equal(h.w.document.getElementById('ux_c0').checked, true);
         assert.equal(h.w.document.getElementById('ux_c1').checked, true);
         assert.equal(h.w.document.getElementById('ux_c2').checked, false);
+
+        // Manual click on VideoErrorsApp card with invalid JSON reports error honestly
+        const videoCard = sr.querySelector(`[data-question-id="${qVideo.questionKey}"]`);
+        videoCard.querySelector('[data-testid="apply-answer-btn"]').click();
+        await new Promise((r) => setTimeout(r, 60));
+        assert.equal(statusEl.getAttribute('data-status'), 'error');
 
         // 2. Uncheck checkboxes and test per-question group button Применить все верные (2)
         h.w.document.getElementById('ux_c0').checked = false;
@@ -1267,7 +1275,7 @@ test('Stick UI Apply All awaits async VideoErrorsApp, reports honest applied/fai
         assert.equal(h.w.document.getElementById('ux_c1').checked, true);
         assert.equal(h.w.document.getElementById('ux_c2').checked, false, 'set-all clears wrong checkbox');
 
-        // 3. Now render with VALID VideoErrorsApp JSON -> only the 1 remaining unanswered question (qVideo) is applied
+        // 3. Now render with VALID VideoErrorsApp JSON -> manual click on VideoErrorsApp row awaits async apply cleanly
         const statsAllValid = Object.assign({}, statsWithBadVideo, {
             [qVideo.questionKey]: {
                 matchSource: 'exact',
@@ -1275,10 +1283,9 @@ test('Stick UI Apply All awaits async VideoErrorsApp, reports honest applied/fai
             }
         });
         h.api.renderShadowStick(statsAllValid, questions);
-        applyAllBtn.click();
+        sr.querySelector(`[data-question-id="${qVideo.questionKey}"] [data-testid="apply-answer-btn"]`).click();
         await new Promise((r) => setTimeout(r, 80));
 
-        assert.equal(statusEl.textContent, '✓ Вставлено 1');
         assert.equal(statusEl.getAttribute('data-status'), 'ok');
         assert.equal(h.w.document.getElementById('input_f1464295_2_1').value, validVideoJson);
     } finally {

@@ -204,6 +204,15 @@ a:focus-visible {
 /* @shared-tokens-end */
 
 /* @inline-trigger-start */
+/* Inline host spacing & layout (declared after :host { all: initial !important } so 6px gap is preserved in Chromium) */
+:host([data-moodush-inline-host]) {
+    display: inline-flex !important;
+    vertical-align: middle !important;
+    margin: 0 0 0 6px !important;
+    margin-inline-start: 6px !important;
+    line-height: 1 !important;
+}
+
 /* High-contrast, always-readable inline wand pill next to question prompt */
 .ms-inline-trigger {
     appearance: none;
@@ -3784,11 +3793,17 @@ a:focus-visible {
                         setTextIfChanged(applyAllBtn, `Заменить всё (${summary.replaceableFilled})`);
                         setAttrIfChanged(applyAllBtn, 'title', 'Заменить заполненные ответы проверенными (с подтверждением)');
                         if (replaceAllBtn) replaceAllBtn.style.display = 'none';
-                    } else if (summary.verified > 0 && summary.alreadyMatchedVerified > 0) {
+                    } else if (summary.verified > 0 && summary.alreadyMatchedVerified === summary.verified) {
                         applyAllBtn.disabled = true;
                         setAttrIfChanged(applyAllBtn, 'data-variant', 'done');
                         setTextIfChanged(applyAllBtn, 'Всё вставлено');
                         setAttrIfChanged(applyAllBtn, 'title', 'Все проверенные ответы уже совпадают с выбранными на странице');
+                        if (replaceAllBtn) replaceAllBtn.style.display = 'none';
+                    } else if (summary.verified > 0) {
+                        applyAllBtn.disabled = true;
+                        setAttrIfChanged(applyAllBtn, 'data-variant', 'empty');
+                        setTextIfChanged(applyAllBtn, 'Нет доступных');
+                        setAttrIfChanged(applyAllBtn, 'title', 'Остались заблокированные или составные вопросы — вставьте их вручную');
                         if (replaceAllBtn) replaceAllBtn.style.display = 'none';
                     } else {
                         applyAllBtn.disabled = true;
@@ -5761,18 +5776,6 @@ a:focus-visible {
                     } else {
                         applyAllFeedback = null;
                     }
-                    if (isReplaceConfirmOpen && pendingReplacePlan && Array.isArray(pendingReplacePlan.targetPlan)) {
-                        const planStillValid = pendingReplacePlan.targetPlan.every((entry) => {
-                            const matchQ = questionsById.get(String(entry.questionId));
-                            if (!matchQ) return false;
-                            if (entry.stateSignature && matchQ.stateSignature && entry.stateSignature !== matchQ.stateSignature) return false;
-                            if (entry.targetAnswersFingerprint && matchQ.verifiedTargetsFingerprint && entry.targetAnswersFingerprint !== matchQ.verifiedTargetsFingerprint) return false;
-                            return true;
-                        });
-                        if (!planStillValid) {
-                            closeReplaceConfirm();
-                        }
-                    }
                 }
                 lastQuestionIdsSig = nextIdsSig;
                 Array.from(questionApplyFeedbackById.keys()).forEach((qId) => {
@@ -5782,6 +5785,19 @@ a:focus-visible {
                     const qId = compKey.split('::')[0];
                     if (!questionsById.has(qId)) applyFeedbackByKey.delete(compKey);
                 });
+            }
+
+            if (isReplaceConfirmOpen && pendingReplacePlan && Array.isArray(pendingReplacePlan.targetPlan)) {
+                const planStillValid = pendingReplacePlan.targetPlan.every((entry) => {
+                    const matchQ = questionsById.get(String(entry.questionId));
+                    if (!matchQ) return false;
+                    if (entry.stateSignature && matchQ.stateSignature && entry.stateSignature !== matchQ.stateSignature) return false;
+                    if (entry.targetAnswersFingerprint && matchQ.verifiedTargetsFingerprint && entry.targetAnswersFingerprint !== matchQ.verifiedTargetsFingerprint) return false;
+                    return true;
+                });
+                if (!planStillValid) {
+                    closeReplaceConfirm();
+                }
             }
 
             reconcileQuestionCards();

@@ -125,6 +125,8 @@ function mountOpenEduHarness(html, options = {}) {
              applyAnswersToQuestion,
              normalizeAnswerStatsList,
              mergeAnswerStatsLists,
+             buildLocalFallbackStats,
+             mergeStatsByQuestion,
              syncIframeStateToTop,
              getFrameSyncId: () => frameSyncId,
              setCrossFrameApplyTimeoutMs: (ms) => { crossFrameApplyTimeoutMs = ms; },
@@ -134,7 +136,8 @@ function mountOpenEduHarness(html, options = {}) {
              executeUndoRecord,
              setIframeQuestionsCache: (qs) => { iframeQuestionsCache = qs; },
              setLastMergedStatsByQuestion: (st) => { lastMergedStatsByQuestion = st; },
-             getTopFrameLocalQuestions: () => topFrameLocalQuestions
+             getTopFrameLocalQuestions: () => topFrameLocalQuestions,
+             getTopFrameLocalStats: () => topFrameLocalStats
          };`
     );
     w.eval(contentCode);
@@ -776,7 +779,8 @@ test('P0-1: MatchingTableVueApp filled hidden input is detected, protected from 
         sr.querySelector('[data-testid="confirm-replace-btn"]').click();
         await new Promise((r) => setTimeout(r, 30));
         assert.equal(JSON.parse(hiddenInput.value).answer.cell1, 'a1');
-        assert.equal(applyBtn.textContent, 'Всё вставлено', 'after replace, matching matches verified');
+        // Q1 matching now matches verified, while Q2 drag widget is verified but excluded from bulk -> honest "Нет доступных" (P1-4)!
+        assert.equal(applyBtn.textContent, 'Нет доступных', 'after replace, excluded drag widget prevents false "Всё вставлено"');
 
         const footerUndo = sr.querySelector('[data-testid="footer-undo-btn"]');
         assert.equal(footerUndo.style.display, 'inline-block', 'Undo available for MatchingTableVueApp');
@@ -1414,4 +1418,486 @@ test('P2-1 + P2-2 + P2-3 + P2-5: Esc auto-search & <dialog open>, inline-from-co
         ui.destroy();
         dom.window.close();
     }
+});
+
+// =============================================================================
+// Round 3 Review Targeted Regression Suite (1 P0 + 4 P1 + 2 P2)
+// =============================================================================
+
+test('Round 3 P0-1: VideoErrorsApp is excluded from ALL bulk ops (local & iframe), detects visible .video-error rows and unrecognized JSON, and is protected in auto-modes', async () => {
+    const buildVideoHtml = (backingValue, rangeVal = '0', selectedCat = '') => `
+        <div class="problems-wrapper" data-problem-id="p-vid-1">
+            <div class="problem">
+                <div data-type="VideoErrorsApp" class="adv-app">
+                    <div class="video-errors-source-video">
+                        <video></video>
+                        <p>Найдите коммуникативные ошибки в видеофрагменте.</p>
+                    </div>
+                    <div class="video-errors-find-block">
+                        <div class="video-error">
+                            <div class="video-error-inputs">
+                                <div class="time-error">
+                                    <input type="range" min="0" max="120" value="${rangeVal}" class="error-time-input">
+                                </div>
+                                <div class="type-error">
+                                    <select class="err-cat">
+                                        <option value="" ${selectedCat === '' ? 'selected' : ''}>Выберите тип ошибки</option>
+                                        <option value="err_eye" ${selectedCat === 'err_eye' ? 'selected' : ''}>Отсутствие зрительного контакта</option>
+                                        <option value="err_tone" ${selectedCat === 'err_tone' ? 'selected' : ''}>Монотонный тон</option>
+                                    </select>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div class="capa_inputtype textline">
+                    <input type="text" id="input_vid_2_1" name="input_vid_2_1" value="${String(backingValue).replace(/"/g, '&quot;')}">
+                </div>
+            </div>
+        </div>`;
+
+    const validAnswerJson = JSON.stringify([{ time: 45, error: 'err_tone' }]);
+
+    // Case A: Visible .video-error has range=17 + category err_eye while backing JSON is empty!
+    const hA = mountOpenEduHarness(buildVideoHtml('', '17', 'err_eye'), {
+        settings: {
+            backend: { openedu: { apiBaseUrl: 'https://api.example.test', apiToken: 'tok-331' } },
+            openedu: { mode: 'assist', stickHotkey: 'Alt+KeyS' }
+        }
+    });
+    try {
+        const qs = hA.api.parseQuestions();
+        assert.equal(qs.length, 1);
+        const qVid = qs[0];
+        assert.equal(qVid.rawType, 'video_errors_app');
+        assert.equal(hA.api.questionHasAnyUserAnswer(qVid), true, 'visible range=17 + category counts as answered even with empty backing JSON');
+
+        const stats = {
+            [qVid.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: 'v_ok', answerText: validAnswerJson, count: 5 }]
+            }
+        };
+        const plan = hA.api.inspectQuestionVerifiedPlan(qVid, { verifiedAnswers: stats[qVid.questionKey].verifiedAnswers, fallbackAnswers: [], incorrectAnswers: [] }, stats[qVid.questionKey]);
+        assert.equal(plan.canApplyEmpty, false, 'VideoErrorsApp excluded from Применить пустые');
+        assert.equal(plan.canReplaceFilled, false, 'VideoErrorsApp excluded from Заменить всё');
+        assert.equal(plan.isLocked, true);
+        assert.equal(plan.unsupportedForBulk, true);
+
+        // Render Stick UI -> header must NOT offer bulk apply or fake "Всё вставлено"
+        hA.api.renderShadowStick(stats, qs);
+        const ui = hA.api.ensureShadowStickUI();
+        ui.openPanel();
+        const sr = ui.getShadowRoot();
+        const applyBtn = sr.querySelector('[data-testid="apply-all-btn"]');
+        assert.equal(applyBtn.textContent, 'Нет доступных');
+        assert.equal(applyBtn.disabled, true);
+
+        // Auto-apply (assist / skipIfAnswered) MUST skip VideoErrorsApp without overwriting time=17 or category=err_eye!
+        const autoRes = await hA.api.maybeAutoApplyVerifiedAnswers(qs, stats);
+        assert.equal(autoRes.appliedCount, 0);
+        assert.ok(autoRes.skippedCount >= 1);
+        assert.equal(hA.w.document.querySelector('.error-time-input').value, '17');
+        assert.equal(hA.w.document.querySelector('.err-cat').value, 'err_eye');
+    } finally {
+        hA.close();
+    }
+
+    // Case B: Unrecognized non-empty backing JSON ("incomplete") -> conservatively treated as answered!
+    const hB = mountOpenEduHarness(buildVideoHtml('incomplete', '0', ''));
+    try {
+        const qs = hB.api.parseQuestions();
+        assert.equal(qs.length, 1);
+        assert.equal(hB.api.questionHasAnyUserAnswer(qs[0]), true, 'unrecognized non-empty backing JSON conservatively counts as answered');
+        const stats = {
+            [qs[0].questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: 'v_ok', answerText: validAnswerJson, count: 4 }]
+            }
+        };
+        const autoRes = await hB.api.maybeAutoApplyVerifiedAnswers(qs, stats);
+        assert.equal(autoRes.appliedCount, 0);
+        assert.equal(hB.w.document.getElementById('input_vid_2_1').value, 'incomplete');
+    } finally {
+        hB.close();
+    }
+
+    // Case C: Iframe VideoErrorsApp is ALSO excluded from bulk on parent AND in child PARAMEXT_APPLY_ANSWERS!
+    const parent = mountOpenEduHarness('<iframe id="vid-frame"></iframe>');
+    const child = mountOpenEduHarness(buildVideoHtml('', '0', ''), { isChildFrame: true });
+    try {
+        const vidIframe = parent.w.document.getElementById('vid-frame');
+        const parentProxy = {
+            postMessage(data) {
+                parent.w.dispatchEvent(new parent.w.MessageEvent('message', { data, source: childProxy }));
+            }
+        };
+        const childProxy = {
+            postMessage(data) {
+                child.w.dispatchEvent(new child.w.MessageEvent('message', { data, source: parentProxy }));
+            }
+        };
+        Object.defineProperty(vidIframe, 'contentWindow', { value: childProxy, configurable: true });
+        child.w.__PARAMEXT_TOP_PROXY = parentProxy;
+
+        const childQs = child.api.parseQuestions();
+        child.api.setIframeQuestionsCache(childQs);
+        const childStats = {
+            [childQs[0].questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: 'v_ok', answerText: validAnswerJson, count: 6 }]
+            }
+        };
+        child.api.setLastMergedStatsByQuestion(childStats);
+        child.api.syncIframeStateToTop(childStats, childQs, { online: true, text: 'OK' });
+
+        const ui = parent.api.ensureShadowStickUI();
+        ui.openPanel();
+        const sr = ui.getShadowRoot();
+        const model = ui.getQuestions()[0];
+        assert.equal(model.canApplyEmpty, false, 'iframe VideoErrorsApp canApplyEmpty=false');
+        assert.equal(model.canReplaceFilled, false, 'iframe VideoErrorsApp canReplaceFilled=false');
+        assert.equal(sr.querySelector('[data-testid="apply-all-btn"]').textContent, 'Нет доступных');
+    } finally {
+        parent.close();
+        child.close();
+    }
+});
+
+test('Round 3 P1-6: topFrameLocalStats stays isolated from iframe stats, iframe sync replaces A->C without merging, and child rejects stale expectedTargetFingerprint', async () => {
+    const sharedProblemHtml = (prefix, checkedIdx) => `
+        <div class="problems-wrapper" data-problem-id="${prefix}-prob">
+            <div class="problem">
+                <fieldset>
+                    <legend>Общий вопрос для проверки изоляции</legend>
+                    <label><input type="radio" name="${prefix}_r" id="${prefix}_a" value="a" ${checkedIdx === 0 ? 'checked' : ''}> Вариант A</label>
+                    <label><input type="radio" name="${prefix}_r" id="${prefix}_b" value="b" ${checkedIdx === 1 ? 'checked' : ''}> Вариант B</label>
+                    <label><input type="radio" name="${prefix}_r" id="${prefix}_c" value="c" ${checkedIdx === 2 ? 'checked' : ''}> Вариант C</label>
+                </fieldset>
+            </div>
+        </div>`;
+
+    const parent = mountOpenEduHarness(sharedProblemHtml('top', 1) + '<iframe id="ifr-p16"></iframe>');
+    const child = mountOpenEduHarness(sharedProblemHtml('child', 1), { isChildFrame: true });
+    try {
+        const ifr = parent.w.document.getElementById('ifr-p16');
+        const replies = [];
+        const parentProxy = {
+            postMessage(data) {
+                if (data?.type === 'paramext-openedu-apply-result') replies.push(data);
+                parent.w.dispatchEvent(new parent.w.MessageEvent('message', { data, source: childProxy }));
+            }
+        };
+        const childProxy = {
+            postMessage(data) {
+                child.w.dispatchEvent(new child.w.MessageEvent('message', { data, source: parentProxy }));
+            }
+        };
+        Object.defineProperty(ifr, 'contentWindow', { value: childProxy, configurable: true });
+        child.w.__PARAMEXT_TOP_PROXY = parentProxy;
+
+        const topQs = parent.api.parseQuestions();
+        const childQs = child.api.parseQuestions();
+        assert.equal(topQs[0].questionKey, childQs[0].questionKey, 'same questionKey in top and iframe');
+
+        // Top has NO verified answer yet (only fallback B), while child sends verified A!
+        const topStats = {
+            [topQs[0].questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [],
+                fallbackAnswers: [{ answerKey: topQs[0].options[1].answerKey, answerText: 'Вариант B', count: 2 }]
+            }
+        };
+        parent.api.renderShadowStick(topStats, topQs);
+
+        child.api.setIframeQuestionsCache(childQs);
+        const childStatsA = {
+            [childQs[0].questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: childQs[0].options[0].answerKey, answerText: 'Вариант A', count: 5 }]
+            }
+        };
+        child.api.setLastMergedStatsByQuestion(childStatsA);
+        child.api.syncIframeStateToTop(childStatsA, childQs, { online: true, text: 'OK' });
+
+        const ui = parent.api.ensureShadowStickUI();
+        ui.openPanel();
+        const sr = ui.getShadowRoot();
+        assert.equal(ui.getQuestions().length, 2, 'top and iframe questions stay distinct even with identical questionKey');
+        assert.equal(parent.api.getTopFrameLocalStats()[topQs[0].questionKey].verifiedAnswers.length, 0, 'topFrameLocalStats NOT polluted by iframe verified A');
+
+        // Open Replace All confirm while child verified is A
+        const qIframeBefore = ui.getQuestions().find((m) => m.frameId);
+        const oldFpA = qIframeBefore.verifiedTargetsFingerprint;
+        const oldSigB = qIframeBefore.stateSignature;
+        sr.querySelector('[data-testid="apply-all-btn"]').click();
+        assert.equal(sr.querySelector('[data-testid="replace-confirm-bar"]').getAttribute('data-open'), 'true');
+
+        // Now child updates verified from A -> C (same DOM state B!)
+        const childStatsC = {
+            [childQs[0].questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: childQs[0].options[2].answerKey, answerText: 'Вариант C', count: 9 }]
+            }
+        };
+        child.api.setLastMergedStatsByQuestion(childStatsC);
+        child.api.syncIframeStateToTop(childStatsC, childQs, { online: true, text: 'OK' });
+
+        const qIframeAfter = ui.getQuestions().find((m) => m.frameId);
+        const verifiedTexts = Array.from(qIframeAfter.answers.filter((a) => a.source === 'verified'), (a) => a.text);
+        assert.deepEqual(verifiedTexts, ['Вариант C'], 'iframe snapshot replaced cleanly: ONLY C, never A+C');
+        assert.equal(sr.querySelector('[data-testid="replace-confirm-bar"]').getAttribute('data-open'), 'false', 'stale confirm closed on A->C change');
+
+        // Direct stale RPC with old A fingerprint MUST be rejected by child with plan_changed!
+        childProxy.postMessage({
+            type: 'PARAMEXT_APPLY_ANSWERS',
+            requestId: 'stale-fp-req-1',
+            frameId: child.api.getFrameSyncId(),
+            question: { questionKey: childQs[0].questionKey, domId: childQs[0].domId },
+            answers: [{ answerKey: childQs[0].options[0].answerKey, answerText: 'Вариант A' }],
+            mode: 'set-all',
+            expectedStateSignature: oldSigB,
+            expectedTargetFingerprint: oldFpA,
+            isBulkApply: true
+        });
+        await new Promise((r) => setTimeout(r, 30));
+        const rejectReply = replies.find((r) => r.requestId === 'stale-fp-req-1');
+        assert.ok(rejectReply, 'child replied to stale fingerprint RPC');
+        assert.equal(rejectReply.ok, false);
+        assert.equal(rejectReply.skipped, true);
+        assert.equal(rejectReply.reason, 'plan_changed');
+        assert.equal(child.w.document.getElementById('child_b').checked, true, 'manual choice B preserved on stale A RPC');
+        assert.equal(child.w.document.getElementById('child_a').checked, false);
+    } finally {
+        parent.close();
+        child.close();
+    }
+});
+
+test('Round 3 P1-3: server verified without DOM metadata deduplicates cleanly with local verified (preserving server count=7 and alreadyMatchesVerified=true) while keeping distinct slots separate', () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p-p13">
+            <div class="problem">
+                <fieldset class="choicegroup">
+                    <legend>Выберите цвет</legend>
+                    <label class="correct"><input id="a" type="checkbox" name="r" value="a" checked> Красный</label>
+                    <label><input id="b" type="checkbox" name="r" value="b"> Синий</label>
+                </fieldset>
+            </div>
+        </div>`;
+
+    const h = mountOpenEduHarness(html);
+    try {
+        const qs = h.api.parseQuestions();
+        assert.equal(qs.length, 1);
+        const q = qs[0];
+        const redKey = q.options[0].answerKey;
+
+        const localStats = h.api.buildLocalFallbackStats(qs);
+        const remoteStats = {
+            [q.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: redKey, answerText: 'Красный', count: 7 }]
+            }
+        };
+        const merged = h.api.mergeStatsByQuestion(remoteStats, localStats, qs);
+        assert.equal(merged[q.questionKey].verifiedAnswers.length, 1, 'server bare key + local slotted key merge into 1 verified row');
+        assert.equal(merged[q.questionKey].verifiedAnswers[0].count, 7, 'server count=7 preserved');
+
+        h.api.renderShadowStick(merged, qs);
+        const ui = h.api.ensureShadowStickUI();
+        ui.openPanel();
+        const sr = ui.getShadowRoot();
+        const model = ui.getQuestions()[0];
+        assert.equal(model.answers.filter((a) => a.source === 'verified').length, 1);
+        assert.equal(model.alreadyMatchesVerified, true, 'DOM checkbox matches deduplicated verified answer');
+        assert.equal(sr.querySelector('[data-testid="apply-all-btn"]').textContent, 'Всё вставлено');
+
+        // Distinct explicit slots with same label ("Да") MUST remain 2 separate entries!
+        const buckets = h.api.getShadowQuestionSafeBuckets({
+            verifiedAnswers: [
+                { answerKey: 'k1', answerText: 'Да', slotKey: 'f1', orderIndex: 0, count: 5 },
+                { answerKey: 'k2', answerText: 'Да', slotKey: 'f2', orderIndex: 1, count: 4 }
+            ],
+            fallbackAnswers: [],
+            incorrectAnswers: []
+        });
+        assert.equal(buckets.verified.length, 2, 'distinct slotKey f1/f2 with "Да" never collapse');
+    } finally {
+        h.close();
+    }
+});
+
+test('Round 3 P1-4: header shows honest "Нет доступных" instead of fake "Всё вставлено" when any verified question is locked, and switches to "Всё вставлено" only when all verified match', () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p-p14-1">
+            <div class="problem">
+                <fieldset>
+                    <legend>Вопрос 1 (уже совпал)</legend>
+                    <label><input type="radio" name="p14_1" id="p14_1a" value="a" checked> Ответ 1А</label>
+                    <label><input type="radio" name="p14_1" id="p14_1b" value="b"> Ответ 1Б</label>
+                </fieldset>
+            </div>
+        </div>
+        <div class="problems-wrapper" data-problem-id="p-p14-2">
+            <div class="problem">
+                <fieldset>
+                    <legend>Вопрос 2 (заблокирован)</legend>
+                    <label><input type="checkbox" name="p14_2" id="p14_2a" value="a" disabled> Верный 2А</label>
+                    <label><input type="checkbox" name="p14_2" id="p14_2b" value="b" checked disabled> Лишний 2Б</label>
+                </fieldset>
+            </div>
+        </div>`;
+
+    const h = mountOpenEduHarness(html);
+    try {
+        const qs = h.api.parseQuestions();
+        const stats = {
+            [qs[0].questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: qs[0].options[0].answerKey, answerText: 'Ответ 1А', count: 5 }]
+            },
+            [qs[1].questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: qs[1].options[0].answerKey, answerText: 'Верный 2А', count: 5 }]
+            }
+        };
+        h.api.renderShadowStick(stats, qs);
+        const ui = h.api.ensureShadowStickUI();
+        ui.openPanel();
+        const sr = ui.getShadowRoot();
+        const btn = sr.querySelector('[data-testid="apply-all-btn"]');
+        assert.equal(btn.textContent, 'Нет доступных', 'must NOT falsely claim "Всё вставлено" while Q2 is locked');
+        assert.equal(btn.disabled, true);
+        assert.ok(btn.title.includes('заблокированные'), 'title explains locked/complex questions');
+
+        // Once Q2 is unlocked and matches verified -> header shows "Всё вставлено"!
+        h.w.document.getElementById('p14_2a').disabled = false;
+        h.w.document.getElementById('p14_2a').checked = true;
+        h.w.document.getElementById('p14_2b').disabled = false;
+        h.w.document.getElementById('p14_2b').checked = false;
+        h.api.renderShadowStick(stats, qs);
+        assert.equal(btn.textContent, 'Всё вставлено');
+    } finally {
+        h.close();
+    }
+});
+
+test('Round 3 P1-5: partial 3/4 checkbox apply with text-matched non-DOM keys (v0..v3) marks ONLY 3 rows data-applied="true" and provides working Undo', async () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p-p15">
+            <div class="problem">
+                <fieldset class="choicegroup">
+                    <legend>Отметьте все 4 пункта</legend>
+                    <label><input type="checkbox" name="p15" id="p15_0" value="0"> Пункт номер 1</label>
+                    <label><input type="checkbox" name="p15" id="p15_1" value="1"> Пункт номер 2</label>
+                    <label><input type="checkbox" name="p15" id="p15_2" value="2"> Пункт номер 3</label>
+                    <label><input type="checkbox" name="p15" id="p15_3" value="3" disabled> Пункт номер 4</label>
+                </fieldset>
+            </div>
+        </div>`;
+
+    const h = mountOpenEduHarness(html);
+    try {
+        const qs = h.api.parseQuestions();
+        const q = qs[0];
+        const stats = {
+            [q.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [
+                    { answerKey: 'v0', answerText: 'Пункт номер 1', count: 4 },
+                    { answerKey: 'v1', answerText: 'Пункт номер 2', count: 4 },
+                    { answerKey: 'v2', answerText: 'Пункт номер 3', count: 4 },
+                    { answerKey: 'v3', answerText: 'Пункт номер 4', count: 4 }
+                ]
+            }
+        };
+        h.api.renderShadowStick(stats, qs);
+        const ui = h.api.ensureShadowStickUI();
+        ui.openPanel();
+        const sr = ui.getShadowRoot();
+        const card = sr.querySelector(`[data-question-id="${q.questionKey}"]`);
+        card.querySelector('[data-testid="card-apply-question-btn"]').click();
+        await new Promise((r) => setTimeout(r, 40));
+
+        assert.equal(h.w.document.getElementById('p15_0').checked, true);
+        assert.equal(h.w.document.getElementById('p15_1').checked, true);
+        assert.equal(h.w.document.getElementById('p15_2').checked, true);
+        assert.equal(h.w.document.getElementById('p15_3').checked, false);
+
+        const statusBadge = card.querySelector('[data-testid="question-apply-status"]');
+        assert.ok(statusBadge.textContent.includes('Вставлено 3 из 4'), `got: ${statusBadge.textContent}`);
+        const appliedRows = card.querySelectorAll('[data-testid="apply-answer-btn"][data-applied="true"]');
+        assert.equal(appliedRows.length, 3, 'exact 3 rows marked data-applied="true" despite non-DOM keys v0..v3');
+
+        const undoBtn = card.querySelector('[data-testid="undo-question-btn"]');
+        assert.equal(undoBtn.style.display, 'inline-block', 'Undo button available on partial 3/4');
+        undoBtn.click();
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(h.w.document.getElementById('p15_0').checked, false);
+        assert.equal(h.w.document.getElementById('p15_1').checked, false);
+        assert.equal(h.w.document.getElementById('p15_2').checked, false);
+    } finally {
+        h.close();
+    }
+});
+
+test('Round 3 P2-3: standalone chrome.storage.local.stickCollapsedMode migrates into openedu.collapsedMode when V2 is absent, while explicit V2 keeps priority', async () => {
+    // 1. Standalone stickCollapsedMode='hidden' with NO V2 key -> SettingsFacade.getSettings & ensureMigratedLocal migrate it!
+    const mock1 = createMockStorage({ stickCollapsedMode: 'hidden' });
+    const s1 = await SettingsFacade.getSettings(mock1.local);
+    assert.equal(s1.openedu.collapsedMode, 'hidden', 'SettingsFacade.getSettings migrates standalone stickCollapsedMode');
+    assert.equal(mock1.store[SettingsFacade.STORAGE_KEY].openedu.collapsedMode, 'hidden', 'migrated V2 persisted with hidden');
+
+    const mock2 = createMockStorage({ stickCollapsedMode: 'hidden' });
+    const mig = await SettingsFacade.ensureMigratedLocal(mock2.local);
+    assert.equal(mig.settings.openedu.collapsedMode, 'hidden', 'ensureMigratedLocal migrates standalone stickCollapsedMode');
+    assert.equal(mock2.store[SettingsFacade.STORAGE_KEY].openedu.collapsedMode, 'hidden');
+
+    // 2. Explicit V2 openedu.collapsedMode='strip' MUST win over leftover standalone stickCollapsedMode='hidden'!
+    const mock3 = createMockStorage({
+        stickCollapsedMode: 'hidden',
+        [SettingsFacade.STORAGE_KEY]: SettingsFacade.normalizeSettings({ openedu: { collapsedMode: 'strip' } })
+    });
+    const s3 = await SettingsFacade.getSettings(mock3.local);
+    assert.equal(s3.openedu.collapsedMode, 'strip', 'explicit V2 collapsedMode wins over standalone stickCollapsedMode');
+
+    // 3. ParamExtSettings.getSettings() in browser context also migrates standalone stickCollapsedMode='hidden'
+    const mock4 = createMockStorage({ stickCollapsedMode: 'hidden' });
+    const h = mountOpenEduHarness('<div></div>', { mockStorage: mock4 });
+    try {
+        const ps = await h.w.ParamExtSettings.getSettings();
+        assert.equal(ps.openedu.collapsedMode, 'hidden', 'ParamExtSettings.getSettings migrates standalone stickCollapsedMode');
+    } finally {
+        h.close();
+    }
+});
+
+test('Round 3 P2-5: Shadow CSS sets :host([data-moodush-inline-host]) margin-inline-start: 6px !important inside @inline-trigger section after :host reset, with strict Buffer.equals parity', () => {
+    const cssBuf = fs.readFileSync(path.join(REPO, 'css/widgets/moodush_stick_shadow.css'));
+    const css = cssBuf.toString('utf8');
+    const resetIdx = css.indexOf(':host {');
+    const inlineStart = css.indexOf('/* @inline-trigger-start */');
+    const inlineEnd = css.indexOf('/* @inline-trigger-end */');
+    assert.ok(resetIdx >= 0 && inlineStart > resetIdx && inlineEnd > inlineStart);
+    const inlineSection = css.slice(inlineStart, inlineEnd);
+    assert.ok(inlineSection.includes(':host([data-moodush-inline-host])'), 'inline host rule inside @inline-trigger section');
+    assert.ok(inlineSection.includes('margin-inline-start: 6px !important;'), '6px inline-start margin set inside Shadow CSS');
+
+    // Strict Buffer.equals parity check (no trim!)
+    const jsBuf = fs.readFileSync(path.join(REPO, 'js/ui/moodush_stick_ui.js'));
+    const jsText = jsBuf.toString('utf8');
+    const cssStartMarker = '    const DEFAULT_SHADOW_CSS = `';
+    const cssEndMarker = '`;\n\n    const STATES = Object.freeze({';
+    const cStart = jsText.indexOf(cssStartMarker) + cssStartMarker.length;
+    const cEnd = jsText.indexOf(cssEndMarker, cStart);
+    const evaluatedCss = new Function('return `' + jsText.slice(cStart, cEnd) + '`')();
+    assert.equal(cssBuf.equals(Buffer.from(evaluatedCss, 'utf8')), true, 'css/widgets/moodush_stick_shadow.css === DEFAULT_SHADOW_CSS byte-for-byte');
+
+    const previewText = fs.readFileSync(path.join(REPO, 'docs/stick-ui-preview.html'), 'utf8');
+    const jsStartMarker = '<script data-moodush-bundle="inline">';
+    const jsEndMarker = '</script>\n    <script>';
+    const pStart = previewText.indexOf(jsStartMarker) + jsStartMarker.length;
+    const pEnd = previewText.indexOf(jsEndMarker, pStart);
+    assert.equal(jsBuf.equals(Buffer.from(previewText.slice(pStart, pEnd), 'utf8')), true, 'js/ui/moodush_stick_ui.js === docs/stick-ui-preview.html byte-for-byte');
 });

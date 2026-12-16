@@ -338,25 +338,26 @@
         try {
             const payload = await storageGet([STORAGE_KEY, LEGACY_KEY, 'stickCollapsedMode']);
             const rawLegacyMode = payload.stickCollapsedMode;
-            const applyLegacyMode = (obj) => {
-                if ((rawLegacyMode === 'strip' || rawLegacyMode === 'hidden')
-                    && obj && typeof obj === 'object'
-                    && !(obj.openedu && (obj.openedu.collapsedMode === 'strip' || obj.openedu.collapsedMode === 'hidden'))) {
-                    return Object.assign({}, obj, {
-                        openedu: Object.assign({}, obj.openedu || {}, { collapsedMode: rawLegacyMode })
+            const applyLegacyMode = (obj, hasExplicit) => {
+                if ((rawLegacyMode === 'strip' || rawLegacyMode === 'hidden') && !hasExplicit) {
+                    return Object.assign({}, obj || {}, {
+                        openedu: Object.assign({}, obj?.openedu || {}, { collapsedMode: rawLegacyMode })
                     });
                 }
                 return obj;
             };
             if (payload[STORAGE_KEY]) {
-                const normalized = normalizeSettings(applyLegacyMode(payload[STORAGE_KEY]));
+                const rawV2 = payload[STORAGE_KEY];
+                const rawMode = rawV2?.openedu?.collapsedMode ?? rawV2?.openedu?.stickCollapsedMode ?? rawV2?.stickCollapsedMode;
+                const hasExplicit = rawMode === 'strip' || rawMode === 'hidden';
+                const normalized = normalizeSettings(applyLegacyMode(rawV2, hasExplicit));
                 const nextLegacy = toLegacySettings(normalized);
                 if (JSON.stringify(payload[LEGACY_KEY] || null) !== JSON.stringify(nextLegacy)) {
                     await storageSet({ [LEGACY_KEY]: nextLegacy });
                 }
                 return normalized;
             }
-            const defaults = normalizeSettings(applyLegacyMode(createDefaultSettings()));
+            const defaults = normalizeSettings(applyLegacyMode(createDefaultSettings(), false));
             await storageSet({ [STORAGE_KEY]: defaults, [LEGACY_KEY]: toLegacySettings(defaults) });
             return deepClone(defaults);
         } catch (_) {
