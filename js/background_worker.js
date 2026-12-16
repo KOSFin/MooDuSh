@@ -364,7 +364,8 @@ async function handleTrustedCaptureRequest(initiatorEntry, msg) {
     }
 
     // 2. Strict platform binding solely by recognized active tab HTTP(S) URL + opt-in verification
-    const platformKey = resolveCapturePlatform(activeTab.url);
+    const initialTabUrl = String(activeTab.url || '');
+    const platformKey = resolveCapturePlatform(initialTabUrl);
     if (!platformKey) {
         return { ok: false, reason: 'unsupported_url', message: 'Скриншот доступен только на странице теста' };
     }
@@ -498,12 +499,12 @@ async function handleTrustedCaptureRequest(initiatorEntry, msg) {
             return { ok: false, reason: 'not_visible', message: 'Вопрос вне видимой области' };
         }
 
-        // Re-verify tab is still active, belongs to same window, and remains on the same supported platform URL
+        // Re-verify tab is still active, belongs to same window, and remains on the exact same initial URL
         const tabBeforeShot = await getTabById(tabId);
         if (!tabBeforeShot || tabBeforeShot.active !== true || tabBeforeShot.windowId !== windowId) {
             return { ok: false, reason: 'inactive_tab', message: 'Вкладка не активна' };
         }
-        if (resolveCapturePlatform(tabBeforeShot.url) !== platformKey) {
+        if (String(tabBeforeShot.url || '') !== initialTabUrl || resolveCapturePlatform(tabBeforeShot.url) !== platformKey) {
             return { ok: false, reason: 'url_changed', message: 'Адрес страницы изменился' };
         }
 

@@ -270,7 +270,15 @@
                                 } else if (typeof api.waitTwoFrames === 'function') {
                                     await api.waitTwoFrames(win);
                                 }
+                                if (signal.aborted || !isSupportedMoodleQuizPath() || doc.URL !== url) {
+                                    controller.abort();
+                                    return { ok: false, reason: 'url_changed', message: 'Адрес страницы изменился' };
+                                }
                                 r = target.node.getBoundingClientRect();
+                            }
+                            if (signal.aborted || !isSupportedMoodleQuizPath() || doc.URL !== url) {
+                                controller.abort();
+                                return { ok: false, reason: 'url_changed', message: 'Адрес страницы изменился' };
                             }
                             return {
                                 ok: true,

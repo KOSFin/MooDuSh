@@ -626,17 +626,25 @@ test('v3.4.0 integration #5: moodush.capture.v1 rejects missing, malformed, unsu
         assert.equal(captureCalls.length, 0, label + ' must never call captureVisibleTab');
     }
 
-    // 6: Mid-capture URL change via History API / navigation during PREPARE_LOCAL_TARGET -> url_changed, 0 captureVisibleTab calls, UI restored in finally!
-    activeTab = { id: 33, windowId: 9, active: true, url: 'https://elearn.urfu.ru/learn/mod/quiz/attempt.php?attempt=237&cmid=731' };
-    mutateTabUrlDuringPrepare = 'https://elearn.urfu.ru/learn/course/view.php?id=42';
-    const restoreCountBefore = received.filter((m) => m.type === 'CAPTURE_RESTORE_UI').length;
-    const changedRes = await runCapture('mid-capture-nav', 'moodle');
-    assert.equal(changedRes.ok, false);
-    assert.equal(changedRes.reason, 'url_changed');
-    assert.equal(captureCalls.length, 0, 'mid-capture URL change must prevent captureVisibleTab');
-    assert.equal(
-        received.filter((m) => m.type === 'CAPTURE_RESTORE_UI').length,
-        restoreCountBefore + 1,
-        'CAPTURE_RESTORE_UI must still be dispatched in finally after url_changed abort'
-    );
+    // 6: Mid-capture URL changes via History API / navigation during PREPARE_LOCAL_TARGET
+    // (course view, attempt=237 -> attempt=238, and attempt.php -> review.php) -> url_changed, 0 captureVisibleTab calls, UI restored in finally!
+    const midCaptureTransitions = [
+        ['course-view', 'https://elearn.urfu.ru/learn/course/view.php?id=42'],
+        ['other-attempt', 'https://elearn.urfu.ru/learn/mod/quiz/attempt.php?attempt=238&cmid=731'],
+        ['switch-review', 'https://elearn.urfu.ru/learn/mod/quiz/review.php?attempt=237&cmid=731']
+    ];
+    for (const [label, nextUrl] of midCaptureTransitions) {
+        activeTab = { id: 33, windowId: 9, active: true, url: 'https://elearn.urfu.ru/learn/mod/quiz/attempt.php?attempt=237&cmid=731' };
+        mutateTabUrlDuringPrepare = nextUrl;
+        const restoreCountBefore = received.filter((m) => m.type === 'CAPTURE_RESTORE_UI').length;
+        const changedRes = await runCapture('mid-capture-nav-' + label, 'moodle');
+        assert.equal(changedRes.ok, false, label + ' must fail');
+        assert.equal(changedRes.reason, 'url_changed', label + ' must return url_changed');
+        assert.equal(captureCalls.length, 0, label + ' must prevent captureVisibleTab');
+        assert.equal(
+            received.filter((m) => m.type === 'CAPTURE_RESTORE_UI').length,
+            restoreCountBefore + 1,
+            label + ' must still dispatch CAPTURE_RESTORE_UI in finally after url_changed abort'
+        );
+    }
 });
