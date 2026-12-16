@@ -14,6 +14,7 @@ PARAMETRIC = {'calculated', 'calculatedsimple', 'calculatedmulti', 'stack'}
 GROUPS = {'multichoiceset', 'oumultiresponse', 'match', 'randomsamatch', 'gapselect',
           'ddwtos', 'ddimageortext', 'ddmarker', 'multianswer', 'ordering', 'kprime', 'matrix'}
 CHOICES = {'multichoice', 'multichoiceset', 'oumultiresponse', 'truefalse', 'calculatedmulti'}
+SLOTTED_GROUPS = GROUPS - CHOICES - {'ordering'}
 MANUAL = {'description', 'essay', 'coderunner'}
 SUPPORTED = CHOICES | GROUPS | PARAMETRIC | {'shortanswer', 'numerical'}
 
@@ -57,7 +58,7 @@ def invalid_question(q, fingerprint, key):
         return 'invalid_multi'
     if (q.qtype in CHOICES or q.qtype == 'ordering') and not q.options:
         return 'missing_options'
-    if q.qtype in GROUPS and not q.slots:
+    if q.qtype in SLOTTED_GROUPS and not q.slots:
         return 'missing_slots'
     return ''
 

@@ -554,15 +554,55 @@ def test_ineligible_exposures(client):
     assert {str(row[4]) for row in rows if not row[8]} == {q['eventId'] for q in invalid}
 
 
-@pytest.mark.parametrize('qtype', sorted(svc.GROUPS))
+@pytest.mark.parametrize('qtype', [
+    'match', 'randomsamatch', 'gapselect', 'ddwtos', 'ddimageortext', 'ddmarker',
+    'multianswer', 'kprime', 'matrix',
+])
 def test_group_requires_slots(qtype):
     item = Attempt(**attempt(qtype=qtype, selected=None))
     with pytest.raises(ValueError, match='missing_slots'):
         svc.prepare(item, (), CLIENT['profileVersion'], 'actor')
 
 
+@pytest.mark.parametrize('qtype,multi', [
+    ('multichoiceset', False), ('multichoiceset', True),
+    ('oumultiresponse', False), ('oumultiresponse', True), ('ordering', False),
+])
+def test_option_groups_without_slots(client, qtype, multi):
+    fields = dict(qtype=qtype, multi=multi, options=['A', 'B'], slots=[])
+    selected = ['B', 'A']
+    stored = {}
+    answers = []
+
+    def handle(op, stmt, args):
+        if 'SELECT 1 FROM lms_attempts' in stmt:
+            return False
+        if stmt == sql.INSERT_QUESTION:
+            stored.update(id=1, question_key=args[4], qtype=args[5], variant=args[6],
+                          fingerprint=args[7], body=args[9])
+        if stmt == sql.EXACT:
+            return stored or None
+        if stmt == sql.UPDATE_ANSWERS:
+            answers.append(dict(answer_key=args[1], response=args[2], verified=args[3],
+                                incorrect=args[4], conflicts=args[6]))
+        if op == 'fetch' and 'FROM lms_answers' in stmt:
+            return answers
+
+    database.pool.conn._handler = handle
+    observation = attempt(selected=selected, **fields)
+    saved = client.post('/api/v3/lms/attempts', json=payload(observation))
+    assert saved.json()['results'][0]['status'] == 'accepted'
+    response = client.post('/api/v3/lms/query', json=payload(query(**fields)))
+    result, = response.json()['results']
+    assert result['status'] == 'hit' and result['matchSource'] == 'exact'
+    answer, = result['answers']
+    assert answer['response'] == (selected if qtype == 'ordering' else sorted(selected))
+    exposure, = [args for stmt, args in database.pool.conn.executed if stmt == sql.EXPOSURE]
+    assert exposure[8:10] == (True, True)
+
+
 def test_ordering_and_mixed_cloze():
-    item = Attempt(**attempt(qtype='ordering', slots=['a'], options=[], selected=None))
+    item = Attempt(**attempt(qtype='ordering', slots=[], options=[], selected=None))
     with pytest.raises(ValueError, match='missing_options'):
         svc.prepare(item, (), CLIENT['profileVersion'], 'actor')
     answer = {'text': 'free text', 'dropdown': 'B'}
