@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     lms_v3_max_batch_items: int = Field(50, ge=1, le=50, alias='LMS_V3_MAX_BATCH_ITEMS')
     lms_v3_max_body_bytes: int = Field(262144, ge=1, alias='LMS_V3_MAX_BODY_BYTES')
     lms_v3_rate_limit_per_minute: int = Field(240, ge=1, alias='LMS_V3_RATE_LIMIT_PER_MINUTE')
+    lms_v3_site_rate_limit_per_minute: int = Field(3000, ge=1, alias='LMS_V3_SITE_RATE_LIMIT_PER_MINUTE')
     lms_v3_signing_secret: str = Field('', alias='LMS_V3_SIGNING_SECRET')
     v2_rate_limit_per_minute: int = Field(default=240, alias='V2_RATE_LIMIT_PER_MINUTE')
     extension_events_rate_limit_per_minute: int = Field(default=60, alias='EXTENSION_EVENTS_RATE_LIMIT_PER_MINUTE')

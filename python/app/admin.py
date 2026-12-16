@@ -5,6 +5,7 @@ import time
 from collections import deque
 from urllib.parse import quote, quote_plus, urlencode
 
+import asyncpg
 from fastapi import APIRouter, Form, HTTPException, Request, status as http_status
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
@@ -853,8 +854,15 @@ async def admin_metrics(request: Request):
 
 
 @admin_router.get('/admin/api/v3/metrics')
+@admin_router.get('/api/admin/api/v3/metrics')
 async def lms_v3_metrics(request: Request):
-    _require_admin_or_login(request)
-    async with database.pool.acquire(timeout=2) as conn:
-        rows = await conn.fetch(LMS_METRICS)
+    require_admin_session(request)
+    pool = database.pool
+    if pool is None:
+        raise HTTPException(503, 'LMS metrics unavailable')
+    try:
+        async with pool.acquire(timeout=2) as conn:
+            rows = await conn.fetch(LMS_METRICS)
+    except (TimeoutError, asyncpg.QueryCanceledError) as exc:
+        raise HTTPException(503, 'LMS metrics unavailable') from exc
     return {'windowDays': 7, 'results': [dict(row) for row in rows]}

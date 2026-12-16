@@ -14,7 +14,7 @@ from typing import Any
 import asyncpg
 
 from .config import settings
-from .lms_v3_db import LMS_SCHEMA, cleanup_lms_events
+from .lms_v3_db import LMS_SCHEMA, cleanup_lms_events, upgrade_rules_profile
 from .runtime_rules import (
     DEFAULT_GENERIC_INSTRUCTION_PATTERNS,
     DEFAULT_UI_NOISE_PHRASES,
@@ -1314,6 +1314,7 @@ class Database:
                     self._safe_json(get_default_runtime_rules()),
                 )
 
+                await upgrade_rules_profile(conn)
                 await self._execute_schema_step(conn, LMS_SCHEMA)
 
                 for stmt in [

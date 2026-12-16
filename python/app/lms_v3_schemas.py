@@ -197,7 +197,8 @@ class Rules(Site):
             raise ValueError('Expected a scoped form')
         for selector in self.selectors.values():
             if not _SELECTOR.fullmatch(selector) or re.search(
-                r'hidden|password|token|sesskey|csrf|script|https?|url|cookie', selector, re.I
+                r'hidden|password|token|sesskey|csrf|cookie|javascript|https?|(?:^|[^a-z0-9])(?:script|url)(?![a-z0-9])',
+                selector, re.I
             ):
                 raise ValueError('Unsafe selector')
         return self

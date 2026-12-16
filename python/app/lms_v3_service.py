@@ -55,8 +55,10 @@ def invalid_question(q, fingerprint, key):
         return 'ambiguous_controls'
     if q.multi and q.qtype not in {'multichoice', 'calculatedmulti', 'multichoiceset', 'oumultiresponse'}:
         return 'invalid_multi'
-    if q.qtype in CHOICES and not q.options:
+    if (q.qtype in CHOICES or q.qtype == 'ordering') and not q.options:
         return 'missing_options'
+    if q.qtype in GROUPS and not q.slots:
+        return 'missing_slots'
     return ''
 
 
@@ -86,6 +88,10 @@ def response_for(q, value):
         if not isinstance(value, dict) or set(value) != set(q.slots):
             raise ValueError('incomplete_slots')
         for part in value.values():
+            # Cloze can mix free text and dropdowns. The flat option list only
+            # constrains selections, not every scalar in the response map.
+            if q.qtype == 'multianswer' and isinstance(part, str):
+                continue
             values = part if isinstance(part, list) else [part]
             if not values or (q.options and not set(values) <= set(q.options)):
                 raise ValueError('invalid_slot')
@@ -124,8 +130,10 @@ def contributions(item):
             continue
         v = vote(target)
         verdict = evidence.verdict
-        if evidence.grade is not None and (evidence.grade == 1) != (verdict == 'correct'):
-            verdict = 'conflict'
+        if evidence.grade is not None:
+            expected = {0: 'incorrect', 1: 'correct'}.get(evidence.grade, 'partial')
+            if verdict != expected:
+                verdict = 'conflict'
         if verdict == 'correct':
             v['verified'] = 1
         elif verdict == 'incorrect':
@@ -293,53 +301,51 @@ async def ingest_lms_v3_attempts(db, batch: Batch[Attempt], user_id):
 
 
 async def lookup(conn, scope, profile, q):
+    """Return the public result, verified hit and coverage eligibility."""
     result = dict(ref=q.ref, status='miss', matchSource='miss', answers=[], autoAllowed=False)
     body, fp, key = identity(q, profile)
     if invalid_question(q, fp, key):
-        return result, False
+        return result, False, False
     row = await conn.fetchrow(sql.EXACT, *scope, key)
     source = 'exact'
     if row:
         if row['fingerprint'] != fp or not compatible(row, q, body):
-            return result, False
+            return result, False, False
     else:
         candidates = await conn.fetch(sql.CANDIDATES, *scope, fp, digest(q.segments))
-        matches = {}
-        for candidate in candidates:
-            if compatible(candidate, q, body):
-                if candidate['source'] == 'fingerprint' or candidate['id'] not in matches:
-                    matches[candidate['id']] = candidate
-        strong = [m for m in matches.values() if m['source'] == 'fingerprint' and m['fingerprint'] == fp]
+        strong = {c['id']: c for c in candidates if c['source'] == 'fingerprint'
+                  and c['fingerprint'] == fp and compatible(c, q, body)}
         if not strong:
-            if matches:
+            if any(c['source'] == 'prompt_only' and json.loads(c['body']).get('segments') == q.segments
+                   for c in candidates):
                 result['matchSource'] = 'prompt_only'
-            return result, False
+            return result, False, True
         if len(strong) != 1:
-            return dict(result, status='ambiguous', matchSource='fingerprint'), False
-        row, source = strong[0], 'fingerprint'
+            return dict(result, status='ambiguous', matchSource='fingerprint'), False, True
+        row, source = next(iter(strong.values())), 'fingerprint'
     answers = await conn.fetch("""
         SELECT answer_key, response, verified, incorrect, conflicts FROM lms_answers
         WHERE qid=$1 AND verified > 0 ORDER BY verified DESC, answer_key LIMIT 51
     """, row['id'])
     if not answers:
-        return result, False
+        return result, False, True
     result.update(matchSource=source, matchedQuestionKey=row['question_key'])
     if len(answers) > 50:
-        return dict(result, status='ambiguous'), False
+        return dict(result, status='ambiguous'), False, True
     for a in answers:
         response = json.loads(a['response'])
         try:
             if response is None or response_for(q, response) != response:
-                return dict(result, status='ambiguous', answers=[]), False
+                return dict(result, status='ambiguous', answers=[]), False, True
         except ValueError:
-            return dict(result, status='ambiguous', answers=[]), False
+            return dict(result, status='ambiguous', answers=[]), False, True
         result['answers'].append(dict(answerKey=a['answer_key'], response=response,
                                       verified=a['verified'], incorrect=a['incorrect'],
                                       conflicts=a['conflicts']))
     only = answers[0]
     clean = len(answers) == 1 and not only['incorrect'] and not only['conflicts']
     result.update(status='hit' if clean else 'ambiguous', autoAllowed=clean and only['verified'] >= 2)
-    return result, clean
+    return result, clean, True
 
 
 async def query_lms_v3_solutions(db, batch: Batch[QueryItem], user_id):
@@ -347,9 +353,9 @@ async def query_lms_v3_solutions(db, batch: Batch[QueryItem], user_id):
     results, exposures = [], []
     async with db.pool.acquire(timeout=2) as conn:
         for q in batch.items:
-            result, verified = await lookup(conn, scope, batch.client.profileVersion, q)
+            result, verified, eligible = await lookup(conn, scope, batch.client.profileVersion, q)
             results.append(result)
-            exposures.append((*scope, q.eventId, q.questionKey, q.qtype, actor, q.qtype not in MANUAL,
+            exposures.append((*scope, q.eventId, q.questionKey, q.qtype, actor, eligible,
                               verified, result['matchSource'], q.mode, batch.client.parserVersion))
         await conn.executemany(sql.EXPOSURE, sorted(exposures, key=lambda row: row[4]))
         await db._touch_user_client_meta(conn, user_id, batch.client.model_dump())

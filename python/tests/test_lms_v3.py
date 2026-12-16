@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from app import admin, lms_v3_db as sql, lms_v3_service as svc
+from app import lms_v3_db as sql, lms_v3_service as svc, security
 from app.config import settings
 from app.database import Database, database
 from app.lms_v3_schemas import (
@@ -59,6 +59,13 @@ def apply():
                 mode='stick', matchSource='exact', applied=2, total=2, result='full')
 
 
+@pytest.fixture(autouse=True)
+def reset_sites():
+    security._lms_site_buckets.clear()
+    yield
+    security._lms_site_buckets.clear()
+
+
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setattr(settings, 'api_bearer_token', 'test')
@@ -67,7 +74,7 @@ def client(monkeypatch):
     return TestClient(create_app(), headers={'Authorization': 'Bearer test'})
 
 
-@pytest.mark.parametrize('bad', ['x y', 'https://a.edu', 'a.edu/', 'a.edu:65536', 'a..edu', 'x@y', 'x#y'])
+@pytest.mark.parametrize('bad', ['x y', 'https://a.edu', 'a.edu/', 'a.edu:65536', 'a..edu', 'x@y', 'x#y', '.', '..', 'a:0', 'a_b.edu', 'a.edu:99999'])
 def test_scope(bad):
     assert canonical_host('BÜCHER.DE.:443') == 'xn--bcher-kva.de'
     assert canonical_host('EXAMPLE.com.:8443') == 'example.com:8443'
@@ -92,12 +99,10 @@ def test_batch_validation_and_auth(client, monkeypatch):
 
 
 def test_site_limit_and_alias(client, monkeypatch):
-    monkeypatch.setattr(settings, 'lms_v3_rate_limit_per_minute', 1)
+    monkeypatch.setattr(settings, 'lms_v3_site_rate_limit_per_minute', 1)
     response = client.post('/v3/lms/query', json=payload(query(), dict(query(), ref='second')))
     assert response.status_code == 200 and response.json()['requestId']
     assert [r['ref'] for r in response.json()['results']] == ['query', 'second']
-    from app import security
-    security._rate_buckets.pop('lms:master:testclient')
     response = client.post('/api/v3/lms/query', json=payload(query(), host='a.edu'))
     assert response.status_code == 429 and response.headers['Retry-After']
 
@@ -126,7 +131,7 @@ def test_selector_allowlist(selector):
         Rules(**dict(RULES, selectors={'root': 'form.quiz', **{f's{i}': '.x' for i in range(16)}}))
 
 
-def test_rules_cache_and_admin(client, monkeypatch):
+def test_rules_cache(client, monkeypatch):
     row = dict(rules=json.dumps(RULES), revision=7, signature='', expires_at=datetime(2030, 1, 1, tzinfo=timezone.utc))
     database.pool.conn._handler = lambda op, stmt, args: row if 'FROM lms_rules' in stmt else None
     monkeypatch.setattr(settings, 'lms_v3_signing_secret', 'test')
@@ -141,10 +146,32 @@ def test_rules_cache_and_admin(client, monkeypatch):
     assert client.get(url, headers=headers).status_code == 404
     row.clear()
     assert client.get(url).status_code == 404
-    assert client.get('/admin/api/v3/metrics', follow_redirects=False).status_code == 303
-    monkeypatch.setattr(admin, 'load_admin_session', lambda request: {'admin': True})
-    assert client.get('/admin/api/v3/metrics').json() == {'windowDays': 7, 'results': []}
+
+
+@pytest.mark.parametrize('url', ['/admin/api/v3/metrics', '/api/admin/api/v3/metrics'])
+def test_admin_json_contract(client, url, monkeypatch):
+    response = client.get(url, follow_redirects=False)
+    assert response.status_code == 401 and response.json()['detail']
+    client.cookies.set(security.ADMIN_COOKIE, security.create_admin_cookie_value())
+    assert client.get(url).json() == {'windowDays': 7, 'results': []}
     assert database.pool.conn.fetched[-1][0] == sql.METRICS
+
+    def cancel(op, stmt, args):
+        if stmt == sql.METRICS:
+            raise asyncpg.QueryCanceledError()
+
+    database.pool.conn._handler = cancel
+    assert client.get(url).status_code == 503
+
+    @asynccontextmanager
+    async def timeout(timeout=None):
+        raise TimeoutError()
+        yield
+
+    monkeypatch.setattr(database.pool, 'acquire', timeout)
+    assert client.get(url).status_code == 503
+    monkeypatch.setattr(database, 'pool', None)
+    assert client.get(url).status_code == 503
 
 
 def test_bounded_branches_and_dedup():
@@ -297,9 +324,10 @@ async def test_pg_votes_scope_telemetry_metrics_and_cleanup():
         assert matched['matchSource'] == 'fingerprint' and matched['autoAllowed']
         assert await submit(attempt(1, 'B', 'incorrect'), actor=3) == ['accepted']
         assert not (await lookup(query()))['autoAllowed']
-        await pool.execute("UPDATE lms_questions SET fingerprint='old'")
-        diagnostic = await lookup(query(bank='other'))
-        assert diagnostic['matchSource'] == 'prompt_only' and not diagnostic['answers']
+        diagnostic = await lookup(query(options=['A', 'B', 'C']))
+        assert diagnostic == dict(ref='query', status='miss', matchSource='prompt_only',
+                                  answers=[], autoAllowed=False)
+        await lookup(dict(query(), questionKey='invalid'))
         task = unknown()
         tasks = Batch[UnknownTask](**payload(task, task, dict(task, eventId=str(uuid4()))))
         assert [r['status'] for r in await svc.record_unknown(db, tasks)] == ['aggregated', 'duplicate', 'aggregated']
@@ -317,7 +345,8 @@ async def test_pg_votes_scope_telemetry_metrics_and_cleanup():
         assert len(rows) == 3
         a, unknown_row, b = rows
         assert a['verified_answers'] == a['wau'] == a['applies'] == a['full_rate'] == 1
-        assert a['exposures'] == 5 and a['verified_hits'] == 2 and a['coverage'] == 0.4
+        assert a['exposures'] == 6 and a['eligible'] == 5
+        assert a['verified_hits'] == 2 and a['coverage'] == 0.4
         assert unknown_row['unknown_tasks'] == 1
         assert b['questions'] == 0 and b['exposures'] == 1 and b['coverage'] == 0
         for table in ('lms_query_exposures', 'lms_apply_events', 'lms_event_dedup'):
@@ -369,6 +398,9 @@ async def test_pg_locks_group_and_concurrency():
         assert await pool.fetchval('SELECT count(*) FROM lms_answers') == 1
         assert await submit(2, 6) == 'accepted'
         assert await pool.fetchval('SELECT conflicts FROM lms_answers') == 0
+        await pool.execute(sql.UPDATE_ANSWERS, qid, row['answer_key'], row['response'], -9, -9, -9, -9, True)
+        counts = await pool.fetchrow('SELECT verified, incorrect, selected, conflicts FROM lms_answers')
+        assert tuple(counts) == (0, 0, 0, 0)
 
 
 def test_revision_replaces_vote_and_preserves_input_order(client):
@@ -424,3 +456,216 @@ async def test_retention_and_event_primary_keys():
         stmt, = [s for s, _ in db.pool.conn.executed if 'DELETE FROM ' + table in s]
         assert 'WHERE event_id IN' in stmt and 'SELECT event_id' in stmt
         assert 'LIMIT 5000 FOR UPDATE SKIP LOCKED' in stmt
+
+
+def test_independent_students_share_site(client, monkeypatch):
+    class Users:
+        async def get_user_by_token(self, token):
+            return {'id': int(token)}
+
+        async def touch_user_activity(self, user_id):
+            pass
+
+    monkeypatch.setattr(security, '_db', Users())
+    monkeypatch.setattr(settings, 'lms_v3_rate_limit_per_minute', 2)
+
+    def send(user_id):
+        return client.post('/api/v3/lms/query', headers={'Authorization': f'Bearer {user_id}'},
+                           json=payload(query(), host='elearn.urfu.ru'))
+
+    assert [send(1).status_code for _ in range(3)] == [200, 200, 429]
+    assert send(2).status_code == 200
+    assert len(security._lms_site_buckets['lms:site:elearn.urfu.ru']) == 3
+    assert 'lms:site:elearn.urfu.ru' not in security._rate_buckets
+
+
+def test_site_lru_capacity_expiration_and_exam_load(monkeypatch):
+    from fastapi import HTTPException
+    from types import SimpleNamespace
+    now = 100
+    monkeypatch.setattr(security, 'time', SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(settings, 'lms_v3_site_rate_limit_per_minute', 3000)
+    security._rate_buckets['user:1'] = [now]
+    for i in range(20001):
+        security.enforce_lms_site_limit(f'{i}.edu')
+    sites = security._lms_site_buckets
+    assert len(sites) == security.LMS_SITE_BUCKETS_MAX_KEYS
+    assert security._rate_buckets == {'user:1': [now]}
+    assert 'lms:site:0.edu' not in sites
+    for _ in range(3000):
+        security.enforce_lms_site_limit('exam.edu')
+    with pytest.raises(HTTPException) as limited:
+        security.enforce_lms_site_limit('exam.edu')
+    assert limited.value.status_code == 429
+    now += 60
+    security.enforce_lms_site_limit('exam.edu')
+    assert list(sites['lms:site:exam.edu']) == [now]
+
+
+def test_unsigned_rules_and_profile_lookup(client, monkeypatch):
+    monkeypatch.setattr(settings, 'lms_v3_signing_secret', '')
+    row = dict(revision=7, signature='', expires_at=datetime(2030, 1, 1, tzinfo=timezone.utc))
+
+    def handle(op, stmt, args):
+        if 'FROM lms_rules' in stmt:
+            assert 'profile=$3' in stmt and args[:2] == ('generic', 'a.edu')
+            return dict(row, rules=json.dumps(dict(RULES, profile=args[2])))
+
+    database.pool.conn._handler = handle
+    url = '/v3/lms/rules?platform=generic&siteHost=a.edu&profileVersion=html-choice-v'
+    assert client.get('/api' + url + '1').status_code == 404
+    row['signature'] = '   '
+    assert client.get(url+'1', headers={'If-None-Match': '*'}).status_code == 404
+    row['signature'] = 'published'
+    v1 = client.get(url+'1')
+    assert v1.status_code == 200 and v1.json()['signature'] == 'published'
+    v2 = client.get(url+'2', headers={'If-None-Match': v1.headers['ETag']})
+    assert v2.status_code == 200 and v2.json()['profile'] == 'html-choice-v2'
+
+
+@pytest.mark.asyncio
+async def test_real_prompt_only_never_loads_answers():
+    q = QueryItem(**query(options=['A', 'B', 'C']))
+    previous = QueryItem(**query())
+    body, fp, _ = svc.identity(previous, CLIENT['profileVersion'])
+    assert fp != q.fingerprint
+
+    def handle(op, stmt, args):
+        if stmt == sql.CANDIDATES:
+            return [dict(source='prompt_only', body=json.dumps(body), fingerprint=fp)]
+        assert stmt == sql.EXACT
+
+    conn = FakeConnection(handle)
+    result, verified, eligible = await svc.lookup(conn, (), CLIENT['profileVersion'], q)
+    assert result == dict(ref='query', status='miss', matchSource='prompt_only', answers=[], autoAllowed=False)
+    assert not verified and eligible
+    body['segments'] = ['different']
+    assert (await svc.lookup(conn, (), CLIENT['profileVersion'], q))[0]['matchSource'] == 'miss'
+
+
+def test_ineligible_exposures(client):
+    invalid = [query(qtype='calculated'), query(qtype='stack'), dict(query(), questionKey='forged'),
+               query(options=[]), query(qtype='unsupported'), query(qtype='essay'), query(qtype='match')]
+    response = client.post('/v3/lms/query', json=payload(*invalid, query()))
+    assert response.status_code == 200
+    rows = [args for stmt, args in database.pool.conn.executed if stmt == sql.EXPOSURE]
+    assert len(rows) == len(invalid) + 1 and sum(row[8] for row in rows) == 1
+    assert not any(row[9] for row in rows)
+    assert {str(row[4]) for row in rows if not row[8]} == {q['eventId'] for q in invalid}
+
+
+@pytest.mark.parametrize('qtype', sorted(svc.GROUPS))
+def test_group_requires_slots(qtype):
+    item = Attempt(**attempt(qtype=qtype, selected=None))
+    with pytest.raises(ValueError, match='missing_slots'):
+        svc.prepare(item, (), CLIENT['profileVersion'], 'actor')
+
+
+def test_ordering_and_mixed_cloze():
+    item = Attempt(**attempt(qtype='ordering', slots=['a'], options=[], selected=None))
+    with pytest.raises(ValueError, match='missing_options'):
+        svc.prepare(item, (), CLIENT['profileVersion'], 'actor')
+    answer = {'text': 'free text', 'dropdown': 'B'}
+    item = Attempt(**attempt(qtype='multianswer', slots=list(answer), selected=answer))
+    assert svc.contributions(item)[2] == 'correct'
+    with pytest.raises(ValueError, match='incomplete_slots'):
+        svc.response_for(item.question, {'dropdown': 'B'})
+    with pytest.raises(ValueError, match='invalid_slot'):
+        svc.response_for(item.question, dict(answer, dropdown=['foreign']))
+
+
+@pytest.mark.parametrize('grade', [0, 0.5, 1])
+@pytest.mark.parametrize('verdict', ['correct', 'partial', 'incorrect'])
+def test_grade_verdict_consistency(grade, verdict):
+    item = Attempt(**attempt(verdict=verdict))
+    item.evidence[0].kind = 'grade'
+    item.evidence[0].grade = grade
+    _, votes, actual = svc.contributions(item)
+    expected = {0: 'incorrect', 0.5: 'partial', 1: 'correct'}[grade]
+    if verdict == expected:
+        assert actual == verdict
+    else:
+        vote, = votes.values()
+        assert actual == 'conflict' and vote['conflicts'] == 1
+        assert vote['incorrect'] == vote['verified'] == 0
+
+
+def test_selector_tokens():
+    for value in ('div.description', 'span.subscript', 'div.curly'):
+        Rules(**dict(RULES, selectors={'root': 'form.quiz', 'prompt': value}))
+    for value in ('div.hidden', 'div.accessToken', 'div.password-field', '.sesskey', 'div.url',
+                  'div.some-url', 'script', '.script', 'div[title]', 'div.javascript'):
+        with pytest.raises(ValidationError):
+            Rules(**dict(RULES, selectors={'root': 'form.quiz', 'prompt': value}))
+
+
+@pytest.mark.parametrize('error', [asyncpg.DeadlockDetectedError, asyncpg.SerializationError])
+def test_apply_retryable_db_error(client, error):
+    def fail(op, stmt, args):
+        if stmt == sql.APPLY:
+            raise error()
+
+    database.pool.conn._handler = fail
+    response = client.post('/v3/lms/apply-events', json=payload(apply()))
+    assert response.status_code == 503 and response.headers['Retry-After'] == '2'
+
+
+@pg
+@pytest.mark.asyncio
+async def test_pg_rule_profiles_fresh_and_upgrade():
+    async with pg_database() as db, db.pool.acquire() as conn:
+        async def insert(profile, revision=7):
+            await conn.execute("""
+                INSERT INTO lms_rules (platform, site_host, profile, revision, rules, signature, expires_at, active)
+                VALUES ('generic', 'a.edu', $1, $2, $3::jsonb, 'signed', now()+interval '1 hour', true)
+            """, profile, revision, json.dumps(dict(RULES, profile=profile, revision=revision)))
+
+        await insert('html-choice-v1')
+        await insert('html-choice-v2')
+        with pytest.raises(asyncpg.UniqueViolationError):
+            await insert('html-choice-v2', 8)
+        # Recreate the preview schema with one valid and one malformed active document.
+        await conn.execute("""
+            DELETE FROM lms_rules WHERE profile='html-choice-v2';
+            ALTER TABLE lms_rules DROP COLUMN profile;
+            ALTER TABLE lms_rules ADD PRIMARY KEY (platform, site_host, revision);
+            CREATE UNIQUE INDEX idx_lms_rules_current ON lms_rules (platform, site_host) WHERE active;
+            INSERT INTO lms_rules (platform, site_host, revision, rules, expires_at, active)
+                VALUES ('generic', 'b.edu', 1, '{}', now(), true);
+        """)
+        await sql.upgrade_rules_profile(conn)
+        await sql.upgrade_rules_profile(conn)
+        await db._execute_schema_step(conn, sql.LMS_SCHEMA)
+        assert not await conn.fetchval("SELECT active FROM lms_rules WHERE site_host='b.edu'")
+        await insert('html-choice-v2')
+        assert await conn.fetchval('SELECT count(*) FROM lms_rules WHERE active') == 2
+        with pytest.raises(asyncpg.UniqueViolationError):
+            await insert('html-choice-v1', 8)
+
+
+def test_http_size_boundary_and_nested_rejections(client):
+    url = '/v3/lms/query'
+    raw = json.dumps(payload(query())).encode().ljust(262144)
+    for size, expected in [(262144, 200), (262145, 413)]:
+        data = raw.ljust(size)
+        for body in (data, iter([data[:131072], data[131072:]])):
+            response = client.post(url, content=body, headers={'content-type': 'application/json'})
+            assert response.status_code == expected
+    for target in ('scope', 'client', 'item', 'question', 'evidence'):
+        data = payload(attempt())
+        item = data['items'][0]
+        obj = dict(scope=data['scope'], client=data['client'], item=item, question=item['question'],
+                   evidence=item['evidence'][0])[target]
+        obj['extra'] = 1
+        assert client.post('/api/v3/lms/attempts', json=data).status_code == 422
+    headers = {'Authorization': '', 'X-Api-Token': 'test'}
+    assert client.post(url, json={}, headers=headers).status_code == 401
+    assert client.get('/v3/lms/rules', headers=headers).status_code == 401
+
+
+@pytest.mark.parametrize('host,expected', [
+    ('faß.de', 'xn--fa-hia.de'), ('a。edu', 'a.edu'), ('[::1]:443', '[::1]'),
+    ('a.edu:00001', 'a.edu:1'), ('a.edu:8443', 'a.edu:8443'),
+])
+def test_host_review_cases(host, expected):
+    assert canonical_host(host) == expected

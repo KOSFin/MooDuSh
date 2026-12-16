@@ -92,12 +92,45 @@ CREATE TABLE IF NOT EXISTS lms_event_dedup (
 );
 CREATE INDEX IF NOT EXISTS idx_lms_dedup_time ON lms_event_dedup (created_at);
 CREATE TABLE IF NOT EXISTS lms_rules (
-    platform varchar(32), site_host varchar(260), revision bigint, rules jsonb NOT NULL,
+    platform varchar(32), site_host varchar(260), profile varchar(64) NOT NULL,
+    revision bigint, rules jsonb NOT NULL,
     signature text NOT NULL DEFAULT '', expires_at timestamptz NOT NULL, active boolean NOT NULL DEFAULT false,
-    created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (platform, site_host, revision)
+    created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (platform, site_host, profile, revision)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_lms_rules_current ON lms_rules (platform, site_host) WHERE active;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_lms_rules_current ON lms_rules (platform, site_host, profile) WHERE active;
 """
+
+
+async def upgrade_rules_profile(conn):
+    """Upgrade preview databases atomically. Fresh/current installs take no table lock."""
+    legacy = await conn.fetchrow("""
+        SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+        AND table_name='lms_rules' AND column_name='revision'
+        AND NOT EXISTS (SELECT FROM information_schema.columns WHERE table_schema=current_schema()
+                        AND table_name='lms_rules' AND column_name='profile')
+    """)
+    if not legacy:
+        return
+    # Recheck under the lock in case another instance completed startup first.
+    await conn.execute("""
+        DO $migration$
+        BEGIN
+            LOCK TABLE lms_rules IN ACCESS EXCLUSIVE MODE;
+            IF NOT EXISTS (SELECT FROM information_schema.columns WHERE table_schema=current_schema()
+                           AND table_name='lms_rules' AND column_name='profile') THEN
+                ALTER TABLE lms_rules ADD COLUMN profile varchar(64);
+                UPDATE lms_rules SET profile = rules->>'profile'
+                    WHERE rules->>'profile' ~ '^[a-zA-Z0-9_.+-]{1,64}$';
+                UPDATE lms_rules SET profile='', active=false WHERE profile IS NULL;
+                ALTER TABLE lms_rules DROP CONSTRAINT lms_rules_pkey,
+                    ADD PRIMARY KEY (platform, site_host, profile, revision);
+                DROP INDEX IF EXISTS idx_lms_rules_current;
+                CREATE UNIQUE INDEX idx_lms_rules_current
+                    ON lms_rules (platform, site_host, profile) WHERE active;
+            END IF;
+        END
+        $migration$
+    """)
 
 
 async def cleanup_lms_events(conn):
@@ -166,10 +199,10 @@ UPDATE_ANSWERS = """
     VALUES ($1,$2,$3::jsonb,greatest(0,$4::bigint),greatest(0,$5::bigint),
             greatest(0,$6::bigint),greatest(0,$7::bigint))
     ON CONFLICT (qid, answer_key) DO UPDATE SET
-        verified=a.verified+$4,
+        verified=greatest(0,a.verified+$4),
         incorrect=CASE WHEN $8::boolean AND a.verified+$4 > 0 THEN 0
                        ELSE greatest(0,a.incorrect+$5) END,
-        selected=a.selected+$6, conflicts=a.conflicts+$7, updated_at=now()
+        selected=greatest(0,a.selected+$6), conflicts=greatest(0,a.conflicts+$7), updated_at=now()
 """
 UNKNOWN = """
     WITH fresh AS (

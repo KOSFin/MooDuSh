@@ -4,6 +4,7 @@ import hmac
 import ipaddress
 import secrets
 import time
+from collections import OrderedDict, deque
 from typing import TYPE_CHECKING, Optional
 
 from fastapi import Header, HTTPException, Request, status
@@ -17,11 +18,13 @@ if TYPE_CHECKING:
 _db: Database | None = None
 _signer: URLSafeTimedSerializer | None = None
 _rate_buckets: dict[str, list[float]] = {}
+_lms_site_buckets: OrderedDict[str, deque[float]] = OrderedDict()
 _rate_buckets_last_cleanup: float = 0.0
 
 RATE_WINDOW_SECONDS = 60
 RATE_CLEANUP_INTERVAL_SECONDS = 60.0
 RATE_BUCKETS_MAX_KEYS = 20000
+LMS_SITE_BUCKETS_MAX_KEYS = 4096
 
 ADMIN_COOKIE = 'paramext_admin'
 ADMIN_MAX_AGE = 86400  # 24 hours
@@ -183,6 +186,24 @@ def _enforce_bucket(key: str, limit: int, window_seconds: int = RATE_WINDOW_SECO
         )
     bucket.append(now)
     _rate_buckets[key] = bucket
+
+
+def enforce_lms_site_limit(host: str) -> None:
+    """Keep client-supplied hostnames outside the shared authentication buckets."""
+    now = time.monotonic()
+    key = f'lms:site:{host}'
+    bucket = _lms_site_buckets.get(key)
+    if bucket is None:
+        if len(_lms_site_buckets) >= LMS_SITE_BUCKETS_MAX_KEYS:
+            _lms_site_buckets.popitem(last=False)
+        bucket = _lms_site_buckets[key] = deque()
+    else:
+        _lms_site_buckets.move_to_end(key)
+        while bucket and bucket[0] <= now - RATE_WINDOW_SECONDS:
+            bucket.popleft()
+    if len(bucket) >= settings.lms_v3_site_rate_limit_per_minute:
+        raise HTTPException(status_code=429, detail='Слишком много запросов к сайту')
+    bucket.append(now)
 
 
 def enforce_ip_rate_limit(
