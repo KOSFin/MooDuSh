@@ -536,8 +536,17 @@
             return;
         }
 
-        if (event.data.type === 'paramext-openedu-screenshot-reply') {
-            handleCrossFrameScreenshotReply(event);
+        if (event.data.type === 'PARAMEXT_OPENEDU_CLOSE_POPOVERS') {
+            if (!isTopFrame && shadowStickUI && typeof shadowStickUI.closePopover === 'function') {
+                if (shadowStickUI.isPopoverOpen && shadowStickUI.isPopoverOpen()) {
+                    const active = document.activeElement;
+                    const inEditable = Boolean(active && typeof active.matches === 'function' && active.matches('input, textarea, select, [contenteditable]:not([contenteditable="false"])'));
+                    const hasOpenDialog = Boolean(document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]'));
+                    if (!inEditable && !hasOpenDialog) {
+                        shadowStickUI.closePopover({ restoreFocus: false });
+                    }
+                }
+            }
             return;
         }
 
@@ -633,8 +642,6 @@
                         }
                     }
                 }
-            } else if (event.data.type === 'PARAMEXT_OPENEDU_CAPTURE_IFRAME_SCREENSHOT') {
-                handleTopCaptureIframeScreenshotRequest(event);
             } else if (event.data.type === 'PARAMEXT_OPENEDU_STICK_ONLINE') {
                 topFrameOnlineState = { online: Boolean(event.data.online), text: String(event.data.text || '') };
                 window.__PARAMEXT_TOPFRAME_ONLINE_STATE = topFrameOnlineState;
@@ -691,18 +698,6 @@
             }
             const scrollOutcome = question ? scrollToQuestionDetailed(question) : { ok: false, found: false, offsetTopInFrame: 0, targetHeight: 0 };
             replyScroll(scrollOutcome);
-        } else if (event.data.type === 'PARAMEXT_OPENEDU_PREPARE_SCREENSHOT') {
-            if (!isTopFrame && event.data.frameId && event.data.frameId !== frameSyncId) {
-                return;
-            }
-            handleChildPrepareScreenshotRequest(event);
-            return;
-        } else if (event.data.type === 'PARAMEXT_OPENEDU_FINISH_SCREENSHOT') {
-            if (!isTopFrame && event.data.frameId && event.data.frameId !== frameSyncId) {
-                return;
-            }
-            restoreChildScreenshotHosts();
-            return;
         } else if (event.data.type === 'PARAMEXT_UNDO_APPLY') {
             const targetFrameId = String(event.data.frameId || '').trim();
             if (!isTopFrame && targetFrameId && targetFrameId !== frameSyncId) {
@@ -7288,136 +7283,42 @@
     const pendingCrossFrameApplies = new Map();
     const pendingCrossFrameUndos = new Map();
     const pendingCrossFrameScrolls = new Map();
-    const pendingCrossFrameScreenshots = new Map();
-    let childScreenshotRestoreFn = null;
+    let capturePortClient = null;
 
-    function restoreChildScreenshotHosts() {
-        if (typeof childScreenshotRestoreFn === 'function') {
-            const fn = childScreenshotRestoreFn;
-            childScreenshotRestoreFn = null;
-            try { fn(); } catch (_) {}
-        }
-    }
-
-    function handleCrossFrameScreenshotReply(event) {
-        const data = event?.data;
-        if (!data || data.type !== 'paramext-openedu-screenshot-reply') return;
-        const requestId = String(data.requestId || '').trim();
-        if (!requestId) return;
-        const record = pendingCrossFrameScreenshots.get(requestId);
-        if (!record || record.settled) return;
-        if (!event.source || !record.sentWindows.has(event.source)) return;
-        record.settle(data);
-    }
-
-    function handleChildPrepareScreenshotRequest(event) {
-        const requestId = String(event?.data?.requestId || '').trim();
-        const reply = (payload) => {
-            if (!requestId || !event.source || typeof event.source.postMessage !== 'function') return;
+    function broadcastClosePopoversToChildFrames() {
+        if (!isTopFrame) return;
+        const frames = Array.from(document.querySelectorAll('iframe, frame'));
+        frames.forEach((frame) => {
             try {
-                event.source.postMessage(Object.assign({
-                    type: 'paramext-openedu-screenshot-reply',
-                    requestId,
-                    frameId: frameSyncId
-                }, payload), '*');
+                if (frame.contentWindow && typeof frame.contentWindow.postMessage === 'function') {
+                    frame.contentWindow.postMessage({ type: 'PARAMEXT_OPENEDU_CLOSE_POPOVERS' }, '*');
+                }
             } catch (_) {}
-        };
-        const reference = event?.data?.question || {
-            questionKey: event?.data?.questionKey || '',
-            domId: event?.data?.domId || '',
-            prompt: event?.data?.prompt || ''
-        };
-        let question = findQuestionByExactOrReference(iframeQuestionsCache, reference);
-        if (!question || !(locateQuestionBlock(question)?.isConnected)) {
-            iframeQuestionsCache = parseQuestions();
-            question = findQuestionByExactOrReference(iframeQuestionsCache, reference);
-        }
-        const block = question ? resolveScreenshotTargetElement(question, Boolean(event?.data?.isGroupedBlanks)) : null;
-        if (!(block instanceof HTMLElement) || !block.isConnected || typeof block.getBoundingClientRect !== 'function') {
-            reply({ ok: false, reason: 'missing_target' });
-            return;
-        }
-        if (window.MoodushScreenshot && typeof window.MoodushScreenshot.hideMoodushHosts === 'function') {
-            restoreChildScreenshotHosts();
-            childScreenshotRestoreFn = window.MoodushScreenshot.hideMoodushHosts(document);
-        }
-        const r = block.getBoundingClientRect();
-        reply({
-            ok: true,
-            rect: {
-                left: Number(r.left || 0),
-                top: Number(r.top || 0),
-                width: Number(r.width || 0),
-                height: Number(r.height || 0)
-            }
         });
     }
 
-    async function handleTopCaptureIframeScreenshotRequest(event) {
-        const requestId = String(event?.data?.requestId || '').trim();
-        const reply = (payload) => {
-            if (!requestId || !event.source || typeof event.source.postMessage !== 'function') return;
-            try {
-                event.source.postMessage(Object.assign({
-                    type: 'paramext-openedu-screenshot-reply',
-                    requestId,
-                    frameId: frameSyncId
-                }, payload), '*');
-            } catch (_) {}
-        };
-        const frameId = String(event?.data?.frameId || '').trim();
-        const frames = Array.from(document.querySelectorAll('iframe, frame'));
-        const matchedFrame = frames.find((f) => {
-            try { return f.contentWindow === event.source; } catch (_) { return false; }
-        }) || findIframeElementForFrameId(frameId);
-        if (!matchedFrame || typeof matchedFrame.getBoundingClientRect !== 'function') {
-            reply({ ok: false, error: 'missing_iframe' });
-            return;
-        }
-        const restoreTop = (window.MoodushScreenshot && typeof window.MoodushScreenshot.hideMoodushHosts === 'function')
-            ? window.MoodushScreenshot.hideMoodushHosts(document)
-            : null;
-        try {
-            await new Promise((r) => {
-                if (typeof window.requestAnimationFrame === 'function') {
-                    window.requestAnimationFrame(() => window.requestAnimationFrame(r));
-                } else {
-                    setTimeout(r, 32);
-                }
-            });
-            const captureRes = await new Promise((resolve) => {
-                if (!chrome?.runtime?.sendMessage) {
-                    resolve({ ok: false, error: 'runtime_unavailable' });
-                    return;
-                }
-                chrome.runtime.sendMessage({ type: 'MOODUSH_CAPTURE_VISIBLE_TAB' }, (resp) => {
-                    if (chrome.runtime?.lastError) {
-                        resolve({ ok: false, error: chrome.runtime.lastError.message || 'capture_failed' });
-                        return;
-                    }
-                    resolve(resp || { ok: false, error: 'empty_response' });
-                });
-            });
-            const iframeRect = matchedFrame.getBoundingClientRect();
-            reply({
-                ok: Boolean(captureRes && captureRes.ok === true && captureRes.dataUrl),
-                dataUrl: captureRes?.dataUrl || '',
-                error: captureRes?.error || '',
-                iframeRect: {
-                    left: Number(iframeRect.left || 0),
-                    top: Number(iframeRect.top || 0),
-                    width: Number(iframeRect.width || 0),
-                    height: Number(iframeRect.height || 0)
-                },
-                viewport: {
-                    width: Math.max(1, Number(window.innerWidth) || 1280),
-                    height: Math.max(1, Number(window.innerHeight) || 800)
-                },
-                devicePixelRatio: Number(window.devicePixelRatio) || 1
-            });
-        } finally {
-            if (typeof restoreTop === 'function') restoreTop();
-        }
+    function installCrossDocumentPopoverCloseBridge() {
+        if (!isTopFrame) return;
+        document.addEventListener('pointerdown', (event) => {
+            if (!isOpeneduPlatformEnabled()) return;
+            const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+            const insideMooDuSh = path.some((node) => (
+                node && typeof node.getAttribute === 'function'
+                && (node.hasAttribute('data-moodush-host') || node.hasAttribute('data-moodush-inline-host'))
+            ));
+            if (insideMooDuSh) return;
+            broadcastClosePopoversToChildFrames();
+        }, true);
+        document.addEventListener('keydown', (event) => {
+            if (!isOpeneduPlatformEnabled()) return;
+            if (event.key !== 'Escape' || event.repeat || event.isComposing) return;
+            const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+            const inEditable = path.some((node) => node?.matches?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])'));
+            if (inEditable) return;
+            const openDlg = document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]');
+            if (openDlg && !openDlg.closest('[data-moodush-host]')) return;
+            broadcastClosePopoversToChildFrames();
+        }, true);
     }
 
     function handleCrossFrameScrollResult(event) {
@@ -10179,11 +10080,12 @@
         return null;
     }
 
-    function scrollViewportYToTopOffset(referenceElement, targetYInViewport, topOffset, docRef) {
+    function scrollViewportYToTopOffset(referenceElement, targetYInViewport, topOffset, docRef, scrollOpts) {
         const doc = docRef || referenceElement?.ownerDocument || document;
         const win = doc.defaultView || window;
         const offset = Number.isFinite(Number(topOffset)) ? Number(topOffset) : SCROLL_TOP_OFFSET_PX;
-        const behavior = prefersReducedMotion(doc) ? 'auto' : 'smooth';
+        const instant = Boolean(scrollOpts && scrollOpts.instant === true);
+        const behavior = instant ? 'instant' : (prefersReducedMotion(doc) ? 'auto' : 'smooth');
         const ancestor = referenceElement ? findNearestScrollableAncestor(referenceElement) : null;
 
         if (ancestor) {
@@ -10192,7 +10094,9 @@
                 : { top: 0 };
             const currentTop = Number(ancestor.scrollTop) || 0;
             const nextTop = Math.max(0, Math.round(currentTop + (Number(targetYInViewport) - Number(containerRect.top || 0)) - offset));
-            if (typeof ancestor.scrollTo === 'function') {
+            if (instant) {
+                ancestor.scrollTop = nextTop;
+            } else if (typeof ancestor.scrollTo === 'function') {
                 try {
                     ancestor.scrollTo({ top: nextTop, behavior });
                 } catch (_) {
@@ -10212,6 +10116,19 @@
             ?? 0
         ) || 0;
         const nextY = Math.max(0, Math.round(currentY + Number(targetYInViewport) - offset));
+        if (instant) {
+            if (win && typeof win.scrollTo === 'function') {
+                try {
+                    win.scrollTo({ top: nextY, behavior: 'instant' });
+                } catch (_) {
+                    try { win.scrollTo(0, nextY); } catch (__) {}
+                }
+            }
+            if (scrollingEl) {
+                scrollingEl.scrollTop = nextY;
+            }
+            return true;
+        }
         if (win && typeof win.scrollTo === 'function') {
             try {
                 win.scrollTo({ top: nextY, behavior });
@@ -12421,11 +12338,15 @@
             shadowStickUI.setHotkeyHint(settings?.openedu?.stickHotkey || 'Alt+KeyS');
         }
         if (typeof shadowStickUI.setDisplayMode === 'function') {
+            const prevDisplayMode = shadowStickUI.getDisplayMode?.() || 'sidebar';
             const nextDisplayMode = settings?.openedu?.displayMode === 'popover' ? 'popover' : 'sidebar';
+            if (prevDisplayMode !== nextDisplayMode && isTopFrame) {
+                broadcastClosePopoversToChildFrames();
+            }
             shadowStickUI.setDisplayMode(nextDisplayMode);
         }
         if (typeof shadowStickUI.setScreenshotButtonEnabled === 'function') {
-            shadowStickUI.setScreenshotButtonEnabled(Boolean(settings?.openedu?.screenshotButtonEnabled));
+            shadowStickUI.setScreenshotButtonEnabled(settings?.openedu?.screenshotButtonEnabled === true);
         }
     }
 
@@ -12478,18 +12399,111 @@
         };
     }
 
-    function resolveScreenshotTargetElement(question, preferGroupContainer) {
-        const block = locateQuestionBlock(question);
-        if (!(block instanceof HTMLElement) || !block.isConnected) return null;
-        if (preferGroupContainer) {
-            const container = block.closest(PROBLEM_BOUNDARY_SELECTOR)
-                || block.closest('.inline-optionresponse, .inline-input-task')
-                || block;
-            if (container instanceof HTMLElement && container.isConnected) {
-                return container;
-            }
+    function unionRects(rects) {
+        let minL = Infinity;
+        let minT = Infinity;
+        let maxR = -Infinity;
+        let maxB = -Infinity;
+        rects.forEach((r) => {
+            if (!r) return;
+            const w = Number(r.width || 0);
+            const h = Number(r.height || 0);
+            if (w <= 0 || h <= 0) return;
+            const l = Number(r.left || 0);
+            const t = Number(r.top || 0);
+            if (l < minL) minL = l;
+            if (t < minT) minT = t;
+            if (l + w > maxR) maxR = l + w;
+            if (t + h > maxB) maxB = t + h;
+        });
+        if (!Number.isFinite(minL) || !Number.isFinite(minT) || maxR <= minL || maxB <= minT) {
+            return null;
         }
-        return block;
+        return {
+            left: minL,
+            top: minT,
+            width: maxR - minL,
+            height: maxB - minT
+        };
+    }
+
+    function measureSemanticQuestionRect(question, preferGroupContainer) {
+        const block = locateQuestionBlock(question);
+        if (!(block instanceof HTMLElement) || !block.isConnected || typeof block.getBoundingClientRect !== 'function') {
+            return null;
+        }
+        const blockRect = block.getBoundingClientRect();
+        const problemRoot = block.closest(PROBLEM_BOUNDARY_SELECTOR)
+            || block.closest('.inline-optionresponse, .inline-input-task')
+            || null;
+
+        const isExcludedChild = (el) => (
+            !(el instanceof HTMLElement)
+            || !el.isConnected
+            || el.hasAttribute('data-moodush-host')
+            || el.hasAttribute('data-moodush-inline-host')
+            || Boolean(el.closest('[data-moodush-host], [data-moodush-inline-host], .action, .problem-action-buttons-wrapper, .problem-progress, .submission-feedback, .notification'))
+        );
+
+        const rects = [blockRect];
+
+        if (problemRoot instanceof HTMLElement && problemRoot.isConnected) {
+            const responseCount = problemRoot.querySelectorAll('.wrapper-problem-response, fieldset').length;
+            const singleProblemScope = Boolean(preferGroupContainer || responseCount <= 1);
+            if (singleProblemScope) {
+                const contentNodes = Array.from(problemRoot.children).filter((ch) => !isExcludedChild(ch));
+                if (contentNodes.length > 0) {
+                    contentNodes.forEach((ch) => {
+                        if (typeof ch.getBoundingClientRect === 'function') {
+                            rects.push(ch.getBoundingClientRect());
+                        }
+                    });
+                } else {
+                    rects.push(problemRoot.getBoundingClientRect());
+                }
+            } else {
+                // Multi-question problem: include promptElement and immediately preceding non-input intro sibling(s)
+                const promptEl = (question?.promptElement instanceof HTMLElement && question.promptElement.isConnected)
+                    ? question.promptElement
+                    : resolveQuestionPromptElement(block, question?.prompt || '', question?.visualRoot || problemRoot);
+                if (promptEl instanceof HTMLElement && promptEl.isConnected && problemRoot.contains(promptEl) && !isExcludedChild(promptEl)) {
+                    rects.push(promptEl.getBoundingClientRect());
+                }
+                const wrapper = block.closest('.wrapper-problem-response') || block;
+                let prev = wrapper.previousElementSibling;
+                let hops = 0;
+                while (prev && hops < 3) {
+                    hops += 1;
+                    if (isExcludedChild(prev) || prev.querySelector('input, select, textarea, fieldset, .wrapper-problem-response')) {
+                        break;
+                    }
+                    const tag = String(prev.tagName || '').toLowerCase();
+                    if (/^(p|h[1-6]|div|label|legend|blockquote|pre)$/.test(tag) && collapseWhitespace(prev.textContent || '').length > 0) {
+                        rects.push(prev.getBoundingClientRect());
+                    }
+                    prev = prev.previousElementSibling;
+                }
+            }
+        } else if (question?.promptElement instanceof HTMLElement && question.promptElement.isConnected && !isExcludedChild(question.promptElement)) {
+            rects.push(question.promptElement.getBoundingClientRect());
+        }
+
+        const combined = unionRects(rects);
+        return {
+            element: problemRoot && (preferGroupContainer || problemRoot.querySelectorAll('.wrapper-problem-response, fieldset').length <= 1) ? problemRoot : block,
+            block,
+            rect: combined || {
+                left: Number(blockRect.left || 0),
+                top: Number(blockRect.top || 0),
+                width: Number(blockRect.width || 0),
+                height: Number(blockRect.height || 0)
+            }
+        };
+    }
+
+    function resolveScreenshotTargetElement(question, preferGroupContainer) {
+        const measured = measureSemanticQuestionRect(question, preferGroupContainer);
+        return measured ? measured.element : null;
     }
 
     function resolveGroupedInlineTriggerPlacement(members) {
@@ -12549,9 +12563,137 @@
         return { anchorEl: problemRoot, placement: 'prepend', referenceNode: null };
     }
 
-    async function requestQuestionScreenshot(ref) {
+    function resolveQuestionForCaptureRpc(questionRef) {
+        const ref = questionRef && typeof questionRef === 'object' ? questionRef : {};
+        const pool = isTopFrame ? topFrameLocalQuestions : iframeQuestionsCache;
+        let question = findQuestionByExactOrReference(pool, ref);
+        if (!question || !(locateQuestionBlock(question)?.isConnected)) {
+            const fresh = parseQuestions();
+            if (!isTopFrame && fresh.length > 0) iframeQuestionsCache = fresh;
+            question = findQuestionByExactOrReference(fresh, ref);
+        }
+        return question || null;
+    }
+
+    function ensureCapturePortClient() {
+        if (capturePortClient) {
+            capturePortClient.connect();
+            return capturePortClient;
+        }
         const screenshotApi = window.MoodushScreenshot;
-        if (!screenshotApi || typeof screenshotApi.captureQuestionScreenshot !== 'function') {
+        if (!screenshotApi || typeof screenshotApi.createCapturePortClient !== 'function') {
+            return null;
+        }
+        capturePortClient = screenshotApi.createCapturePortClient({
+            document,
+            window,
+            platform: 'openedu',
+            frameSyncId,
+            rpcHandlers: {
+                async PREPARE_LOCAL_TARGET(payload) {
+                    const question = resolveQuestionForCaptureRpc(payload?.questionRef);
+                    if (!question) return { ok: false, reason: 'missing_target', message: 'Вопрос не найден на экране' };
+                    const isGrouped = payload?.isGroupedBlanks === true;
+                    let measured = measureSemanticQuestionRect(question, isGrouped);
+                    if (!measured || !measured.rect) {
+                        return { ok: false, reason: 'missing_target', message: 'Вопрос не найден на экране' };
+                    }
+                    const stickyTop = screenshotApi.measureStickyHeaderHeight(document, window);
+                    const vh = Math.max(200, Number(window.innerHeight) || 768);
+                    const topMargin = Math.max(stickyTop + 12, Math.min(SCROLL_TOP_OFFSET_PX, Math.round(vh * 0.16)));
+                    const clipped = measured.rect.top < stickyTop + 8 || (measured.rect.top + measured.rect.height) > vh - 12;
+                    if (clipped) {
+                        scrollViewportYToTopOffset(measured.block || measured.element, measured.rect.top, topMargin, document, { instant: true });
+                        await screenshotApi.waitTwoFrames(window);
+                        measured = measureSemanticQuestionRect(question, isGrouped) || measured;
+                    }
+                    return {
+                        ok: true,
+                        rect: measured.rect,
+                        stickyTop,
+                        viewport: {
+                            width: Math.max(1, Number(window.innerWidth) || 1280),
+                            height: Math.max(1, Number(window.innerHeight) || 800)
+                        },
+                        dpr: Number(window.devicePixelRatio) > 0 ? Number(window.devicePixelRatio) : 1
+                    };
+                },
+                async PREPARE_CHILD_TARGET(payload) {
+                    const question = resolveQuestionForCaptureRpc(payload?.questionRef);
+                    if (!question) return { ok: false, reason: 'missing_target', message: 'Вопрос не найден на экране' };
+                    const isGrouped = payload?.isGroupedBlanks === true;
+                    let measured = measureSemanticQuestionRect(question, isGrouped);
+                    if (!measured || !measured.rect) {
+                        return { ok: false, reason: 'missing_target', message: 'Вопрос не найден на экране' };
+                    }
+                    const hasInternalScroll = Boolean(findNearestScrollableAncestor(measured.block || measured.element)) || hasInternalDocumentScroll(document);
+                    if (hasInternalScroll) {
+                        const vh = Math.max(200, Number(window.innerHeight) || 768);
+                        if (measured.rect.top < 12 || (measured.rect.top + measured.rect.height) > vh - 12) {
+                            scrollViewportYToTopOffset(measured.block || measured.element, measured.rect.top, SCROLL_TOP_OFFSET_PX, document, { instant: true });
+                            await screenshotApi.waitTwoFrames(window);
+                            measured = measureSemanticQuestionRect(question, isGrouped) || measured;
+                        }
+                    }
+                    return { ok: true, rect: measured.rect };
+                },
+                async REMEASURE_CHILD_TARGET(payload) {
+                    const question = resolveQuestionForCaptureRpc(payload?.questionRef);
+                    if (!question) return { ok: false, reason: 'missing_target' };
+                    const measured = measureSemanticQuestionRect(question, payload?.isGroupedBlanks === true);
+                    if (!measured || !measured.rect) return { ok: false, reason: 'missing_target' };
+                    return { ok: true, rect: measured.rect };
+                },
+                async ALIGN_IFRAME_TARGET(payload) {
+                    if (!isTopFrame) return { ok: false, reason: 'not_top_frame' };
+                    const targetFrameSyncId = String(payload?.targetFrameSyncId || '').trim();
+                    const matchedFrame = findIframeElementForFrameId(targetFrameSyncId);
+                    if (!matchedFrame || typeof matchedFrame.getBoundingClientRect !== 'function') {
+                        return { ok: false, reason: 'iframe_not_found' };
+                    }
+                    const childRect = payload?.childRect && typeof payload.childRect === 'object' ? payload.childRect : { top: 0, height: 0 };
+                    const stickyTop = screenshotApi.measureStickyHeaderHeight(document, window);
+                    const vh = Math.max(200, Number(window.innerHeight) || 768);
+                    const topMargin = Math.max(stickyTop + 12, Math.min(SCROLL_TOP_OFFSET_PX, Math.round(vh * 0.16)));
+
+                    let iframeRect = matchedFrame.getBoundingClientRect();
+                    const absTop = Number(iframeRect.top || 0) + Number(childRect.top || 0);
+                    const absBottom = absTop + Math.max(0, Number(childRect.height || 0));
+                    if (absTop < stickyTop + 8 || absBottom > vh - 12) {
+                        scrollViewportYToTopOffset(matchedFrame, absTop, topMargin, document, { instant: true });
+                        await screenshotApi.waitTwoFrames(window);
+                        iframeRect = matchedFrame.getBoundingClientRect();
+                    }
+                    return {
+                        ok: true,
+                        stickyTop,
+                        iframeRect: {
+                            left: Number(iframeRect.left || 0),
+                            top: Number(iframeRect.top || 0),
+                            width: Number(iframeRect.width || 0),
+                            height: Number(iframeRect.height || 0)
+                        },
+                        viewport: {
+                            width: Math.max(1, Number(window.innerWidth) || 1280),
+                            height: Math.max(1, Number(window.innerHeight) || 800)
+                        },
+                        dpr: Number(window.devicePixelRatio) > 0 ? Number(window.devicePixelRatio) : 1
+                    };
+                }
+            }
+        });
+        return capturePortClient;
+    }
+
+    async function requestQuestionScreenshot(ref) {
+        if (!ref || ref.isTrusted !== true) {
+            return { ok: false, reason: 'untrusted_event', message: 'Скриншот доступен только по клику пользователя' };
+        }
+        if (settings?.openedu?.screenshotButtonEnabled !== true) {
+            return { ok: false, reason: 'not_opted_in', message: 'Кнопка скриншота отключена в настройках' };
+        }
+        const client = ensureCapturePortClient();
+        if (!client) {
             return { ok: false, reason: 'module_unavailable', message: 'Скриншот недоступен' };
         }
         const groupedRec = ref?.questionId ? shadowGroupedModelsById.get(String(ref.questionId)) : null;
@@ -12560,151 +12702,20 @@
             return { ok: false, reason: 'question_not_found', message: 'Вопрос не найден' };
         }
         const isGrouped = Boolean(groupedRec || ref?.normalizedQuestion?.isGroupedBlanks);
-
-        // Case 1: Top frame capturing a question inside a cross-origin iframe
-        if (isTopFrame && question.fromIframe) {
-            const targetFrameId = String(question.frameId || '').trim();
-            const matchedFrame = findIframeElementForFrameId(targetFrameId);
-            if (!matchedFrame || !matchedFrame.contentWindow) {
-                return { ok: false, reason: 'iframe_not_found', message: 'Не удалось найти фрейм вопроса' };
+        const target = {
+            mode: (isTopFrame && question.fromIframe) ? 'child_frame' : 'local',
+            targetFrameSyncId: (isTopFrame && question.fromIframe) ? String(question.frameId || '') : frameSyncId,
+            isGroupedBlanks: isGrouped,
+            questionRef: {
+                questionKey: question.questionKey,
+                domId: question.domId,
+                prompt: question.prompt,
+                options: Array.isArray(question.options) ? question.options : []
             }
-            const requestId = 'shot_prep_' + frameSyncId + '_' + (++crossFrameApplySeq) + '_' + Date.now();
-            const sentWindows = new Set([matchedFrame.contentWindow]);
-            const prepRes = await new Promise((resolve) => {
-                const record = {
-                    requestId,
-                    sentWindows,
-                    settled: false,
-                    timerId: null,
-                    settle(data) {
-                        if (this.settled) return;
-                        this.settled = true;
-                        if (this.timerId) clearTimeout(this.timerId);
-                        pendingCrossFrameScreenshots.delete(requestId);
-                        resolve(data || { ok: false });
-                    }
-                };
-                record.timerId = setTimeout(() => record.settle({ ok: false, reason: 'timeout' }), 1800);
-                pendingCrossFrameScreenshots.set(requestId, record);
-                try {
-                    matchedFrame.contentWindow.postMessage({
-                        type: 'PARAMEXT_OPENEDU_PREPARE_SCREENSHOT',
-                        requestId,
-                        frameId: targetFrameId,
-                        isGroupedBlanks: isGrouped,
-                        question: {
-                            questionKey: question.questionKey,
-                            domId: question.domId,
-                            prompt: question.prompt,
-                            options: Array.isArray(question.options) ? question.options : []
-                        }
-                    }, '*');
-                } catch (_) {
-                    record.settle({ ok: false, reason: 'post_failed' });
-                }
-            });
-            const finishChild = () => {
-                try {
-                    matchedFrame.contentWindow?.postMessage({
-                        type: 'PARAMEXT_OPENEDU_FINISH_SCREENSHOT',
-                        frameId: targetFrameId
-                    }, '*');
-                } catch (_) {}
-            };
-            if (!prepRes || prepRes.ok !== true || !prepRes.rect) {
-                finishChild();
-                return { ok: false, reason: prepRes?.reason || 'missing_target', message: 'Вопрос не найден на экране' };
-            }
-            const iframeRect = matchedFrame.getBoundingClientRect();
-            const absTop = Number(iframeRect.top || 0) + Number(prepRes.rect.top || 0);
-            const vh = Math.max(200, Number(window.innerHeight) || 768);
-            if (absTop < 12 || absTop + Number(prepRes.rect.height || 0) > vh - 12) {
-                scrollViewportYToTopOffset(matchedFrame, absTop, SCROLL_TOP_OFFSET_PX, document);
-            }
-            return screenshotApi.captureQuestionScreenshot({
-                rect: prepRes.rect,
-                iframeElement: matchedFrame,
-                document,
-                window,
-                onAfterRestore: finishChild
-            });
-        }
-
-        // Case 2: Child iframe capturing a question directly (e.g. popover mode inside iframe)
-        if (!isTopFrame) {
-            const targetEl = resolveScreenshotTargetElement(question, isGrouped);
-            if (!targetEl) {
-                return { ok: false, reason: 'missing_target', message: 'Вопрос не найден на экране' };
-            }
-            const r = targetEl.getBoundingClientRect();
-            const childRect = {
-                left: Number(r.left || 0),
-                top: Number(r.top || 0),
-                width: Number(r.width || 0),
-                height: Number(r.height || 0)
-            };
-            const restoreChild = screenshotApi.hideMoodushHosts(document);
-            let topCapture = null;
-            try {
-                const requestId = 'shot_top_' + frameSyncId + '_' + (++crossFrameApplySeq) + '_' + Date.now();
-                topCapture = await new Promise((resolve) => {
-                    const record = {
-                        requestId,
-                        sentWindows: new Set([window.top]),
-                        settled: false,
-                        timerId: null,
-                        settle(data) {
-                            if (this.settled) return;
-                            this.settled = true;
-                            if (this.timerId) clearTimeout(this.timerId);
-                            pendingCrossFrameScreenshots.delete(requestId);
-                            resolve(data || { ok: false });
-                        }
-                    };
-                    record.timerId = setTimeout(() => record.settle({ ok: false, reason: 'timeout' }), 3000);
-                    pendingCrossFrameScreenshots.set(requestId, record);
-                    try {
-                        window.top.postMessage({
-                            type: 'PARAMEXT_OPENEDU_CAPTURE_IFRAME_SCREENSHOT',
-                            requestId,
-                            frameId: frameSyncId
-                        }, '*');
-                    } catch (_) {
-                        record.settle({ ok: false, reason: 'post_failed' });
-                    }
-                });
-            } finally {
-                restoreChild();
-            }
-            if (!topCapture || topCapture.ok !== true || !topCapture.dataUrl) {
-                return { ok: false, reason: topCapture?.error || 'capture_failed', message: 'Не удалось снять экран вкладки' };
-            }
-            const combinedRect = {
-                left: Number(topCapture.iframeRect?.left || 0) + childRect.left,
-                top: Number(topCapture.iframeRect?.top || 0) + childRect.top,
-                width: childRect.width,
-                height: childRect.height
-            };
-            return screenshotApi.captureQuestionScreenshot({
-                rect: combinedRect,
-                viewport: topCapture.viewport,
-                devicePixelRatio: topCapture.devicePixelRatio,
-                document,
-                window,
-                skipScroll: true,
-                captureVisibleTabFn: () => Promise.resolve({ ok: true, dataUrl: topCapture.dataUrl })
-            });
-        }
-
-        // Case 3: Top frame local question
-        const targetEl = resolveScreenshotTargetElement(question, isGrouped);
-        if (!targetEl) {
-            return { ok: false, reason: 'missing_target', message: 'Вопрос не найден на экране' };
-        }
-        return screenshotApi.captureQuestionScreenshot({
-            targetElement: targetEl,
-            document,
-            window
+        };
+        return client.captureQuestionViaPort({
+            target,
+            isTrusted: true
         });
     }
 
@@ -12849,7 +12860,7 @@
             subtitle: 'OpenEdu',
             theme: settings?.ui?.theme || 'auto',
             displayMode: settings?.openedu?.displayMode === 'popover' ? 'popover' : 'sidebar',
-            screenshotButtonEnabled: Boolean(settings?.openedu?.screenshotButtonEnabled),
+            screenshotButtonEnabled: settings?.openedu?.screenshotButtonEnabled === true,
             showFallbackStats: settings?.openedu?.showFallbackStats !== false,
             showRestorePill: false,
             hotkeyHint: settings?.openedu?.stickHotkey || 'Alt+KeyS',
@@ -13516,6 +13527,7 @@
                     instanceKey: member.model.instanceKey,
                     domId: member.model.domId,
                     frameId: member.model.frameId,
+                    alreadyMatchesVerified: member.model.alreadyMatchesVerified,
                     canApplyEmpty: member.model.canApplyEmpty,
                     canReplaceFilled: member.model.canReplaceFilled,
                     stateSignature: member.model.stateSignature,
@@ -15777,6 +15789,9 @@
         if (shadowStickUI) {
             shadowStickUI.setHidden(true);
         }
+        if (capturePortClient) {
+            capturePortClient.disconnect();
+        }
         applyWandsVisibilityToDocument(document, false);
     }
 
@@ -15800,11 +15815,14 @@
             }
 
             ensureStickUi();
+            ensureCapturePortClient();
             setWandsHidden(wandsHidden, false);
             installKeyboardToggle();
+            installCrossDocumentPopoverCloseBridge();
             installPageMonitors();
             scheduleBootstrapSyncs();
         } else {
+            ensureCapturePortClient();
             syncShadowStickPreferences();
             setWandsHidden(wandsHidden, false);
         }
@@ -15860,6 +15878,19 @@
                 if (typeof sendResponse === 'function') {
                     sendResponse({ ok: enabled });
                 }
+                return;
+            }
+            if (message.type === 'SETTINGS_UPDATED') {
+                reloadSettingsAndApply('runtime_message', null).then(() => {
+                    if (typeof sendResponse === 'function') {
+                        sendResponse({ ok: true });
+                    }
+                }, () => {
+                    if (typeof sendResponse === 'function') {
+                        sendResponse({ ok: false });
+                    }
+                });
+                return true;
             }
         });
     }
@@ -15897,6 +15928,65 @@
 
     let storageSyncSeq = 0;
 
+    async function reloadSettingsAndApply(reason, rawNewHint) {
+        const seq = ++storageSyncSeq;
+        const previousSettings = settings;
+        const wasEnabled = previousSettings?.platforms?.openedu?.enabled !== false;
+        const rawNew = rawNewHint && typeof rawNewHint === 'object' ? rawNewHint : null;
+        const syncDisabled = Boolean(rawNew && rawNew.platforms?.openedu?.enabled === false);
+        const syncBackendChanged = Boolean(rawNew && (
+            String(previousSettings?.backend?.openedu?.apiBaseUrl || '') !== String(rawNew?.backend?.openedu?.apiBaseUrl || '')
+            || String(previousSettings?.backend?.openedu?.apiToken || '') !== String(rawNew?.backend?.openedu?.apiToken || '')
+            || String(previousSettings?.openedu?.backendVersion || 'v2') !== String(rawNew?.openedu?.backendVersion || 'v2')
+        ));
+
+        if (syncBackendChanged) {
+            resetConnectionState('backend_settings_changed_sync');
+        }
+        if (syncDisabled) {
+            if (settings?.platforms?.openedu) {
+                settings.platforms.openedu.enabled = false;
+            }
+            deactivateOpeneduRuntime();
+        }
+
+        const loaded = await window.ParamExtSettings.getSettings();
+        if (seq !== storageSyncSeq) {
+            // Superseded by a newer settings update; never reactivate from stale load.
+            return;
+        }
+
+        settings = loaded;
+        const nowEnabled = isOpeneduPlatformEnabled();
+        const backendChanged = syncBackendChanged
+            || String(previousSettings?.backend?.openedu?.apiBaseUrl || '') !== String(settings?.backend?.openedu?.apiBaseUrl || '')
+            || String(previousSettings?.backend?.openedu?.apiToken || '') !== String(settings?.backend?.openedu?.apiToken || '')
+            || String(previousSettings?.openedu?.backendVersion || 'v2') !== String(settings?.openedu?.backendVersion || 'v2');
+        if (backendChanged && !syncBackendChanged) {
+            resetConnectionState('backend_settings_changed');
+        }
+
+        if (!nowEnabled) {
+            deactivateOpeneduRuntime();
+            return;
+        }
+
+        syncShadowStickPreferences();
+        if (!wasEnabled || !openeduBootstrapped) {
+            activateOpeneduRuntime();
+            return;
+        }
+
+        void window.ParamExtOpeneduRules?.start(settings?.backend?.openedu?.apiBaseUrl || window.ParamExtBuildConfig.openeduApiBaseUrl);
+        if (backendChanged) {
+            void syncShadowUpdateNotice();
+        }
+        clearSyncBlock();
+        consecutiveCycleFailures = 0;
+        cyclesStopped = false;
+        runStickCycle(true, { source: reason || 'settings', allowNetwork: true });
+    }
+
     function installStorageSync() {
         window.ParamExtOpeneduRules?.onChange(() => {
             if (!isOpeneduPlatformEnabled()) return;
@@ -15923,63 +16013,7 @@
                 return;
             }
 
-            // P0-2a: Synchronously invalidate runtime/connection BEFORE any await!
-            const seq = ++storageSyncSeq;
-            const previousSettings = settings;
-            const wasEnabled = previousSettings?.platforms?.openedu?.enabled !== false;
-            const rawNew = changes[storageKey]?.newValue;
-            const syncDisabled = Boolean(rawNew && rawNew.platforms?.openedu?.enabled === false);
-            const syncBackendChanged = Boolean(rawNew && (
-                String(previousSettings?.backend?.openedu?.apiBaseUrl || '') !== String(rawNew?.backend?.openedu?.apiBaseUrl || '')
-                || String(previousSettings?.backend?.openedu?.apiToken || '') !== String(rawNew?.backend?.openedu?.apiToken || '')
-                || String(previousSettings?.openedu?.backendVersion || 'v2') !== String(rawNew?.openedu?.backendVersion || 'v2')
-            ));
-
-            if (syncBackendChanged) {
-                resetConnectionState('backend_settings_changed_sync');
-            }
-            if (syncDisabled) {
-                if (settings?.platforms?.openedu) {
-                    settings.platforms.openedu.enabled = false;
-                }
-                deactivateOpeneduRuntime();
-            }
-
-            const loaded = await window.ParamExtSettings.getSettings();
-            if (seq !== storageSyncSeq) {
-                // Superseded by a newer storage change; never reactivate from stale load.
-                return;
-            }
-
-            settings = loaded;
-            const nowEnabled = isOpeneduPlatformEnabled();
-            const backendChanged = syncBackendChanged
-                || String(previousSettings?.backend?.openedu?.apiBaseUrl || '') !== String(settings?.backend?.openedu?.apiBaseUrl || '')
-                || String(previousSettings?.backend?.openedu?.apiToken || '') !== String(settings?.backend?.openedu?.apiToken || '')
-                || String(previousSettings?.openedu?.backendVersion || 'v2') !== String(settings?.openedu?.backendVersion || 'v2');
-            if (backendChanged && !syncBackendChanged) {
-                resetConnectionState('backend_settings_changed');
-            }
-
-            if (!nowEnabled) {
-                deactivateOpeneduRuntime();
-                return;
-            }
-
-            syncShadowStickPreferences();
-            if (!wasEnabled || !openeduBootstrapped) {
-                activateOpeneduRuntime();
-                return;
-            }
-
-            void window.ParamExtOpeneduRules?.start(settings?.backend?.openedu?.apiBaseUrl || window.ParamExtBuildConfig.openeduApiBaseUrl);
-            if (backendChanged) {
-                void syncShadowUpdateNotice();
-            }
-            clearSyncBlock();
-            consecutiveCycleFailures = 0;
-            cyclesStopped = false;
-            runStickCycle(true, { source: 'settings', allowNetwork: true });
+            await reloadSettingsAndApply('settings', changes[storageKey]?.newValue || null);
         });
     }
 

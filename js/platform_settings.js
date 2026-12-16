@@ -237,7 +237,7 @@
             if (moodle.providerMode === 'auto' || moodle.providerMode === 'moodush' || moodle.providerMode === 'syncshare') next.moodle.providerMode = moodle.providerMode;
             if (moodle.displayMode === 'popover' || moodle.displayMode === 'sidebar') next.moodle.displayMode = moodle.displayMode;
             if (Object.prototype.hasOwnProperty.call(moodle, 'collectEnabled')) next.moodle.collectEnabled = moodle.collectEnabled !== false;
-            if (Object.prototype.hasOwnProperty.call(moodle, 'screenshotButtonEnabled')) next.moodle.screenshotButtonEnabled = Boolean(moodle.screenshotButtonEnabled);
+            if (Object.prototype.hasOwnProperty.call(moodle, 'screenshotButtonEnabled')) next.moodle.screenshotButtonEnabled = moodle.screenshotButtonEnabled === true;
             next.moodle.wandHotkey = normalizeToggleHotkey(moodle.wandHotkey, next.moodle.wandHotkey);
             next.moodle.insertHotkey = normalizeHotkey(moodle.insertHotkey, next.moodle.insertHotkey);
             next.moodle.autoInsertOnLoad = moodle.autoInsertOnLoad !== false;
@@ -250,7 +250,7 @@
             const openedu = source.openedu;
             if (openedu.mode === 'stick' || openedu.mode === 'assist' || openedu.mode === 'autoSolve') next.openedu.mode = openedu.mode;
             if (openedu.displayMode === 'sidebar' || openedu.displayMode === 'popover') next.openedu.displayMode = openedu.displayMode;
-            if (Object.prototype.hasOwnProperty.call(openedu, 'screenshotButtonEnabled')) next.openedu.screenshotButtonEnabled = Boolean(openedu.screenshotButtonEnabled);
+            if (Object.prototype.hasOwnProperty.call(openedu, 'screenshotButtonEnabled')) next.openedu.screenshotButtonEnabled = openedu.screenshotButtonEnabled === true;
             if (openedu.backendVersion === 'v1' || openedu.backendVersion === 'v2') next.openedu.backendVersion = openedu.backendVersion;
             next.openedu.stickHotkey = normalizeToggleHotkey(openedu.stickHotkey, next.openedu.stickHotkey);
             const rawCollapsedMode = openedu.collapsedMode ?? openedu.stickCollapsedMode ?? source.stickCollapsedMode;

@@ -325,6 +325,13 @@ a:focus-visible {
         transition-duration: 0.01ms !important;
     }
 }
+/* Guaranteed screenshot capture suppression (declared after :host { all: initial !important }) */
+:host([data-moodush-capturing="true"]) {
+    display: none !important;
+    visibility: hidden !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+}
 /* @shared-tokens-end */
 
 /* @inline-trigger-start */
@@ -443,6 +450,15 @@ a:focus-visible {
 
 .ms-inline-trigger[data-tone="neutral"] .ms-inline-trigger__count {
     display: none;
+}
+
+/* Screenshot capture suppression (beats :host([data-moodush-inline-host]) in Chromium Shadow DOM) */
+:host([data-moodush-capturing="true"]),
+:host([data-moodush-inline-host][data-moodush-capturing="true"]) {
+    display: none !important;
+    visibility: hidden !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
 }
 /* @inline-trigger-end */
 
@@ -2699,7 +2715,7 @@ a:focus-visible {
 
         let destroyed = false;
         let displayMode = DISPLAY_MODES.includes(opts.displayMode) ? opts.displayMode : 'sidebar';
-        let screenshotButtonEnabled = Boolean(opts.screenshotButtonEnabled);
+        let screenshotButtonEnabled = opts.screenshotButtonEnabled === true;
         let isOpen = displayMode === 'popover' ? false : Boolean(opts.initialOpen);
         let isHidden = Boolean(opts.initialHidden);
         let themePreference = THEME_MODES.includes(opts.theme) ? opts.theme : 'auto';
@@ -2835,6 +2851,7 @@ a:focus-visible {
         let popoverShowMoreBtn = null;
         let popoverErrorEl = null;
         let liveRegionEl = null;
+        let sidebarBuilt = false;
 
         let healObserver = null;
         let mediaQueryList = null;
@@ -3243,36 +3260,6 @@ a:focus-visible {
             });
             layerEl.appendChild(backdropEl);
 
-            // Collapsed 3-4px stealth vertical edge strip
-            toggleBtn = doc.createElement('button');
-            toggleBtn.type = 'button';
-            toggleBtn.className = 'ms-toggle';
-            toggleBtn.setAttribute('data-testid', 'stick-toggle');
-            toggleBtn.setAttribute('aria-controls', instanceId + '-panel');
-            toggleBtn.setAttribute('aria-expanded', String(isOpen));
-            toggleBtn.setAttribute('aria-label', 'Открыть панель ответов');
-
-            toggleIconWrap = doc.createElement('span');
-            toggleIconWrap.className = 'ms-toggle__icon';
-            toggleIconWrap.appendChild(createSvgIcon(doc, 'wand'));
-
-            toggleStatusDot = doc.createElement('span');
-            toggleStatusDot.className = 'ms-toggle__status-dot';
-            toggleStatusDot.setAttribute('aria-hidden', 'true');
-
-            toggleBadge = doc.createElement('span');
-            toggleBadge.className = 'ms-toggle__badge';
-            toggleBadge.setAttribute('data-testid', 'stick-toggle-badge');
-            toggleBadge.textContent = '';
-
-            toggleBtn.appendChild(toggleIconWrap);
-            toggleBtn.appendChild(toggleStatusDot);
-            toggleBtn.appendChild(toggleBadge);
-            toggleBtn.addEventListener('click', () => {
-                togglePanel();
-            });
-            layerEl.appendChild(toggleBtn);
-
             // Optional restore pill (data-visible="false" by default in exam-stealth mode)
             restorePillBtn = doc.createElement('button');
             restorePillBtn.type = 'button';
@@ -3295,434 +3282,6 @@ a:focus-visible {
                 }
             });
             layerEl.appendChild(restorePillBtn);
-
-            // Main Quiet Sheet Panel
-            panelEl = doc.createElement('section');
-            panelEl.id = instanceId + '-panel';
-            panelEl.className = 'ms-panel';
-            panelEl.setAttribute('role', 'dialog');
-            panelEl.setAttribute('aria-modal', 'false');
-            panelEl.setAttribute('aria-label', 'Ответы');
-            panelEl.setAttribute('data-testid', 'stick-panel');
-            panelEl.setAttribute('data-open', String(isOpen));
-            panelEl.setAttribute('data-hidden', String(isHidden));
-
-            const sheetHandle = doc.createElement('div');
-            sheetHandle.className = 'ms-panel__sheet-handle';
-            sheetHandle.setAttribute('aria-hidden', 'true');
-            panelEl.appendChild(sheetHandle);
-
-            // Compact 40px Single-Row Header: "Ответы 4/5" + "Применить всё" + Search + "–"
-            const headerEl = doc.createElement('header');
-            headerEl.className = 'ms-header';
-
-            const headerLeft = doc.createElement('div');
-            headerLeft.className = 'ms-header__left';
-
-            const titleEl = doc.createElement('h2');
-            titleEl.className = 'ms-header__title';
-            titleEl.textContent = 'Ответы';
-
-            headerCountEl = doc.createElement('span');
-            headerCountEl.className = 'ms-header__count';
-            headerCountEl.setAttribute('data-testid', 'header-count');
-            headerCountEl.textContent = '';
-
-            headerLeft.appendChild(titleEl);
-            headerLeft.appendChild(headerCountEl);
-
-            headerActionsEl = doc.createElement('div');
-            headerActionsEl.className = 'ms-header__actions';
-
-            headerBulkRowEl = doc.createElement('div');
-            headerBulkRowEl.className = 'ms-header-bulk-row';
-            headerBulkRowEl.setAttribute('data-testid', 'header-bulk-row');
-            headerBulkRowEl.setAttribute('data-visible', 'false');
-
-            applyAllBtn = doc.createElement('button');
-            applyAllBtn.type = 'button';
-            applyAllBtn.className = 'ms-apply-all-btn';
-            applyAllBtn.setAttribute('data-testid', 'apply-all-btn');
-            applyAllBtn.setAttribute('title', 'Вставить проверенные ответы');
-            applyAllBtn.textContent = 'Применить пустые';
-            applyAllBtn.addEventListener('click', () => {
-                const variant = applyAllBtn.getAttribute('data-variant');
-                if (variant === 'replace') {
-                    openReplaceConfirm();
-                } else {
-                    const emptyPlan = buildFrozenTargetPlan(getBulkApplyTargetQuestions());
-                    triggerApplyAll({ replaceFilled: false, targetPlan: emptyPlan });
-                }
-            });
-
-            replaceAllBtn = doc.createElement('button');
-            replaceAllBtn.type = 'button';
-            replaceAllBtn.className = 'ms-replace-btn';
-            replaceAllBtn.setAttribute('data-testid', 'replace-all-btn');
-            replaceAllBtn.setAttribute('title', 'Заменить заполненные и пустые проверенными ответами');
-            replaceAllBtn.style.display = 'none';
-            replaceAllBtn.addEventListener('click', () => {
-                openReplaceConfirm();
-            });
-
-            searchToggleBtn = doc.createElement('button');
-            searchToggleBtn.type = 'button';
-            searchToggleBtn.className = 'ms-icon-btn';
-            searchToggleBtn.setAttribute('data-testid', 'search-toggle-btn');
-            searchToggleBtn.setAttribute('title', 'Поиск и фильтры');
-            searchToggleBtn.setAttribute('aria-label', 'Поиск и фильтры');
-            searchToggleBtn.setAttribute('aria-pressed', 'false');
-            searchToggleBtn.appendChild(createSvgIcon(doc, 'search', 'ms-icon--sm'));
-            searchToggleBtn.addEventListener('click', () => {
-                searchManuallyToggled = !searchManuallyToggled;
-                updateToolbarVisibility();
-                if (searchManuallyToggled && searchInput && typeof searchInput.focus === 'function') {
-                    searchInput.focus();
-                }
-            });
-
-            closeBtn = doc.createElement('button');
-            closeBtn.type = 'button';
-            closeBtn.className = 'ms-icon-btn';
-            closeBtn.setAttribute('data-testid', 'collapse-panel-btn');
-            closeBtn.setAttribute('title', 'Свернуть в полоску (Esc)');
-            closeBtn.setAttribute('aria-label', 'Свернуть в полоску');
-            closeBtn.appendChild(createSvgIcon(doc, 'minus', 'ms-icon--sm'));
-            closeBtn.addEventListener('click', () => {
-                closeReplaceConfirm();
-                closePanel({ restoreFocus: true });
-            });
-
-            headerActionsEl.appendChild(applyAllBtn);
-            headerActionsEl.appendChild(replaceAllBtn);
-            headerActionsEl.appendChild(searchToggleBtn);
-            headerActionsEl.appendChild(closeBtn);
-
-            headerEl.appendChild(headerLeft);
-            headerEl.appendChild(headerActionsEl);
-            panelEl.appendChild(headerEl);
-            panelEl.appendChild(headerBulkRowEl);
-
-            // Compact Inline Replace Confirmation Bar (directly under header, non-modal)
-            replaceConfirmBarEl = doc.createElement('div');
-            replaceConfirmBarEl.className = 'ms-confirm-bar';
-            replaceConfirmBarEl.setAttribute('data-testid', 'replace-confirm-bar');
-            replaceConfirmBarEl.setAttribute('data-open', 'false');
-            replaceConfirmBarEl.setAttribute('role', 'region');
-            replaceConfirmBarEl.setAttribute('aria-label', 'Подтверждение замены ответов');
-
-            replaceConfirmTitleEl = doc.createElement('div');
-            replaceConfirmTitleEl.className = 'ms-confirm-bar__title';
-            replaceConfirmTitleEl.setAttribute('data-testid', 'replace-confirm-title');
-
-            replaceConfirmSubEl = doc.createElement('div');
-            replaceConfirmSubEl.className = 'ms-confirm-bar__sub';
-            replaceConfirmSubEl.textContent = 'Только проверенные · форма не отправляется';
-
-            const replaceConfirmActions = doc.createElement('div');
-            replaceConfirmActions.className = 'ms-confirm-bar__actions';
-
-            replaceConfirmBtn = doc.createElement('button');
-            replaceConfirmBtn.type = 'button';
-            replaceConfirmBtn.className = 'ms-btn ms-btn--primary';
-            replaceConfirmBtn.setAttribute('data-testid', 'confirm-replace-btn');
-            replaceConfirmBtn.textContent = 'Заменить';
-            replaceConfirmBtn.addEventListener('click', () => {
-                const plan = pendingReplacePlan;
-                closeReplaceConfirm();
-                if (plan && plan.targetPlan && plan.targetPlan.length > 0) {
-                    triggerApplyAll({ replaceFilled: true, targetPlan: plan.targetPlan });
-                }
-            });
-
-            replaceCancelBtn = doc.createElement('button');
-            replaceCancelBtn.type = 'button';
-            replaceCancelBtn.className = 'ms-btn';
-            replaceCancelBtn.setAttribute('data-testid', 'cancel-replace-btn');
-            replaceCancelBtn.textContent = 'Отмена';
-            replaceCancelBtn.addEventListener('click', () => {
-                closeReplaceConfirm();
-            });
-
-            replaceConfirmActions.appendChild(replaceConfirmBtn);
-            replaceConfirmActions.appendChild(replaceCancelBtn);
-
-            replaceConfirmBarEl.appendChild(replaceConfirmTitleEl);
-            replaceConfirmBarEl.appendChild(replaceConfirmSubEl);
-            replaceConfirmBarEl.appendChild(replaceConfirmActions);
-            panelEl.appendChild(replaceConfirmBarEl);
-
-            // Compact Actionable State Strip (hidden when ready/partial with questions)
-            stateBannerEl = doc.createElement('div');
-            stateBannerEl.className = 'ms-state-banner';
-            stateBannerEl.setAttribute('data-testid', 'state-banner');
-            stateBannerEl.setAttribute('data-compact-hidden', 'false');
-
-            const bannerRow = doc.createElement('div');
-            bannerRow.className = 'ms-state-banner__row';
-
-            stateBannerIcon = doc.createElement('span');
-            stateBannerIcon.className = 'ms-state-banner__icon';
-
-            const bannerCopy = doc.createElement('div');
-            bannerCopy.className = 'ms-state-banner__copy';
-
-            stateBannerTitle = doc.createElement('div');
-            stateBannerTitle.className = 'ms-state-banner__title';
-            stateBannerTitle.setAttribute('data-testid', 'state-title');
-
-            stateBannerDesc = doc.createElement('div');
-            stateBannerDesc.className = 'ms-state-banner__desc';
-            stateBannerDesc.setAttribute('data-testid', 'state-desc');
-
-            stateBannerMeta = doc.createElement('div');
-            stateBannerMeta.className = 'ms-state-banner__meta';
-            stateBannerMeta.setAttribute('data-testid', 'state-meta');
-
-            stateBannerErrors = doc.createElement('ul');
-            stateBannerErrors.className = 'ms-state-banner__errors';
-            stateBannerErrors.setAttribute('data-testid', 'state-errors');
-
-            bannerCopy.appendChild(stateBannerTitle);
-            bannerCopy.appendChild(stateBannerDesc);
-            bannerCopy.appendChild(stateBannerMeta);
-            bannerCopy.appendChild(stateBannerErrors);
-
-            bannerRow.appendChild(stateBannerIcon);
-            bannerRow.appendChild(bannerCopy);
-
-            stateBannerActions = doc.createElement('div');
-            stateBannerActions.className = 'ms-state-banner__actions';
-            stateBannerActions.setAttribute('data-testid', 'state-actions');
-
-            stateBannerEl.appendChild(bannerRow);
-            stateBannerEl.appendChild(stateBannerActions);
-            panelEl.appendChild(stateBannerEl);
-
-            // Search & Filter Toolbar (only shown when > 6 questions or toggled via search icon)
-            toolbarEl = doc.createElement('div');
-            toolbarEl.className = 'ms-toolbar';
-            toolbarEl.setAttribute('data-testid', 'stick-toolbar');
-            toolbarEl.setAttribute('data-visible', 'false');
-
-            searchInput = doc.createElement('input');
-            searchInput.type = 'search';
-            searchInput.className = 'ms-search';
-            searchInput.setAttribute('data-testid', 'search-input');
-            searchInput.setAttribute('placeholder', 'Поиск по вопросам и ответам…');
-            searchInput.setAttribute('aria-label', 'Поиск по вопросам и ответам');
-            searchInput.setAttribute('autocomplete', 'off');
-            searchInput.addEventListener('input', () => {
-                searchQuery = searchInput.value;
-                applyFiltersToCards();
-            });
-            toolbarEl.appendChild(searchInput);
-
-            tabsEl = doc.createElement('div');
-            tabsEl.className = 'ms-tabs';
-            tabsEl.setAttribute('role', 'group');
-            tabsEl.setAttribute('aria-label', 'Фильтр вопросов');
-
-            const filterDefs = [
-                { id: 'all', label: 'Все' },
-                { id: 'answered', label: 'С ответом' },
-                { id: 'missing', label: 'Вручную' },
-                { id: 'similar', label: 'Похожие' },
-                { id: 'errors', label: 'Ошибки' }
-            ];
-
-            filterDefs.forEach((def) => {
-                const btn = doc.createElement('button');
-                btn.type = 'button';
-                btn.className = 'ms-tab';
-                btn.setAttribute('data-filter', def.id);
-                btn.setAttribute('aria-pressed', String(def.id === activeFilter));
-                const lbl = doc.createElement('span');
-                lbl.textContent = def.label;
-                const cnt = doc.createElement('span');
-                cnt.className = 'ms-tab__count';
-                cnt.textContent = '0';
-                btn.appendChild(lbl);
-                btn.appendChild(cnt);
-                btn.addEventListener('click', () => {
-                    setFilter(def.id);
-                });
-                filterButtons.set(def.id, { btn, countEl: cnt });
-                tabsEl.appendChild(btn);
-            });
-
-            toolbarEl.appendChild(tabsEl);
-            panelEl.appendChild(toolbarEl);
-
-            // Scrollable Body
-            bodyEl = doc.createElement('div');
-            bodyEl.className = 'ms-body';
-            bodyEl.setAttribute('data-testid', 'stick-body');
-
-            emptyBoxEl = doc.createElement('div');
-            emptyBoxEl.className = 'ms-empty-box';
-            emptyBoxEl.setAttribute('data-testid', 'empty-box');
-            emptyBoxTitle = doc.createElement('div');
-            emptyBoxTitle.className = 'ms-empty-box__title';
-            emptyBoxDesc = doc.createElement('div');
-            emptyBoxDesc.className = 'ms-empty-box__desc';
-            emptyBoxEl.appendChild(emptyBoxTitle);
-            emptyBoxEl.appendChild(emptyBoxDesc);
-
-            cardsContainerEl = doc.createElement('div');
-            cardsContainerEl.className = 'ms-cards';
-            cardsContainerEl.setAttribute('data-testid', 'cards-container');
-
-            bodyEl.appendChild(emptyBoxEl);
-            bodyEl.appendChild(cardsContainerEl);
-            panelEl.appendChild(bodyEl);
-
-            // Stealth 1-line Update Notice Bar (strictly inside open .ms-panel, above .ms-footer)
-            updateNoticeBarEl = doc.createElement('div');
-            updateNoticeBarEl.className = 'ms-update-bar';
-            updateNoticeBarEl.setAttribute('data-testid', 'update-notice-bar');
-            updateNoticeBarEl.setAttribute('data-visible', 'false');
-            updateNoticeBarEl.setAttribute('aria-hidden', 'true');
-            updateNoticeBarEl.setAttribute('role', 'status');
-            updateNoticeBarEl.setAttribute('aria-live', 'polite');
-
-            updateNoticeTextEl = doc.createElement('span');
-            updateNoticeTextEl.className = 'ms-update-bar__text';
-            updateNoticeTextEl.setAttribute('data-testid', 'update-notice-text');
-
-            const updateSepEl = doc.createElement('span');
-            updateSepEl.className = 'ms-update-bar__sep';
-            updateSepEl.setAttribute('aria-hidden', 'true');
-            updateSepEl.textContent = '·';
-
-            updateNoticeLinkEl = doc.createElement('a');
-            updateNoticeLinkEl.className = 'ms-update-bar__link';
-            updateNoticeLinkEl.setAttribute('data-testid', 'update-notice-link');
-            updateNoticeLinkEl.setAttribute('href', '#');
-            updateNoticeLinkEl.setAttribute('target', '_blank');
-            updateNoticeLinkEl.setAttribute('rel', 'noopener noreferrer');
-            updateNoticeLinkEl.textContent = 'Скачать';
-
-            updateNoticeDismissBtn = doc.createElement('button');
-            updateNoticeDismissBtn.type = 'button';
-            updateNoticeDismissBtn.className = 'ms-update-bar__dismiss';
-            updateNoticeDismissBtn.setAttribute('data-testid', 'update-notice-dismiss');
-            updateNoticeDismissBtn.setAttribute('aria-label', 'Скрыть уведомление для этой версии');
-            updateNoticeDismissBtn.setAttribute('title', 'Скрыть уведомление для этой версии');
-            updateNoticeDismissBtn.textContent = '×';
-            updateNoticeDismissBtn.addEventListener('click', () => {
-                const dismissedVersion = updateInfo ? updateInfo.latestVersion : '';
-                updateInfo = null;
-                renderUpdateNoticeBar();
-                if (dismissedVersion && typeof opts.onDismissUpdate === 'function') {
-                    opts.onDismissUpdate(dismissedVersion, { ui: api });
-                }
-            });
-
-            updateNoticeBarEl.appendChild(updateNoticeTextEl);
-            updateNoticeBarEl.appendChild(updateSepEl);
-            updateNoticeBarEl.appendChild(updateNoticeLinkEl);
-            updateNoticeBarEl.appendChild(updateNoticeDismissBtn);
-            panelEl.appendChild(updateNoticeBarEl);
-
-            // Compact 1-line Footer
-            footerEl = doc.createElement('footer');
-            footerEl.className = 'ms-footer';
-
-            const statusWrap = doc.createElement('div');
-            statusWrap.className = 'ms-footer__status-wrap';
-
-            footerStatusEl = doc.createElement('span');
-            footerStatusEl.className = 'ms-footer__status';
-            footerStatusEl.setAttribute('role', 'status');
-            footerStatusEl.setAttribute('aria-live', 'polite');
-            footerStatusEl.setAttribute('data-testid', 'apply-all-status');
-
-            footerUndoBtn = doc.createElement('button');
-            footerUndoBtn.type = 'button';
-            footerUndoBtn.className = 'ms-link-btn';
-            footerUndoBtn.setAttribute('data-testid', 'footer-undo-btn');
-            footerUndoBtn.textContent = 'Отменить';
-            footerUndoBtn.style.display = 'none';
-            footerUndoBtn.addEventListener('click', () => {
-                if (lastUndoContext && typeof lastUndoContext.run === 'function') {
-                    lastUndoContext.run();
-                }
-            });
-
-            statusWrap.appendChild(footerStatusEl);
-            statusWrap.appendChild(footerUndoBtn);
-
-            const footerRight = doc.createElement('div');
-            footerRight.className = 'ms-footer__right';
-
-            footerResetSizeBtn = doc.createElement('button');
-            footerResetSizeBtn.type = 'button';
-            footerResetSizeBtn.className = 'ms-footer__reset-size';
-            footerResetSizeBtn.setAttribute('data-testid', 'reset-size-btn');
-            footerResetSizeBtn.textContent = 'Сбросить размер';
-            footerResetSizeBtn.style.display = 'none';
-            footerResetSizeBtn.addEventListener('click', () => {
-                resetPanelSize();
-            });
-
-            footerHintEl = doc.createElement('span');
-            footerHintEl.className = 'ms-footer__hint';
-            footerHintEl.setAttribute('data-testid', 'footer-hotkey-hint');
-            footerHotkeyKbdEl = doc.createElement('kbd');
-            footerHotkeyKbdEl.className = 'ms-kbd';
-            footerHotkeyKbdEl.textContent = formatHotkeyDisplay(hotkeyHint);
-            const hideText = doc.createElement('span');
-            hideText.textContent = 'скрыть';
-            footerHintEl.appendChild(footerHotkeyKbdEl);
-            footerHintEl.appendChild(hideText);
-
-            footerRight.appendChild(footerResetSizeBtn);
-            footerRight.appendChild(footerHintEl);
-
-            footerEl.appendChild(statusWrap);
-            footerEl.appendChild(footerRight);
-            panelEl.appendChild(footerEl);
-
-            if (!opts.inlineOnly) {
-                resizeHandleW = doc.createElement('div');
-                resizeHandleW.className = 'ms-resize-handle ms-resize-handle--w';
-                resizeHandleW.setAttribute('role', 'separator');
-                resizeHandleW.setAttribute('aria-orientation', 'vertical');
-                resizeHandleW.setAttribute('aria-label', 'Изменить ширину панели');
-                resizeHandleW.setAttribute('tabindex', '0');
-                resizeHandleW.setAttribute('data-testid', 'resize-handle-w');
-                resizeHandleW.setAttribute('title', 'Потяните для изменения ширины (двойной клик — сбросить)');
-
-                resizeHandleS = doc.createElement('div');
-                resizeHandleS.className = 'ms-resize-handle ms-resize-handle--s';
-                resizeHandleS.setAttribute('role', 'separator');
-                resizeHandleS.setAttribute('aria-orientation', 'horizontal');
-                resizeHandleS.setAttribute('aria-label', 'Изменить высоту панели');
-                resizeHandleS.setAttribute('tabindex', '0');
-                resizeHandleS.setAttribute('data-testid', 'resize-handle-s');
-                resizeHandleS.setAttribute('title', 'Потяните для изменения высоты (двойной клик — сбросить)');
-
-                resizeHandleSW = doc.createElement('div');
-                resizeHandleSW.className = 'ms-resize-handle ms-resize-handle--sw';
-                resizeHandleSW.setAttribute('role', 'separator');
-                resizeHandleSW.setAttribute('aria-label', 'Изменить размер панели');
-                resizeHandleSW.setAttribute('tabindex', '0');
-                resizeHandleSW.setAttribute('data-testid', 'resize-handle-sw');
-                resizeHandleSW.setAttribute('title', 'Потяните за угол для изменения размера (Home или двойной клик — сбросить)');
-                resizeHandleSW.appendChild(createSvgIcon(doc, 'resize-grip'));
-
-                attachResizeHandleEvents(resizeHandleW, { left: true, bottom: false });
-                attachResizeHandleEvents(resizeHandleS, { left: false, bottom: true });
-                attachResizeHandleEvents(resizeHandleSW, { left: true, bottom: true });
-
-                panelEl.appendChild(resizeHandleW);
-                panelEl.appendChild(resizeHandleS);
-                panelEl.appendChild(resizeHandleSW);
-            }
-
-            applyPanelSizeStyles();
-            layerEl.appendChild(panelEl);
 
             // Portal Overlay Popover (for inline question triggers)
             popoverEl = doc.createElement('div');
@@ -3859,7 +3418,502 @@ a:focus-visible {
             popoverEl.appendChild(popoverBodyEl);
             layerEl.appendChild(popoverEl);
 
+            if (shouldMountSidebarDom()) {
+                ensureSidebarMounted();
+            }
+
             shadowRoot.appendChild(layerEl);
+        }
+
+        function shouldMountSidebarDom() {
+            return displayMode === 'sidebar';
+        }
+
+        function unmountSidebarDom() {
+            closeReplaceConfirm();
+            endActiveResizeSession(false);
+            clearFocusedCardHighlight();
+            if (toggleBtn && toggleBtn.parentNode) {
+                toggleBtn.parentNode.removeChild(toggleBtn);
+            }
+            if (panelEl && panelEl.parentNode) {
+                panelEl.parentNode.removeChild(panelEl);
+            }
+            cardMap.clear();
+            if (cardsContainerEl) {
+                cardsContainerEl.replaceChildren();
+            }
+        }
+
+        function ensureSidebarMounted() {
+            if (destroyed || !layerEl || !shouldMountSidebarDom()) return false;
+            if (!sidebarBuilt) {
+                sidebarBuilt = true;
+
+                // Collapsed 3-4px stealth vertical edge strip
+                toggleBtn = doc.createElement('button');
+                toggleBtn.type = 'button';
+                toggleBtn.className = 'ms-toggle';
+                toggleBtn.setAttribute('data-testid', 'stick-toggle');
+                toggleBtn.setAttribute('aria-controls', instanceId + '-panel');
+                toggleBtn.setAttribute('aria-expanded', String(isOpen));
+                toggleBtn.setAttribute('aria-label', 'Открыть панель ответов');
+
+                toggleIconWrap = doc.createElement('span');
+                toggleIconWrap.className = 'ms-toggle__icon';
+                toggleIconWrap.appendChild(createSvgIcon(doc, 'wand'));
+
+                toggleStatusDot = doc.createElement('span');
+                toggleStatusDot.className = 'ms-toggle__status-dot';
+                toggleStatusDot.setAttribute('aria-hidden', 'true');
+
+                toggleBadge = doc.createElement('span');
+                toggleBadge.className = 'ms-toggle__badge';
+                toggleBadge.setAttribute('data-testid', 'stick-toggle-badge');
+                toggleBadge.textContent = '';
+
+                toggleBtn.appendChild(toggleIconWrap);
+                toggleBtn.appendChild(toggleStatusDot);
+                toggleBtn.appendChild(toggleBadge);
+                toggleBtn.addEventListener('click', () => {
+                    togglePanel();
+                });
+
+                // Main Quiet Sheet Panel
+                panelEl = doc.createElement('section');
+                panelEl.id = instanceId + '-panel';
+                panelEl.className = 'ms-panel';
+                panelEl.setAttribute('role', 'dialog');
+                panelEl.setAttribute('aria-modal', 'false');
+                panelEl.setAttribute('aria-label', 'Ответы');
+                panelEl.setAttribute('data-testid', 'stick-panel');
+                panelEl.setAttribute('data-open', String(isOpen));
+                panelEl.setAttribute('data-hidden', String(isHidden));
+
+                const sheetHandle = doc.createElement('div');
+                sheetHandle.className = 'ms-panel__sheet-handle';
+                sheetHandle.setAttribute('aria-hidden', 'true');
+                panelEl.appendChild(sheetHandle);
+
+                // Compact 40px Single-Row Header: "Ответы 4/5" + "Применить всё" + Search + "–"
+                const headerEl = doc.createElement('header');
+                headerEl.className = 'ms-header';
+
+                const headerLeft = doc.createElement('div');
+                headerLeft.className = 'ms-header__left';
+
+                const titleEl = doc.createElement('h2');
+                titleEl.className = 'ms-header__title';
+                titleEl.textContent = 'Ответы';
+
+                headerCountEl = doc.createElement('span');
+                headerCountEl.className = 'ms-header__count';
+                headerCountEl.setAttribute('data-testid', 'header-count');
+                headerCountEl.textContent = '';
+
+                headerLeft.appendChild(titleEl);
+                headerLeft.appendChild(headerCountEl);
+
+                headerActionsEl = doc.createElement('div');
+                headerActionsEl.className = 'ms-header__actions';
+
+                headerBulkRowEl = doc.createElement('div');
+                headerBulkRowEl.className = 'ms-header-bulk-row';
+                headerBulkRowEl.setAttribute('data-testid', 'header-bulk-row');
+                headerBulkRowEl.setAttribute('data-visible', 'false');
+
+                applyAllBtn = doc.createElement('button');
+                applyAllBtn.type = 'button';
+                applyAllBtn.className = 'ms-apply-all-btn';
+                applyAllBtn.setAttribute('data-testid', 'apply-all-btn');
+                applyAllBtn.setAttribute('title', 'Вставить проверенные ответы');
+                applyAllBtn.textContent = 'Применить пустые';
+                applyAllBtn.addEventListener('click', () => {
+                    const variant = applyAllBtn.getAttribute('data-variant');
+                    if (variant === 'replace') {
+                        openReplaceConfirm();
+                    } else {
+                        const emptyPlan = buildFrozenTargetPlan(getBulkApplyTargetQuestions());
+                        triggerApplyAll({ replaceFilled: false, targetPlan: emptyPlan });
+                    }
+                });
+
+                replaceAllBtn = doc.createElement('button');
+                replaceAllBtn.type = 'button';
+                replaceAllBtn.className = 'ms-replace-btn';
+                replaceAllBtn.setAttribute('data-testid', 'replace-all-btn');
+                replaceAllBtn.setAttribute('title', 'Заменить заполненные и пустые проверенными ответами');
+                replaceAllBtn.style.display = 'none';
+                replaceAllBtn.addEventListener('click', () => {
+                    openReplaceConfirm();
+                });
+
+                searchToggleBtn = doc.createElement('button');
+                searchToggleBtn.type = 'button';
+                searchToggleBtn.className = 'ms-icon-btn';
+                searchToggleBtn.setAttribute('data-testid', 'search-toggle-btn');
+                searchToggleBtn.setAttribute('title', 'Поиск и фильтры');
+                searchToggleBtn.setAttribute('aria-label', 'Поиск и фильтры');
+                searchToggleBtn.setAttribute('aria-pressed', 'false');
+                searchToggleBtn.appendChild(createSvgIcon(doc, 'search', 'ms-icon--sm'));
+                searchToggleBtn.addEventListener('click', () => {
+                    searchManuallyToggled = !searchManuallyToggled;
+                    updateToolbarVisibility();
+                    if (searchManuallyToggled && searchInput && typeof searchInput.focus === 'function') {
+                        searchInput.focus();
+                    }
+                });
+
+                closeBtn = doc.createElement('button');
+                closeBtn.type = 'button';
+                closeBtn.className = 'ms-icon-btn';
+                closeBtn.setAttribute('data-testid', 'collapse-panel-btn');
+                closeBtn.setAttribute('title', 'Свернуть в полоску (Esc)');
+                closeBtn.setAttribute('aria-label', 'Свернуть в полоску');
+                closeBtn.appendChild(createSvgIcon(doc, 'minus', 'ms-icon--sm'));
+                closeBtn.addEventListener('click', () => {
+                    closeReplaceConfirm();
+                    closePanel({ restoreFocus: true });
+                });
+
+                headerActionsEl.appendChild(applyAllBtn);
+                headerActionsEl.appendChild(replaceAllBtn);
+                headerActionsEl.appendChild(searchToggleBtn);
+                headerActionsEl.appendChild(closeBtn);
+
+                headerEl.appendChild(headerLeft);
+                headerEl.appendChild(headerActionsEl);
+                panelEl.appendChild(headerEl);
+                panelEl.appendChild(headerBulkRowEl);
+
+                // Compact Inline Replace Confirmation Bar (directly under header, non-modal)
+                replaceConfirmBarEl = doc.createElement('div');
+                replaceConfirmBarEl.className = 'ms-confirm-bar';
+                replaceConfirmBarEl.setAttribute('data-testid', 'replace-confirm-bar');
+                replaceConfirmBarEl.setAttribute('data-open', 'false');
+                replaceConfirmBarEl.setAttribute('role', 'region');
+                replaceConfirmBarEl.setAttribute('aria-label', 'Подтверждение замены ответов');
+
+                replaceConfirmTitleEl = doc.createElement('div');
+                replaceConfirmTitleEl.className = 'ms-confirm-bar__title';
+                replaceConfirmTitleEl.setAttribute('data-testid', 'replace-confirm-title');
+
+                replaceConfirmSubEl = doc.createElement('div');
+                replaceConfirmSubEl.className = 'ms-confirm-bar__sub';
+                replaceConfirmSubEl.textContent = 'Только проверенные · форма не отправляется';
+
+                const replaceConfirmActions = doc.createElement('div');
+                replaceConfirmActions.className = 'ms-confirm-bar__actions';
+
+                replaceConfirmBtn = doc.createElement('button');
+                replaceConfirmBtn.type = 'button';
+                replaceConfirmBtn.className = 'ms-btn ms-btn--primary';
+                replaceConfirmBtn.setAttribute('data-testid', 'confirm-replace-btn');
+                replaceConfirmBtn.textContent = 'Заменить';
+                replaceConfirmBtn.addEventListener('click', () => {
+                    const plan = pendingReplacePlan;
+                    closeReplaceConfirm();
+                    if (plan && plan.targetPlan && plan.targetPlan.length > 0) {
+                        triggerApplyAll({ replaceFilled: true, targetPlan: plan.targetPlan });
+                    }
+                });
+
+                replaceCancelBtn = doc.createElement('button');
+                replaceCancelBtn.type = 'button';
+                replaceCancelBtn.className = 'ms-btn';
+                replaceCancelBtn.setAttribute('data-testid', 'cancel-replace-btn');
+                replaceCancelBtn.textContent = 'Отмена';
+                replaceCancelBtn.addEventListener('click', () => {
+                    closeReplaceConfirm();
+                });
+
+                replaceConfirmActions.appendChild(replaceConfirmBtn);
+                replaceConfirmActions.appendChild(replaceCancelBtn);
+
+                replaceConfirmBarEl.appendChild(replaceConfirmTitleEl);
+                replaceConfirmBarEl.appendChild(replaceConfirmSubEl);
+                replaceConfirmBarEl.appendChild(replaceConfirmActions);
+                panelEl.appendChild(replaceConfirmBarEl);
+
+                // Compact Actionable State Strip (hidden when ready/partial with questions)
+                stateBannerEl = doc.createElement('div');
+                stateBannerEl.className = 'ms-state-banner';
+                stateBannerEl.setAttribute('data-testid', 'state-banner');
+                stateBannerEl.setAttribute('data-compact-hidden', 'false');
+
+                const bannerRow = doc.createElement('div');
+                bannerRow.className = 'ms-state-banner__row';
+
+                stateBannerIcon = doc.createElement('span');
+                stateBannerIcon.className = 'ms-state-banner__icon';
+
+                const bannerCopy = doc.createElement('div');
+                bannerCopy.className = 'ms-state-banner__copy';
+
+                stateBannerTitle = doc.createElement('div');
+                stateBannerTitle.className = 'ms-state-banner__title';
+                stateBannerTitle.setAttribute('data-testid', 'state-title');
+
+                stateBannerDesc = doc.createElement('div');
+                stateBannerDesc.className = 'ms-state-banner__desc';
+                stateBannerDesc.setAttribute('data-testid', 'state-desc');
+
+                stateBannerMeta = doc.createElement('div');
+                stateBannerMeta.className = 'ms-state-banner__meta';
+                stateBannerMeta.setAttribute('data-testid', 'state-meta');
+
+                stateBannerErrors = doc.createElement('ul');
+                stateBannerErrors.className = 'ms-state-banner__errors';
+                stateBannerErrors.setAttribute('data-testid', 'state-errors');
+
+                bannerCopy.appendChild(stateBannerTitle);
+                bannerCopy.appendChild(stateBannerDesc);
+                bannerCopy.appendChild(stateBannerMeta);
+                bannerCopy.appendChild(stateBannerErrors);
+
+                bannerRow.appendChild(stateBannerIcon);
+                bannerRow.appendChild(bannerCopy);
+
+                stateBannerActions = doc.createElement('div');
+                stateBannerActions.className = 'ms-state-banner__actions';
+                stateBannerActions.setAttribute('data-testid', 'state-actions');
+
+                stateBannerEl.appendChild(bannerRow);
+                stateBannerEl.appendChild(stateBannerActions);
+                panelEl.appendChild(stateBannerEl);
+
+                // Search & Filter Toolbar (only shown when > 6 questions or toggled via search icon)
+                toolbarEl = doc.createElement('div');
+                toolbarEl.className = 'ms-toolbar';
+                toolbarEl.setAttribute('data-testid', 'stick-toolbar');
+                toolbarEl.setAttribute('data-visible', 'false');
+
+                searchInput = doc.createElement('input');
+                searchInput.type = 'search';
+                searchInput.className = 'ms-search';
+                searchInput.setAttribute('data-testid', 'search-input');
+                searchInput.setAttribute('placeholder', 'Поиск по вопросам и ответам…');
+                searchInput.setAttribute('aria-label', 'Поиск по вопросам и ответам');
+                searchInput.setAttribute('autocomplete', 'off');
+                searchInput.addEventListener('input', () => {
+                    searchQuery = searchInput.value;
+                    applyFiltersToCards();
+                });
+                toolbarEl.appendChild(searchInput);
+
+                tabsEl = doc.createElement('div');
+                tabsEl.className = 'ms-tabs';
+                tabsEl.setAttribute('role', 'group');
+                tabsEl.setAttribute('aria-label', 'Фильтр вопросов');
+
+                const filterDefs = [
+                    { id: 'all', label: 'Все' },
+                    { id: 'answered', label: 'С ответом' },
+                    { id: 'missing', label: 'Вручную' },
+                    { id: 'similar', label: 'Похожие' },
+                    { id: 'errors', label: 'Ошибки' }
+                ];
+
+                filterButtons.clear();
+                filterDefs.forEach((def) => {
+                    const btn = doc.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'ms-tab';
+                    btn.setAttribute('data-filter', def.id);
+                    btn.setAttribute('aria-pressed', String(def.id === activeFilter));
+                    const lbl = doc.createElement('span');
+                    lbl.textContent = def.label;
+                    const cnt = doc.createElement('span');
+                    cnt.className = 'ms-tab__count';
+                    cnt.textContent = '0';
+                    btn.appendChild(lbl);
+                    btn.appendChild(cnt);
+                    btn.addEventListener('click', () => {
+                        setFilter(def.id);
+                    });
+                    filterButtons.set(def.id, { btn, countEl: cnt });
+                    tabsEl.appendChild(btn);
+                });
+
+                toolbarEl.appendChild(tabsEl);
+                panelEl.appendChild(toolbarEl);
+
+                // Scrollable Body
+                bodyEl = doc.createElement('div');
+                bodyEl.className = 'ms-body';
+                bodyEl.setAttribute('data-testid', 'stick-body');
+
+                emptyBoxEl = doc.createElement('div');
+                emptyBoxEl.className = 'ms-empty-box';
+                emptyBoxEl.setAttribute('data-testid', 'empty-box');
+                emptyBoxTitle = doc.createElement('div');
+                emptyBoxTitle.className = 'ms-empty-box__title';
+                emptyBoxDesc = doc.createElement('div');
+                emptyBoxDesc.className = 'ms-empty-box__desc';
+                emptyBoxEl.appendChild(emptyBoxTitle);
+                emptyBoxEl.appendChild(emptyBoxDesc);
+
+                cardsContainerEl = doc.createElement('div');
+                cardsContainerEl.className = 'ms-cards';
+                cardsContainerEl.setAttribute('data-testid', 'cards-container');
+
+                bodyEl.appendChild(emptyBoxEl);
+                bodyEl.appendChild(cardsContainerEl);
+                panelEl.appendChild(bodyEl);
+
+                // Stealth 1-line Update Notice Bar (strictly inside open .ms-panel, above .ms-footer)
+                updateNoticeBarEl = doc.createElement('div');
+                updateNoticeBarEl.className = 'ms-update-bar';
+                updateNoticeBarEl.setAttribute('data-testid', 'update-notice-bar');
+                updateNoticeBarEl.setAttribute('data-visible', 'false');
+                updateNoticeBarEl.setAttribute('aria-hidden', 'true');
+                updateNoticeBarEl.setAttribute('role', 'status');
+                updateNoticeBarEl.setAttribute('aria-live', 'polite');
+
+                updateNoticeTextEl = doc.createElement('span');
+                updateNoticeTextEl.className = 'ms-update-bar__text';
+                updateNoticeTextEl.setAttribute('data-testid', 'update-notice-text');
+
+                const updateSepEl = doc.createElement('span');
+                updateSepEl.className = 'ms-update-bar__sep';
+                updateSepEl.setAttribute('aria-hidden', 'true');
+                updateSepEl.textContent = '·';
+
+                updateNoticeLinkEl = doc.createElement('a');
+                updateNoticeLinkEl.className = 'ms-update-bar__link';
+                updateNoticeLinkEl.setAttribute('data-testid', 'update-notice-link');
+                updateNoticeLinkEl.setAttribute('href', '#');
+                updateNoticeLinkEl.setAttribute('target', '_blank');
+                updateNoticeLinkEl.setAttribute('rel', 'noopener noreferrer');
+                updateNoticeLinkEl.textContent = 'Скачать';
+
+                updateNoticeDismissBtn = doc.createElement('button');
+                updateNoticeDismissBtn.type = 'button';
+                updateNoticeDismissBtn.className = 'ms-update-bar__dismiss';
+                updateNoticeDismissBtn.setAttribute('data-testid', 'update-notice-dismiss');
+                updateNoticeDismissBtn.setAttribute('aria-label', 'Скрыть уведомление для этой версии');
+                updateNoticeDismissBtn.setAttribute('title', 'Скрыть уведомление для этой версии');
+                updateNoticeDismissBtn.textContent = '×';
+                updateNoticeDismissBtn.addEventListener('click', () => {
+                    const dismissedVersion = updateInfo ? updateInfo.latestVersion : '';
+                    updateInfo = null;
+                    renderUpdateNoticeBar();
+                    if (dismissedVersion && typeof opts.onDismissUpdate === 'function') {
+                        opts.onDismissUpdate(dismissedVersion, { ui: api });
+                    }
+                });
+
+                updateNoticeBarEl.appendChild(updateNoticeTextEl);
+                updateNoticeBarEl.appendChild(updateSepEl);
+                updateNoticeBarEl.appendChild(updateNoticeLinkEl);
+                updateNoticeBarEl.appendChild(updateNoticeDismissBtn);
+                panelEl.appendChild(updateNoticeBarEl);
+
+                // Compact 1-line Footer
+                footerEl = doc.createElement('footer');
+                footerEl.className = 'ms-footer';
+
+                const statusWrap = doc.createElement('div');
+                statusWrap.className = 'ms-footer__status-wrap';
+
+                footerStatusEl = doc.createElement('span');
+                footerStatusEl.className = 'ms-footer__status';
+                footerStatusEl.setAttribute('role', 'status');
+                footerStatusEl.setAttribute('aria-live', 'polite');
+                footerStatusEl.setAttribute('data-testid', 'apply-all-status');
+
+                footerUndoBtn = doc.createElement('button');
+                footerUndoBtn.type = 'button';
+                footerUndoBtn.className = 'ms-link-btn';
+                footerUndoBtn.setAttribute('data-testid', 'footer-undo-btn');
+                footerUndoBtn.textContent = 'Отменить';
+                footerUndoBtn.style.display = 'none';
+                footerUndoBtn.addEventListener('click', () => {
+                    if (lastUndoContext && typeof lastUndoContext.run === 'function') {
+                        lastUndoContext.run();
+                    }
+                });
+
+                statusWrap.appendChild(footerStatusEl);
+                statusWrap.appendChild(footerUndoBtn);
+
+                const footerRight = doc.createElement('div');
+                footerRight.className = 'ms-footer__right';
+
+                footerResetSizeBtn = doc.createElement('button');
+                footerResetSizeBtn.type = 'button';
+                footerResetSizeBtn.className = 'ms-footer__reset-size';
+                footerResetSizeBtn.setAttribute('data-testid', 'reset-size-btn');
+                footerResetSizeBtn.textContent = 'Сбросить размер';
+                footerResetSizeBtn.style.display = 'none';
+                footerResetSizeBtn.addEventListener('click', () => {
+                    resetPanelSize();
+                });
+
+                footerHintEl = doc.createElement('span');
+                footerHintEl.className = 'ms-footer__hint';
+                footerHintEl.setAttribute('data-testid', 'footer-hotkey-hint');
+                footerHotkeyKbdEl = doc.createElement('kbd');
+                footerHotkeyKbdEl.className = 'ms-kbd';
+                footerHotkeyKbdEl.textContent = formatHotkeyDisplay(hotkeyHint);
+                const hideText = doc.createElement('span');
+                hideText.textContent = 'скрыть';
+                footerHintEl.appendChild(footerHotkeyKbdEl);
+                footerHintEl.appendChild(hideText);
+
+                footerRight.appendChild(footerResetSizeBtn);
+                footerRight.appendChild(footerHintEl);
+
+                footerEl.appendChild(statusWrap);
+                footerEl.appendChild(footerRight);
+                panelEl.appendChild(footerEl);
+
+                if (!opts.inlineOnly) {
+                    resizeHandleW = doc.createElement('div');
+                    resizeHandleW.className = 'ms-resize-handle ms-resize-handle--w';
+                    resizeHandleW.setAttribute('role', 'separator');
+                    resizeHandleW.setAttribute('aria-orientation', 'vertical');
+                    resizeHandleW.setAttribute('aria-label', 'Изменить ширину панели');
+                    resizeHandleW.setAttribute('tabindex', '0');
+                    resizeHandleW.setAttribute('data-testid', 'resize-handle-w');
+                    resizeHandleW.setAttribute('title', 'Потяните для изменения ширины (двойной клик — сбросить)');
+
+                    resizeHandleS = doc.createElement('div');
+                    resizeHandleS.className = 'ms-resize-handle ms-resize-handle--s';
+                    resizeHandleS.setAttribute('role', 'separator');
+                    resizeHandleS.setAttribute('aria-orientation', 'horizontal');
+                    resizeHandleS.setAttribute('aria-label', 'Изменить высоту панели');
+                    resizeHandleS.setAttribute('tabindex', '0');
+                    resizeHandleS.setAttribute('data-testid', 'resize-handle-s');
+                    resizeHandleS.setAttribute('title', 'Потяните для изменения высоты (двойной клик — сбросить)');
+
+                    resizeHandleSW = doc.createElement('div');
+                    resizeHandleSW.className = 'ms-resize-handle ms-resize-handle--sw';
+                    resizeHandleSW.setAttribute('role', 'separator');
+                    resizeHandleSW.setAttribute('aria-label', 'Изменить размер панели');
+                    resizeHandleSW.setAttribute('tabindex', '0');
+                    resizeHandleSW.setAttribute('data-testid', 'resize-handle-sw');
+                    resizeHandleSW.setAttribute('title', 'Потяните за угол для изменения размера (Home или двойной клик — сбросить)');
+                    resizeHandleSW.appendChild(createSvgIcon(doc, 'resize-grip'));
+
+                    attachResizeHandleEvents(resizeHandleW, { left: true, bottom: false });
+                    attachResizeHandleEvents(resizeHandleS, { left: false, bottom: true });
+                    attachResizeHandleEvents(resizeHandleSW, { left: true, bottom: true });
+
+                    panelEl.appendChild(resizeHandleW);
+                    panelEl.appendChild(resizeHandleS);
+                    panelEl.appendChild(resizeHandleSW);
+                }
+            }
+
+            if (toggleBtn && toggleBtn.parentNode !== layerEl) {
+                layerEl.insertBefore(toggleBtn, restorePillBtn || popoverEl || null);
+            }
+            if (panelEl && panelEl.parentNode !== layerEl) {
+                layerEl.insertBefore(panelEl, popoverEl || null);
+            }
+            applyPanelSizeStyles();
+            return true;
         }
 
         function ensureMounted() {
@@ -3903,6 +3957,7 @@ a:focus-visible {
             let unverifiedOnly = 0;
             let applyableVerified = 0;
             let replaceableFilled = 0;
+            let totalReplaceable = 0;
             let alreadyMatchedVerified = 0;
             let missing = 0;
             let similar = 0;
@@ -3922,12 +3977,36 @@ a:focus-visible {
                 const hasVerified = !q.validationError && visibleAnswers.some((a) => a.source === ANSWER_SOURCES.VERIFIED);
                 if (hasVerified) {
                     verified += 1;
-                    if (q.canApplyEmpty) {
-                        applyableVerified += 1;
-                    } else if (q.canReplaceFilled) {
-                        replaceableFilled += 1;
-                    } else if (q.alreadyMatchesVerified) {
-                        alreadyMatchedVerified += 1;
+                    if (q.isGroupedBlanks && Array.isArray(q.memberPlans) && q.memberPlans.length > 0) {
+                        let emptyUnits = 0;
+                        let replaceUnits = 0;
+                        q.memberPlans.forEach((mp) => {
+                            if (mp.canApplyEmpty) {
+                                emptyUnits += 1;
+                            } else if (mp.canReplaceFilled) {
+                                replaceUnits += 1;
+                            }
+                        });
+                        applyableVerified += emptyUnits;
+                        replaceableFilled += replaceUnits;
+                        totalReplaceable += emptyUnits + replaceUnits;
+                        if (emptyUnits === 0 && replaceUnits === 0 && q.alreadyMatchesVerified) {
+                            alreadyMatchedVerified += 1;
+                        }
+                    } else {
+                        const isEmpty = Boolean(q.canApplyEmpty);
+                        const isReplace = Boolean(q.canReplaceFilled);
+                        if (isEmpty) {
+                            applyableVerified += 1;
+                        }
+                        if (isReplace) {
+                            replaceableFilled += 1;
+                        }
+                        if (isEmpty || isReplace) {
+                            totalReplaceable += 1;
+                        } else if (q.alreadyMatchesVerified) {
+                            alreadyMatchedVerified += 1;
+                        }
                     }
                 } else if (usefulAnswers.length > 0 && !q.validationError) {
                     unverifiedOnly += 1;
@@ -3945,10 +4024,43 @@ a:focus-visible {
                 applyableVerified,
                 replaceableFilled,
                 alreadyMatchedVerified,
-                totalReplaceable: applyableVerified + replaceableFilled,
+                totalReplaceable,
                 missing,
                 similar,
                 errors
+            };
+        }
+
+        function getGroupedVerifiedProgress(question) {
+            const quickInfo = getQuestionQuickApplyInfo(question);
+            const total = quickInfo ? quickInfo.count : 0;
+            if (!total) return { matched: 0, total: 0 };
+            if (question.isGroupedBlanks && Array.isArray(question.memberPlans) && question.memberPlans.length > 0) {
+                let matched = 0;
+                question.memberPlans.forEach((mp) => {
+                    const slotVerified = quickInfo.targets.filter((a) => (
+                        (mp.questionId && a.slotQuestionId === mp.questionId)
+                        || (mp.questionKey && a.slotQuestionKey === mp.questionKey)
+                    ));
+                    if (!slotVerified.length) return;
+                    const fbMatched = slotVerified.some((a) => {
+                        const fb = applyFeedbackByKey.get(question.id + '::' + a.id);
+                        return fb && fb.status === 'ok';
+                    });
+                    if (mp.alreadyMatchesVerified || fbMatched) {
+                        matched += 1;
+                    }
+                });
+                return { matched, total };
+            }
+            let fbCount = 0;
+            quickInfo.targets.forEach((a) => {
+                const fb = applyFeedbackByKey.get(question.id + '::' + a.id);
+                if (fb && fb.status === 'ok') fbCount += 1;
+            });
+            return {
+                matched: question.alreadyMatchesVerified ? total : fbCount,
+                total
             };
         }
 
@@ -3990,7 +4102,7 @@ a:focus-visible {
             btn.appendChild(createSvgIcon(doc, 'camera', 'ms-icon--xs'));
             btn.addEventListener('click', (event) => {
                 event.stopPropagation();
-                onClick(btn);
+                onClick(btn, event);
             });
             return btn;
         }
@@ -4009,7 +4121,7 @@ a:focus-visible {
             setTextIfChanged(popoverStatusEl, popoverScreenshotFeedback.text);
         }
 
-        function triggerScreenshotQuestion(question, btnEl, sourceView) {
+        function triggerScreenshotQuestion(question, btnEl, sourceView, clickEvent) {
             if (destroyed || !question || !btnEl || btnEl.disabled) return;
             const restoreBtn = (status) => {
                 if (!btnEl || destroyed) return;
@@ -4083,6 +4195,8 @@ a:focus-visible {
                     instanceKey: question.instanceKey || '',
                     question: question.raw,
                     normalizedQuestion: question,
+                    isTrusted: Boolean(clickEvent && clickEvent.isTrusted === true),
+                    sourceView: sourceView || 'card',
                     ui: api
                 });
                 if (res && typeof res.then === 'function') {
@@ -4123,7 +4237,8 @@ a:focus-visible {
                             frameId: mp.frameId || q.frameId || '',
                             domId: mp.domId || q.domId || '',
                             stateSignature: mp.stateSignature || '',
-                            targetAnswersFingerprint: mp.verifiedTargetsFingerprint || ''
+                            targetAnswersFingerprint: mp.verifiedTargetsFingerprint || '',
+                            action: mp.canApplyEmpty ? 'empty' : 'replace'
                         });
                     });
                     return;
@@ -4135,7 +4250,8 @@ a:focus-visible {
                     frameId: q.frameId || '',
                     domId: q.domId || '',
                     stateSignature: q.stateSignature || '',
-                    targetAnswersFingerprint: q.verifiedTargetsFingerprint || ''
+                    targetAnswersFingerprint: q.verifiedTargetsFingerprint || '',
+                    action: q.canApplyEmpty ? 'empty' : 'replace'
                 });
             });
             return entries;
@@ -4143,21 +4259,28 @@ a:focus-visible {
 
         function openReplaceConfirm() {
             if (isApplyingAll || typeof opts.onApplyAll !== 'function') return;
-            const emptyTargets = getBulkApplyTargetQuestions();
-            const filledTargets = getReplaceableFilledQuestions();
             const combined = getAllReplaceableVerifiedQuestions();
             if (!combined.length) {
                 closeReplaceConfirm();
                 return;
             }
-            const emptyCount = emptyTargets.length;
-            const replaceCount = filledTargets.length;
-            const totalCount = combined.length;
+            const targetPlan = buildFrozenTargetPlan(combined, { replaceFilled: true });
+            if (!targetPlan.length) {
+                closeReplaceConfirm();
+                return;
+            }
+            let emptyCount = 0;
+            let replaceCount = 0;
+            targetPlan.forEach((entry) => {
+                if (entry.action === 'empty') emptyCount += 1;
+                else replaceCount += 1;
+            });
+            const totalCount = targetPlan.length;
             pendingReplacePlan = {
                 emptyCount,
                 replaceCount,
                 totalCount,
-                targetPlan: buildFrozenTargetPlan(combined, { replaceFilled: true })
+                targetPlan
             };
             isReplaceConfirmOpen = true;
             if (replaceConfirmTitleEl) {
@@ -4336,12 +4459,16 @@ a:focus-visible {
         }
 
         function renderVisibility() {
-            if (!panelEl || !toggleBtn || !restorePillBtn || !popoverEl) return;
+            if (!restorePillBtn || !popoverEl) return;
             const sidebarOff = isSidebarDisabled();
             const toggleHidden = Boolean(isHidden || isOpen || sidebarOff);
-            setAttrIfChanged(toggleBtn, 'data-hidden', String(toggleHidden));
-            setAttrIfChanged(panelEl, 'data-hidden', String(isHidden || sidebarOff));
-            setAttrIfChanged(panelEl, 'data-open', String(isOpen && !isHidden && !sidebarOff));
+            if (toggleBtn) {
+                setAttrIfChanged(toggleBtn, 'data-hidden', String(toggleHidden));
+            }
+            if (panelEl) {
+                setAttrIfChanged(panelEl, 'data-hidden', String(isHidden || sidebarOff));
+                setAttrIfChanged(panelEl, 'data-open', String(isOpen && !isHidden && !sidebarOff));
+            }
             setAttrIfChanged(popoverEl, 'data-hidden', String(isHidden));
             setAttrIfChanged(popoverEl, 'data-open', String(Boolean(openPopoverQuestionId) && !isHidden));
             setAttrIfChanged(restorePillBtn, 'data-visible', String(isHidden && showRestorePill && !sidebarOff));
@@ -4762,6 +4889,7 @@ a:focus-visible {
                     let totalApplied = 0;
                     let totalExpected = 0;
                     const appliedAnsIds = [];
+                    const verifiedAnswers = getQuestionVerifiedAnswers(q);
                     memberEntries.forEach((entry) => {
                         const fmt = formatAnswerApplyResult(entry);
                         totalApplied += fmt.appliedCount || (fmt.status === 'ok' ? 1 : 0);
@@ -4770,26 +4898,38 @@ a:focus-visible {
                             const explicitIds = Array.isArray(entry.appliedAnswerIds) && entry.appliedAnswerIds.length
                                 ? entry.appliedAnswerIds
                                 : (Array.isArray(entry.answerIds) && entry.answerIds.length ? entry.answerIds : []);
-                            explicitIds.forEach((aId) => appliedAnsIds.push(String(aId)));
+                            if (explicitIds.length > 0) {
+                                explicitIds.forEach((aId) => appliedAnsIds.push(String(aId)));
+                            } else {
+                                verifiedAnswers.forEach((a) => {
+                                    if (
+                                        (entry.questionId && a.slotQuestionId === String(entry.questionId))
+                                        || (entry.questionKey && a.slotQuestionKey === String(entry.questionKey))
+                                    ) {
+                                        appliedAnsIds.push(a.id);
+                                    }
+                                });
+                            }
                         }
                     });
+                    const groupTotal = Math.max(totalExpected, verifiedAnswers.length || totalExpected);
                     const groupStatus = totalApplied > 0
-                        ? (totalApplied >= totalExpected ? 'ok' : 'partial')
+                        ? (totalApplied >= groupTotal ? 'ok' : 'partial')
                         : 'error';
                     questionApplyFeedbackById.set(q.id, {
                         status: groupStatus,
-                        text: groupStatus === 'ok' ? 'Вставлено' : (groupStatus === 'partial' ? `Вставлено ${totalApplied} из ${totalExpected}` : 'Ошибка вставки'),
+                        text: groupStatus === 'ok' ? 'Вставлено' : (groupStatus === 'partial' ? `Вставлено ${totalApplied} из ${groupTotal}` : 'Ошибка вставки'),
                         canUndo: false,
                         undoToken: '',
                         appliedCount: totalApplied,
-                        totalCount: totalExpected,
+                        totalCount: groupTotal,
                         appliedAnswerIds: appliedAnsIds
                     });
                     if (totalApplied > 0) {
                         appliedQuestionIds.push(q.id);
                         const idsToMark = appliedAnsIds.length
                             ? appliedAnsIds
-                            : (groupStatus === 'ok' ? getQuestionVerifiedAnswers(q).map((a) => a.id) : []);
+                            : (groupStatus === 'ok' ? verifiedAnswers.map((a) => a.id) : []);
                         idsToMark.forEach((aId) => {
                             applyFeedbackByKey.set(q.id + '::' + aId, { status: 'ok', text: 'Вставлено', canUndo: false });
                         });
@@ -4858,7 +4998,8 @@ a:focus-visible {
 
             const finish = (rawResult) => {
                 isApplyingAll = false;
-                const formatted = formatApplyAllResult(rawResult, targetQuestions.length);
+                const expectedTotal = (targetPlan && targetPlan.length > 0) ? targetPlan.length : targetQuestions.length;
+                const formatted = formatApplyAllResult(rawResult, expectedTotal);
                 applyAllFeedback = formatted;
                 let affectedQuestionIds = [];
                 if (formatted.results && formatted.results.length > 0) {
@@ -5806,9 +5947,9 @@ a:focus-visible {
             if (!cardRec || !cardRec.headRow) return;
             if (screenshotButtonEnabled) {
                 if (!cardRec.shotBtn) {
-                    cardRec.shotBtn = createScreenshotButton((btn) => {
+                    cardRec.shotBtn = createScreenshotButton((btn, event) => {
                         if (cardRec.boundQuestion) {
-                            triggerScreenshotQuestion(cardRec.boundQuestion, btn, 'card');
+                            triggerScreenshotQuestion(cardRec.boundQuestion, btn, 'card', event);
                         }
                     });
                     cardRec.headRow.appendChild(cardRec.shotBtn);
@@ -5823,12 +5964,12 @@ a:focus-visible {
 
         function syncPopoverScreenshotButton() {
             if (!popoverHeaderActionsEl || !popoverCloseBtn) return;
-            if (screenshotButtonEnabled) {
+            if (screenshotButtonEnabled && Boolean(openPopoverQuestionId)) {
                 if (!popoverShotBtn) {
-                    popoverShotBtn = createScreenshotButton((btn) => {
+                    popoverShotBtn = createScreenshotButton((btn, event) => {
                         if (!openPopoverQuestionId) return;
                         const q = questionsById.get(openPopoverQuestionId);
-                        if (q) triggerScreenshotQuestion(q, btn, 'popover');
+                        if (q) triggerScreenshotQuestion(q, btn, 'popover', event);
                     });
                     popoverHeaderActionsEl.insertBefore(popoverShotBtn, popoverCloseBtn);
                 }
@@ -5896,13 +6037,29 @@ a:focus-visible {
             if (showGroupBtn) {
                 cardRec.applyQuestionBtn.style.display = 'inline-block';
                 cardRec.applyQuestionBtn.disabled = busy;
+                const progress = getGroupedVerifiedProgress(question);
+                const isSingleSlotPartial = Boolean(hasQuestionOk && qFeedback.singleAnswer && progress.matched < quickInfo.count);
+                const isFullGroupDone = Boolean(
+                    hasQuestionOk
+                    && !isSingleSlotPartial
+                    && (
+                        qFeedback.singleAnswer
+                            ? progress.matched >= quickInfo.count
+                            : (!qFeedback.totalCount || Number(qFeedback.appliedCount || quickInfo.count) >= quickInfo.count)
+                    )
+                );
                 if (busy) {
                     setTextIfChanged(cardRec.applyQuestionBtn, 'Применяю…');
                     cardRec.questionStatusEl.style.display = 'none';
-                } else if (hasQuestionOk) {
-                    const countLabel = Number(qFeedback.appliedCount) > 1 ? qFeedback.appliedCount : quickInfo.count;
+                } else if (isFullGroupDone) {
+                    const countLabel = Number(qFeedback.appliedCount) >= quickInfo.count ? qFeedback.appliedCount : quickInfo.count;
                     setTextIfChanged(cardRec.applyQuestionBtn, `✓ Вставлено (${countLabel})`);
                     cardRec.questionStatusEl.style.display = 'none';
+                } else if (isSingleSlotPartial) {
+                    setTextIfChanged(cardRec.applyQuestionBtn, `Все верные (${quickInfo.count})`);
+                    cardRec.questionStatusEl.style.display = 'inline-block';
+                    setAttrIfChanged(cardRec.questionStatusEl, 'data-tone', 'partial');
+                    setTextIfChanged(cardRec.questionStatusEl, `Вставлено ${Math.max(1, progress.matched)} из ${quickInfo.count}`);
                 } else if (hasQuestionPartial) {
                     setTextIfChanged(cardRec.applyQuestionBtn, `Все верные (${quickInfo.count})`);
                     cardRec.questionStatusEl.style.display = 'inline-block';
@@ -5941,6 +6098,14 @@ a:focus-visible {
         }
 
         function reconcileQuestionCards() {
+            if (!cardsContainerEl || isSidebarDisabled()) {
+                if (cardMap.size > 0) {
+                    cardMap.clear();
+                    if (cardsContainerEl) cardsContainerEl.replaceChildren();
+                }
+                renderHeaderAndFooter();
+                return;
+            }
             const desiredIds = new Set(questions.map((q) => q.id));
 
             Array.from(cardMap.keys()).forEach((id) => {
@@ -6072,7 +6237,23 @@ a:focus-visible {
                 && qFeedback.undoToken
                 && typeof opts.onUndo === 'function'
             );
-            const showPopoverStatus = Boolean(qFeedback && (qFeedback.status === 'partial' || (!showQuickBtn && qFeedback.status === 'ok')));
+            const progress = showQuickBtn ? getGroupedVerifiedProgress(question) : { matched: 0, total: 0 };
+            const isSingleSlotPartial = Boolean(showQuickBtn && qFeedback && qFeedback.status === 'ok' && qFeedback.singleAnswer && progress.matched < quickInfo.count);
+            const isFullGroupDone = Boolean(
+                showQuickBtn
+                && qFeedback
+                && qFeedback.status === 'ok'
+                && !isSingleSlotPartial
+                && (
+                    qFeedback.singleAnswer
+                        ? progress.matched >= quickInfo.count
+                        : (!qFeedback.totalCount || Number(qFeedback.appliedCount || quickInfo.count) >= quickInfo.count)
+                )
+            );
+            const showPopoverStatus = Boolean(
+                qFeedback
+                && (qFeedback.status === 'partial' || isSingleSlotPartial || (!showQuickBtn && qFeedback.status === 'ok'))
+            );
             if (showQuickBtn || showPopoverUndo || showPopoverStatus) {
                 popoverQuickWrap.style.display = 'flex';
                 if (showQuickBtn) {
@@ -6081,8 +6262,8 @@ a:focus-visible {
                     popoverApplyQuestionBtn.disabled = busy;
                     if (busy) {
                         setTextIfChanged(popoverApplyQuestionBtn, 'Применяю…');
-                    } else if (qFeedback && qFeedback.status === 'ok') {
-                        const countLabel = Number(qFeedback.appliedCount) > 1 ? qFeedback.appliedCount : quickInfo.count;
+                    } else if (isFullGroupDone) {
+                        const countLabel = Number(qFeedback.appliedCount) >= quickInfo.count ? qFeedback.appliedCount : quickInfo.count;
                         setTextIfChanged(popoverApplyQuestionBtn, `✓ Вставлено (${countLabel})`);
                     } else {
                         setTextIfChanged(popoverApplyQuestionBtn, `Все верные (${quickInfo.count})`);
@@ -6094,9 +6275,11 @@ a:focus-visible {
                     popoverApplyQuestionStatus.style.display = 'block';
                     setTextIfChanged(
                         popoverApplyQuestionStatus,
-                        qFeedback.status === 'partial'
-                            ? (qFeedback.text || `Вставлено ${qFeedback.appliedCount} из ${qFeedback.totalCount}`)
-                            : '✓ Вставлено'
+                        isSingleSlotPartial
+                            ? `Вставлено ${Math.max(1, progress.matched)} из ${quickInfo.count}`
+                            : (qFeedback.status === 'partial'
+                                ? (qFeedback.text || `Вставлено ${qFeedback.appliedCount} из ${qFeedback.totalCount}`)
+                                : '✓ Вставлено')
                     );
                 } else {
                     popoverApplyQuestionStatus.style.display = 'none';
@@ -6161,7 +6344,14 @@ a:focus-visible {
         }
 
         function closePopover(closeOpts) {
-            if (!openPopoverQuestionId) return;
+            if (!openPopoverQuestionId) {
+                activePopoverAnchor = null;
+                activePopoverTriggerButton = null;
+                if (popoverEl) setAttrIfChanged(popoverEl, 'data-open', 'false');
+                syncPopoverScreenshotButton();
+                syncAllInlineTriggers();
+                return;
+            }
             const restoreFocus = closeOpts?.restoreFocus !== false;
             const focusTarget = activePopoverTriggerButton;
 
@@ -6170,6 +6360,7 @@ a:focus-visible {
             activePopoverTriggerButton = null;
 
             if (popoverEl) setAttrIfChanged(popoverEl, 'data-open', 'false');
+            syncPopoverScreenshotButton();
             syncAllInlineTriggers();
 
             if (restoreFocus && focusTarget && typeof focusTarget.focus === 'function') {
@@ -6244,12 +6435,17 @@ a:focus-visible {
         function setDisplayMode(mode) {
             if (!DISPLAY_MODES.includes(mode)) return;
             if (displayMode === mode) return;
+            // Always close any open popover and clear anchor/ARIA state on mode transition.
+            closePopover({ restoreFocus: false });
             displayMode = mode;
             if (displayMode === 'popover') {
-                closeReplaceConfirm();
-                if (isOpen) {
-                    isOpen = false;
-                }
+                isOpen = false;
+                unmountSidebarDom();
+            } else {
+                ensureSidebarMounted();
+                reconcileQuestionCards();
+                renderStateBanner();
+                renderUpdateNoticeBar();
             }
             renderVisibility();
             renderToggleState();
@@ -6261,7 +6457,7 @@ a:focus-visible {
         }
 
         function setScreenshotButtonEnabled(enabled) {
-            const next = Boolean(enabled);
+            const next = enabled === true;
             if (screenshotButtonEnabled === next) return;
             screenshotButtonEnabled = next;
             cardMap.forEach((cardRec) => syncCardScreenshotButton(cardRec));
@@ -6586,6 +6782,10 @@ a:focus-visible {
                     }
                     return;
                 }
+                // displayMode === 'sidebar': strictly open/focus/scroll sidebar, NEVER open popover!
+                if (openPopoverQuestionId) {
+                    closePopover({ restoreFocus: false });
+                }
                 if (opts.inlineOnly) {
                     if (typeof opts.onInlineTriggerOpen === 'function') {
                         const q = questionsById.get(qId);
@@ -6596,22 +6796,13 @@ a:focus-visible {
                             frameId: q?.frameId || '',
                             ui: api
                         });
-                        return;
                     }
-                } else {
-                    if (!isOpen) {
-                        openPanel();
-                        focusQuestion(qId);
-                        openPopover(qId, btn);
-                        return;
-                    }
-                    focusQuestion(qId);
+                    return;
                 }
-                if (openPopoverQuestionId === qId) {
-                    closePopover({ restoreFocus: true });
-                } else {
-                    openPopover(qId, btn);
+                if (!isOpen) {
+                    openPanel();
                 }
+                focusQuestion(qId);
             });
 
             tShadow.appendChild(btn);
@@ -6924,6 +7115,7 @@ a:focus-visible {
             unmountInlineTrigger,
             openPopover,
             closePopover,
+            isPopoverOpen: () => Boolean(openPopoverQuestionId),
             repositionPopover,
             openPanel,
             closePanel,

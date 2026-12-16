@@ -8,7 +8,7 @@ test('manifest loads Shadow UI before both LMS adapters without broader host per
  const scripts = m.content_scripts.find(cs => cs.js.includes(adapter)).js;
  assert.ok(scripts.indexOf('js/ui/moodush_stick_ui.js') < scripts.indexOf(adapter));
  }
- assert.deepEqual(m.host_permissions, ['*://*/*']);
+ assert.deepEqual(m.host_permissions, ['<all_urls>']);
 });
 test('OpenEdu adapter mounts Shadow UI, reports missing auth and restores hidden interface', () => {
  const dom = new JSDOM('<body></body>', {url:'https://courses.openedu.ru/xblock/test',runScripts:'outside-only'});

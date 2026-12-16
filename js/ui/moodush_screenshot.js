@@ -2,14 +2,16 @@
  * MooDuSh Reusable Question Screenshot Module (v3.4.0)
  *
  * Opt-in utility for OpenEdu, Moodle V2, and future LMS adapters:
- * - Scrolls target question into view if partially clipped.
- * - Temporarily hides all MooDuSh UI hosts ([data-moodush-host], [data-moodush-inline-host])
- *   via visibility: hidden !important + 2x requestAnimationFrame.
- * - Captures visible tab via background worker MOODUSH_CAPTURE_VISIBLE_TAB (zero extra permissions).
- * - Immediately restores MooDuSh UI visibility in finally.
- * - Crops PNG on an offscreen <canvas> around target rect (+8px padding, DPR-aware, clamped).
- * - Copies PNG Blob to clipboard via navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
- *   and reports honest failure if clipboard access is denied or unsupported.
+ * - Connects strictly over the trusted `moodush.capture.v1` extension port
+ *   (bypasses chrome.runtime.onMessage & legacy Bus, zero window.postMessage PNG transfer).
+ * - Temporarily hides all MooDuSh Shadow hosts via `data-moodush-capturing="true"`
+ *   (matched inside each shadow root after `:host { all: initial !important }`) + 2x rAF,
+ *   with a 3000ms local failsafe timer so UI can never stay stuck hidden.
+ * - Background Service Worker verifies active tab + opt-in setting, coordinates all frames,
+ *   calls chrome.tabs.captureVisibleTab, crops strictly inside SW via OffscreenCanvas,
+ *   and returns ONLY the cropped question PNG.
+ * - Copies cropped PNG Blob to clipboard via navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
+ *   and reports honest failure if clipboard access is denied or target is not visible (< 16px).
  */
 (function (root, factory) {
     const api = factory(root);
@@ -20,8 +22,12 @@
 })(typeof globalThis !== 'undefined' ? globalThis : (typeof self !== 'undefined' ? self : this), function (global) {
     'use strict';
 
+    const CAPTURE_PORT_NAME = 'moodush.capture.v1';
     const MOODUSH_HOST_SELECTOR = '[data-moodush-host], [data-moodush-inline-host]';
+    const CAPTURING_ATTR = 'data-moodush-capturing';
     const DEFAULT_PADDING_PX = 8;
+    const MIN_VISIBLE_CSS_PX = 16;
+    const DEFAULT_FAILSAFE_MS = 3000;
 
     function waitTwoFrames(win) {
         const raf = win && typeof win.requestAnimationFrame === 'function'
@@ -37,7 +43,6 @@
                 done = true;
                 resolve();
             };
-            // Safety timer in case tab is backgrounded and rAF is throttled.
             const safety = setTimeout(finish, 180);
             raf(() => {
                 raf(() => {
@@ -60,7 +65,7 @@
                     try {
                         if (frame.contentDocument) visit(frame.contentDocument);
                     } catch (_) {
-                        // Cross-origin frame handled separately via postMessage.
+                        // Cross-origin frames are coordinated by Service Worker over moodush.capture.v1 ports.
                     }
                 });
             } catch (_) {}
@@ -69,7 +74,7 @@
         return docs;
     }
 
-    function hideMoodushHosts(rootDoc) {
+    function hideMoodushHosts(rootDoc, options) {
         const saved = [];
         const docs = collectTargetDocuments(rootDoc);
         docs.forEach((doc) => {
@@ -80,33 +85,68 @@
                 hosts = [];
             }
             hosts.forEach((host) => {
-                if (!host || !host.style) return;
-                saved.push({
-                    el: host,
-                    prevValue: host.style.getPropertyValue('visibility'),
-                    prevPriority: host.style.getPropertyPriority('visibility')
-                });
-                host.style.setProperty('visibility', 'hidden', 'important');
+                if (!host || typeof host.setAttribute !== 'function') return;
+                const hadAttr = typeof host.hasAttribute === 'function' ? host.hasAttribute(CAPTURING_ATTR) : false;
+                const prevAttr = hadAttr ? host.getAttribute(CAPTURING_ATTR) : null;
+                saved.push({ el: host, hadAttr, prevAttr });
+                host.setAttribute(CAPTURING_ATTR, 'true');
             });
         });
+
         let restored = false;
-        return function restoreMoodushHosts() {
+        let failsafeTimer = null;
+
+        function restoreMoodushHosts() {
             if (restored) return;
             restored = true;
-            saved.forEach(({ el, prevValue, prevPriority }) => {
+            if (failsafeTimer) {
+                clearTimeout(failsafeTimer);
+                failsafeTimer = null;
+            }
+            saved.forEach(({ el, hadAttr, prevAttr }) => {
                 try {
-                    if (!el || !el.style) return;
-                    if (prevValue) {
-                        el.style.setProperty('visibility', prevValue, prevPriority || '');
-                    } else {
-                        el.style.removeProperty('visibility');
+                    if (!el) return;
+                    if (hadAttr && prevAttr !== null) {
+                        el.setAttribute(CAPTURING_ATTR, prevAttr);
+                    } else if (typeof el.removeAttribute === 'function') {
+                        el.removeAttribute(CAPTURING_ATTR);
                     }
                 } catch (_) {}
             });
-        };
+        }
+
+        const failsafeMs = Number(options?.failsafeMs);
+        if (Number.isFinite(failsafeMs) && failsafeMs > 0) {
+            failsafeTimer = setTimeout(restoreMoodushHosts, failsafeMs);
+        }
+
+        return restoreMoodushHosts;
     }
 
-    function computeCropRect(targetRect, viewport, dpr, imageSize, paddingPx) {
+    function measureStickyHeaderHeight(doc, win) {
+        if (!doc || !win || typeof win.getComputedStyle !== 'function') return 0;
+        const vw = Math.max(1, Number(win.innerWidth) || 1280);
+        let maxBottom = 0;
+        try {
+            const candidates = doc.querySelectorAll('header, nav, [role="banner"], .sticky-header, .site-header, .learning-header, .course-header, [style*="sticky"], [style*="fixed"]');
+            candidates.forEach((el) => {
+                if (!el || typeof el.getBoundingClientRect !== 'function') return;
+                if (el.closest && el.closest(MOODUSH_HOST_SELECTOR)) return;
+                const cs = win.getComputedStyle(el);
+                if (!cs) return;
+                const pos = cs.position;
+                if (pos !== 'fixed' && pos !== 'sticky') return;
+                if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return;
+                const rect = el.getBoundingClientRect();
+                if (rect.top <= 4 && rect.bottom > 0 && rect.bottom <= 160 && rect.width >= vw * 0.45) {
+                    if (rect.bottom > maxBottom) maxBottom = rect.bottom;
+                }
+            });
+        } catch (_) {}
+        return Math.min(160, Math.max(0, Math.ceil(maxBottom)));
+    }
+
+    function computeCropRect(targetRect, viewport, dpr, imageSize, paddingPx, clipBounds) {
         const pad = Number.isFinite(Number(paddingPx)) ? Math.max(0, Number(paddingPx)) : DEFAULT_PADDING_PX;
         const vw = Math.max(1, Number(viewport?.width) || 1);
         const vh = Math.max(1, Number(viewport?.height) || 1);
@@ -117,6 +157,11 @@
         const scaleX = Number(imageSize?.width) > 0 ? (imgW / vw) : fallbackDpr;
         const scaleY = Number(imageSize?.height) > 0 ? (imgH / vh) : fallbackDpr;
 
+        const clipLeft = Math.max(0, Math.min(vw, Number(clipBounds?.left ?? 0)));
+        const clipTop = Math.max(0, Math.min(vh, Number(clipBounds?.top ?? 0)));
+        const clipRight = Math.max(clipLeft, Math.min(vw, Number(clipBounds?.right ?? vw)));
+        const clipBottom = Math.max(clipTop, Math.min(vh, Number(clipBounds?.bottom ?? vh)));
+
         const rawLeft = Number(targetRect?.left ?? 0);
         const rawTop = Number(targetRect?.top ?? 0);
         const rawWidth = Math.max(0, Number(targetRect?.width ?? 0));
@@ -124,10 +169,32 @@
         const rawRight = rawLeft + rawWidth;
         const rawBottom = rawTop + rawHeight;
 
-        const cssLeft = Math.max(0, Math.min(vw, rawLeft - pad));
-        const cssTop = Math.max(0, Math.min(vh, rawTop - pad));
-        const cssRight = Math.max(cssLeft, Math.min(vw, rawRight + pad));
-        const cssBottom = Math.max(cssTop, Math.min(vh, rawBottom + pad));
+        const visLeft = Math.max(clipLeft, rawLeft);
+        const visTop = Math.max(clipTop, rawTop);
+        const visRight = Math.min(clipRight, rawRight);
+        const visBottom = Math.min(clipBottom, rawBottom);
+        const visW = visRight - visLeft;
+        const visH = visBottom - visTop;
+
+        if (visW < MIN_VISIBLE_CSS_PX || visH < MIN_VISIBLE_CSS_PX) {
+            return {
+                ok: false,
+                reason: 'not_visible',
+                sx: 0,
+                sy: 0,
+                sw: 0,
+                sh: 0,
+                scaleX,
+                scaleY,
+                visW,
+                visH
+            };
+        }
+
+        const cssLeft = Math.max(clipLeft, visLeft - pad);
+        const cssTop = Math.max(clipTop, visTop - pad);
+        const cssRight = Math.min(clipRight, visRight + pad);
+        const cssBottom = Math.min(clipBottom, visBottom + pad);
 
         const sx = Math.max(0, Math.min(imgW - 1, Math.floor(cssLeft * scaleX)));
         const sy = Math.max(0, Math.min(imgH - 1, Math.floor(cssTop * scaleY)));
@@ -135,37 +202,41 @@
         const ey = Math.max(sy + 1, Math.min(imgH, Math.ceil(cssBottom * scaleY)));
 
         return {
+            ok: true,
             sx,
             sy,
             sw: Math.max(1, ex - sx),
             sh: Math.max(1, ey - sy),
             scaleX,
-            scaleY
+            scaleY,
+            visW,
+            visH
         };
     }
 
-    function requestVisibleTabCapture(captureVisibleTabFn) {
-        if (typeof captureVisibleTabFn === 'function') {
-            return Promise.resolve().then(() => captureVisibleTabFn());
+    function pngDataUrlToBlob(dataUrl, win) {
+        const str = String(dataUrl || '');
+        const commaIdx = str.indexOf(',');
+        if (!str.startsWith('data:image/png;base64,') || commaIdx < 0) {
+            throw new Error('invalid_png_data_url');
         }
-        return new Promise((resolve) => {
-            try {
-                if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') {
-                    resolve({ ok: false, error: 'runtime_unavailable' });
-                    return;
-                }
-                chrome.runtime.sendMessage({ type: 'MOODUSH_CAPTURE_VISIBLE_TAB' }, (response) => {
-                    const lastError = chrome.runtime?.lastError;
-                    if (lastError) {
-                        resolve({ ok: false, error: lastError.message || 'capture_failed' });
-                        return;
-                    }
-                    resolve(response || { ok: false, error: 'empty_response' });
-                });
-            } catch (err) {
-                resolve({ ok: false, error: err?.message || 'capture_exception' });
-            }
-        });
+        const b64 = str.slice(commaIdx + 1);
+        const atobFn = (win && typeof win.atob === 'function')
+            ? win.atob.bind(win)
+            : (typeof atob === 'function' ? atob : null);
+        if (!atobFn) {
+            throw new Error('atob_unavailable');
+        }
+        const binary = atobFn(b64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) {
+            bytes[i] = binary.charCodeAt(i);
+        }
+        const BlobCtor = (win && typeof win.Blob === 'function') ? win.Blob : (typeof Blob === 'function' ? Blob : null);
+        if (!BlobCtor) {
+            throw new Error('blob_unavailable');
+        }
+        return new BlobCtor([bytes], { type: 'image/png' });
     }
 
     function loadDataUrlImage(win, dataUrl) {
@@ -182,7 +253,7 @@
         });
     }
 
-    function cropDataUrlToPngBlob(doc, win, dataUrl, targetRect, viewport, dpr, paddingPx, loadImageFn) {
+    function cropDataUrlToPngBlob(doc, win, dataUrl, targetRect, viewport, dpr, paddingPx, loadImageFn, clipBounds) {
         const loader = typeof loadImageFn === 'function'
             ? loadImageFn
             : (src) => loadDataUrlImage(win, src);
@@ -193,7 +264,12 @@
             if (!imgW || !imgH) {
                 throw new Error('empty_screenshot_image');
             }
-            const crop = computeCropRect(targetRect, viewport, dpr, { width: imgW, height: imgH }, paddingPx);
+            const crop = computeCropRect(targetRect, viewport, dpr, { width: imgW, height: imgH }, paddingPx, clipBounds);
+            if (!crop.ok) {
+                const err = new Error('not_visible');
+                err.code = 'not_visible';
+                throw err;
+            }
             const canvas = doc.createElement('canvas');
             canvas.width = crop.sw;
             canvas.height = crop.sh;
@@ -244,24 +320,285 @@
         }
     }
 
-    function ensureElementInViewport(targetElement, win) {
+    function ensureElementInViewportInstant(targetElement, win) {
         if (!targetElement || typeof targetElement.getBoundingClientRect !== 'function') return false;
         const rect = targetElement.getBoundingClientRect();
         const vh = Math.max(200, Number(win?.innerHeight) || 768);
-        const clipped = rect.top < 12 || rect.bottom > vh - 12;
+        const stickyTop = measureStickyHeaderHeight(targetElement.ownerDocument, win);
+        const clipped = rect.top < stickyTop + 8 || rect.bottom > vh - 12;
         if (!clipped) return false;
         try {
             if (typeof targetElement.scrollIntoView === 'function') {
-                targetElement.scrollIntoView({ behavior: 'auto', block: 'center' });
+                targetElement.scrollIntoView({ behavior: 'instant', block: 'center' });
                 return true;
             }
         } catch (_) {
             try {
-                targetElement.scrollIntoView();
+                targetElement.scrollIntoView({ behavior: 'auto', block: 'center' });
                 return true;
-            } catch (__) {}
+            } catch (__) {
+                try { targetElement.scrollIntoView(); return true; } catch (___) {}
+            }
         }
         return false;
+    }
+
+    function createCapturePortClient(options) {
+        const opts = options && typeof options === 'object' ? options : {};
+        const doc = opts.document || (typeof document !== 'undefined' ? document : null);
+        const win = opts.window || doc?.defaultView || (typeof window !== 'undefined' ? window : null);
+        const platform = opts.platform === 'moodle' ? 'moodle' : 'openedu';
+        const frameSyncId = String(opts.frameSyncId || '');
+        const rpcHandlers = opts.rpcHandlers && typeof opts.rpcHandlers === 'object' ? opts.rpcHandlers : {};
+
+        let port = null;
+        let activeRestoreFn = null;
+        let reconnectTimer = null;
+        let reqSeq = 0;
+        const pendingRequests = new Map();
+
+        function restoreLocalUi() {
+            if (typeof activeRestoreFn === 'function') {
+                const fn = activeRestoreFn;
+                activeRestoreFn = null;
+                fn();
+            }
+        }
+
+        function handleIncomingPortMessage(msg) {
+            if (!msg || typeof msg !== 'object') return;
+            if (msg.type === 'CAPTURE_RESTORE_UI') {
+                restoreLocalUi();
+                return;
+            }
+            if (msg.type === 'CAPTURE_QUESTION_RESULT') {
+                const reqId = String(msg.requestId || '');
+                const pending = pendingRequests.get(reqId);
+                if (pending) {
+                    pending.resolve(msg.result || { ok: false, reason: 'empty_result', message: 'Не удалось снять экран вкладки' });
+                }
+                return;
+            }
+            if (msg.type === 'CAPTURE_RPC') {
+                const callId = String(msg.callId || '');
+                const action = String(msg.action || '');
+                const payload = msg.payload && typeof msg.payload === 'object' ? msg.payload : {};
+                const sendReply = (result) => {
+                    if (!port) return;
+                    try {
+                        port.postMessage({
+                            type: 'CAPTURE_RPC_REPLY',
+                            callId,
+                            result: result || { ok: false }
+                        });
+                    } catch (_) {}
+                };
+
+                if (action === 'HIDE_UI') {
+                    restoreLocalUi();
+                    const failsafeMs = Number(payload.failsafeMs) > 0 ? Number(payload.failsafeMs) : DEFAULT_FAILSAFE_MS;
+                    activeRestoreFn = hideMoodushHosts(doc, { failsafeMs });
+                    waitTwoFrames(win).then(() => sendReply({ ok: true }), () => sendReply({ ok: true }));
+                    return;
+                }
+
+                if (action === 'WRITE_CROPPED_TO_CLIPBOARD') {
+                    try {
+                        const blob = pngDataUrlToBlob(payload.croppedDataUrl, win);
+                        writePngBlobToClipboard(win, blob).then(sendReply, () => sendReply({ ok: false, reason: 'clipboard_denied' }));
+                    } catch (_) {
+                        sendReply({ ok: false, reason: 'invalid_png' });
+                    }
+                    return;
+                }
+
+                const handler = rpcHandlers[action];
+                if (typeof handler !== 'function') {
+                    sendReply({ ok: false, reason: 'unsupported_rpc' });
+                    return;
+                }
+                Promise.resolve()
+                    .then(() => handler(payload))
+                    .then(sendReply, (err) => sendReply({ ok: false, reason: err?.message || 'rpc_error' }));
+            }
+        }
+
+        function connect() {
+            if (port) return port;
+            if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.connect !== 'function') {
+                return null;
+            }
+            try {
+                const nextPort = chrome.runtime.connect({ name: CAPTURE_PORT_NAME });
+                port = nextPort;
+                if (nextPort.onMessage && typeof nextPort.onMessage.addListener === 'function') {
+                    nextPort.onMessage.addListener(handleIncomingPortMessage);
+                }
+                if (nextPort.onDisconnect && typeof nextPort.onDisconnect.addListener === 'function') {
+                    nextPort.onDisconnect.addListener(() => {
+                        if (port === nextPort) {
+                            port = null;
+                        }
+                        restoreLocalUi();
+                        pendingRequests.forEach((pending) => {
+                            try {
+                                pending.resolve({
+                                    ok: false,
+                                    reason: 'port_disconnected',
+                                    message: 'Не удалось снять экран вкладки'
+                                });
+                            } catch (_) {}
+                        });
+                        pendingRequests.clear();
+                        if (!reconnectTimer && (!doc || doc.visibilityState !== 'hidden')) {
+                            reconnectTimer = setTimeout(() => {
+                                reconnectTimer = null;
+                                connect();
+                            }, 1200);
+                        }
+                    });
+                }
+                nextPort.postMessage({
+                    type: 'CAPTURE_REGISTER',
+                    frameSyncId,
+                    platform
+                });
+                return nextPort;
+            } catch (_) {
+                port = null;
+                return null;
+            }
+        }
+
+        async function captureQuestionViaPort(captureOpts) {
+            const cOpts = captureOpts && typeof captureOpts === 'object' ? captureOpts : {};
+            if (cOpts.isTrusted !== true) {
+                return {
+                    ok: false,
+                    reason: 'untrusted_event',
+                    message: 'Скриншот доступен только по клику пользователя'
+                };
+            }
+            const activePort = connect();
+            if (!activePort) {
+                return {
+                    ok: false,
+                    reason: 'runtime_unavailable',
+                    message: 'Не удалось снять экран вкладки'
+                };
+            }
+            const requestId = 'cap_req_' + (++reqSeq) + '_' + Date.now();
+            const workerRes = await new Promise((resolve) => {
+                const timer = setTimeout(() => {
+                    pendingRequests.delete(requestId);
+                    restoreLocalUi();
+                    resolve({
+                        ok: false,
+                        reason: 'capture_timeout',
+                        message: 'Не удалось снять экран вкладки'
+                    });
+                }, 6000);
+                pendingRequests.set(requestId, {
+                    resolve(res) {
+                        clearTimeout(timer);
+                        pendingRequests.delete(requestId);
+                        resolve(res);
+                    }
+                });
+                try {
+                    activePort.postMessage({
+                        type: 'CAPTURE_QUESTION',
+                        requestId,
+                        platform,
+                        target: cOpts.target || { mode: 'local' }
+                    });
+                } catch (_) {
+                    clearTimeout(timer);
+                    pendingRequests.delete(requestId);
+                    resolve({
+                        ok: false,
+                        reason: 'post_failed',
+                        message: 'Не удалось снять экран вкладки'
+                    });
+                }
+            });
+
+            if (!workerRes || workerRes.ok !== true) {
+                return {
+                    ok: false,
+                    reason: String(workerRes?.reason || 'capture_failed'),
+                    message: String(workerRes?.message || 'Не удалось снять экран вкладки')
+                };
+            }
+
+            if (workerRes.copiedByWorkerRelay === true) {
+                return {
+                    ok: true,
+                    width: Number(workerRes.width || workerRes.crop?.sw || 0),
+                    height: Number(workerRes.height || workerRes.crop?.sh || 0),
+                    crop: workerRes.crop || null,
+                    message: 'Скриншот скопирован'
+                };
+            }
+
+            if (typeof workerRes.croppedDataUrl !== 'string' || !workerRes.croppedDataUrl) {
+                return {
+                    ok: false,
+                    reason: String(workerRes?.reason || 'capture_failed'),
+                    message: String(workerRes?.message || 'Не удалось снять экран вкладки')
+                };
+            }
+
+            let blob;
+            try {
+                blob = pngDataUrlToBlob(workerRes.croppedDataUrl, win);
+            } catch (_) {
+                return {
+                    ok: false,
+                    reason: 'invalid_png',
+                    message: 'Не удалось обработать скриншот'
+                };
+            }
+
+            const clipRes = await writePngBlobToClipboard(win, blob, cOpts.clipboardWriteFn);
+            if (!clipRes || clipRes.ok !== true) {
+                return {
+                    ok: false,
+                    reason: clipRes?.reason || 'clipboard_denied',
+                    message: clipRes?.message || 'Не удалось скопировать в буфер'
+                };
+            }
+
+            return {
+                ok: true,
+                width: Number(workerRes.width || workerRes.crop?.sw || 0),
+                height: Number(workerRes.height || workerRes.crop?.sh || 0),
+                crop: workerRes.crop || null,
+                message: 'Скриншот скопирован'
+            };
+        }
+
+        function disconnect() {
+            if (reconnectTimer) {
+                clearTimeout(reconnectTimer);
+                reconnectTimer = null;
+            }
+            restoreLocalUi();
+            if (port) {
+                try { port.disconnect(); } catch (_) {}
+                port = null;
+            }
+        }
+
+        // Eagerly register this frame with the worker so multi-frame HIDE_UI / child RPC works immediately.
+        connect();
+
+        return {
+            connect,
+            disconnect,
+            captureQuestionViaPort,
+            isConnected: () => Boolean(port)
+        };
     }
 
     async function captureQuestionScreenshot(options) {
@@ -271,11 +608,14 @@
         if (!doc || !win) {
             return { ok: false, reason: 'missing_document', message: 'Не удалось сделать скриншот' };
         }
+        if (typeof opts.captureVisibleTabFn !== 'function') {
+            return { ok: false, reason: 'capture_port_required', message: 'Не удалось снять экран вкладки' };
+        }
 
         const padding = Number.isFinite(Number(opts.padding)) ? Math.max(0, Number(opts.padding)) : DEFAULT_PADDING_PX;
 
         if (opts.targetElement && opts.skipScroll !== true) {
-            const didScroll = ensureElementInViewport(opts.targetElement, win);
+            const didScroll = ensureElementInViewportInstant(opts.targetElement, win);
             if (didScroll) {
                 await waitTwoFrames(win);
             }
@@ -306,10 +646,6 @@
             };
         }
 
-        if (!cssRect || cssRect.width < 2 || cssRect.height < 2) {
-            return { ok: false, reason: 'missing_target_rect', message: 'Вопрос не найден на экране' };
-        }
-
         const viewport = opts.viewport && typeof opts.viewport === 'object'
             ? { width: Math.max(1, Number(opts.viewport.width) || 1), height: Math.max(1, Number(opts.viewport.height) || 1) }
             : { width: Math.max(1, Number(win.innerWidth) || 1280), height: Math.max(1, Number(win.innerHeight) || 800) };
@@ -317,15 +653,23 @@
             ? Number(opts.devicePixelRatio)
             : (Number.isFinite(Number(win.devicePixelRatio)) && Number(win.devicePixelRatio) > 0 ? Number(win.devicePixelRatio) : 1);
 
+        if (!cssRect) {
+            return { ok: false, reason: 'missing_target_rect', message: 'Вопрос не найден на экране' };
+        }
+        const preCheck = computeCropRect(cssRect, viewport, dpr, null, padding, opts.clipBounds);
+        if (!preCheck.ok) {
+            return { ok: false, reason: 'not_visible', message: 'Вопрос вне видимой области' };
+        }
+
         let restoreHosts = null;
         let captureRes = null;
         try {
-            restoreHosts = hideMoodushHosts(doc);
+            restoreHosts = hideMoodushHosts(doc, { failsafeMs: DEFAULT_FAILSAFE_MS });
             if (typeof opts.onBeforeHide === 'function') {
                 await Promise.resolve(opts.onBeforeHide());
             }
             await waitTwoFrames(win);
-            captureRes = await requestVisibleTabCapture(opts.captureVisibleTabFn);
+            captureRes = await Promise.resolve().then(() => opts.captureVisibleTabFn());
         } catch (err) {
             captureRes = { ok: false, error: err?.message || 'capture_failed' };
         } finally {
@@ -357,13 +701,15 @@
                 viewport,
                 dpr,
                 padding,
-                opts.loadImageFn
+                opts.loadImageFn,
+                opts.clipBounds
             );
         } catch (err) {
+            const isNotVis = err?.code === 'not_visible' || err?.message === 'not_visible';
             return {
                 ok: false,
                 reason: String(err?.message || 'crop_failed'),
-                message: 'Не удалось обработать скриншот'
+                message: isNotVis ? 'Вопрос вне видимой области' : 'Не удалось обработать скриншот'
             };
         }
 
@@ -386,10 +732,18 @@
     }
 
     return {
+        CAPTURE_PORT_NAME,
         MOODUSH_HOST_SELECTOR,
+        CAPTURING_ATTR,
         DEFAULT_PADDING_PX,
+        MIN_VISIBLE_CSS_PX,
         computeCropRect,
         hideMoodushHosts,
+        measureStickyHeaderHeight,
+        waitTwoFrames,
+        pngDataUrlToBlob,
+        writePngBlobToClipboard,
+        createCapturePortClient,
         captureQuestionScreenshot
     };
 });

@@ -464,7 +464,7 @@
                 next.moodle.collectEnabled = moodle.collectEnabled !== false;
             }
             if (Object.prototype.hasOwnProperty.call(moodle, 'screenshotButtonEnabled')) {
-                next.moodle.screenshotButtonEnabled = Boolean(moodle.screenshotButtonEnabled);
+                next.moodle.screenshotButtonEnabled = moodle.screenshotButtonEnabled === true;
             }
             next.moodle.wandHotkey = normalizeToggleHotkey(moodle.wandHotkey, next.moodle.wandHotkey);
             next.moodle.insertHotkey = normalizeHotkey(moodle.insertHotkey, next.moodle.insertHotkey);
@@ -486,7 +486,7 @@
                 next.openedu.displayMode = openedu.displayMode;
             }
             if (Object.prototype.hasOwnProperty.call(openedu, 'screenshotButtonEnabled')) {
-                next.openedu.screenshotButtonEnabled = Boolean(openedu.screenshotButtonEnabled);
+                next.openedu.screenshotButtonEnabled = openedu.screenshotButtonEnabled === true;
             }
             if (openedu.backendVersion === 'v1' || openedu.backendVersion === 'v2') {
                 next.openedu.backendVersion = openedu.backendVersion;

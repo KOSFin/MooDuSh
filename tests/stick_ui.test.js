@@ -432,7 +432,7 @@ test('Portal overlay popover flip/shift positioning handles bottom/right viewpor
 
     // DOM integration: trigger inside overflow:hidden container renders popover inside root Shadow DOM
     const { document } = createDomEnv({ width: 800, height: 500 });
-    const ui = createMoodushStickUI({ document });
+    const ui = createMoodushStickUI({ document, displayMode: 'popover' });
 
     try {
         ui.setQuestions(sampleQuestions());
@@ -475,15 +475,15 @@ test('Accessibility: single Escape hides panel, popover, edge strip and inline t
         const anchor = document.getElementById('q1-anchor');
         const trigger = ui.mountInlineTrigger(anchor, 'q-1');
 
-        // Open popover via inline trigger and close via outside pointerdown
-        trigger.button.click();
+        // Open popover programmatically and close via outside pointerdown
+        ui.openPopover('q-1', trigger.button);
         assert.equal(ui.getState().openPopoverQuestionId, 'q-1');
         const outsideEl = document.getElementById('q2-anchor');
         outsideEl.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true, composed: true }));
         assert.equal(ui.getState().openPopoverQuestionId, null);
 
         // Re-open popover and press Escape once -> closes popover first, panel stays open
-        trigger.button.click();
+        ui.openPopover('q-1', trigger.button);
         assert.equal(ui.getState().openPopoverQuestionId, 'q-1');
         document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
         assert.equal(ui.getState().openPopoverQuestionId, null);

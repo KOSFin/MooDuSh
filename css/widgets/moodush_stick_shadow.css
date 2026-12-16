@@ -172,6 +172,13 @@ a:focus-visible {
         transition-duration: 0.01ms !important;
     }
 }
+/* Guaranteed screenshot capture suppression (declared after :host { all: initial !important }) */
+:host([data-moodush-capturing="true"]) {
+    display: none !important;
+    visibility: hidden !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+}
 /* @shared-tokens-end */
 
 /* @inline-trigger-start */
@@ -290,6 +297,15 @@ a:focus-visible {
 
 .ms-inline-trigger[data-tone="neutral"] .ms-inline-trigger__count {
     display: none;
+}
+
+/* Screenshot capture suppression (beats :host([data-moodush-inline-host]) in Chromium Shadow DOM) */
+:host([data-moodush-capturing="true"]),
+:host([data-moodush-inline-host][data-moodush-capturing="true"]) {
+    display: none !important;
+    visibility: hidden !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
 }
 /* @inline-trigger-end */
 

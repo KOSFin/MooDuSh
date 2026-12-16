@@ -166,20 +166,23 @@ test('v3.4.0 #1: DESIGN.md exists, manifest stays v3.3.1 without extra permissio
     assert.match(designMd, /Alt\+S/i);
     assert.match(designMd, /\[BLANK 1\.\.4\]/i);
     assert.match(designMd, /96px/i);
-    assert.match(designMd, /MOODUSH_CAPTURE_VISIBLE_TAB/i);
+    assert.match(designMd, /moodush\.capture\.v1/i);
 
     const manifest = JSON.parse(fs.readFileSync(path.join(REPO, 'manifest.json'), 'utf8'));
     assert.equal(manifest.version, '3.3.1', 'version must NOT be bumped before integration');
     assert.deepEqual(manifest.permissions, ['storage', 'contextMenus'], 'zero new scary permissions');
-    assert.deepEqual(manifest.host_permissions, ['*://*/*']);
+    assert.deepEqual(manifest.host_permissions, ['<all_urls>'], 'MV3 captureVisibleTab requires <all_urls>');
     const openeduScriptEntry = manifest.content_scripts.find(
         (entry) => Array.isArray(entry.include_globs) && entry.include_globs.includes('*://*.openedu.ru/*') && entry.world !== 'MAIN'
     );
     assert.ok(openeduScriptEntry, 'OpenEdu content script entry exists');
     assert.ok(openeduScriptEntry.js.includes('js/ui/moodush_screenshot.js'), 'moodush_screenshot.js registered for OpenEdu');
 
-    // Strict Buffer.equals parity (no trim, including final LF!)
+    // Strict Buffer.equals parity (no trim, including final LF!) + capturing attribute CSS rule
     const cssBuf = fs.readFileSync(path.join(REPO, 'css/widgets/moodush_stick_shadow.css'));
+    const cssText = cssBuf.toString('utf8');
+    assert.match(cssText, /:host\(\[data-moodush-capturing="true"\]\)[\s\S]*display:\s*none\s*!important/i);
+    assert.match(cssText, /:host\(\[data-moodush-inline-host\]\[data-moodush-capturing="true"\]\)[\s\S]*display:\s*none\s*!important/i);
     const jsBuf = fs.readFileSync(path.join(REPO, 'js/ui/moodush_stick_ui.js'));
     const embeddedCssBuf = Buffer.from(MoodushStickUI.DEFAULT_SHADOW_CSS, 'utf8');
     assert.equal(cssBuf.equals(embeddedCssBuf), true, 'css/widgets/moodush_stick_shadow.css === DEFAULT_SHADOW_CSS byte-for-byte');
@@ -226,17 +229,17 @@ test('v3.4.0 #2: settings contract defaults, migration of legacy v3.3.1 profile,
     assert.equal(migrated.moodle.screenshotButtonEnabled, false);
     assert.equal(migrated.ui.theme, 'dark');
 
-    // Invalid values fall back safely
+    // Invalid values fall back safely; P2-1 strict opt-in (=== true) rejects truthy strings like "false" or 1!
     const sanitized = SettingsFacade.normalizeSettings({
-        openedu: { displayMode: 'invalid-mode', screenshotButtonEnabled: 1 },
-        moodle: { providerMode: 'bogus', displayMode: 'bad', collectEnabled: false, screenshotButtonEnabled: true }
+        openedu: { displayMode: 'invalid-mode', screenshotButtonEnabled: 'false' },
+        moodle: { providerMode: 'bogus', displayMode: 'bad', collectEnabled: false, screenshotButtonEnabled: 'false' }
     });
     assert.equal(sanitized.openedu.displayMode, 'sidebar');
-    assert.equal(sanitized.openedu.screenshotButtonEnabled, true);
+    assert.equal(sanitized.openedu.screenshotButtonEnabled, false, 'string "false" must normalize strictly to false');
     assert.equal(sanitized.moodle.providerMode, 'auto');
     assert.equal(sanitized.moodle.displayMode, 'popover');
     assert.equal(sanitized.moodle.collectEnabled, false);
-    assert.equal(sanitized.moodle.screenshotButtonEnabled, true);
+    assert.equal(sanitized.moodle.screenshotButtonEnabled, false, 'string "false" must normalize strictly to false on Moodle');
 
     // Public snapshot strips apiToken but preserves all v3.4.0 UI fields
     const pub = SettingsFacade.toPublicSettings(Object.assign({}, oldProfile, {
@@ -256,11 +259,11 @@ test('v3.4.0 #2: settings contract defaults, migration of legacy v3.3.1 profile,
     sandbox.globalThis = sandbox;
     vm.runInNewContext(fs.readFileSync(path.join(REPO, 'js/platform_settings.js'), 'utf8'), sandbox);
     const fb = sandbox.ParamExtSettings.normalizeSettings({
-        openedu: { displayMode: 'popover', screenshotButtonEnabled: true },
+        openedu: { displayMode: 'popover', screenshotButtonEnabled: 'false' },
         moodle: { providerMode: 'syncshare', displayMode: 'sidebar', collectEnabled: false, screenshotButtonEnabled: true }
     });
     assert.equal(fb.openedu.displayMode, 'popover');
-    assert.equal(fb.openedu.screenshotButtonEnabled, true);
+    assert.equal(fb.openedu.screenshotButtonEnabled, false, 'platform_settings fallback enforces strict === true');
     assert.equal(fb.moodle.providerMode, 'syncshare');
     assert.equal(fb.moodle.displayMode, 'sidebar');
     assert.equal(fb.moodle.collectEnabled, false);
@@ -359,7 +362,7 @@ test('v3.4.0 #3: Popup removes duplicate platforms, isolates OpenEdu & Moodle su
 // =============================================================================
 // 4. Unified Widget: displayMode 'popover' (no sidebar) vs 'sidebar' (focusQuestion scroll + filter reset + 1.6s highlight)
 // =============================================================================
-test('v3.4.0 #4a: displayMode="popover" hides panel & edge strip completely, opens popover locally (even in inlineOnly iframe), and Alt+S toggles full stealth', () => {
+test('v3.4.0 #4a: displayMode="popover" mounts ZERO panel/toggle/cards/cameras in DOM, opens popover locally, Alt+S stealth, and clean popover<->sidebar transitions', () => {
     const dom = new JSDOM('<!doctype html><body><div id="a1">Q1</div><div id="a2">Q2</div></body>', {
         url: 'https://courses.openedu.ru/xblock/test'
     });
@@ -370,53 +373,76 @@ test('v3.4.0 #4a: displayMode="popover" hides panel & edge strip completely, ope
     const ui = MoodushStickUI.createMoodushStickUI({
         document: w.document,
         displayMode: 'popover',
-        inlineOnly: true, // simulates cross-origin iframe!
+        screenshotButtonEnabled: true,
+        inlineOnly: false,
         initialOpen: true,
         onInlineTriggerOpen: () => { openPanelCallbackCalls += 1; }
     });
 
     try {
         ui.setQuestions([
-            { id: 'q1', number: 1, prompt: 'Первый вопрос', answers: [{ id: 'a1', text: 'Верный 1', source: 'verified', count: 5 }] }
+            { id: 'q1', number: 1, prompt: 'Первый вопрос', answers: [{ id: 'a1', text: 'Верный 1', source: 'verified', count: 5 }] },
+            { id: 'q2', number: 2, prompt: 'Второй вопрос', answers: [] }
         ]);
         const sr = ui.getShadowRoot();
-        const panel = sr.querySelector('[data-testid="stick-panel"]');
-        const toggle = sr.querySelector('[data-testid="stick-toggle"]');
         const popover = sr.querySelector('[data-testid="portal-popover"]');
 
         assert.equal(ui.getDisplayMode(), 'popover');
-        assert.equal(panel.getAttribute('data-hidden'), 'true', 'sidebar panel hidden in popover mode');
-        assert.equal(panel.getAttribute('data-open'), 'false', 'sidebar panel never open in popover mode');
-        assert.equal(toggle.getAttribute('data-hidden'), 'true', 'edge strip hidden in popover mode');
+        // P2-2: ZERO .ms-panel, .ms-toggle, .ms-card, or hidden screenshot buttons in DOM while popover is closed!
+        assert.equal(sr.querySelector('[data-testid="stick-panel"]'), null, 'NO .ms-panel mounted in popover mode');
+        assert.equal(sr.querySelector('[data-testid="stick-toggle"]'), null, 'NO .ms-toggle mounted in popover mode');
+        assert.equal(sr.querySelectorAll('.ms-card').length, 0, 'NO hidden sidebar cards in popover mode');
+        assert.equal(sr.querySelectorAll('[data-testid="screenshot-question-btn"]').length, 0, 'NO hidden camera buttons before opening popover');
 
-        // Calling openPanel/togglePanel in popover mode must keep panel hidden
+        // Calling openPanel/togglePanel in popover mode must keep panel unmounted
         ui.openPanel();
         ui.togglePanel(true);
-        assert.equal(panel.getAttribute('data-open'), 'false');
+        assert.equal(sr.querySelector('[data-testid="stick-panel"]'), null);
         assert.equal(ui.getState().isOpen, false);
 
-        // Clicking inline trigger opens popover locally (does NOT call onInlineTriggerOpen for sidebar!)
+        // Clicking inline trigger opens popover locally
         const trigger = ui.mountInlineTrigger(w.document.getElementById('a1'), 'q1');
         assert.equal(trigger.button.getAttribute('data-hidden'), 'false');
         trigger.button.click();
-        assert.equal(openPanelCallbackCalls, 0, 'popover mode opens locally instead of asking parent for sidebar');
+        assert.equal(openPanelCallbackCalls, 0);
         assert.equal(popover.getAttribute('data-open'), 'true');
+        assert.equal(trigger.button.getAttribute('aria-expanded'), 'true');
         assert.equal(ui.getState().openPopoverQuestionId, 'q1');
+        assert.equal(sr.querySelectorAll('[data-testid="screenshot-question-btn"]').length, 1, 'popover mounts 1 camera button when open');
 
-        // Escape closes popover
-        w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-        assert.equal(popover.getAttribute('data-open'), 'false');
+        // P1-5: Switching popover -> sidebar while popover is open IMMEDIATELY closes popover & resets aria-expanded!
+        ui.setDisplayMode('sidebar');
+        assert.equal(popover.getAttribute('data-open'), 'false', 'switching to sidebar closes open popover');
         assert.equal(ui.getState().openPopoverQuestionId, null);
+        assert.equal(trigger.button.getAttribute('aria-expanded'), 'false', 'aria-expanded reset on mode switch');
+        assert.ok(sr.querySelector('[data-testid="stick-panel"]'), 'sidebar lazily mounts .ms-panel');
+        assert.ok(sr.querySelector('[data-testid="stick-toggle"]'), 'sidebar lazily mounts .ms-toggle');
 
-        // Re-open, then stealth hide (Alt+S -> setHidden(true)) hides trigger + popover; setHidden(false) restores trigger only
+        // P1-5: In sidebar mode, clicking inline trigger opens & focuses sidebar and NEVER opens popover!
+        trigger.button.click();
+        assert.equal(ui.getState().isOpen, true);
+        assert.equal(popover.getAttribute('data-open'), 'false', 'sidebar click MUST NEVER open popover');
+        assert.equal(ui.isPopoverOpen(), false);
+
+        // Switching back sidebar -> popover cleanly unmounts .ms-panel / .ms-toggle / cards!
+        ui.setDisplayMode('popover');
+        assert.equal(sr.querySelector('[data-testid="stick-panel"]'), null, 'switching back to popover unmounts .ms-panel');
+        assert.equal(sr.querySelector('[data-testid="stick-toggle"]'), null, 'switching back to popover unmounts .ms-toggle');
+        assert.equal(sr.querySelectorAll('.ms-card').length, 0);
+
+        // Escape & Alt+S stealth cycle in popover mode
         trigger.button.click();
         assert.equal(popover.getAttribute('data-open'), 'true');
+        w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.equal(popover.getAttribute('data-open'), 'false');
+
+        trigger.button.click();
         ui.setHidden(true);
         assert.equal(trigger.button.getAttribute('data-hidden'), 'true');
         assert.equal(popover.getAttribute('data-open'), 'false');
         ui.setHidden(false);
         assert.equal(trigger.button.getAttribute('data-hidden'), 'false');
-        assert.equal(panel.getAttribute('data-open'), 'false', 'restoring stealth in popover mode never opens sidebar');
+        assert.equal(sr.querySelector('[data-testid="stick-panel"]'), null, 'restoring stealth in popover mode never mounts sidebar');
     } finally {
         ui.destroy();
         dom.window.close();
@@ -898,16 +924,16 @@ test('v3.4.0 #7b: MoodushScreenshot hides UI during capture, restores in finally
         }
     });
 
-    let visibilityDuringCapture = null;
+    let capturingAttrDuringCapture = null;
     const resOk = await MoodushScreenshot.captureQuestionScreenshot({
         targetElement: qBlock,
         document: w.document,
         window: w,
         loadImageFn: async () => ({ naturalWidth: 2000, naturalHeight: 1600 }),
         captureVisibleTabFn: async () => {
-            visibilityDuringCapture = {
-                root: rootHost.style.getPropertyValue('visibility'),
-                inline: inlineHost.style.getPropertyValue('visibility')
+            capturingAttrDuringCapture = {
+                root: rootHost.getAttribute('data-moodush-capturing'),
+                inline: inlineHost.getAttribute('data-moodush-capturing')
             };
             return { ok: true, dataUrl: 'data:image/png;base64,iVBORw0KGgo=' };
         }
@@ -915,12 +941,23 @@ test('v3.4.0 #7b: MoodushScreenshot hides UI during capture, restores in finally
 
     assert.equal(resOk.ok, true);
     assert.equal(resOk.message, 'Скриншот скопирован');
-    assert.deepEqual(visibilityDuringCapture, { root: 'hidden', inline: 'hidden' }, 'MooDuSh UI strictly hidden during capture');
-    assert.equal(rootHost.style.getPropertyValue('visibility'), 'visible', 'root visibility restored immediately after capture');
-    assert.equal(inlineHost.style.getPropertyValue('visibility'), '', 'inline host visibility restored immediately');
+    assert.deepEqual(capturingAttrDuringCapture, { root: 'true', inline: 'true' }, 'MooDuSh Shadow hosts receive data-moodush-capturing="true" during capture');
+    assert.equal(rootHost.getAttribute('data-moodush-capturing'), null, 'root capturing attribute removed immediately after capture');
+    assert.equal(inlineHost.getAttribute('data-moodush-capturing'), null, 'inline host capturing attribute removed immediately');
     assert.equal(drawCalls.length, 1);
     assert.equal(writtenItems.length, 1);
     assert.ok(writtenItems[0].data['image/png']);
+
+    // Off-screen / < 16px visible intersection MUST refuse honestly instead of 1px strip!
+    const offscreenCrop = MoodushScreenshot.computeCropRect(
+        { left: 100, top: 820, width: 600, height: 150 },
+        { width: 1000, height: 800 },
+        2,
+        { width: 2000, height: 1600 },
+        8
+    );
+    assert.equal(offscreenCrop.ok, false);
+    assert.equal(offscreenCrop.reason, 'not_visible');
 
     // Failure case: capture throws -> UI STILL restored in finally!
     const resThrow = await MoodushScreenshot.captureQuestionScreenshot({
@@ -930,7 +967,7 @@ test('v3.4.0 #7b: MoodushScreenshot hides UI during capture, restores in finally
         captureVisibleTabFn: async () => { throw new Error('boom'); }
     });
     assert.equal(resThrow.ok, false);
-    assert.equal(rootHost.style.getPropertyValue('visibility'), 'visible', 'visibility restored even on capture exception');
+    assert.equal(rootHost.getAttribute('data-moodush-capturing'), null, 'capturing attribute removed even on capture exception');
 
     // Failure case: clipboard.write rejects -> honest clipboard_denied!
     Object.defineProperty(w.navigator, 'clipboard', {
@@ -953,15 +990,39 @@ test('v3.4.0 #7b: MoodushScreenshot hides UI during capture, restores in finally
     dom.window.close();
 });
 
-test('v3.4.0 #7c: background_worker.js MOODUSH_CAPTURE_VISIBLE_TAB enforces sender.id & tab.windowId and returns PNG dataUrl', () => {
+test('v3.4.0 #7c: background_worker.js moodush.capture.v1 enforces sender/active-tab/opt-in, hides all frames, crops in SW OffscreenCanvas, and removes onMessage bypass', async () => {
+    const connectListeners = [];
     const messageListeners = [];
     const captureCalls = [];
+    let activeTabState = { id: 10, windowId: 42, active: true };
+    let storageState = {
+        paramExtPlatformSettingsV2: {
+            platforms: { openedu: { enabled: true } },
+            openedu: { screenshotButtonEnabled: false }
+        }
+    };
+
+    const drawCalls = [];
     const sandbox = {
         self: null,
         addEventListener() {},
         importScripts() {},
         setTimeout,
         clearTimeout,
+        btoa: (str) => Buffer.from(str, 'binary').toString('base64'),
+        atob: (str) => Buffer.from(str, 'base64').toString('binary'),
+        Blob: globalThis.Blob,
+        createImageBitmap: async () => ({ width: 2000, height: 1600, close() {} }),
+        OffscreenCanvas: class MockOffscreenCanvas {
+            constructor(w, h) { this.width = w; this.height = h; }
+            getContext() {
+                return { drawImage: (...args) => drawCalls.push(args) };
+            }
+            async convertToBlob() {
+                const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+                return { arrayBuffer: async () => pngBytes.buffer };
+            }
+        },
         chrome: {
             runtime: {
                 id: 'moodush-own-id',
@@ -969,18 +1030,24 @@ test('v3.4.0 #7c: background_worker.js MOODUSH_CAPTURE_VISIBLE_TAB enforces send
                 getURL: (p) => 'chrome-extension://moodush-own-id' + p,
                 onInstalled: { addListener() {} },
                 onStartup: { addListener() {} },
-                onConnect: { addListener() {} },
+                onConnect: { addListener(fn) { connectListeners.push(fn); } },
                 onMessage: { addListener(fn) { messageListeners.push(fn); } }
             },
-            storage: { local: { get(_k, cb) { cb({}); }, set(_v, cb) { cb?.(); } } },
+            storage: {
+                local: {
+                    get(_k, cb) { cb(JSON.parse(JSON.stringify(storageState))); },
+                    set(_v, cb) { cb?.(); }
+                }
+            },
             tabs: {
                 create() {},
                 query(_q, cb) { cb([]); },
+                get(id, cb) { cb(id === activeTabState.id ? Object.assign({}, activeTabState) : null); },
                 update() {},
                 onRemoved: { addListener() {} },
                 captureVisibleTab(winId, opts, cb) {
                     captureCalls.push({ winId, opts });
-                    cb('data:image/png;base64,FAKE_PNG');
+                    cb('data:image/png;base64,FULL_TAB_SECRET_PNG');
                 }
             },
             windows: { update() {} }
@@ -988,29 +1055,326 @@ test('v3.4.0 #7c: background_worker.js MOODUSH_CAPTURE_VISIBLE_TAB enforces send
     };
     sandbox.self = sandbox;
     vm.runInNewContext(fs.readFileSync(path.join(REPO, 'js/background_worker.js'), 'utf8'), sandbox);
-    assert.ok(messageListeners.length >= 1);
-    const handler = messageListeners[0];
 
-    // Reject foreign extension sender
-    let foreignResp = null;
-    handler({ type: 'MOODUSH_CAPTURE_VISIBLE_TAB' }, { id: 'evil-ext', tab: { windowId: 5 } }, (r) => { foreignResp = r; });
-    assert.equal(foreignResp.ok, false);
-    assert.equal(foreignResp.error, 'unauthorized_sender');
+    const onConnect = connectListeners[0];
+    assert.ok(typeof onConnect === 'function');
+
+    // Old onMessage bypass MOODUSH_CAPTURE_VISIBLE_TAB must no longer exist!
+    let legacyResp = null;
+    messageListeners[0]({ type: 'MOODUSH_CAPTURE_VISIBLE_TAB' }, { id: 'moodush-own-id', tab: { id: 10, windowId: 42 } }, (r) => { legacyResp = r; });
+    assert.equal(legacyResp, null, 'legacy onMessage MOODUSH_CAPTURE_VISIBLE_TAB removed');
     assert.equal(captureCalls.length, 0);
 
-    // Reject missing windowId
-    let noTabResp = null;
-    handler({ type: 'MOODUSH_CAPTURE_VISIBLE_TAB' }, { id: 'moodush-own-id' }, (r) => { noTabResp = r; });
-    assert.equal(noTabResp.ok, false);
-    assert.equal(noTabResp.error, 'unauthorized_sender');
+    function createMockPort(sender) {
+        const msgListeners = [];
+        const discListeners = [];
+        const postedToFrame = [];
+        let disconnected = false;
+        const port = {
+            name: 'moodush.capture.v1',
+            sender,
+            postedToFrame,
+            get disconnected() { return disconnected; },
+            disconnect() {
+                disconnected = true;
+                discListeners.forEach((fn) => fn());
+            },
+            postMessage(m) {
+                postedToFrame.push(m);
+            },
+            onMessage: { addListener(fn) { msgListeners.push(fn); } },
+            onDisconnect: { addListener(fn) { discListeners.push(fn); } },
+            sendFromFrame(m) {
+                msgListeners.forEach((fn) => fn(m));
+            }
+        };
+        onConnect(port);
+        return port;
+    }
 
-    // Accept authorized sender with tab.windowId
-    let okResp = null;
-    const isAsync = handler({ type: 'MOODUSH_CAPTURE_VISIBLE_TAB' }, { id: 'moodush-own-id', tab: { windowId: 42 } }, (r) => { okResp = r; });
-    assert.equal(isAsync, true);
-    assert.equal(okResp.ok, true);
-    assert.equal(okResp.dataUrl, 'data:image/png;base64,FAKE_PNG');
+    // 1. Reject foreign extension sender & missing tab/windowId
+    const foreignPort = createMockPort({ id: 'evil-ext', tab: { id: 10, windowId: 42 }, frameId: 0 });
+    assert.equal(foreignPort.disconnected, true, 'foreign sender disconnected immediately');
+    const noTabPort = createMockPort({ id: 'moodush-own-id', frameId: 0 });
+    assert.equal(noTabPort.disconnected, true, 'sender without tab disconnected immediately');
+
+    // 2. Connect authorized top (frameId=0) & child (frameId=5) ports
+    const topPort = createMockPort({ id: 'moodush-own-id', tab: { id: 10, windowId: 42 }, frameId: 0 });
+    const childPort = createMockPort({ id: 'moodush-own-id', tab: { id: 10, windowId: 42 }, frameId: 5 });
+    assert.equal(topPort.disconnected, false);
+    assert.equal(childPort.disconnected, false);
+    topPort.sendFromFrame({ type: 'CAPTURE_REGISTER', frameSyncId: 'top-1', platform: 'openedu' });
+    childPort.sendFromFrame({ type: 'CAPTURE_REGISTER', frameSyncId: 'child-5', platform: 'openedu' });
+
+    const rpcEvents = [];
+    const origTopPost = topPort.postMessage.bind(topPort);
+    topPort.postMessage = (m) => {
+        origTopPost(m);
+        if (m.type === 'CAPTURE_RPC') {
+            rpcEvents.push({ frame: 'top', action: m.action });
+            if (m.action === 'PREPARE_LOCAL_TARGET') {
+                topPort.sendFromFrame({ type: 'CAPTURE_RPC_REPLY', callId: m.callId, result: { ok: true, rect: { left: 100, top: 120, width: 500, height: 140 }, viewport: { width: 1000, height: 800 }, dpr: 2, stickyTop: 64 } });
+            } else if (m.action === 'HIDE_UI') {
+                topPort.sendFromFrame({ type: 'CAPTURE_RPC_REPLY', callId: m.callId, result: { ok: true } });
+            }
+        } else if (m.type === 'CAPTURE_RESTORE_UI') {
+            rpcEvents.push({ frame: 'top', action: 'RESTORE_UI' });
+        }
+    };
+    const origChildPost = childPort.postMessage.bind(childPort);
+    childPort.postMessage = (m) => {
+        origChildPost(m);
+        if (m.type === 'CAPTURE_RPC' && m.action === 'HIDE_UI') {
+            rpcEvents.push({ frame: 'child', action: 'HIDE_UI' });
+            childPort.sendFromFrame({ type: 'CAPTURE_RPC_REPLY', callId: m.callId, result: { ok: true } });
+        } else if (m.type === 'CAPTURE_RESTORE_UI') {
+            rpcEvents.push({ frame: 'child', action: 'RESTORE_UI' });
+        }
+    };
+
+    const sendCaptureAndAwait = async (port, reqId) => {
+        const before = port.postedToFrame.length;
+        port.sendFromFrame({ type: 'CAPTURE_QUESTION', requestId: reqId, platform: 'openedu', target: { mode: 'local', questionRef: { questionKey: 'q1' } } });
+        for (let i = 0; i < 40; i += 1) {
+            await new Promise((r) => setTimeout(r, 5));
+            const found = port.postedToFrame.slice(before).find((m) => m.type === 'CAPTURE_QUESTION_RESULT' && m.requestId === reqId);
+            if (found) return found.result;
+        }
+        throw new Error('timeout waiting for CAPTURE_QUESTION_RESULT');
+    };
+
+    // 3. Reject when screenshotButtonEnabled === false (0 captureVisibleTab calls!)
+    const deniedOptIn = await sendCaptureAndAwait(topPort, 'req-no-optin');
+    assert.equal(deniedOptIn.ok, false);
+    assert.equal(deniedOptIn.reason, 'not_opted_in');
+    assert.equal(captureCalls.length, 0);
+
+    // 4. Reject when screenshotButtonEnabled === "false" (strict === true!)
+    storageState.paramExtPlatformSettingsV2.openedu.screenshotButtonEnabled = 'false';
+    const deniedStrFalse = await sendCaptureAndAwait(topPort, 'req-str-false');
+    assert.equal(deniedStrFalse.ok, false);
+    assert.equal(deniedStrFalse.reason, 'not_opted_in');
+    assert.equal(captureCalls.length, 0);
+
+    // 5. Reject when tab is NOT active!
+    storageState.paramExtPlatformSettingsV2.openedu.screenshotButtonEnabled = true;
+    activeTabState.active = false;
+    const deniedInactive = await sendCaptureAndAwait(topPort, 'req-inactive');
+    assert.equal(deniedInactive.ok, false);
+    assert.equal(deniedInactive.reason, 'inactive_tab');
+    assert.equal(captureCalls.length, 0);
+
+    // 6. Accept when active + opted-in: hides ALL frames (top + child), captures, restores ALL frames, crops in SW, returns ONLY croppedDataUrl!
+    activeTabState.active = true;
+    const okRes = await sendCaptureAndAwait(topPort, 'req-ok');
+    assert.equal(okRes.ok, true);
     assert.equal(captureCalls.length, 1);
     assert.equal(captureCalls[0].winId, 42);
-    assert.equal(captureCalls[0].opts.format, 'png');
+    assert.equal(drawCalls.length, 1, 'OffscreenCanvas cropped image inside SW');
+    assert.ok(okRes.croppedDataUrl.startsWith('data:image/png;base64,'));
+    assert.notEqual(okRes.croppedDataUrl, 'data:image/png;base64,FULL_TAB_SECRET_PNG', 'full-tab PNG never leaves Service Worker');
+    assert.equal(okRes.dataUrl, undefined, 'raw full dataUrl not exposed');
+    assert.ok(rpcEvents.some((e) => e.frame === 'top' && e.action === 'HIDE_UI'), 'top frame hidden');
+    assert.ok(rpcEvents.some((e) => e.frame === 'child' && e.action === 'HIDE_UI'), 'child frame hidden');
+    assert.ok(rpcEvents.some((e) => e.frame === 'top' && e.action === 'RESTORE_UI'), 'top frame restored');
+    assert.ok(rpcEvents.some((e) => e.frame === 'child' && e.action === 'RESTORE_UI'), 'child frame restored');
+});
+
+// =============================================================================
+// 8. P1-4: Grouped Blanks single-slot vs group status, mixed 2000 plan, consistent 2222 counts
+// =============================================================================
+test('v3.4.0 #8: Grouped blanks single-slot [2] never claims "Вставлено (4)", mixed 2000 exposes both Empty(3) & Replace(4), and 2222 counts match across confirm & result', () => {
+    const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://apps.openedu.ru/course/test' });
+    const w = dom.window;
+    w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+
+    const makeGroupQuestion = (slotStates) => {
+        const answers = [
+            { id: 's1:a1', slotNumber: 1, slotQuestionId: 'sub1', slotQuestionKey: 'k1', text: 'фреймворк', source: 'verified', count: 5 },
+            { id: 's2:a2', slotNumber: 2, slotQuestionId: 'sub2', slotQuestionKey: 'k2', text: 'серия', source: 'verified', count: 5 },
+            { id: 's3:a3', slotNumber: 3, slotQuestionId: 'sub3', slotQuestionKey: 'k3', text: 'процесс', source: 'verified', count: 5 },
+            { id: 's4:a4', slotNumber: 4, slotQuestionId: 'sub4', slotQuestionKey: 'k4', text: 'схема', source: 'verified', count: 5 }
+        ];
+        const memberPlans = slotStates.map((st, idx) => ({
+            questionId: `sub${idx + 1}`,
+            questionKey: `k${idx + 1}`,
+            canApplyEmpty: st === 0,
+            canReplaceFilled: st === 2,
+            alreadyMatchesVerified: st === 1,
+            stateSignature: `sig-${idx + 1}-${st}`,
+            verifiedTargetsFingerprint: `fp-${idx + 1}`
+        }));
+        return {
+            id: 'group:sub1',
+            number: 1,
+            prompt: 'В данном контексте [1] — это [2] гибких ориентиров, а [3] проекта — более жесткая и негибкая [4].',
+            allowsMultipleAnswers: true,
+            isGroupedBlanks: true,
+            slotCount: 4,
+            slots: [1, 2, 3, 4].map((n) => ({ slotNumber: n, questionId: `sub${n}` })),
+            memberPlans,
+            canApplyEmpty: memberPlans.some((m) => m.canApplyEmpty),
+            canReplaceFilled: memberPlans.some((m) => m.canReplaceFilled),
+            alreadyMatchesVerified: memberPlans.every((m) => m.alreadyMatchesVerified),
+            answers
+        };
+    };
+
+    let lastBatchCall = null;
+    const ui = MoodushStickUI.createMoodushStickUI({
+        document: w.document,
+        displayMode: 'sidebar',
+        initialOpen: true,
+        onApplyAnswer: () => ({ ok: true, appliedCount: 1, totalCount: 1, undoToken: 'undo-s2' }),
+        onApplyQuestion: () => ({ ok: true, appliedCount: 4, totalCount: 4, undoToken: 'undo-all' }),
+        onApplyAll: (payload) => {
+            lastBatchCall = payload;
+            return { ok: true, appliedCount: payload.targetPlan.length, totalCount: payload.targetPlan.length, undoToken: 'undo-batch' };
+        },
+        onUndo: () => ({ ok: true })
+    });
+
+    try {
+        const sr = ui.getShadowRoot();
+
+        // A. State 0000 -> click single slot [2]: group button MUST stay "Все верные (4)", NOT "✓ Вставлено (4)"!
+        ui.setQuestions([makeGroupQuestion([0, 0, 0, 0])]);
+        const answerBtns = sr.querySelectorAll('[data-testid="apply-answer-btn"]');
+        assert.equal(answerBtns.length, 4);
+        answerBtns[1].click();
+        const groupBtn = sr.querySelector('[data-testid="card-apply-question-btn"]');
+        const qStatus = sr.querySelector('[data-testid="question-apply-status"]');
+        assert.equal(groupBtn.textContent, 'Все верные (4)', 'single slot click must NOT mark group button as "✓ Вставлено (4)"');
+        assert.equal(qStatus.textContent, 'Вставлено 1 из 4');
+        assert.equal(sr.querySelector('[data-testid="undo-question-btn"]').style.display, 'inline-block');
+
+        // B. Mixed state 2000 (1 filled wrong + 3 empty): BOTH "Применить пустые (3)" AND "Заменить (4)" must be available!
+        ui.setQuestions([makeGroupQuestion([2, 0, 0, 0])]);
+        const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
+        const replaceAllBtn = sr.querySelector('[data-testid="replace-all-btn"]');
+        assert.equal(applyAllBtn.textContent, 'Применить пустые (3)');
+        assert.equal(replaceAllBtn.style.display, 'inline-flex', 'secondary Replace button visible in mixed 2000 state');
+        assert.equal(replaceAllBtn.textContent, 'Заменить (4)');
+        replaceAllBtn.click();
+        assert.equal(sr.querySelector('[data-testid="replace-confirm-title"]').textContent, 'Заполним 3 пустых, заменим 1 заполненный');
+        assert.equal(sr.querySelector('[data-testid="confirm-replace-btn"]').textContent, 'Заменить (4)');
+        sr.querySelector('[data-testid="cancel-replace-btn"]').click();
+
+        // C. State 2222 (4 filled wrong): confirm & result counts strictly consistent (4 === 4)!
+        ui.setQuestions([makeGroupQuestion([2, 2, 2, 2])]);
+        assert.equal(applyAllBtn.textContent, 'Заменить всё (4)');
+        applyAllBtn.click();
+        assert.equal(sr.querySelector('[data-testid="replace-confirm-title"]').textContent, 'Заменим 4 заполненных');
+        assert.equal(sr.querySelector('[data-testid="confirm-replace-btn"]').textContent, 'Заменить (4)');
+        sr.querySelector('[data-testid="confirm-replace-btn"]').click();
+        assert.equal(lastBatchCall.targetPlan.length, 4);
+        assert.match(sr.querySelector('[data-testid="apply-all-status"]').textContent, /4/);
+    } finally {
+        ui.destroy();
+        dom.window.close();
+    }
+});
+
+// =============================================================================
+// 9. P1-5: Cross-document popover close + SETTINGS_UPDATED reload in openedu_content.js
+// =============================================================================
+test('v3.4.0 #9: Parent pointerdown/Esc closes child iframe popover (respecting LMS dialog/input) & SETTINGS_UPDATED switches sidebar->popover cleanly', async () => {
+    const dom = new JSDOM('<!doctype html><body><div class="problem" data-problem-id="p1"><p>Вопрос 1</p><label><input type="radio" name="r1" value="a"> Да</label></div></body>', {
+        url: 'https://courses.openedu.ru/xblock/test',
+        runScripts: 'outside-only'
+    });
+    const w = dom.window;
+    w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+
+    const runtimeMsgListeners = [];
+    let currentSettings = SettingsFacade.normalizeSettings({
+        platforms: { openedu: { enabled: true } },
+        openedu: { mode: 'stick', displayMode: 'sidebar', screenshotButtonEnabled: false }
+    });
+
+    w.chrome = {
+        runtime: {
+            id: 'moodush-test',
+            lastError: null,
+            onMessage: { addListener(fn) { runtimeMsgListeners.push(fn); } },
+            connect() {
+                return {
+                    postMessage() {},
+                    disconnect() {},
+                    onMessage: { addListener() {} },
+                    onDisconnect: { addListener() {} }
+                };
+            }
+        },
+        storage: {
+            local: {
+                get(_k, cb) { cb({ paramExtPlatformSettingsV2: JSON.parse(JSON.stringify(currentSettings)) }); },
+                set(_v, cb) { cb?.(); }
+            },
+            onChanged: { addListener() {} }
+        }
+    };
+
+    try {
+        for (const rel of ['js/platform_settings.js', 'js/openedu_shared.js', 'js/openedu_course_api.js', 'js/openedu_parser.js', 'js/ui/moodush_screenshot.js', 'js/ui/moodush_stick_ui.js']) {
+            w.eval(fs.readFileSync(path.join(REPO, rel), 'utf8'));
+        }
+        let contentCode = fs.readFileSync(path.join(REPO, 'js/openedu_content.js'), 'utf8');
+        contentCode = contentCode
+            .replace('const isTopFrame = window === window.top;', 'const isTopFrame = false;')
+            .replace(
+                '    boot();',
+                '    settings = window.ParamExtSettings.normalizeSettings({ platforms: { openedu: { enabled: true } }, openedu: { mode: "stick", displayMode: "popover" } }); installRuntimeMessageBridge(); ensureStickUi(); window.__childTest = { getUi: () => shadowStickUI, getSettings: () => settings };'
+            );
+        w.eval(contentCode);
+
+        const ui = w.__childTest.getUi();
+        ui.setQuestions([{ id: 'q1', number: 1, prompt: 'Вопрос 1', answers: [{ id: 'a1', text: 'Да', source: 'verified', count: 3 }] }]);
+        const trigger = ui.mountInlineTrigger(w.document.querySelector('p'), 'q1');
+        trigger.button.click();
+        assert.equal(ui.isPopoverOpen(), true, 'child popover opened');
+
+        // 1. Open LMS <dialog open> protects popover from PARAMEXT_OPENEDU_CLOSE_POPOVERS
+        const dlg = w.document.createElement('dialog');
+        dlg.setAttribute('open', '');
+        w.document.body.appendChild(dlg);
+        w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'PARAMEXT_OPENEDU_CLOSE_POPOVERS' } }));
+        assert.equal(ui.isPopoverOpen(), true, 'LMS open dialog preserves popover');
+        dlg.remove();
+
+        // 2. Without open dialog/input focus, PARAMEXT_OPENEDU_CLOSE_POPOVERS closes child popover!
+        w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'PARAMEXT_OPENEDU_CLOSE_POPOVERS' } }));
+        assert.equal(ui.isPopoverOpen(), false, 'parent cross-doc close message closes child popover');
+
+        // 3. Forged window.postMessage screenshot trigger must be completely ignored (zero response)!
+        let forgedReplies = 0;
+        w.dispatchEvent(new w.MessageEvent('message', {
+            data: { type: 'PARAMEXT_OPENEDU_CAPTURE_IFRAME_SCREENSHOT', requestId: 'evil-1' },
+            source: { postMessage() { forgedReplies += 1; } }
+        }));
+        assert.equal(forgedReplies, 0, 'forged page postMessage capture trigger ignored completely');
+
+        // 4. SETTINGS_UPDATED reloads settings and switches displayMode popover -> sidebar -> popover!
+        assert.ok(runtimeMsgListeners.length >= 1);
+        currentSettings = SettingsFacade.normalizeSettings({
+            platforms: { openedu: { enabled: true } },
+            openedu: { mode: 'stick', displayMode: 'sidebar', screenshotButtonEnabled: false }
+        });
+        await new Promise((resolve) => {
+            runtimeMsgListeners[0]({ type: 'SETTINGS_UPDATED' }, {}, () => resolve());
+        });
+        assert.equal(ui.getDisplayMode(), 'sidebar', 'SETTINGS_UPDATED switched displayMode to sidebar');
+
+        currentSettings = SettingsFacade.normalizeSettings({
+            platforms: { openedu: { enabled: true } },
+            openedu: { mode: 'stick', displayMode: 'popover', screenshotButtonEnabled: false }
+        });
+        await new Promise((resolve) => {
+            runtimeMsgListeners[0]({ type: 'SETTINGS_UPDATED' }, {}, () => resolve());
+        });
+        assert.equal(ui.getDisplayMode(), 'popover', 'SETTINGS_UPDATED switched displayMode back to popover');
+        assert.equal(ui.getShadowRoot().querySelector('[data-testid="stick-panel"]'), null, 'panel unmounted after SETTINGS_UPDATED -> popover');
+    } finally {
+        dom.window.close();
+    }
 });

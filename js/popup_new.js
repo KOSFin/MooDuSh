@@ -721,7 +721,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 ? 'Только иконка и выпадающее меню у вопроса'
                 : 'Боковая панель со списком и поиском';
         }
-        refs.openeduScreenshotToggle?.setAttribute('aria-checked', String(Boolean(settings.openedu.screenshotButtonEnabled)));
+        refs.openeduScreenshotToggle?.setAttribute('aria-checked', String(settings.openedu.screenshotButtonEnabled === true));
         setHotkeyInputValue(refs.openeduHotkey, settings.openedu.stickHotkey || 'Alt+KeyS');
 
         const accuracyPolicy = typeof facade.getAutoAccuracyPolicy === 'function'
@@ -751,7 +751,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.moodleDisplayPopover?.setAttribute('aria-checked', String(moodleDisplayMode === 'popover'));
         refs.moodleDisplaySidebar?.setAttribute('aria-checked', String(moodleDisplayMode === 'sidebar'));
         refs.moodleCollectToggle?.setAttribute('aria-checked', String(settings.moodle.collectEnabled !== false));
-        refs.moodleScreenshotToggle?.setAttribute('aria-checked', String(Boolean(settings.moodle.screenshotButtonEnabled)));
+        refs.moodleScreenshotToggle?.setAttribute('aria-checked', String(settings.moodle.screenshotButtonEnabled === true));
         refs.moodleMode.value = settings.moodle.mode || 'wand';
         setHotkeyInputValue(refs.wandKey, settings.moodle.wandHotkey || 'Alt+KeyS');
         refs.moodleAutoInsertOnLoad.checked = settings.moodle.autoInsertOnLoad !== false;

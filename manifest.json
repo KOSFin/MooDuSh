@@ -122,7 +122,7 @@
    "description": "__MSG_extensionDescription__",
    "homepage_url": "https://syncshare.ru/",
    "host_permissions": [
-      "*://*/*"
+      "<all_urls>"
    ],
    "icons": {
       "128": "logo_main.png",
