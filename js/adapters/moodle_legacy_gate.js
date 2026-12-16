@@ -1,0 +1,76 @@
+(function (root) {
+    'use strict';
+    const parser =
+        typeof module !== 'undefined' ? require('./moodle_v2_parser.js') : root.MoodushMoodleV2Parser;
+    const legacy = new Set([
+        'multichoice',
+        'multichoiceset',
+        'truefalse',
+        'shortanswer',
+        'numerical',
+        'match',
+        'multianswer',
+        'gapselect',
+        'gapfill',
+        'coderunner',
+    ]);
+    function owner(stage, doc, settings) {
+        if (!stage || settings.enabled === false) return 'none';
+        if (settings.providerMode === 'syncshare') return 'legacy';
+        if (settings.providerMode === 'moodush') return stage === 'attempt' ? 'moodush' : 'none';
+        if (stage === 'review') return 'legacy';
+        const types = parser
+            .nodes(doc)
+            .map(parser.typeOf)
+            .filter((t) => !['essay', 'description'].includes(t));
+        return types.length && types.every((t) => !legacy.has(t) && parser.supported.includes(t))
+            ? 'moodush'
+            : 'legacy';
+    }
+    function publicOptions(raw = {}, facade = root.MoodushSettingsFacade) {
+        const safe = facade?.toPublicSettings?.(raw);
+        const m = raw.moodle || {};
+        const hotkey = [m.hotkey, m.wandHotkey].find(
+            (k) => typeof k === 'string' && k.trim() && !/(?:^|\+)\s*esc(?:ape)?\s*$/i.test(k),
+        );
+        return {
+            enabled: raw.platforms?.moodle?.enabled !== false && m.enabled !== false,
+            providerMode: ['syncshare', 'moodush'].includes(m.providerMode) ? m.providerMode : 'auto',
+            displayMode: m.displayMode === 'sidebar' ? 'sidebar' : 'popover',
+            hotkey: hotkey || 'Alt+KeyS',
+            collectEnabled: m.collectEnabled,
+            screenshotButtonEnabled: m.screenshotButtonEnabled === true,
+            connected: !!(safe?.backend?.openedu?.hasToken ?? raw.backend?.openedu?.hasToken),
+        };
+    }
+    // Legacy is an immediate webpack entry point. Remove all three static registrations on
+    // attempt/review. Only import the packaged modules after the decision is final.
+    function createGate(load = (path) => import(root.chrome.runtime.getURL(path))) {
+        let claimed, commons;
+        return async function claim(stage, doc, settings, signal) {
+            const wanted = owner(stage, doc, settings);
+            if (signal.aborted || wanted === 'none') return 'none';
+            if (claimed === 'legacy') return wanted === 'legacy' ? 'legacy' : 'none';
+            if (wanted === 'legacy') {
+                // The shared chunk only registers factories. Claim the page immediately
+                // before starting the entry point, including while its import is pending.
+                try {
+                    await (commons ||= load('js/commons.js'));
+                    if (signal.aborted) return 'none';
+                    claimed = 'legacy';
+                    await load('js/quiz_attempt.js');
+                    // Once the entry point has run, its companion owns legacy hotkeys,
+                    // disabled-state cleanup and popup replies for this document.
+                    await load('js/content_logic.js');
+                } catch {
+                    // A failed import must neither create a second UI nor prevent collection.
+                    return 'none';
+                }
+            } else claimed = wanted;
+            return wanted;
+        };
+    }
+    const api = { owner, createGate, publicOptions };
+    if (typeof module !== 'undefined') module.exports = api;
+    else root.MoodushMoodleLegacyGate = api;
+})(globalThis);
