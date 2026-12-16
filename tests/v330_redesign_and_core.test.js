@@ -768,17 +768,19 @@ test('P1-8: Apply All excludes already-answered manual questions and verified+in
         w.__p18.renderShadowStick(stats, qs);
         const sr = ui.getShadowRoot();
 
-        // Apply All MUST be disabled (0): q1 already has Gamma checked; q2 has Alpha conflicting with incorrect!
+        // q1 already has Gamma checked (differs from verified Alpha+Beta), q2 has Alpha conflicting with incorrect ->
+        // Header shows calm outline "Заменить всё (1)" (opening confirmation, NOT overwriting silently!)
         const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
-        assert.equal(applyAllBtn.disabled, true);
-        assert.ok(applyAllBtn.textContent.includes('(0)'));
+        assert.equal(applyAllBtn.disabled, false);
+        assert.equal(applyAllBtn.textContent, 'Заменить всё (1)');
+        assert.equal(applyAllBtn.getAttribute('data-variant'), 'replace');
 
         // q2 must NOT duplicate Alpha as verified — only single incorrect row!
         const q2Rows = sr.querySelectorAll(`[data-question-id="${qs[1].questionKey}"] .ms-answer`);
         assert.equal(q2Rows.length, 1);
         assert.equal(q2Rows[0].getAttribute('data-source'), 'incorrect');
 
-        // Direct click on q1 Alpha replaces Gamma and exposes Undo button which restores Gamma!
+        // Direct click on q1 Alpha replaces Gamma and exposes single question-level Undo button which restores Gamma!
         const gammaInput = w.document.querySelector('input[value="c"]');
         const alphaInput = w.document.querySelector('input[value="a"]');
         assert.equal(gammaInput.checked, true);
@@ -786,8 +788,8 @@ test('P1-8: Apply All excludes already-answered manual questions and verified+in
         q1AlphaBtn.click();
         await new Promise((r) => setTimeout(r, 20));
         assert.equal(alphaInput.checked, true);
-        const undoBtn = sr.querySelector(`[data-question-id="${qs[0].questionKey}"] [data-testid="undo-answer-btn"]`);
-        assert.equal(undoBtn.style.display, 'inline-block', 'Undo button visible after replacing existing selection');
+        const undoBtn = sr.querySelector(`[data-question-id="${qs[0].questionKey}"] [data-testid="undo-question-btn"]`);
+        assert.equal(undoBtn.style.display, 'inline-block', 'Question-level Undo button visible after replacing existing selection');
         undoBtn.click();
         await new Promise((r) => setTimeout(r, 20));
         assert.equal(gammaInput.checked, true, 'Undo restores original manual Gamma selection');
@@ -877,12 +879,13 @@ test('P1-9 & P2-12(#6-#8): keyboard 1-9/arrows scoped strictly to Stick panel, e
         searchInput.dispatchEvent(new window.KeyboardEvent('keydown', { key: '1', bubbles: true, composed: true }));
         assert.deepEqual(appliedIds, ['f1']);
 
-        // P1-9: Escape while focus is OUTSIDE Stick UI (on LMS dialog) hides Stick WITHOUT preventDefault!
+        // v3.3.1: Escape while focus is inside native LMS <dialog open> is NOT intercepted!
         const dlgIn = document.getElementById('dlg-in');
         dlgIn.focus();
         const escEvent = new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
         dlgIn.dispatchEvent(escEvent);
-        assert.equal(ui.isHidden(), true, 'Escape hides Stick UI');
+        assert.equal(ui.isHidden(), false, 'Escape inside native LMS <dialog> does not hide Stick UI');
+        assert.equal(ui.getState().isOpen, true, 'Escape inside native LMS <dialog> leaves Stick panel untouched');
         assert.equal(escEvent.defaultPrevented, false, 'Escape outside Stick UI must not preventDefault native <dialog>');
     } finally {
         ui.destroy();

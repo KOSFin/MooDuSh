@@ -1238,7 +1238,7 @@ test('Stick UI Apply All awaits async VideoErrorsApp, reports honest applied/fai
         assert.ok(!sr.textContent.includes('Добавить'), 'Stick UI must not display "Добавить" anywhere');
 
         const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
-        assert.equal(applyAllBtn.textContent, 'Применить всё (3)');
+        assert.equal(applyAllBtn.textContent, 'Применить пустые (3)');
 
         // Multi-choice card has compact group button Все верные (2) and direct-click answer rows
         const multiCard = sr.querySelector(`[data-question-id="${qMulti.questionKey}"]`);
@@ -1278,7 +1278,7 @@ test('Stick UI Apply All awaits async VideoErrorsApp, reports honest applied/fai
         applyAllBtn.click();
         await new Promise((r) => setTimeout(r, 80));
 
-        assert.equal(statusEl.textContent, '✓ Вставлено 1 из 1');
+        assert.equal(statusEl.textContent, '✓ Вставлено 1');
         assert.equal(statusEl.getAttribute('data-status'), 'ok');
         assert.equal(h.w.document.getElementById('input_f1464295_2_1').value, validVideoJson);
     } finally {
@@ -1381,7 +1381,7 @@ test('P1 #1: Cross-frame requestApplyAnswers / onApplyAll uses request/response 
         await new Promise((r) => setTimeout(r, 80));
 
         assert.equal(child.w.document.getElementById('ifr_r0').checked, true, 'child iframe radio must be checked');
-        assert.equal(sr.querySelector('[data-testid="apply-all-status"]').textContent, '✓ Вставлено 1 из 1');
+        assert.equal(sr.querySelector('[data-testid="apply-all-status"]').textContent, '✓ Вставлено 1');
         assert.equal(sr.querySelector('[data-testid="apply-all-status"]').getAttribute('data-status'), 'ok');
         assert.equal(parent.api.getPendingCrossFrameApplyCount(), 0);
     } finally {
@@ -1420,10 +1420,10 @@ test('P1 #2: Overlapping incorrectAnswers and fallbackAnswers never trigger Пр
         ui.openPanel();
         const sr = ui.getShadowRoot();
 
-        // Top Apply All button must be disabled "Применить всё (0)", NOT "Применить подбор (1)"
+        // Top Apply All button must be disabled "Применить пустые (0)", NOT "Применить подбор (1)"
         const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
         assert.equal(applyAllBtn.disabled, true);
-        assert.equal(applyAllBtn.textContent, 'Применить всё (0)');
+        assert.equal(applyAllBtn.textContent, 'Применить пустые (0)');
 
         // Popover must NOT offer a group apply button for the known-incorrect answer
         const anchor = h.w.document.querySelector('.problems-wrapper');
@@ -1514,7 +1514,7 @@ test('P1 #2 (similar & course_fallback): verifiedAnswers overlapping incorrectAn
             // AND overlapping incorrectAnswers are filtered out of safe buckets so Wrong is never shown as a safe similar option!
             const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
             assert.equal(applyAllBtn.disabled, true);
-            assert.equal(applyAllBtn.textContent, 'Применить всё (0)', `${matchSource}: bulk Apply All must stay strictly verified-only`);
+            assert.equal(applyAllBtn.textContent, 'Применить пустые (0)', `${matchSource}: bulk Apply All must stay strictly verified-only`);
 
             const badCard = sr.querySelector(`[data-question-id="${qBad.questionKey}"]`);
             assert.equal(badCard.querySelector('[data-source="similar"]'), null, `${matchSource}: overlapping Wrong must be filtered from similar bucket`);
@@ -1586,7 +1586,7 @@ test('P1 #2 (mixed multi-answer similar/course_fallback): drops bad candidate ov
             // and BadOption overlapping incorrectAnswers is dropped from safe similar candidates (only GoodOption stays in similar bucket)
             const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
             assert.equal(applyAllBtn.disabled, true);
-            assert.equal(applyAllBtn.textContent, 'Применить всё (0)');
+            assert.equal(applyAllBtn.textContent, 'Применить пустые (0)');
 
             const similarRows = sr.querySelectorAll(`[data-question-id="${q.questionKey}"] [data-source="similar"] [data-testid="apply-answer-btn"]`);
             assert.equal(similarRows.length, 1, `${matchSource}: only GoodOption should remain in similar bucket`);

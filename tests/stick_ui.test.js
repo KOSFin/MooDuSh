@@ -333,22 +333,30 @@ test('Apply All Verified button and Popover "Показать все N вари�
     });
 
     try {
-        // When q-1 already has an existing user answer, Apply All skips it to avoid overwriting manual input
+        // When q-1 already has an existing user answer (not matching verified), button offers safe "Заменить всё (1)" with inline confirmation
         ui.setQuestions(sampleQuestions());
         const sr = ui.getShadowRoot();
         const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
-        assert.equal(applyAllBtn.disabled, true);
-        assert.ok(applyAllBtn.textContent.includes('(0)'));
+        assert.equal(applyAllBtn.disabled, false);
+        assert.equal(applyAllBtn.textContent, 'Заменить всё (1)');
+        assert.equal(applyAllBtn.getAttribute('data-variant'), 'replace');
+        // Clicking Заменить всё opens inline confirmation instead of immediately overwriting manual input
+        applyAllBtn.click();
+        assert.equal(applyAllCalls.length, 0);
+        assert.equal(sr.querySelector('[data-testid="replace-confirm-bar"]').getAttribute('data-open'), 'true');
+        sr.querySelector('[data-testid="cancel-replace-btn"]').click();
+        assert.equal(sr.querySelector('[data-testid="replace-confirm-bar"]').getAttribute('data-open'), 'false');
 
-        // When q-1 is unanswered, Apply All enables with (1) and applies q-1
+        // When q-1 is unanswered, button becomes "Применить пустые (1)" and applies q-1 directly
         const freshQuestions = sampleQuestions();
         freshQuestions[0].hasExistingValue = false;
         ui.setQuestions(freshQuestions);
 
         assert.equal(applyAllBtn.disabled, false);
-        assert.ok(applyAllBtn.textContent.includes('(1)'));
+        assert.equal(applyAllBtn.textContent, 'Применить пустые (1)');
         applyAllBtn.click();
         assert.equal(applyAllCalls.length, 1);
+        assert.equal(applyAllCalls[0].replaceFilled, false);
         assert.equal(applyAllCalls[0].questions.length, 1);
         assert.equal(applyAllCalls[0].questions[0].id, 'q-1');
 
@@ -474,22 +482,27 @@ test('Accessibility: single Escape hides panel, popover, edge strip and inline t
         outsideEl.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true, composed: true }));
         assert.equal(ui.getState().openPopoverQuestionId, null);
 
-        // Re-open popover and press Escape once -> hides EVERYTHING (popover, panel, edge strip, triggers)
+        // Re-open popover and press Escape once -> closes popover first, panel stays open
         trigger.button.click();
         assert.equal(ui.getState().openPopoverQuestionId, 'q-1');
         document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
         assert.equal(ui.getState().openPopoverQuestionId, null);
-        assert.equal(ui.getState().isOpen, false);
-        assert.equal(ui.isHidden(), true);
-        assert.equal(sr.querySelector('[data-testid="stick-toggle"]').getAttribute('data-hidden'), 'true');
-        assert.equal(trigger.button.getAttribute('data-hidden'), 'true');
-        assert.deepEqual(visibilityEvents, [true]);
+        assert.equal(ui.getState().isOpen, true);
+        assert.equal(ui.isHidden(), false);
 
-        // Second Escape MUST NOT reopen anything
+        // Next Escape collapses open panel to clickable edge strip (open -> collapsed, never permanently hidden!)
         document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-        assert.equal(ui.isHidden(), true);
         assert.equal(ui.getState().isOpen, false);
-        assert.deepEqual(visibilityEvents, [true]);
+        assert.equal(ui.isHidden(), false);
+        assert.equal(sr.querySelector('[data-testid="stick-toggle"]').getAttribute('data-hidden'), 'false');
+        assert.equal(trigger.button.getAttribute('data-hidden'), 'false');
+        assert.deepEqual(visibilityEvents, []);
+
+        // Escape in collapsed state does nothing
+        document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.equal(ui.isHidden(), false);
+        assert.equal(ui.getState().isOpen, false);
+        assert.deepEqual(visibilityEvents, []);
     } finally {
         ui.destroy();
     }
@@ -517,12 +530,18 @@ test('Collapse panel to stealth edge strip vs hidden mode, optional restore pill
         assert.equal(sr.querySelector('[data-testid="stick-toggle"]').getAttribute('data-hidden'), 'false');
         assert.equal(trigger.button.getAttribute('data-hidden'), 'false');
 
-        // 2. Open panel and switch collapsedMode to 'hidden' -> collapse hides everything
+        // 2. Even if legacy collapsedMode='hidden' is set, minus button always collapses to edge strip;
+        // full stealth hidden is controlled via setHidden(true) / hotkey.
         ui.openPanel();
         ui.setCollapsedMode('hidden');
         sr.querySelector('[data-testid="collapse-panel-btn"]').click();
+        assert.equal(ui.getState().isOpen, false);
+        assert.equal(ui.isHidden(), false);
+        assert.equal(sr.querySelector('[data-testid="stick-toggle"]').getAttribute('data-hidden'), 'false');
+
+        // Explicit full stealth hide via setHidden(true) hides everything and shows optional restore pill
+        ui.setHidden(true);
         assert.equal(ui.isHidden(), true);
-        assert.deepEqual(visibilityEvents, [true]);
         assert.equal(sr.querySelector('[data-testid="stick-toggle"]').getAttribute('data-hidden'), 'true');
         assert.equal(trigger.button.getAttribute('data-hidden'), 'true');
         assert.equal(sr.querySelector('[data-testid="restore-wands-pill"]').getAttribute('data-visible'), 'true');
@@ -530,7 +549,7 @@ test('Collapse panel to stealth edge strip vs hidden mode, optional restore pill
         // 3. Click restore pill to bring everything back
         sr.querySelector('[data-testid="restore-wands-pill"]').click();
         assert.equal(ui.isHidden(), false);
-        assert.deepEqual(visibilityEvents, [true, false]);
+        assert.deepEqual(visibilityEvents, [false]);
         assert.equal(sr.querySelector('[data-testid="restore-wands-pill"]').getAttribute('data-visible'), 'false');
         assert.equal(trigger.button.getAttribute('data-hidden'), 'false');
 
@@ -594,13 +613,15 @@ test('Direct-click answer row applies immediately, displays "Заполнено 
         },
         onUndo: (payload) => {
             undone.push(payload);
+            return true;
         }
     });
 
     try {
         ui.setQuestions(sampleQuestions());
         const sr = ui.getShadowRoot();
-        const row = sr.querySelector('[data-question-id="q-1"] [data-answer-id="a-1"]');
+        const card = sr.querySelector('[data-question-id="q-1"]');
+        const row = card.querySelector('[data-answer-id="a-1"]');
         const rowBtn = row.querySelector('[data-testid="apply-answer-btn"]');
 
         // Direct click on answer row applies immediately
@@ -609,15 +630,15 @@ test('Direct-click answer row applies immediately, displays "Заполнено 
 
         assert.equal(applied.length, 1);
         const metaEl = row.querySelector('[data-testid="answer-meta"]');
-        assert.equal(metaEl.textContent, 'Заполнено 2 из 3');
+        assert.equal(metaEl.textContent, 'Вставлено 2 из 3');
 
-        const undoBtn = row.querySelector('[data-testid="undo-answer-btn"]');
+        const undoBtn = card.querySelector('[data-testid="undo-question-btn"]');
         assert.notEqual(undoBtn.style.display, 'none');
 
         undoBtn.click();
         assert.equal(undone.length, 1);
         assert.equal(undone[0].result.undoToken, 'tok-1');
-        assert.equal(metaEl.textContent, 'Отменено');
+        assert.equal(sr.querySelector('[data-testid="apply-all-status"]').textContent, 'Отменено');
     } finally {
         ui.destroy();
     }
@@ -677,7 +698,7 @@ test('Header Apply All strictly applies verified answers only, shows live busy s
 
         const panel = sr.querySelector('[data-testid="stick-panel"]');
         const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
-        assert.equal(applyAllBtn.textContent, 'Применить всё (3)');
+        assert.equal(applyAllBtn.textContent, 'Применить пустые (3)');
         assert.equal(applyAllBtn.disabled, false);
 
         // Zero bare "Добавить" labels anywhere in rendered UI
@@ -706,16 +727,16 @@ test('Header Apply All strictly applies verified answers only, shows live busy s
         await new Promise((r) => setTimeout(r, 10));
 
         assert.equal(applyAllBtn.disabled, false);
-        assert.equal(applyAllBtn.textContent, 'Применить всё (3)');
+        assert.equal(applyAllBtn.textContent, 'Применить пустые (3)');
         const statusEl = sr.querySelector('[data-testid="apply-all-status"]');
         assert.equal(statusEl.textContent, 'Вставлено 2 из 3 (ошибки: 1)');
         assert.equal(statusEl.getAttribute('data-status'), 'partial');
 
-        // Applied rows reflect "Вставлено" while staying clickable
+        // Applied rows stay compact single-line with data-applied="true" (no bloated "Вставлено" text underneath)
         const singleRow = sr.querySelector('[data-question-id="q-single"] [data-answer-id="a1"] [data-testid="apply-answer-btn"]');
         const multiRow = sr.querySelector('[data-question-id="q-multi"] [data-answer-id="m1"] [data-testid="apply-answer-btn"]');
         assert.equal(singleRow.getAttribute('data-applied'), 'true');
-        assert.ok(singleRow.textContent.includes('Вставлено'));
+        assert.equal(singleRow.textContent.includes('Вставлено'), false);
         assert.equal(singleRow.disabled, false);
         assert.equal(multiRow.getAttribute('data-applied'), 'true');
 
@@ -729,7 +750,7 @@ test('Header Apply All strictly applies verified answers only, shows live busy s
             }
         ]);
         assert.equal(applyAllBtn.disabled, true);
-        assert.equal(applyAllBtn.textContent, 'Применить всё (0)');
+        assert.equal(applyAllBtn.textContent, 'Применить пустые (0)');
     } finally {
         ui.destroy();
     }
@@ -831,7 +852,7 @@ test('MoodushStickUI excludes fallback and incorrect answers from Apply All and 
         const sr = ui.getShadowRoot();
         const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
         assert.equal(applyAllBtn.disabled, true);
-        assert.equal(applyAllBtn.textContent, 'Применить всё (0)');
+        assert.equal(applyAllBtn.textContent, 'Применить пустые (0)');
 
         const anchor1 = document.getElementById('q1-anchor');
         ui.mountInlineTrigger(anchor1, 'q-inc-overlap');

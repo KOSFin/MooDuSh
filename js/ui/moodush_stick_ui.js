@@ -154,6 +154,11 @@ a:focus-visible {
     vertical-align: middle;
 }
 
+.ms-icon--inline {
+    width: 16px;
+    height: 16px;
+}
+
 .ms-icon--sm {
     width: 14px;
     height: 14px;
@@ -199,35 +204,93 @@ a:focus-visible {
 /* @shared-tokens-end */
 
 /* @inline-trigger-start */
-/* Ultra-minimal monochrome 1em stealth trigger inside question blocks */
+/* High-contrast, always-readable inline wand pill next to question prompt */
 .ms-inline-trigger {
     appearance: none;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 3px;
-    min-width: 20px;
-    height: 20px;
-    padding: 0 3px;
-    border: 0;
-    border-radius: 4px;
-    background: transparent;
-    color: var(--ms-text-secondary);
-    font-size: 11px;
-    font-weight: 500;
+    gap: 4px;
+    min-width: 26px;
+    height: 26px;
+    padding: 0 7px;
+    border: 1px solid #8a99a3;
+    border-radius: 6px;
+    background: #ffffff;
+    color: #17232a;
+    box-shadow: 0 1px 2px rgba(23, 35, 42, 0.12);
+    font-size: 12px;
+    font-weight: 600;
     line-height: 1;
     cursor: pointer;
     user-select: none;
-    opacity: 0.42;
-    transition: opacity 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+    opacity: 1;
+    vertical-align: middle;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.ms-inline-trigger[data-tone="verified"] {
+    border-color: #00675e;
+    color: #005a52;
+    background: #f2faf8;
+}
+
+.ms-inline-trigger[data-tone="error"] {
+    border-color: #b91c1c;
+    color: #9f2222;
+    background: #fef2f2;
 }
 
 .ms-inline-trigger:hover,
 .ms-inline-trigger:focus-visible,
 .ms-inline-trigger[aria-expanded="true"] {
     opacity: 1;
-    color: var(--ms-accent);
-    background: var(--ms-bg-hover);
+    border-color: #00675e;
+    background: #e0f3ef;
+    color: #004e47;
+    box-shadow: 0 1px 4px rgba(0, 103, 94, 0.22);
+}
+
+:host([data-resolved-theme="dark"]) .ms-inline-trigger {
+    background: #1f272e;
+    color: #f2f6f8;
+    border-color: #5b6b77;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.34);
+}
+
+:host([data-resolved-theme="dark"]) .ms-inline-trigger[data-tone="verified"] {
+    background: #1b2d2d;
+    color: #8ce7d6;
+    border-color: #4aa89b;
+}
+
+:host([data-resolved-theme="dark"]) .ms-inline-trigger[data-tone="error"] {
+    background: #361d20;
+    color: #f89a9a;
+    border-color: #c86464;
+}
+
+:host([data-resolved-theme="dark"]) .ms-inline-trigger:hover,
+:host([data-resolved-theme="dark"]) .ms-inline-trigger:focus-visible,
+:host([data-resolved-theme="dark"]) .ms-inline-trigger[aria-expanded="true"] {
+    opacity: 1;
+    background: #273b3c;
+    color: #ffffff;
+    border-color: #80e2d0;
+    box-shadow: 0 1px 5px rgba(0, 0, 0, 0.42);
+}
+
+:host([data-resolved-theme="light"][data-page-surface="dark"]) .ms-inline-trigger {
+    background: #f6f8f9;
+    color: #17232a;
+    border-color: #c7d2d8;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.38);
+}
+
+:host([data-resolved-theme="light"][data-page-surface="dark"]) .ms-inline-trigger[data-tone="verified"] {
+    background: #eaf7f4;
+    color: #00544d;
+    border-color: #62b8aa;
 }
 
 .ms-inline-trigger[data-hidden="true"] {
@@ -240,7 +303,8 @@ a:focus-visible {
 
 .ms-inline-trigger__count {
     font-variant-numeric: tabular-nums;
-    font-size: 10.5px;
+    font-size: 11.5px;
+    font-weight: 600;
     line-height: 1;
 }
 
@@ -360,14 +424,16 @@ a:focus-visible {
     color: var(--ms-accent);
 }
 
-/* Main Quiet Sheet Panel (336px, flat, hairline dividers, zero nested cards) */
+/* Main Quiet Sheet Panel (resizable on desktop >= 640px, default 336px, top-right pinned) */
 .ms-panel {
     pointer-events: auto;
     position: fixed;
     right: var(--ms-edge-gap);
     top: var(--ms-edge-gap);
-    width: 336px;
-    max-width: calc(100vw - 24px);
+    width: var(--ms-panel-width, 336px);
+    height: var(--ms-panel-height, auto);
+    min-width: 320px;
+    max-width: calc(100vw - 28px);
     max-height: min(640px, calc(100vh - 28px));
     display: flex;
     flex-direction: column;
@@ -384,6 +450,15 @@ a:focus-visible {
     transition: opacity 0.16s ease, transform 0.16s ease, visibility 0.16s ease;
 }
 
+.ms-panel[data-resized="true"] {
+    max-height: calc(100vh - 28px);
+}
+
+.ms-panel[data-resizing="true"] {
+    transition: none;
+    user-select: none;
+}
+
 .ms-panel[data-open="true"]:not([data-hidden="true"]) {
     opacity: 1;
     visibility: visible;
@@ -398,14 +473,75 @@ a:focus-visible {
     display: none;
 }
 
+/* Desktop Free-Resize Handles (top-right pinned: left edge, bottom edge, bottom-left corner) */
+.ms-resize-handle {
+    position: absolute;
+    z-index: 6;
+    background: transparent;
+    border: 0;
+    padding: 0;
+    margin: 0;
+    touch-action: none;
+    outline: none;
+}
+
+.ms-resize-handle:focus-visible {
+    outline: 2px solid var(--ms-accent);
+    outline-offset: -2px;
+}
+
+.ms-resize-handle--w {
+    top: 8px;
+    bottom: 16px;
+    left: 0;
+    width: 6px;
+    cursor: ew-resize;
+}
+
+.ms-resize-handle--s {
+    left: 16px;
+    right: 8px;
+    bottom: 0;
+    height: 6px;
+    cursor: ns-resize;
+}
+
+.ms-resize-handle--sw {
+    left: 0;
+    bottom: 0;
+    width: 16px;
+    height: 16px;
+    cursor: nesw-resize;
+    display: flex;
+    align-items: flex-end;
+    justify-content: flex-start;
+    padding: 3px;
+    color: var(--ms-border-strong);
+    opacity: 0.7;
+    transition: opacity 0.14s ease, color 0.14s ease;
+}
+
+.ms-resize-handle--sw:hover,
+.ms-resize-handle--sw:focus-visible {
+    opacity: 1;
+    color: var(--ms-accent);
+}
+
+.ms-resize-handle--sw svg {
+    width: 10px;
+    height: 10px;
+    display: block;
+}
+
 /* Single compact 40px top header */
 .ms-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    flex-wrap: wrap;
+    gap: 6px;
     min-height: 40px;
-    padding: 6px 8px 6px 14px;
+    padding: 6px 8px 6px 12px;
     border-bottom: 1px solid var(--ms-border);
     background: var(--ms-bg);
     flex-shrink: 0;
@@ -414,7 +550,7 @@ a:focus-visible {
 .ms-header__left {
     display: flex;
     align-items: baseline;
-    gap: 7px;
+    gap: 6px;
     min-width: 0;
     margin-right: auto;
 }
@@ -440,36 +576,123 @@ a:focus-visible {
     align-items: center;
     gap: 4px;
     flex-shrink: 0;
+    min-width: 0;
 }
 
-/* Primary action button in header: Применить всё */
+/* Primary action button in header: Применить пустые (N) / Заменить всё (M) */
 .ms-apply-all-btn {
     appearance: none;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     height: 28px;
-    padding: 0 10px;
-    border: 0;
+    padding: 0 9px;
+    border: 1px solid transparent;
     border-radius: var(--ms-radius-sm);
     background: var(--ms-primary-btn-bg);
     color: var(--ms-primary-btn-text);
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 600;
     white-space: nowrap;
     cursor: pointer;
-    transition: background-color 0.14s ease, opacity 0.14s ease;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
 }
 
 .ms-apply-all-btn:hover:not(:disabled) {
     background: var(--ms-primary-btn-hover);
 }
 
-.ms-apply-all-btn:disabled {
+.ms-apply-all-btn[data-variant="replace"] {
+    background: var(--ms-bg);
+    color: var(--ms-text);
+    border-color: var(--ms-border-strong);
+}
+
+.ms-apply-all-btn[data-variant="replace"]:hover:not(:disabled) {
+    background: var(--ms-bg-hover);
+    border-color: var(--ms-accent);
+    color: var(--ms-accent);
+}
+
+.ms-apply-all-btn[data-variant="done"] {
+    background: var(--ms-accent-soft);
+    color: var(--ms-accent);
+    border-color: transparent;
+    opacity: 0.92;
+    cursor: default;
+}
+
+.ms-apply-all-btn:disabled:not([data-variant="done"]) {
     background: var(--ms-bg-subtle);
     color: var(--ms-text-secondary);
-    opacity: 0.65;
+    border-color: var(--ms-border);
+    opacity: 0.72;
     cursor: default;
+}
+
+/* Secondary calm outline action: Заменить (M) when both empty & replaceable exist */
+.ms-replace-btn {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 28px;
+    padding: 0 8px;
+    border: 1px solid var(--ms-border-strong);
+    border-radius: var(--ms-radius-sm);
+    background: var(--ms-bg);
+    color: var(--ms-text-secondary);
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.ms-replace-btn:hover:not(:disabled) {
+    background: var(--ms-bg-hover);
+    border-color: var(--ms-accent);
+    color: var(--ms-accent);
+}
+
+.ms-replace-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+}
+
+/* Inline Confirmation Strip for Replace Filled (non-modal, directly under header) */
+.ms-confirm-bar {
+    display: none;
+    flex-direction: column;
+    gap: 5px;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--ms-border);
+    background: var(--ms-bg-subtle);
+    flex-shrink: 0;
+}
+
+.ms-confirm-bar[data-open="true"] {
+    display: flex;
+}
+
+.ms-confirm-bar__title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ms-text);
+    line-height: 1.35;
+}
+
+.ms-confirm-bar__sub {
+    font-size: 11.5px;
+    color: var(--ms-text-secondary);
+    line-height: 1.3;
+}
+
+.ms-confirm-bar__actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 2px;
 }
 
 .ms-icon-btn {
@@ -726,11 +949,10 @@ a:focus-visible {
 
 /* Single Question Row — hairline separated, ZERO nested cards */
 .ms-card {
-    display: grid;
-    grid-template-columns: 20px minmax(0, 1fr);
-    align-items: first baseline;
-    gap: 0 6px;
-    padding: 7px 14px 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 8px 14px 7px;
     border-top: 1px solid var(--ms-border);
     background: var(--ms-bg);
 }
@@ -743,6 +965,54 @@ a:focus-visible {
     display: none;
 }
 
+.ms-card__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 3px 8px;
+}
+
+/* Unified clickable question jump button: number + prompt + visible jump icon */
+.ms-card__jump-btn {
+    appearance: none;
+    display: grid;
+    grid-template-columns: 20px minmax(0, 1fr) auto;
+    align-items: first baseline;
+    column-gap: 6px;
+    flex: 1 1 190px;
+    min-width: 0;
+    margin: -2px -4px;
+    padding: 2px 4px;
+    border: 0;
+    border-radius: var(--ms-radius-xs);
+    background: transparent;
+    text-align: left;
+    color: inherit;
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.ms-card__jump-btn:disabled {
+    cursor: default;
+}
+
+.ms-card__jump-btn:not(:disabled):hover,
+.ms-card__jump-btn:not(:disabled):focus-visible {
+    background: var(--ms-bg-hover);
+}
+
+.ms-card__jump-btn:not(:disabled):hover .ms-card__prompt,
+.ms-card__jump-btn:not(:disabled):focus-visible .ms-card__prompt {
+    color: var(--ms-accent);
+}
+
+.ms-card__jump-btn:not(:disabled):hover .ms-card__jump-icon,
+.ms-card__jump-btn:not(:disabled):focus-visible .ms-card__jump-icon {
+    color: var(--ms-accent);
+    opacity: 1;
+}
+
 .ms-card__num {
     font-size: 12px;
     line-height: 1.36;
@@ -752,36 +1022,15 @@ a:focus-visible {
     user-select: none;
 }
 
-.ms-card__main {
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-}
-
-.ms-card__head {
-    display: flex;
-    align-items: first baseline;
-    justify-content: space-between;
-    gap: 8px;
-}
-
 .ms-card__prompt {
     font-size: 13px;
     font-weight: 600;
     line-height: 1.36;
     letter-spacing: -0.008em;
     color: var(--ms-text);
-    overflow-wrap: anywhere;
+    overflow-wrap: break-word;
     min-width: 0;
-}
-
-.ms-card__prompt[data-clickable="true"] {
-    cursor: pointer;
-}
-
-.ms-card__prompt[data-clickable="true"]:hover {
-    color: var(--ms-accent);
+    transition: color 0.12s ease;
 }
 
 .ms-card__prompt[data-clamped="true"] {
@@ -789,6 +1038,60 @@ a:focus-visible {
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
+}
+
+.ms-card__jump-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    margin-top: 2px;
+    color: var(--ms-text-secondary);
+    opacity: 0.65;
+    flex-shrink: 0;
+    transition: color 0.12s ease, opacity 0.12s ease;
+}
+
+.ms-card__jump-btn:disabled .ms-card__jump-icon {
+    display: none;
+}
+
+.ms-card__head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+    padding-top: 1px;
+    padding-left: 26px;
+}
+
+.ms-card__status {
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    color: var(--ms-accent);
+}
+
+.ms-card__status[data-tone="partial"] {
+    color: var(--ms-warn);
+}
+
+.ms-card__status[data-tone="error"] {
+    color: var(--ms-danger);
+}
+
+.ms-card__status[data-tone="muted"] {
+    color: var(--ms-text-secondary);
+    font-weight: 500;
+}
+
+.ms-card__body {
+    padding-left: 26px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
 }
 
 .ms-card__group-btn {
@@ -1205,6 +1508,31 @@ a:focus-visible {
     font-weight: 500;
 }
 
+.ms-footer__right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.ms-footer__reset-size {
+    appearance: none;
+    padding: 0 4px;
+    border: 0;
+    border-radius: var(--ms-radius-xs);
+    background: transparent;
+    color: var(--ms-text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.ms-footer__reset-size:hover {
+    color: var(--ms-accent);
+    background: var(--ms-bg-hover);
+}
+
 .ms-footer__hint {
     display: inline-flex;
     align-items: center;
@@ -1312,13 +1640,20 @@ a:focus-visible {
         right: 0;
         top: auto;
         bottom: 0;
-        width: 100%;
+        width: 100% !important;
+        min-width: 0;
+        height: auto !important;
         max-width: 100%;
-        max-height: 78vh;
+        max-height: 78vh !important;
         border-left: 0;
         border-right: 0;
         border-bottom: 0;
         border-radius: 12px 12px 0 0;
+    }
+
+    .ms-resize-handle,
+    .ms-footer__reset-size {
+        display: none !important;
     }
 
     .ms-panel__sheet-handle {
@@ -1524,8 +1859,97 @@ a:focus-visible {
                 add('path', { d: 'M12 16v-4' });
                 add('path', { d: 'M12 8h.01' });
                 break;
+            case 'jump':
+                add('path', { d: 'M7 17 17 7' });
+                add('path', { d: 'M9 7h8v8' });
+                break;
+            case 'resize-grip':
+                add('path', { d: 'M3 10 14 21' });
+                add('path', { d: 'M3 16 8 21' });
+                break;
         }
         return svg;
+    }
+
+    function formatHotkeyDisplay(rawHotkey) {
+        const raw = String(rawHotkey || 'Alt+KeyS').trim();
+        if (!raw) return 'Alt+S';
+        return raw
+            .split('+')
+            .map((part) => {
+                const token = part.trim();
+                if (!token) return '';
+                if (/^Control$/i.test(token)) return 'Ctrl';
+                if (/^Key([A-Z])$/i.test(token)) return token.slice(3).toUpperCase();
+                if (/^Digit(\d)$/i.test(token)) return token.slice(5);
+                if (/^Arrow(Up|Down|Left|Right)$/i.test(token)) return token.slice(5);
+                return token;
+            })
+            .filter(Boolean)
+            .join('+') || 'Alt+S';
+    }
+
+    function detectHostPageSurface(el) {
+        let cur = el;
+        const win = el?.ownerDocument?.defaultView || null;
+        if (!win || typeof win.getComputedStyle !== 'function') return 'light';
+        for (let depth = 0; cur && cur.nodeType === 1 && depth < 12; depth += 1) {
+            try {
+                const bg = win.getComputedStyle(cur).backgroundColor;
+                const match = bg && bg.match(/^rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)(?:[,\s/]+([\d.]+))?\s*\)$/i);
+                if (match) {
+                    const alpha = match[4] !== undefined ? parseFloat(match[4]) : 1;
+                    if (Number.isFinite(alpha) && alpha >= 0.15) {
+                        const r = Number(match[1]);
+                        const g = Number(match[2]);
+                        const b = Number(match[3]);
+                        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                        return lum < 128 ? 'dark' : 'light';
+                    }
+                }
+            } catch (_) {
+                break;
+            }
+            cur = cur.parentElement;
+        }
+        return 'light';
+    }
+
+    function normalizeAnswerDedupeText(text) {
+        return String(text || '')
+            .trim()
+            .toLowerCase()
+            .replace(/ё/g, 'е')
+            .replace(/[«»„“”"'‘’]/g, '')
+            .replace(/[—–]/g, '-')
+            .replace(/[\s\u00a0\u202f]+/g, ' ')
+            .replace(/[.;,]+$/g, '')
+            .trim();
+    }
+
+    function getAnswerSlotId(raw) {
+        if (!raw || typeof raw !== 'object') return '';
+        const src = raw.original && typeof raw.original === 'object' ? raw.original : raw;
+        const slot = src.slotKey ?? src.fieldKey ?? src.inputId ?? src.inputName ?? src.rowKey ?? src.rowId ?? src.rowIndex ?? src.position ?? '';
+        return String(slot).trim().toLowerCase();
+    }
+
+    function hasOpenExternalDialog(doc, rootHost) {
+        if (!doc || typeof doc.querySelectorAll !== 'function') return false;
+        try {
+            const dialogs = doc.querySelectorAll('dialog[open], [role="dialog"], [aria-modal="true"]');
+            for (const dlg of dialogs) {
+                if (!dlg || (rootHost && (dlg === rootHost || rootHost.contains(dlg)))) continue;
+                if (dlg.hasAttribute('hidden') || dlg.getAttribute('aria-hidden') === 'true') continue;
+                const win = doc.defaultView;
+                if (win && typeof win.getComputedStyle === 'function') {
+                    const cs = win.getComputedStyle(dlg);
+                    if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) continue;
+                }
+                return true;
+            }
+        } catch (_) {}
+        return false;
     }
 
     function extractInlineTriggerCss(fullCss) {
@@ -1682,13 +2106,51 @@ a:focus-visible {
             const t = a.text.trim().toLowerCase();
             if (t) incorrectTexts.add(t);
         });
-        const answers = mappedAnswers.filter((a) => {
+        const withoutIncorrect = mappedAnswers.filter((a) => {
             if (a.source === ANSWER_SOURCES.INCORRECT) return true;
             const k = String(a.raw?.answerKey || '').trim().toLowerCase();
             if (k && incorrectKeys.has(k)) return false;
             const t = a.text.trim().toLowerCase();
             if (t && incorrectTexts.has(t)) return false;
             return true;
+        });
+
+        // Deduplicate verified answers and remove any fallback duplicate already present in verified (slot-aware).
+        const verifiedKeys = new Set();
+        const verifiedSlotTexts = new Set();
+        const seenFallbackKeys = new Set();
+        const seenFallbackSlotTexts = new Set();
+        const answers = [];
+
+        withoutIncorrect.forEach((a) => {
+            if (a.source === ANSWER_SOURCES.VERIFIED || a.source === ANSWER_SOURCES.SIMILAR) {
+                const k = String(a.raw?.answerKey || '').trim().toLowerCase();
+                const slot = getAnswerSlotId(a.raw);
+                const normText = normalizeAnswerDedupeText(a.text);
+                const slotText = normText ? (slot + '::' + normText) : '';
+                if ((k && verifiedKeys.has(k)) || (slotText && verifiedSlotTexts.has(slotText))) {
+                    return;
+                }
+                if (k) verifiedKeys.add(k);
+                if (slotText) verifiedSlotTexts.add(slotText);
+                answers.push(a);
+            }
+        });
+
+        withoutIncorrect.forEach((a) => {
+            if (a.source === ANSWER_SOURCES.VERIFIED || a.source === ANSWER_SOURCES.SIMILAR) return;
+            if (a.source === ANSWER_SOURCES.FALLBACK) {
+                const k = String(a.raw?.answerKey || '').trim().toLowerCase();
+                const slot = getAnswerSlotId(a.raw);
+                const normText = normalizeAnswerDedupeText(a.text);
+                const slotText = normText ? (slot + '::' + normText) : '';
+                if ((k && (verifiedKeys.has(k) || seenFallbackKeys.has(k))) || (slotText && (verifiedSlotTexts.has(slotText) || seenFallbackSlotTexts.has(slotText)))) {
+                    return;
+                }
+                if (k) seenFallbackKeys.add(k);
+                if (slotText) seenFallbackSlotTexts.add(slotText);
+            }
+            answers.push(a);
         });
 
         let validationError = null;
@@ -1723,13 +2185,28 @@ a:focus-visible {
             kind = 'incorrect';
         }
 
+        const hasExistingValue = Boolean(q.hasExistingValue);
+        const alreadyMatchesVerified = Boolean(q.alreadyMatchesVerified);
+        const canApplyEmpty = q.canApplyEmpty !== undefined
+            ? Boolean(q.canApplyEmpty)
+            : Boolean(!validationError && hasVerified && !hasSimilar && !hasExistingValue && !alreadyMatchesVerified);
+        const canReplaceFilled = q.canReplaceFilled !== undefined
+            ? Boolean(q.canReplaceFilled)
+            : Boolean(!validationError && hasVerified && !hasSimilar && hasExistingValue && !alreadyMatchesVerified);
+
         return {
             id,
+            domId: String(q.domId || ''),
+            frameId: String(q.frameId || ''),
             number,
             prompt,
             questionType: String(q.questionType || q.type || '').trim().toLowerCase(),
             allowsMultipleAnswers: Boolean(q.allowsMultipleAnswers),
-            hasExistingValue: Boolean(q.hasExistingValue),
+            hasExistingValue,
+            alreadyMatchesVerified,
+            canApplyEmpty,
+            canReplaceFilled,
+            stateSignature: String(q.stateSignature || ''),
             isStale: Boolean(q.isStale),
             cachedAt: q.cachedAt || null,
             validationError,
@@ -1879,9 +2356,24 @@ a:focus-visible {
         let themePreference = THEME_MODES.includes(opts.theme) ? opts.theme : 'auto';
         let collapsedMode = COLLAPSED_MODES.includes(opts.collapsedMode) ? opts.collapsedMode : 'strip';
         let showFallbackStats = opts.showFallbackStats !== false;
+        let hotkeyHint = typeof opts.hotkeyHint === 'string' && opts.hotkeyHint.trim() ? opts.hotkeyHint.trim() : 'Alt+KeyS';
         let activeFilter = 'all';
         let searchQuery = '';
         let searchManuallyToggled = false;
+        let isReplaceConfirmOpen = false;
+        let pendingReplacePlan = null;
+
+        let preferredPanelSize = null;
+        if (!opts.inlineOnly && opts.initialPanelSize && typeof opts.initialPanelSize === 'object') {
+            const initW = Number(opts.initialPanelSize.width);
+            const initH = Number(opts.initialPanelSize.height);
+            const w = Number.isFinite(initW) && initW > 0 ? Math.round(initW) : null;
+            const h = Number.isFinite(initH) && initH > 0 ? Math.round(initH) : null;
+            if (w !== null || h !== null) {
+                preferredPanelSize = { width: w, height: h };
+            }
+        }
+        let activeResizeSession = null;
 
         let currentState = {
             status: STATES.INITIALIZING,
@@ -1935,8 +2427,14 @@ a:focus-visible {
         let panelEl = null;
         let headerCountEl = null;
         let applyAllBtn = null;
+        let replaceAllBtn = null;
         let searchToggleBtn = null;
         let closeBtn = null;
+        let replaceConfirmBarEl = null;
+        let replaceConfirmTitleEl = null;
+        let replaceConfirmSubEl = null;
+        let replaceConfirmBtn = null;
+        let replaceCancelBtn = null;
         let stateBannerEl = null;
         let stateBannerIcon = null;
         let stateBannerTitle = null;
@@ -1960,7 +2458,12 @@ a:focus-visible {
         let footerEl = null;
         let footerStatusEl = null;
         let footerUndoBtn = null;
+        let footerResetSizeBtn = null;
         let footerHintEl = null;
+        let footerHotkeyKbdEl = null;
+        let resizeHandleW = null;
+        let resizeHandleS = null;
+        let resizeHandleSW = null;
         let popoverEl = null;
         let popoverTitleEl = null;
         let popoverCloseBtn = null;
@@ -1968,6 +2471,7 @@ a:focus-visible {
         let popoverQuickWrap = null;
         let popoverApplyQuestionBtn = null;
         let popoverApplyQuestionStatus = null;
+        let popoverUndoBtn = null;
         let popoverBodyEl = null;
         let popoverListEl = null;
         let popoverShowMoreBtn = null;
@@ -2009,6 +2513,8 @@ a:focus-visible {
                 if (rec.host) {
                     setAttrIfChanged(rec.host, 'data-theme', themePreference);
                     setAttrIfChanged(rec.host, 'data-resolved-theme', resolved);
+                    const surface = detectHostPageSurface(rec.anchorEl);
+                    setAttrIfChanged(rec.host, 'data-page-surface', surface);
                     rec.host.style.setProperty('color-scheme', resolved === 'dark' ? 'only dark' : 'only light', 'important');
                 }
             });
@@ -2079,10 +2585,243 @@ a:focus-visible {
             });
         }
 
+        function isDesktopViewport() {
+            const vw = Number(win?.innerWidth);
+            return !(vw > 0 && vw < 640);
+        }
+
+        function getPanelSizeBounds() {
+            const vw = Math.max(200, Number(win?.innerWidth) || 1280);
+            const vh = Math.max(200, Number(win?.innerHeight) || 800);
+            const maxWidth = Math.max(200, vw - 28);
+            const maxHeight = Math.max(200, vh - 28);
+            const minWidth = Math.min(320, maxWidth);
+            const minHeight = Math.min(240, maxHeight);
+            return { minWidth, maxWidth, minHeight, maxHeight };
+        }
+
+        function applyPanelSizeStyles() {
+            if (!panelEl || opts.inlineOnly) return;
+            const desktop = isDesktopViewport();
+            const hasCustom = Boolean(preferredPanelSize && (preferredPanelSize.width !== null || preferredPanelSize.height !== null));
+            if (!desktop || !hasCustom) {
+                panelEl.style.removeProperty('--ms-panel-width');
+                panelEl.style.removeProperty('--ms-panel-height');
+                setAttrIfChanged(panelEl, 'data-resized', 'false');
+            } else {
+                const bounds = getPanelSizeBounds();
+                if (preferredPanelSize.width !== null) {
+                    const clampedW = Math.round(Math.min(bounds.maxWidth, Math.max(bounds.minWidth, preferredPanelSize.width)));
+                    panelEl.style.setProperty('--ms-panel-width', clampedW + 'px');
+                } else {
+                    panelEl.style.removeProperty('--ms-panel-width');
+                }
+                if (preferredPanelSize.height !== null) {
+                    const clampedH = Math.round(Math.min(bounds.maxHeight, Math.max(bounds.minHeight, preferredPanelSize.height)));
+                    panelEl.style.setProperty('--ms-panel-height', clampedH + 'px');
+                } else {
+                    panelEl.style.removeProperty('--ms-panel-height');
+                }
+                setAttrIfChanged(panelEl, 'data-resized', 'true');
+            }
+            if (footerResetSizeBtn) {
+                footerResetSizeBtn.style.display = (desktop && hasCustom) ? 'inline-block' : 'none';
+            }
+        }
+
+        function commitPanelSize(nextSize, commitOpts) {
+            if (opts.inlineOnly) return;
+            if (!nextSize || (nextSize.width === null && nextSize.height === null)) {
+                preferredPanelSize = null;
+            } else {
+                const bounds = getPanelSizeBounds();
+                const w = Number.isFinite(Number(nextSize.width)) && Number(nextSize.width) > 0
+                    ? Math.round(Math.min(bounds.maxWidth, Math.max(bounds.minWidth, Number(nextSize.width))))
+                    : null;
+                const h = Number.isFinite(Number(nextSize.height)) && Number(nextSize.height) > 0
+                    ? Math.round(Math.min(bounds.maxHeight, Math.max(bounds.minHeight, Number(nextSize.height))))
+                    : null;
+                preferredPanelSize = (w !== null || h !== null) ? { width: w, height: h } : null;
+            }
+            applyPanelSizeStyles();
+            if (!commitOpts?.silent && typeof opts.onPanelResize === 'function') {
+                opts.onPanelResize(preferredPanelSize ? Object.assign({}, preferredPanelSize) : null, { ui: api });
+            }
+        }
+
+        function resetPanelSize(resetOpts) {
+            commitPanelSize(null, resetOpts);
+            announce('Размер панели сброшен');
+        }
+
+        function setPanelSize(size, setOpts) {
+            commitPanelSize(size, setOpts);
+        }
+
+        function endActiveResizeSession(commit) {
+            const session = activeResizeSession;
+            if (!session) return;
+            activeResizeSession = null;
+            if (panelEl) setAttrIfChanged(panelEl, 'data-resizing', 'false');
+            try {
+                if (session.handle && typeof session.handle.releasePointerCapture === 'function' && session.pointerId != null) {
+                    session.handle.releasePointerCapture(session.pointerId);
+                }
+            } catch (_) {}
+            if (commit && session.didMove && session.currentSize) {
+                commitPanelSize(session.currentSize);
+            } else if (!commit) {
+                preferredPanelSize = session.initialPreferred ? Object.assign({}, session.initialPreferred) : null;
+                applyPanelSizeStyles();
+            }
+        }
+
+        function attachResizeHandleEvents(handleEl, edges) {
+            if (!handleEl || opts.inlineOnly) return;
+            handleEl.addEventListener('pointerdown', (event) => {
+                if (!isDesktopViewport() || destroyed || !panelEl) return;
+                if (event.button !== undefined && event.button !== 0) return;
+                event.preventDefault();
+                event.stopPropagation();
+                const rect = typeof panelEl.getBoundingClientRect === 'function'
+                    ? panelEl.getBoundingClientRect()
+                    : { width: 336, height: 420 };
+                const startWidth = rect.width > 0 ? rect.width : (preferredPanelSize?.width || 336);
+                const startHeight = rect.height > 0 ? rect.height : (preferredPanelSize?.height || 420);
+                activeResizeSession = {
+                    handle: handleEl,
+                    edges,
+                    pointerId: event.pointerId,
+                    startX: Number(event.clientX) || 0,
+                    startY: Number(event.clientY) || 0,
+                    startWidth,
+                    startHeight,
+                    initialPreferred: preferredPanelSize ? Object.assign({}, preferredPanelSize) : null,
+                    currentSize: null,
+                    didMove: false
+                };
+                setAttrIfChanged(panelEl, 'data-resizing', 'true');
+                try {
+                    if (typeof handleEl.setPointerCapture === 'function' && event.pointerId != null) {
+                        handleEl.setPointerCapture(event.pointerId);
+                    }
+                } catch (_) {}
+            });
+
+            handleEl.addEventListener('pointermove', (event) => {
+                if (!activeResizeSession || activeResizeSession.handle !== handleEl) return;
+                if (!isDesktopViewport()) {
+                    endActiveResizeSession(false);
+                    return;
+                }
+                const dx = (Number(event.clientX) || 0) - activeResizeSession.startX;
+                const dy = (Number(event.clientY) || 0) - activeResizeSession.startY;
+                const bounds = getPanelSizeBounds();
+                const nextW = edges.left
+                    ? Math.round(Math.min(bounds.maxWidth, Math.max(bounds.minWidth, activeResizeSession.startWidth - dx)))
+                    : (preferredPanelSize?.width ?? null);
+                const nextH = edges.bottom
+                    ? Math.round(Math.min(bounds.maxHeight, Math.max(bounds.minHeight, activeResizeSession.startHeight + dy)))
+                    : (preferredPanelSize?.height ?? null);
+                activeResizeSession.didMove = true;
+                activeResizeSession.currentSize = { width: nextW, height: nextH };
+                preferredPanelSize = { width: nextW, height: nextH };
+                applyPanelSizeStyles();
+            });
+
+            handleEl.addEventListener('pointerup', () => {
+                if (!activeResizeSession || activeResizeSession.handle !== handleEl) return;
+                endActiveResizeSession(true);
+            });
+
+            handleEl.addEventListener('pointercancel', () => {
+                if (!activeResizeSession || activeResizeSession.handle !== handleEl) return;
+                endActiveResizeSession(false);
+            });
+
+            handleEl.addEventListener('lostpointercapture', () => {
+                if (!activeResizeSession || activeResizeSession.handle !== handleEl) return;
+                endActiveResizeSession(Boolean(activeResizeSession.didMove));
+            });
+
+            handleEl.addEventListener('dblclick', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                if (!isDesktopViewport()) return;
+                resetPanelSize();
+            });
+
+            handleEl.addEventListener('keydown', (event) => {
+                if (!isDesktopViewport() || destroyed || !panelEl) return;
+                if (event.key === 'Home') {
+                    event.preventDefault();
+                    resetPanelSize();
+                    return;
+                }
+                const step = event.shiftKey ? 40 : 20;
+                const rect = typeof panelEl.getBoundingClientRect === 'function'
+                    ? panelEl.getBoundingClientRect()
+                    : { width: 336, height: 420 };
+                let nextW = preferredPanelSize?.width ?? Math.round(rect.width > 0 ? rect.width : 336);
+                let nextH = preferredPanelSize?.height ?? Math.round(rect.height > 0 ? rect.height : 420);
+                let handled = false;
+                if (edges.left && event.key === 'ArrowLeft') {
+                    nextW += step;
+                    handled = true;
+                } else if (edges.left && event.key === 'ArrowRight') {
+                    nextW -= step;
+                    handled = true;
+                } else if (edges.bottom && event.key === 'ArrowDown') {
+                    nextH += step;
+                    handled = true;
+                } else if (edges.bottom && event.key === 'ArrowUp') {
+                    nextH -= step;
+                    handled = true;
+                }
+                if (handled) {
+                    event.preventDefault();
+                    commitPanelSize({
+                        width: edges.left ? nextW : (preferredPanelSize?.width ?? null),
+                        height: edges.bottom ? nextH : (preferredPanelSize?.height ?? null)
+                    });
+                }
+            });
+        }
+
+        function attachInlineHostToAnchor(rec) {
+            if (!rec || !rec.host || !rec.anchorEl || !rec.anchorEl.isConnected) return false;
+            applyInlineHostIsolationStyles(rec.host);
+            const placement = rec.placement || 'append';
+            const refNode = rec.referenceNode;
+            if (placement === 'before' && refNode && refNode.parentNode === rec.anchorEl) {
+                if (rec.host.parentNode !== rec.anchorEl || rec.host.nextSibling !== refNode) {
+                    rec.anchorEl.insertBefore(rec.host, refNode);
+                    return true;
+                }
+                return false;
+            }
+            if (placement === 'prepend') {
+                if (rec.host.parentNode !== rec.anchorEl || rec.anchorEl.firstChild !== rec.host) {
+                    rec.anchorEl.insertBefore(rec.host, rec.anchorEl.firstChild || null);
+                    return true;
+                }
+                return false;
+            }
+            if (!rec.host.isConnected || rec.host.parentNode !== rec.anchorEl) {
+                rec.anchorEl.appendChild(rec.host);
+                return true;
+            }
+            return false;
+        }
+
         function getVisibleAnswersForQuestion(question) {
             if (!question || !Array.isArray(question.answers)) return [];
             if (showFallbackStats) return question.answers;
             return question.answers.filter((a) => a.source !== ANSWER_SOURCES.FALLBACK);
+        }
+
+        function getUsefulVisibleAnswersForQuestion(question) {
+            return getVisibleAnswersForQuestion(question).filter((a) => a.source !== ANSWER_SOURCES.INCORRECT);
         }
 
         function buildRootShadowDom() {
@@ -2218,9 +2957,24 @@ a:focus-visible {
             applyAllBtn.className = 'ms-apply-all-btn';
             applyAllBtn.setAttribute('data-testid', 'apply-all-btn');
             applyAllBtn.setAttribute('title', 'Вставить проверенные ответы');
-            applyAllBtn.textContent = 'Применить всё';
+            applyAllBtn.textContent = 'Применить пустые';
             applyAllBtn.addEventListener('click', () => {
-                triggerApplyAll();
+                const variant = applyAllBtn.getAttribute('data-variant');
+                if (variant === 'replace') {
+                    openReplaceConfirm();
+                } else {
+                    triggerApplyAll({ replaceFilled: false });
+                }
+            });
+
+            replaceAllBtn = doc.createElement('button');
+            replaceAllBtn.type = 'button';
+            replaceAllBtn.className = 'ms-replace-btn';
+            replaceAllBtn.setAttribute('data-testid', 'replace-all-btn');
+            replaceAllBtn.setAttribute('title', 'Заменить заполненные и пустые проверенными ответами');
+            replaceAllBtn.style.display = 'none';
+            replaceAllBtn.addEventListener('click', () => {
+                openReplaceConfirm();
             });
 
             searchToggleBtn = doc.createElement('button');
@@ -2243,28 +2997,71 @@ a:focus-visible {
             closeBtn.type = 'button';
             closeBtn.className = 'ms-icon-btn';
             closeBtn.setAttribute('data-testid', 'collapse-panel-btn');
-            closeBtn.setAttribute('title', 'Свернуть');
-            closeBtn.setAttribute('aria-label', 'Свернуть');
+            closeBtn.setAttribute('title', 'Свернуть в полоску (Esc)');
+            closeBtn.setAttribute('aria-label', 'Свернуть в полоску');
             closeBtn.appendChild(createSvgIcon(doc, 'minus', 'ms-icon--sm'));
             closeBtn.addEventListener('click', () => {
-                if (collapsedMode === 'hidden') {
-                    closePanel({ restoreFocus: false });
-                    setHidden(true);
-                    if (typeof opts.onToggleWandsVisibility === 'function') {
-                        opts.onToggleWandsVisibility(true, { source: 'collapse-hidden', ui: api });
-                    }
-                } else {
-                    closePanel({ restoreFocus: true });
-                }
+                closeReplaceConfirm();
+                closePanel({ restoreFocus: true });
             });
 
             headerActions.appendChild(applyAllBtn);
+            headerActions.appendChild(replaceAllBtn);
             headerActions.appendChild(searchToggleBtn);
             headerActions.appendChild(closeBtn);
 
             headerEl.appendChild(headerLeft);
             headerEl.appendChild(headerActions);
             panelEl.appendChild(headerEl);
+
+            // Compact Inline Replace Confirmation Bar (directly under header, non-modal)
+            replaceConfirmBarEl = doc.createElement('div');
+            replaceConfirmBarEl.className = 'ms-confirm-bar';
+            replaceConfirmBarEl.setAttribute('data-testid', 'replace-confirm-bar');
+            replaceConfirmBarEl.setAttribute('data-open', 'false');
+            replaceConfirmBarEl.setAttribute('role', 'region');
+            replaceConfirmBarEl.setAttribute('aria-label', 'Подтверждение замены ответов');
+
+            replaceConfirmTitleEl = doc.createElement('div');
+            replaceConfirmTitleEl.className = 'ms-confirm-bar__title';
+            replaceConfirmTitleEl.setAttribute('data-testid', 'replace-confirm-title');
+
+            replaceConfirmSubEl = doc.createElement('div');
+            replaceConfirmSubEl.className = 'ms-confirm-bar__sub';
+            replaceConfirmSubEl.textContent = 'Только проверенные · форма не отправляется';
+
+            const replaceConfirmActions = doc.createElement('div');
+            replaceConfirmActions.className = 'ms-confirm-bar__actions';
+
+            replaceConfirmBtn = doc.createElement('button');
+            replaceConfirmBtn.type = 'button';
+            replaceConfirmBtn.className = 'ms-btn ms-btn--primary';
+            replaceConfirmBtn.setAttribute('data-testid', 'confirm-replace-btn');
+            replaceConfirmBtn.textContent = 'Заменить';
+            replaceConfirmBtn.addEventListener('click', () => {
+                const plan = pendingReplacePlan;
+                closeReplaceConfirm();
+                if (plan && plan.targetPlan && plan.targetPlan.length > 0) {
+                    triggerApplyAll({ replaceFilled: true, targetPlan: plan.targetPlan });
+                }
+            });
+
+            replaceCancelBtn = doc.createElement('button');
+            replaceCancelBtn.type = 'button';
+            replaceCancelBtn.className = 'ms-btn';
+            replaceCancelBtn.setAttribute('data-testid', 'cancel-replace-btn');
+            replaceCancelBtn.textContent = 'Отмена';
+            replaceCancelBtn.addEventListener('click', () => {
+                closeReplaceConfirm();
+            });
+
+            replaceConfirmActions.appendChild(replaceConfirmBtn);
+            replaceConfirmActions.appendChild(replaceCancelBtn);
+
+            replaceConfirmBarEl.appendChild(replaceConfirmTitleEl);
+            replaceConfirmBarEl.appendChild(replaceConfirmSubEl);
+            replaceConfirmBarEl.appendChild(replaceConfirmActions);
+            panelEl.appendChild(replaceConfirmBarEl);
 
             // Compact Actionable State Strip (hidden when ready/partial with questions)
             stateBannerEl = doc.createElement('div');
@@ -2467,20 +3264,75 @@ a:focus-visible {
             statusWrap.appendChild(footerStatusEl);
             statusWrap.appendChild(footerUndoBtn);
 
+            const footerRight = doc.createElement('div');
+            footerRight.className = 'ms-footer__right';
+
+            footerResetSizeBtn = doc.createElement('button');
+            footerResetSizeBtn.type = 'button';
+            footerResetSizeBtn.className = 'ms-footer__reset-size';
+            footerResetSizeBtn.setAttribute('data-testid', 'reset-size-btn');
+            footerResetSizeBtn.textContent = 'Сбросить размер';
+            footerResetSizeBtn.style.display = 'none';
+            footerResetSizeBtn.addEventListener('click', () => {
+                resetPanelSize();
+            });
+
             footerHintEl = doc.createElement('span');
             footerHintEl.className = 'ms-footer__hint';
-            const escKbd = doc.createElement('kbd');
-            escKbd.className = 'ms-kbd';
-            escKbd.textContent = 'Esc';
-            const escText = doc.createElement('span');
-            escText.textContent = 'скрыть';
-            footerHintEl.appendChild(escKbd);
-            footerHintEl.appendChild(escText);
+            footerHintEl.setAttribute('data-testid', 'footer-hotkey-hint');
+            footerHotkeyKbdEl = doc.createElement('kbd');
+            footerHotkeyKbdEl.className = 'ms-kbd';
+            footerHotkeyKbdEl.textContent = formatHotkeyDisplay(hotkeyHint);
+            const hideText = doc.createElement('span');
+            hideText.textContent = 'скрыть';
+            footerHintEl.appendChild(footerHotkeyKbdEl);
+            footerHintEl.appendChild(hideText);
+
+            footerRight.appendChild(footerResetSizeBtn);
+            footerRight.appendChild(footerHintEl);
 
             footerEl.appendChild(statusWrap);
-            footerEl.appendChild(footerHintEl);
+            footerEl.appendChild(footerRight);
             panelEl.appendChild(footerEl);
 
+            if (!opts.inlineOnly) {
+                resizeHandleW = doc.createElement('div');
+                resizeHandleW.className = 'ms-resize-handle ms-resize-handle--w';
+                resizeHandleW.setAttribute('role', 'separator');
+                resizeHandleW.setAttribute('aria-orientation', 'vertical');
+                resizeHandleW.setAttribute('aria-label', 'Изменить ширину панели');
+                resizeHandleW.setAttribute('tabindex', '0');
+                resizeHandleW.setAttribute('data-testid', 'resize-handle-w');
+                resizeHandleW.setAttribute('title', 'Потяните для изменения ширины (двойной клик — сбросить)');
+
+                resizeHandleS = doc.createElement('div');
+                resizeHandleS.className = 'ms-resize-handle ms-resize-handle--s';
+                resizeHandleS.setAttribute('role', 'separator');
+                resizeHandleS.setAttribute('aria-orientation', 'horizontal');
+                resizeHandleS.setAttribute('aria-label', 'Изменить высоту панели');
+                resizeHandleS.setAttribute('tabindex', '0');
+                resizeHandleS.setAttribute('data-testid', 'resize-handle-s');
+                resizeHandleS.setAttribute('title', 'Потяните для изменения высоты (двойной клик — сбросить)');
+
+                resizeHandleSW = doc.createElement('div');
+                resizeHandleSW.className = 'ms-resize-handle ms-resize-handle--sw';
+                resizeHandleSW.setAttribute('role', 'separator');
+                resizeHandleSW.setAttribute('aria-label', 'Изменить размер панели');
+                resizeHandleSW.setAttribute('tabindex', '0');
+                resizeHandleSW.setAttribute('data-testid', 'resize-handle-sw');
+                resizeHandleSW.setAttribute('title', 'Потяните за угол для изменения размера (Home или двойной клик — сбросить)');
+                resizeHandleSW.appendChild(createSvgIcon(doc, 'resize-grip'));
+
+                attachResizeHandleEvents(resizeHandleW, { left: true, bottom: false });
+                attachResizeHandleEvents(resizeHandleS, { left: false, bottom: true });
+                attachResizeHandleEvents(resizeHandleSW, { left: true, bottom: true });
+
+                panelEl.appendChild(resizeHandleW);
+                panelEl.appendChild(resizeHandleS);
+                panelEl.appendChild(resizeHandleSW);
+            }
+
+            applyPanelSizeStyles();
             layerEl.appendChild(panelEl);
 
             // Portal Overlay Popover (for inline question triggers)
@@ -2541,8 +3393,31 @@ a:focus-visible {
             popoverApplyQuestionStatus.setAttribute('data-testid', 'popover-apply-question-status');
             popoverApplyQuestionStatus.style.display = 'none';
 
+            popoverUndoBtn = doc.createElement('button');
+            popoverUndoBtn.type = 'button';
+            popoverUndoBtn.className = 'ms-link-btn';
+            popoverUndoBtn.setAttribute('data-testid', 'popover-undo-btn');
+            popoverUndoBtn.textContent = 'Отменить';
+            popoverUndoBtn.style.display = 'none';
+            popoverUndoBtn.addEventListener('click', () => {
+                if (!openPopoverQuestionId) return;
+                const q = questionsById.get(openPopoverQuestionId);
+                const qFeedback = questionApplyFeedbackById.get(openPopoverQuestionId);
+                if (q && qFeedback && qFeedback.canUndo && qFeedback.undoToken) {
+                    runUndoOperation({
+                        scope: qFeedback.singleAnswer ? 'answer' : 'question',
+                        questionId: q.id,
+                        questionIds: [q.id],
+                        question: q.raw,
+                        result: qFeedback.result,
+                        undoToken: qFeedback.undoToken
+                    });
+                }
+            });
+
             popoverQuickWrap.appendChild(popoverApplyQuestionBtn);
             popoverQuickWrap.appendChild(popoverApplyQuestionStatus);
+            popoverQuickWrap.appendChild(popoverUndoBtn);
 
             popoverErrorEl = doc.createElement('div');
             popoverErrorEl.className = 'ms-card__error';
@@ -2599,9 +3474,7 @@ a:focus-visible {
             }
 
             inlineTriggers.forEach((rec) => {
-                if (rec.anchorEl && rec.anchorEl.isConnected && rec.host && !rec.host.isConnected) {
-                    applyInlineHostIsolationStyles(rec.host);
-                    rec.anchorEl.appendChild(rec.host);
+                if (attachInlineHostToAnchor(rec)) {
                     healed = true;
                 }
             });
@@ -2611,24 +3484,36 @@ a:focus-visible {
         }
 
         function getBulkApplyTargetQuestions() {
-            return questions.filter((q) => !q.hasExistingValue && getQuestionVerifiedAnswers(q).length > 0);
+            return questions.filter((q) => !q.validationError && q.canApplyEmpty && getQuestionVerifiedAnswers(q).length > 0);
+        }
+
+        function getReplaceableFilledQuestions() {
+            return questions.filter((q) => !q.validationError && q.canReplaceFilled && getQuestionVerifiedAnswers(q).length > 0);
+        }
+
+        function getAllReplaceableVerifiedQuestions() {
+            return questions.filter((q) => !q.validationError && (q.canApplyEmpty || q.canReplaceFilled) && getQuestionVerifiedAnswers(q).length > 0);
         }
 
         function computeStatsSummary() {
             const total = questions.length;
             let answered = 0;
             let verified = 0;
+            let unverifiedOnly = 0;
             let applyableVerified = 0;
+            let replaceableFilled = 0;
+            let alreadyMatchedVerified = 0;
             let missing = 0;
             let similar = 0;
             let errors = 0;
 
             questions.forEach((q) => {
                 const visibleAnswers = getVisibleAnswersForQuestion(q);
+                const usefulAnswers = getUsefulVisibleAnswersForQuestion(q);
                 if (q.validationError) {
                     errors += 1;
                 }
-                if (visibleAnswers.length > 0 && !q.validationError) {
+                if (usefulAnswers.length > 0 && !q.validationError) {
                     answered += 1;
                 } else if (!q.validationError) {
                     missing += 1;
@@ -2636,16 +3521,34 @@ a:focus-visible {
                 const hasVerified = !q.validationError && visibleAnswers.some((a) => a.source === ANSWER_SOURCES.VERIFIED);
                 if (hasVerified) {
                     verified += 1;
-                    if (!q.hasExistingValue) {
+                    if (q.canApplyEmpty) {
                         applyableVerified += 1;
+                    } else if (q.canReplaceFilled) {
+                        replaceableFilled += 1;
+                    } else if (q.alreadyMatchesVerified) {
+                        alreadyMatchedVerified += 1;
                     }
+                } else if (usefulAnswers.length > 0 && !q.validationError) {
+                    unverifiedOnly += 1;
                 }
                 if (q.kind === 'similar') {
                     similar += 1;
                 }
             });
 
-            return { total, answered, verified, applyableVerified, missing, similar, errors };
+            return {
+                total,
+                answered,
+                verified,
+                unverifiedOnly,
+                applyableVerified,
+                replaceableFilled,
+                alreadyMatchedVerified,
+                totalReplaceable: applyableVerified + replaceableFilled,
+                missing,
+                similar,
+                errors
+            };
         }
 
         function getQuestionVerifiedAnswers(question) {
@@ -2664,14 +3567,62 @@ a:focus-visible {
             };
         }
 
+        function closeReplaceConfirm() {
+            isReplaceConfirmOpen = false;
+            pendingReplacePlan = null;
+            if (replaceConfirmBarEl) {
+                setAttrIfChanged(replaceConfirmBarEl, 'data-open', 'false');
+            }
+        }
+
+        function openReplaceConfirm() {
+            if (isApplyingAll || typeof opts.onApplyAll !== 'function') return;
+            const emptyTargets = getBulkApplyTargetQuestions();
+            const filledTargets = getReplaceableFilledQuestions();
+            const combined = getAllReplaceableVerifiedQuestions();
+            if (!combined.length) {
+                closeReplaceConfirm();
+                return;
+            }
+            const emptyCount = emptyTargets.length;
+            const replaceCount = filledTargets.length;
+            const totalCount = combined.length;
+            pendingReplacePlan = {
+                emptyCount,
+                replaceCount,
+                totalCount,
+                targetPlan: combined.map((q) => ({
+                    questionId: q.id,
+                    stateSignature: q.stateSignature || ''
+                }))
+            };
+            isReplaceConfirmOpen = true;
+            if (replaceConfirmTitleEl) {
+                const titleText = emptyCount > 0 && replaceCount > 0
+                    ? `Заполним ${emptyCount} пустых, заменим ${replaceCount} заполненных`
+                    : (replaceCount > 0
+                        ? `Заменим ${replaceCount} заполненных`
+                        : `Заполним ${emptyCount} пустых`);
+                setTextIfChanged(replaceConfirmTitleEl, titleText);
+            }
+            if (replaceConfirmBtn) {
+                setTextIfChanged(replaceConfirmBtn, `Заменить (${totalCount})`);
+            }
+            if (replaceConfirmBarEl) {
+                setAttrIfChanged(replaceConfirmBarEl, 'data-open', 'true');
+            }
+        }
+
         function renderHeaderAndFooter() {
             const summary = computeStatsSummary();
             if (headerCountEl) {
                 if (summary.total > 0) {
-                    const matched = summary.answered;
-                    setTextIfChanged(headerCountEl, `${matched}/${summary.total}`);
+                    setTextIfChanged(headerCountEl, `${summary.answered}/${summary.total}`);
+                    const tooltip = `Проверено: ${summary.verified} · Непроверено: ${summary.unverifiedOnly} · Без ответа: ${summary.missing}`;
+                    setAttrIfChanged(headerCountEl, 'title', tooltip);
                 } else {
                     setTextIfChanged(headerCountEl, '');
+                    setAttrIfChanged(headerCountEl, 'title', '');
                 }
             }
 
@@ -2680,18 +3631,47 @@ a:focus-visible {
                 if (!hasHandler || summary.total === 0) {
                     applyAllBtn.style.display = 'none';
                     applyAllBtn.disabled = true;
+                    if (replaceAllBtn) replaceAllBtn.style.display = 'none';
                 } else {
                     applyAllBtn.style.display = 'inline-flex';
                     applyAllBtn.setAttribute('data-apply-mode', 'verified');
                     if (isApplyingAll) {
                         applyAllBtn.disabled = true;
+                        setAttrIfChanged(applyAllBtn, 'data-variant', 'primary');
                         setTextIfChanged(applyAllBtn, 'Применяю…');
+                        if (replaceAllBtn) replaceAllBtn.style.display = 'none';
                     } else if (summary.applyableVerified > 0) {
                         applyAllBtn.disabled = false;
-                        setTextIfChanged(applyAllBtn, `Применить всё (${summary.applyableVerified})`);
+                        setAttrIfChanged(applyAllBtn, 'data-variant', 'primary');
+                        setTextIfChanged(applyAllBtn, `Применить пустые (${summary.applyableVerified})`);
+                        setAttrIfChanged(applyAllBtn, 'title', 'Вставить проверенные ответы только в пустые вопросы');
+                        if (replaceAllBtn) {
+                            if (summary.replaceableFilled > 0) {
+                                replaceAllBtn.style.display = 'inline-flex';
+                                replaceAllBtn.disabled = false;
+                                setTextIfChanged(replaceAllBtn, `Заменить (${summary.totalReplaceable})`);
+                            } else {
+                                replaceAllBtn.style.display = 'none';
+                            }
+                        }
+                    } else if (summary.replaceableFilled > 0) {
+                        applyAllBtn.disabled = false;
+                        setAttrIfChanged(applyAllBtn, 'data-variant', 'replace');
+                        setTextIfChanged(applyAllBtn, `Заменить всё (${summary.replaceableFilled})`);
+                        setAttrIfChanged(applyAllBtn, 'title', 'Заменить заполненные ответы проверенными (с подтверждением)');
+                        if (replaceAllBtn) replaceAllBtn.style.display = 'none';
+                    } else if (summary.verified > 0 && summary.alreadyMatchedVerified > 0) {
+                        applyAllBtn.disabled = true;
+                        setAttrIfChanged(applyAllBtn, 'data-variant', 'done');
+                        setTextIfChanged(applyAllBtn, 'Всё вставлено');
+                        setAttrIfChanged(applyAllBtn, 'title', 'Все проверенные ответы уже совпадают с выбранными на странице');
+                        if (replaceAllBtn) replaceAllBtn.style.display = 'none';
                     } else {
                         applyAllBtn.disabled = true;
-                        setTextIfChanged(applyAllBtn, 'Применить всё (0)');
+                        setAttrIfChanged(applyAllBtn, 'data-variant', 'empty');
+                        setTextIfChanged(applyAllBtn, 'Применить пустые (0)');
+                        setAttrIfChanged(applyAllBtn, 'title', 'Нет проверенных ответов для вставки');
+                        if (replaceAllBtn) replaceAllBtn.style.display = 'none';
                     }
                 }
             }
@@ -2720,7 +3700,12 @@ a:focus-visible {
             }
 
             if (footerUndoBtn) {
-                footerUndoBtn.style.display = (lastUndoContext && typeof opts.onUndo === 'function') ? 'inline-block' : 'none';
+                const canFooterUndo = Boolean(lastUndoContext && lastUndoContext.undoToken && typeof opts.onUndo === 'function');
+                footerUndoBtn.style.display = canFooterUndo ? 'inline-block' : 'none';
+            }
+
+            if (footerHotkeyKbdEl) {
+                setTextIfChanged(footerHotkeyKbdEl, formatHotkeyDisplay(hotkeyHint));
             }
         }
 
@@ -2731,7 +3716,7 @@ a:focus-visible {
 
             setAttrIfChanged(toggleBtn, 'data-tone', meta.tone);
             setAttrIfChanged(toggleBtn, 'aria-expanded', String(isOpen && !isHidden && !opts.inlineOnly));
-            const toggleHidden = Boolean(isHidden || isOpen || opts.inlineOnly || collapsedMode === 'hidden');
+            const toggleHidden = Boolean(isHidden || isOpen || opts.inlineOnly);
             setAttrIfChanged(toggleBtn, 'data-hidden', String(toggleHidden));
 
             const desiredIcon = meta.icon === 'spinner' ? 'spinner' : 'wand';
@@ -2768,7 +3753,7 @@ a:focus-visible {
 
         function renderVisibility() {
             if (!panelEl || !toggleBtn || !restorePillBtn || !popoverEl) return;
-            const toggleHidden = Boolean(isHidden || isOpen || opts.inlineOnly || collapsedMode === 'hidden');
+            const toggleHidden = Boolean(isHidden || isOpen || opts.inlineOnly);
             setAttrIfChanged(toggleBtn, 'data-hidden', String(toggleHidden));
             setAttrIfChanged(panelEl, 'data-hidden', String(isHidden || Boolean(opts.inlineOnly)));
             setAttrIfChanged(panelEl, 'data-open', String(isOpen && !isHidden && !opts.inlineOnly));
@@ -2788,6 +3773,7 @@ a:focus-visible {
                 }
             });
 
+            applyPanelSizeStyles();
             renderUpdateNoticeBar();
         }
 
@@ -2937,95 +3923,208 @@ a:focus-visible {
                 return {
                     status: 'error',
                     text: fallbackTotal > 0 ? `Не удалось применить (0 из ${fallbackTotal})` : 'Не удалось применить',
-                    results: []
+                    results: [],
+                    undoToken: ''
                 };
             }
             if (result === true || result == null) {
                 return {
                     status: 'ok',
                     text: fallbackTotal > 0 ? `✓ Вставлено ${fallbackTotal} из ${fallbackTotal}` : '✓ Ответы вставлены',
-                    results: []
+                    results: [],
+                    undoToken: ''
                 };
             }
             if (typeof result === 'object') {
                 const applied = Number(result.appliedCount);
+                const skipped = Number.isFinite(Number(result.skippedCount)) ? Math.max(0, Number(result.skippedCount)) : 0;
                 const total = Number(result.totalCount);
                 const results = Array.isArray(result.results) ? result.results : [];
+                const undoToken = typeof result.undoToken === 'string' ? result.undoToken.trim() : '';
                 if (Number.isFinite(applied) && Number.isFinite(total) && total > 0) {
                     const failed = Number.isFinite(Number(result.failedCount))
                         ? Math.max(0, Number(result.failedCount))
                         : Math.max(0, total - applied);
-                    if (result.ok !== false && applied >= total && failed === 0) {
-                        return {
-                            status: 'ok',
-                            text: result.message || `✓ Вставлено ${applied} из ${total}`,
-                            results
-                        };
+                    if (result.ok !== false && applied > 0 && failed === 0) {
+                        const msg = result.message || (skipped > 0
+                            ? `✓ Вставлено ${applied}, пропущено ${skipped}`
+                            : (applied < total ? `✓ Вставлено ${applied} из ${total}` : `✓ Вставлено ${applied}`));
+                        return { status: 'ok', text: msg, results, undoToken };
                     }
                     if (applied > 0) {
+                        const suffix = failed > 0
+                            ? (skipped > 0 ? ` (ошибки: ${failed}, пропущено: ${skipped})` : ` (ошибки: ${failed})`)
+                            : (skipped > 0 ? `, пропущено ${skipped}` : '');
                         return {
                             status: 'partial',
-                            text: result.message || `Вставлено ${applied} из ${total} (ошибки: ${failed})`,
-                            results
+                            text: result.message || `Вставлено ${applied} из ${total}${suffix}`,
+                            results,
+                            undoToken
+                        };
+                    }
+                    if (skipped > 0 && failed === 0) {
+                        return {
+                            status: 'idle',
+                            text: result.message || `Пропущено ${skipped}`,
+                            results,
+                            undoToken: ''
                         };
                     }
                     return {
                         status: 'error',
                         text: result.message || `Не удалось вставить (ошибки: ${failed || total})`,
-                        results
+                        results,
+                        undoToken: ''
                     };
                 }
                 if (result.ok === false) {
                     return {
                         status: 'error',
                         text: result.message || 'Не удалось вставить ответы',
-                        results
+                        results,
+                        undoToken: ''
                     };
                 }
                 return {
                     status: 'ok',
-                    text: result.message || (fallbackTotal > 0 ? `✓ Вставлено ${fallbackTotal} из ${fallbackTotal}` : '✓ Ответы вставлены'),
-                    results
+                    text: result.message || (fallbackTotal > 0 ? `✓ Вставлено ${fallbackTotal}` : '✓ Ответы вставлены'),
+                    results,
+                    undoToken
                 };
             }
             return {
                 status: 'ok',
-                text: fallbackTotal > 0 ? `✓ Вставлено ${fallbackTotal} из ${fallbackTotal}` : '✓ Ответы вставлены',
-                results: []
+                text: fallbackTotal > 0 ? `✓ Вставлено ${fallbackTotal}` : '✓ Ответы вставлены',
+                results: [],
+                undoToken: ''
             };
         }
 
         function formatAnswerApplyResult(res) {
             if (res === false) {
-                return { status: 'error', text: 'Ошибка вставки', canUndo: false };
+                return { status: 'error', text: 'Ошибка вставки', canUndo: false, undoToken: '', appliedCount: 0, totalCount: 0, appliedAnswerIds: [] };
             }
             if (res === true || res == null) {
-                return { status: 'ok', text: 'Вставлено', canUndo: typeof opts.onUndo === 'function' };
+                return { status: 'ok', text: 'Вставлено', canUndo: false, undoToken: '', appliedCount: 1, totalCount: 1, appliedAnswerIds: [] };
             }
             if (typeof res === 'object') {
                 const applied = Number(res.appliedCount);
                 const total = Number(res.totalCount);
                 const replacedExisting = Boolean(res.replacedExisting);
-                const canUndo = typeof opts.onUndo === 'function'
+                const undoToken = typeof res.undoToken === 'string' ? res.undoToken.trim() : '';
+                const canUndo = Boolean(
+                    typeof opts.onUndo === 'function'
                     && res.canUndo !== false
                     && res.ok !== false
-                    && (res.undoToken === undefined || Boolean(res.undoToken));
+                    && undoToken.length > 0
+                );
+                const appliedAnswerIds = Array.isArray(res.appliedAnswerIds) ? res.appliedAnswerIds.map(String) : [];
                 const okLabel = res.message || (replacedExisting ? 'Заменено' : 'Вставлено');
                 if (Number.isFinite(applied) && Number.isFinite(total) && total > 0) {
                     if (applied >= total && res.ok !== false) {
-                        return { status: 'ok', text: okLabel, canUndo, replacedExisting };
+                        return { status: 'ok', text: okLabel, canUndo, undoToken, replacedExisting, appliedCount: applied, totalCount: total, appliedAnswerIds };
                     }
                     if (applied > 0) {
-                        return { status: 'partial', text: res.message || `Заполнено ${applied} из ${total}`, canUndo, replacedExisting };
+                        return { status: 'partial', text: res.message || `Вставлено ${applied} из ${total}`, canUndo, undoToken, replacedExisting, appliedCount: applied, totalCount: total, appliedAnswerIds };
                     }
-                    return { status: 'error', text: res.message || `Не удалось (${applied}/${total})`, canUndo: false, replacedExisting: false };
+                    return { status: 'error', text: res.message || `Не удалось (${applied}/${total})`, canUndo: false, undoToken: '', replacedExisting: false, appliedCount: 0, totalCount: total, appliedAnswerIds: [] };
                 }
                 if (res.ok === false) {
-                    return { status: 'error', text: res.message || 'Ошибка вставки', canUndo: false, replacedExisting: false };
+                    return { status: 'error', text: res.message || 'Ошибка вставки', canUndo: false, undoToken: '', replacedExisting: false, appliedCount: 0, totalCount: 0, appliedAnswerIds: [] };
                 }
-                return { status: 'ok', text: okLabel, canUndo, replacedExisting };
+                return { status: 'ok', text: okLabel, canUndo, undoToken, replacedExisting, appliedCount: 1, totalCount: 1, appliedAnswerIds };
             }
-            return { status: 'ok', text: 'Вставлено', canUndo: typeof opts.onUndo === 'function' };
+            return { status: 'ok', text: 'Вставлено', canUndo: false, undoToken: '', appliedCount: 1, totalCount: 1, appliedAnswerIds: [] };
+        }
+
+        function clearQuestionAppliedFeedback(questionId) {
+            questionApplyFeedbackById.delete(questionId);
+            const prefix = questionId + '::';
+            Array.from(applyFeedbackByKey.keys()).forEach((k) => {
+                if (k.startsWith(prefix)) {
+                    applyFeedbackByKey.delete(k);
+                }
+            });
+            const q = questionsById.get(questionId);
+            if (q) syncQuestionViews(q);
+        }
+
+        function runUndoOperation(context) {
+            if (!context || typeof opts.onUndo !== 'function') return;
+            const undoToken = String(context.undoToken || '').trim();
+            if (!undoToken) return;
+
+            const payload = {
+                questionId: context.questionId || '',
+                question: context.question || null,
+                answer: context.answer || null,
+                result: context.result || null,
+                undoToken,
+                scope: context.scope || 'question',
+                ui: api
+            };
+
+            const onUndoResolved = (res) => {
+                if (destroyed) return;
+                const succeeded = res === true || (res && typeof res === 'object' && res.ok === true);
+                if (succeeded) {
+                    const affectedIds = Array.isArray(context.questionIds) && context.questionIds.length
+                        ? context.questionIds
+                        : (context.questionId ? [context.questionId] : []);
+                    affectedIds.forEach((qId) => {
+                        clearQuestionAppliedFeedback(qId);
+                    });
+                    if (lastUndoContext && lastUndoContext.undoToken === undoToken) {
+                        lastUndoContext = null;
+                    }
+                    const okMsg = (res && typeof res === 'object' && res.message) ? String(res.message) : 'Отменено';
+                    applyAllFeedback = { status: 'idle', text: okMsg };
+                    announce('Вставка ответа отменена');
+                    renderHeaderAndFooter();
+                    return;
+                }
+
+                // Undo was rejected or failed: DO NOT lie about success!
+                const reason = (res && typeof res === 'object' && res.reason) ? String(res.reason) : '';
+                const errText = (res && typeof res === 'object' && res.message)
+                    ? String(res.message)
+                    : (reason === 'modified' ? 'Ответ уже изменён вручную' : 'Не удалось отменить');
+                const dropToken = reason === 'modified' || reason === 'missing_token' || reason === 'missing_snapshot' || reason === 'detached';
+                if (dropToken) {
+                    if (context.questionId) {
+                        const prev = questionApplyFeedbackById.get(context.questionId);
+                        if (prev) {
+                            questionApplyFeedbackById.set(context.questionId, Object.assign({}, prev, { canUndo: false, undoToken: '' }));
+                            const q = questionsById.get(context.questionId);
+                            if (q) syncQuestionViews(q);
+                        }
+                    }
+                    if (lastUndoContext && lastUndoContext.undoToken === undoToken) {
+                        lastUndoContext = null;
+                    }
+                }
+                applyAllFeedback = { status: 'error', text: errText };
+                announce(errText);
+                renderHeaderAndFooter();
+            };
+
+            const onUndoFailed = () => {
+                if (destroyed) return;
+                applyAllFeedback = { status: 'error', text: 'Не удалось отменить' };
+                announce('Не удалось отменить');
+                renderHeaderAndFooter();
+            };
+
+            try {
+                const res = opts.onUndo(payload);
+                if (res && typeof res.then === 'function') {
+                    res.then(onUndoResolved, onUndoFailed);
+                } else {
+                    onUndoResolved(res);
+                }
+            } catch (_) {
+                onUndoFailed();
+            }
         }
 
         function markPerQuestionResultsFromBatch(batchResults, targetQuestions) {
@@ -3035,29 +4134,47 @@ a:focus-visible {
                     if (item && item.questionId) byId.set(String(item.questionId), item);
                 });
             }
+            const appliedQuestionIds = [];
             targetQuestions.forEach((q) => {
                 const entry = byId.get(q.id);
                 if (!entry) return;
                 const formatted = formatAnswerApplyResult(entry);
                 questionApplyFeedbackById.set(q.id, formatted);
-                const answerIds = Array.isArray(entry.answerIds) && entry.answerIds.length
-                    ? entry.answerIds
-                    : getQuestionVerifiedAnswers(q).map((a) => a.id);
-                if (formatted.status === 'ok' || formatted.status === 'partial') {
+                if (formatted.status === 'ok') {
+                    appliedQuestionIds.push(q.id);
+                    const answerIds = Array.isArray(entry.answerIds) && entry.answerIds.length
+                        ? entry.answerIds
+                        : getQuestionVerifiedAnswers(q).map((a) => a.id);
                     answerIds.forEach((aId) => {
-                        applyFeedbackByKey.set(q.id + '::' + aId, formatted);
+                        applyFeedbackByKey.set(q.id + '::' + aId, { status: 'ok', text: formatted.text, canUndo: false });
+                    });
+                } else if (formatted.status === 'partial') {
+                    appliedQuestionIds.push(q.id);
+                    // Only mark explicitly confirmed applied answer IDs on partial!
+                    const confirmedIds = Array.isArray(entry.appliedAnswerIds) && entry.appliedAnswerIds.length
+                        ? entry.appliedAnswerIds
+                        : [];
+                    confirmedIds.forEach((aId) => {
+                        applyFeedbackByKey.set(q.id + '::' + aId, { status: 'ok', text: 'Вставлено', canUndo: false });
                     });
                 }
                 syncQuestionViews(q);
             });
+            return appliedQuestionIds;
         }
 
-        function triggerApplyAll() {
+        function triggerApplyAll(applyOpts) {
             if (isApplyingAll || typeof opts.onApplyAll !== 'function') return;
-            // Strict v3.3.0 rule: Apply All ONLY applies verified answers on unanswered questions (never similar/fallback/incorrect or overwriting manual answers)
-            const targetQuestions = getBulkApplyTargetQuestions();
+            const replaceFilled = Boolean(applyOpts && applyOpts.replaceFilled === true);
+            const targetPlan = Array.isArray(applyOpts?.targetPlan) ? applyOpts.targetPlan : null;
+            const targetQuestions = replaceFilled
+                ? (targetPlan
+                    ? targetPlan.map((p) => questionsById.get(String(p.questionId))).filter(Boolean)
+                    : getAllReplaceableVerifiedQuestions())
+                : getBulkApplyTargetQuestions();
             if (!targetQuestions.length) return;
 
+            closeReplaceConfirm();
             isApplyingAll = true;
             applyAllFeedback = null;
             lastUndoContext = null;
@@ -3067,17 +4184,39 @@ a:focus-visible {
                 isApplyingAll = false;
                 const formatted = formatApplyAllResult(rawResult, targetQuestions.length);
                 applyAllFeedback = formatted;
+                let affectedQuestionIds = [];
                 if (formatted.results && formatted.results.length > 0) {
-                    markPerQuestionResultsFromBatch(formatted.results, targetQuestions);
+                    affectedQuestionIds = markPerQuestionResultsFromBatch(formatted.results, targetQuestions);
                 } else if (formatted.status === 'ok') {
                     targetQuestions.forEach((q) => {
-                        const okFeedback = { status: 'ok', text: 'Вставлено', canUndo: false };
+                        const verifiedList = getQuestionVerifiedAnswers(q);
+                        const okFeedback = {
+                            status: 'ok',
+                            text: 'Вставлено',
+                            canUndo: false,
+                            undoToken: '',
+                            appliedCount: verifiedList.length,
+                            totalCount: verifiedList.length
+                        };
                         questionApplyFeedbackById.set(q.id, okFeedback);
-                        getQuestionVerifiedAnswers(q).forEach((a) => {
-                            applyFeedbackByKey.set(q.id + '::' + a.id, okFeedback);
+                        verifiedList.forEach((a) => {
+                            applyFeedbackByKey.set(q.id + '::' + a.id, { status: 'ok', text: 'Вставлено', canUndo: false });
                         });
+                        affectedQuestionIds.push(q.id);
                         syncQuestionViews(q);
                     });
+                }
+                if (formatted.undoToken && typeof opts.onUndo === 'function') {
+                    const batchUndoCtx = {
+                        scope: 'batch',
+                        undoToken: formatted.undoToken,
+                        questionIds: affectedQuestionIds.length ? affectedQuestionIds : targetQuestions.map((q) => q.id),
+                        result: rawResult
+                    };
+                    lastUndoContext = {
+                        undoToken: formatted.undoToken,
+                        run: () => runUndoOperation(batchUndoCtx)
+                    };
                 }
                 renderHeaderAndFooter();
                 announce(formatted.text);
@@ -3096,6 +4235,8 @@ a:focus-visible {
             try {
                 const res = opts.onApplyAll({
                     mode: 'verified',
+                    replaceFilled,
+                    targetPlan,
                     questions: targetQuestions.map((q) => q.raw),
                     normalizedQuestions: targetQuestions,
                     ui: api
@@ -3136,14 +4277,41 @@ a:focus-visible {
                 applyingQuestionIds.delete(qId);
                 const latestQuestion = questionsById.get(qId);
                 const formatted = formatAnswerApplyResult(rawResult);
+                const qFeedback = Object.assign({ result: rawResult }, formatted);
                 if (latestQuestion) {
-                    questionApplyFeedbackById.set(qId, formatted);
-                    if (formatted.status === 'ok' || formatted.status === 'partial') {
+                    const prefix = qId + '::';
+                    Array.from(applyFeedbackByKey.keys()).forEach((k) => {
+                        if (k.startsWith(prefix)) applyFeedbackByKey.delete(k);
+                    });
+                    questionApplyFeedbackById.set(qId, qFeedback);
+                    if (formatted.status === 'ok') {
                         info.targets.forEach((a) => {
-                            applyFeedbackByKey.set(qId + '::' + a.id, formatted);
+                            applyFeedbackByKey.set(qId + '::' + a.id, { status: 'ok', text: formatted.text, canUndo: false });
+                        });
+                    } else if (formatted.status === 'partial') {
+                        // Mark ONLY explicitly confirmed appliedAnswerIds (never all targets on unknown partial!)
+                        const confirmed = Array.isArray(formatted.appliedAnswerIds) ? formatted.appliedAnswerIds : [];
+                        confirmed.forEach((aId) => {
+                            applyFeedbackByKey.set(qId + '::' + aId, { status: 'ok', text: 'Вставлено', canUndo: false });
                         });
                     }
                     syncQuestionViews(latestQuestion);
+                }
+                if (formatted.canUndo && formatted.undoToken) {
+                    const qUndoCtx = {
+                        scope: 'question',
+                        questionId: qId,
+                        questionIds: [qId],
+                        question: latestQuestion?.raw || question.raw,
+                        result: rawResult,
+                        undoToken: formatted.undoToken
+                    };
+                    lastUndoContext = {
+                        undoToken: formatted.undoToken,
+                        run: () => runUndoOperation(qUndoCtx)
+                    };
+                } else {
+                    lastUndoContext = null;
                 }
                 applyAllFeedback = {
                     status: formatted.status,
@@ -3156,12 +4324,13 @@ a:focus-visible {
             const fail = (err) => {
                 applyingQuestionIds.delete(qId);
                 const latestQuestion = questionsById.get(qId);
-                const formatted = { status: 'error', text: err?.message || 'Ошибка вставки', canUndo: false };
+                const formatted = { status: 'error', text: err?.message || 'Ошибка вставки', canUndo: false, undoToken: '' };
                 if (latestQuestion) {
                     questionApplyFeedbackById.set(qId, formatted);
                     syncQuestionViews(latestQuestion);
                 }
                 applyAllFeedback = formatted;
+                lastUndoContext = null;
                 renderHeaderAndFooter();
                 announce(formatted.text);
             };
@@ -3242,8 +4411,9 @@ a:focus-visible {
 
         function questionMatchesFilter(question) {
             const visibleAnswers = getVisibleAnswersForQuestion(question);
-            if (activeFilter === 'answered' && (visibleAnswers.length === 0 || question.validationError)) return false;
-            if (activeFilter === 'missing' && (visibleAnswers.length > 0 || question.validationError)) return false;
+            const usefulAnswers = getUsefulVisibleAnswersForQuestion(question);
+            if (activeFilter === 'answered' && (usefulAnswers.length === 0 || question.validationError)) return false;
+            if (activeFilter === 'missing' && (usefulAnswers.length > 0 || question.validationError)) return false;
             if (activeFilter === 'similar' && question.kind !== 'similar') return false;
             if (activeFilter === 'errors' && !question.validationError) return false;
 
@@ -3334,15 +4504,7 @@ a:focus-visible {
             expandTextBtn.setAttribute('data-testid', 'expand-answer-text');
             expandTextBtn.style.display = 'none';
 
-            const undoBtn = doc.createElement('button');
-            undoBtn.type = 'button';
-            undoBtn.className = 'ms-link-btn';
-            undoBtn.setAttribute('data-testid', 'undo-answer-btn');
-            undoBtn.textContent = 'Отменить';
-            undoBtn.style.display = 'none';
-
             subRow.appendChild(expandTextBtn);
-            subRow.appendChild(undoBtn);
 
             li.appendChild(rowBtn);
             li.appendChild(subRow);
@@ -3359,7 +4521,6 @@ a:focus-visible {
                 metaEl,
                 subRow,
                 expandTextBtn,
-                undoBtn,
                 boundQuestion: null,
                 boundAnswer: null,
                 boundIndex: 0
@@ -3378,48 +4539,6 @@ a:focus-visible {
                     updateAnswerRow(rowRec, rowRec.boundQuestion, rowRec.boundAnswer, rowRec.boundIndex);
                     syncMatchingRowAcrossViews(rowRec.boundQuestion, rowRec.boundAnswer, rowRec.boundIndex);
                 }
-            });
-
-            const runUndo = () => {
-                const q = rowRec.boundQuestion;
-                const a = rowRec.boundAnswer;
-                if (!q || !a || typeof opts.onUndo !== 'function') return;
-                const prev = applyFeedbackByKey.get(compositeKey);
-                const undoPayload = {
-                    questionId: q.id,
-                    question: q.raw,
-                    answer: a.raw,
-                    result: prev?.result,
-                    undoToken: prev?.result?.undoToken || '',
-                    ui: api
-                };
-                const finishUndo = () => {
-                    applyFeedbackByKey.set(compositeKey, { status: 'undone', text: 'Отменено', canUndo: false });
-                    lastUndoContext = null;
-                    applyAllFeedback = { status: 'idle', text: 'Отменено' };
-                    announce('Вставка ответа отменена');
-                    syncMatchingRowAcrossViews(q, a, rowRec.boundIndex);
-                    renderHeaderAndFooter();
-                };
-                try {
-                    const res = opts.onUndo(undoPayload);
-                    if (res && typeof res.then === 'function') {
-                        res.then(finishUndo).catch(() => {
-                            applyFeedbackByKey.set(compositeKey, { status: 'error', text: 'Не удалось отменить', canUndo: true });
-                            syncMatchingRowAcrossViews(q, a, rowRec.boundIndex);
-                        });
-                    } else {
-                        finishUndo();
-                    }
-                } catch (_) {
-                    applyFeedbackByKey.set(compositeKey, { status: 'error', text: 'Не удалось отменить', canUndo: true });
-                    syncMatchingRowAcrossViews(q, a, rowRec.boundIndex);
-                }
-            };
-
-            undoBtn.addEventListener('click', (event) => {
-                event.stopPropagation();
-                runUndo();
             });
 
             const handleRowClick = () => {
@@ -3442,25 +4561,50 @@ a:focus-visible {
                     const latestQ = questionsById.get(q.id) || q;
                     const latestIdx = latestQ.answers.findIndex((item) => item.id === a.id);
                     const latestA = latestIdx >= 0 ? latestQ.answers[latestIdx] : a;
+                    if (!latestQ.allowsMultipleAnswers && (formatted.status === 'ok' || formatted.status === 'partial')) {
+                        const prefix = q.id + '::';
+                        Array.from(applyFeedbackByKey.keys()).forEach((k) => {
+                            if (k.startsWith(prefix)) applyFeedbackByKey.delete(k);
+                        });
+                    }
                     applyFeedbackByKey.set(compositeKey, Object.assign({ result: resolved }, formatted));
+                    questionApplyFeedbackById.set(q.id, Object.assign({ result: resolved, singleAnswer: true }, formatted));
                     applyAllFeedback = {
                         status: formatted.status,
                         text: formatted.status === 'ok' ? '✓ Вставлено' : formatted.text
                     };
-                    lastUndoContext = formatted.canUndo ? { run: runUndo } : null;
-                    syncMatchingRowAcrossViews(latestQ, latestA, latestIdx >= 0 ? latestIdx : rowRec.boundIndex);
+                    if (formatted.canUndo && formatted.undoToken) {
+                        const singleUndoCtx = {
+                            scope: 'answer',
+                            questionId: q.id,
+                            questionIds: [q.id],
+                            question: latestQ.raw,
+                            answer: latestA.raw,
+                            result: resolved,
+                            undoToken: formatted.undoToken
+                        };
+                        lastUndoContext = {
+                            undoToken: formatted.undoToken,
+                            run: () => runUndoOperation(singleUndoCtx)
+                        };
+                    } else {
+                        lastUndoContext = null;
+                    }
+                    syncQuestionViews(latestQ);
                     renderHeaderAndFooter();
                     announce(formatted.text);
                 };
                 const onRejected = (err) => {
-                    const formatted = { status: 'error', text: err?.message || 'Ошибка вставки', canUndo: false };
+                    const formatted = { status: 'error', text: err?.message || 'Ошибка вставки', canUndo: false, undoToken: '' };
                     const latestQ = questionsById.get(q.id) || q;
                     const latestIdx = latestQ.answers.findIndex((item) => item.id === a.id);
                     const latestA = latestIdx >= 0 ? latestQ.answers[latestIdx] : a;
                     applyFeedbackByKey.set(compositeKey, formatted);
+                    questionApplyFeedbackById.set(q.id, formatted);
                     applyAllFeedback = formatted;
                     lastUndoContext = null;
                     syncMatchingRowAcrossViews(latestQ, latestA, latestIdx >= 0 ? latestIdx : rowRec.boundIndex);
+                    syncQuestionViews(latestQ);
                     renderHeaderAndFooter();
                     announce(formatted.text);
                 };
@@ -3574,7 +4718,8 @@ a:focus-visible {
                 }
             }
 
-            // Under-row quiet status / source line (full width, never squeezes answer text)
+            // Under-row quiet status / source line:
+            // Applied ok rows stay single-line (quiet ✓ on right, ZERO "Вставлено" or "Отменить" rows underneath!).
             let metaTone = 'muted';
             let metaText = '';
             const pct = answer.similarity != null
@@ -3584,14 +4729,11 @@ a:focus-visible {
                 ? (pct != null ? `похожий · ${pct}%` : 'похожий')
                 : '';
 
-            if (feedback && feedback.status === 'ok') {
-                metaTone = 'accent';
-                metaText = feedback.text || 'Вставлено';
+            if (feedback && feedback.status === 'error') {
+                metaTone = 'error';
+                metaText = feedback.text;
             } else if (feedback && feedback.status === 'partial') {
                 metaTone = 'warn';
-                metaText = feedback.text;
-            } else if (feedback && feedback.status === 'error') {
-                metaTone = 'error';
                 metaText = feedback.text;
             } else if (feedback && feedback.status === 'undone') {
                 metaTone = 'muted';
@@ -3616,6 +4758,7 @@ a:focus-visible {
             const ariaParts = answer.source === ANSWER_SOURCES.INCORRECT
                 ? [`Неверный ответ на вопрос ${question.number}: ${answer.text}`]
                 : [`Вставить ответ на вопрос ${question.number}: ${answer.text}`];
+            if (isAppliedOk) ariaParts.push('вставлено');
             if (answer.source === ANSWER_SOURCES.VERIFIED) ariaParts.push('проверенный');
             else if (metaText && answer.source !== ANSWER_SOURCES.INCORRECT) ariaParts.push(metaText);
             if (positiveCount > 0) {
@@ -3641,9 +4784,7 @@ a:focus-visible {
                 rowRec.expandTextBtn.style.display = 'none';
             }
 
-            const showUndo = Boolean(feedback && feedback.canUndo && typeof opts.onUndo === 'function');
-            rowRec.undoBtn.style.display = showUndo ? 'inline-block' : 'none';
-            rowRec.subRow.style.display = (isLong || showUndo) ? 'flex' : 'none';
+            rowRec.subRow.style.display = isLong ? 'flex' : 'none';
         }
 
         function reconcileAnswerList(listEl, rowMap, showMoreBtn, question) {
@@ -3718,17 +4859,31 @@ a:focus-visible {
             card.className = 'ms-card';
             card.setAttribute('data-question-id', question.id);
 
-            const numEl = doc.createElement('span');
-            numEl.className = 'ms-card__num';
-
-            const mainCol = doc.createElement('div');
-            mainCol.className = 'ms-card__main';
-
             const head = doc.createElement('div');
             head.className = 'ms-card__head';
 
-            const promptEl = doc.createElement('div');
+            const jumpBtn = doc.createElement('button');
+            jumpBtn.type = 'button';
+            jumpBtn.className = 'ms-card__jump-btn';
+            jumpBtn.setAttribute('data-testid', 'jump-question-btn');
+
+            const numEl = doc.createElement('span');
+            numEl.className = 'ms-card__num';
+
+            const promptEl = doc.createElement('span');
             promptEl.className = 'ms-card__prompt';
+
+            const jumpIconEl = doc.createElement('span');
+            jumpIconEl.className = 'ms-card__jump-icon';
+            jumpIconEl.setAttribute('aria-hidden', 'true');
+            jumpIconEl.appendChild(createSvgIcon(doc, 'jump', 'ms-icon--xs'));
+
+            jumpBtn.appendChild(numEl);
+            jumpBtn.appendChild(promptEl);
+            jumpBtn.appendChild(jumpIconEl);
+
+            const headActions = doc.createElement('div');
+            headActions.className = 'ms-card__head-actions';
 
             const applyQuestionBtn = doc.createElement('button');
             applyQuestionBtn.type = 'button';
@@ -3736,8 +4891,27 @@ a:focus-visible {
             applyQuestionBtn.setAttribute('data-testid', 'card-apply-question-btn');
             applyQuestionBtn.style.display = 'none';
 
-            head.appendChild(promptEl);
-            head.appendChild(applyQuestionBtn);
+            const questionStatusEl = doc.createElement('span');
+            questionStatusEl.className = 'ms-card__status';
+            questionStatusEl.setAttribute('data-testid', 'question-apply-status');
+            questionStatusEl.style.display = 'none';
+
+            const undoQuestionBtn = doc.createElement('button');
+            undoQuestionBtn.type = 'button';
+            undoQuestionBtn.className = 'ms-link-btn';
+            undoQuestionBtn.setAttribute('data-testid', 'undo-question-btn');
+            undoQuestionBtn.textContent = 'Отменить';
+            undoQuestionBtn.style.display = 'none';
+
+            headActions.appendChild(applyQuestionBtn);
+            headActions.appendChild(questionStatusEl);
+            headActions.appendChild(undoQuestionBtn);
+
+            head.appendChild(jumpBtn);
+            head.appendChild(headActions);
+
+            const bodyCol = doc.createElement('div');
+            bodyCol.className = 'ms-card__body';
 
             const promptExpandBtn = doc.createElement('button');
             promptExpandBtn.type = 'button';
@@ -3761,39 +4935,70 @@ a:focus-visible {
             showMoreBtn.setAttribute('data-testid', 'card-show-more');
             showMoreBtn.style.display = 'none';
 
-            mainCol.appendChild(head);
-            mainCol.appendChild(promptExpandBtn);
-            mainCol.appendChild(errorEl);
-            mainCol.appendChild(staleEl);
-            mainCol.appendChild(answersListEl);
-            mainCol.appendChild(showMoreBtn);
+            bodyCol.appendChild(promptExpandBtn);
+            bodyCol.appendChild(errorEl);
+            bodyCol.appendChild(staleEl);
+            bodyCol.appendChild(answersListEl);
+            bodyCol.appendChild(showMoreBtn);
 
-            card.appendChild(numEl);
-            card.appendChild(mainCol);
+            card.appendChild(head);
+            card.appendChild(bodyCol);
 
             const rec = {
                 root: card,
+                jumpBtn,
                 numEl,
                 promptEl,
+                jumpIconEl,
+                headActions,
+                applyQuestionBtn,
+                questionStatusEl,
+                undoQuestionBtn,
                 promptExpandBtn,
                 errorEl,
                 staleEl,
-                applyQuestionBtn,
                 answersListEl,
                 showMoreBtn,
                 answerRowMap: new Map(),
                 boundQuestion: question
             };
 
-            promptEl.addEventListener('click', () => {
+            jumpBtn.addEventListener('click', () => {
                 const q = rec.boundQuestion;
-                if (q && typeof opts.onScrollToQuestion === 'function') {
-                    opts.onScrollToQuestion(q.raw, { questionId: q.id, ui: api });
+                if (!q || typeof opts.onScrollToQuestion !== 'function') return;
+                const scrolled = opts.onScrollToQuestion(q.raw, {
+                    questionId: q.id,
+                    frameId: q.frameId,
+                    domId: q.domId,
+                    ui: api
+                });
+                if (scrolled === false) {
+                    applyAllFeedback = { status: 'partial', text: 'Вопрос не найден на странице' };
+                    renderHeaderAndFooter();
+                    announce('Вопрос не найден на странице');
                 }
             });
 
-            applyQuestionBtn.addEventListener('click', () => {
+            applyQuestionBtn.addEventListener('click', (event) => {
+                event.stopPropagation();
                 if (rec.boundQuestion) triggerApplyQuestion(rec.boundQuestion);
+            });
+
+            undoQuestionBtn.addEventListener('click', (event) => {
+                event.stopPropagation();
+                const q = rec.boundQuestion;
+                if (!q) return;
+                const qFeedback = questionApplyFeedbackById.get(q.id);
+                if (qFeedback && qFeedback.canUndo && qFeedback.undoToken) {
+                    runUndoOperation({
+                        scope: qFeedback.singleAnswer ? 'answer' : 'question',
+                        questionId: q.id,
+                        questionIds: [q.id],
+                        question: q.raw,
+                        result: qFeedback.result,
+                        undoToken: qFeedback.undoToken
+                    });
+                }
             });
 
             promptExpandBtn.addEventListener('click', () => {
@@ -3827,9 +5032,13 @@ a:focus-visible {
 
             const isLongPrompt = question.prompt.length > DEFAULT_LONG_PROMPT_THRESHOLD;
             const isPromptExpanded = expandedPrompts.has(question.id);
+            const canScroll = typeof opts.onScrollToQuestion === 'function';
             setTextIfChanged(cardRec.promptEl, question.prompt);
             setAttrIfChanged(cardRec.promptEl, 'data-clamped', String(isLongPrompt && !isPromptExpanded));
-            setAttrIfChanged(cardRec.promptEl, 'data-clickable', String(typeof opts.onScrollToQuestion === 'function'));
+            setAttrIfChanged(cardRec.promptEl, 'data-clickable', String(canScroll));
+            cardRec.jumpBtn.disabled = !canScroll;
+            setAttrIfChanged(cardRec.jumpBtn, 'aria-label', `Перейти к вопросу ${question.number}`);
+            setAttrIfChanged(cardRec.jumpBtn, 'title', canScroll ? `Перейти к вопросу ${question.number}` : '');
 
             if (isLongPrompt) {
                 cardRec.promptExpandBtn.style.display = 'inline-block';
@@ -3854,29 +5063,62 @@ a:focus-visible {
                 cardRec.staleEl.style.display = 'none';
             }
 
-            // Show compact inline "Все верные (N)" ONLY on multi-answer questions with >= 2 verified answers
+            // Question-level group apply, single status, and single real Undo link (zero per-answer bloat!)
             const quickInfo = getQuestionQuickApplyInfo(question);
+            const busy = applyingQuestionIds.has(question.id);
+            const qFeedback = questionApplyFeedbackById.get(question.id);
+            const hasQuestionOk = Boolean(qFeedback && qFeedback.status === 'ok');
+            const hasQuestionPartial = Boolean(qFeedback && qFeedback.status === 'partial');
             const showGroupBtn = Boolean(
                 quickInfo
                 && question.allowsMultipleAnswers
                 && quickInfo.count >= 2
                 && (typeof opts.onApplyQuestion === 'function' || typeof opts.onApplyAnswer === 'function')
             );
+
             if (showGroupBtn) {
                 cardRec.applyQuestionBtn.style.display = 'inline-block';
-                const busy = applyingQuestionIds.has(question.id);
-                const qFeedback = questionApplyFeedbackById.get(question.id);
                 cardRec.applyQuestionBtn.disabled = busy;
                 if (busy) {
                     setTextIfChanged(cardRec.applyQuestionBtn, 'Применяю…');
-                } else if (qFeedback && qFeedback.status === 'ok') {
-                    setTextIfChanged(cardRec.applyQuestionBtn, `✓ Вставлено (${quickInfo.count})`);
+                    cardRec.questionStatusEl.style.display = 'none';
+                } else if (hasQuestionOk) {
+                    const countLabel = Number(qFeedback.appliedCount) > 1 ? qFeedback.appliedCount : quickInfo.count;
+                    setTextIfChanged(cardRec.applyQuestionBtn, `✓ Вставлено (${countLabel})`);
+                    cardRec.questionStatusEl.style.display = 'none';
+                } else if (hasQuestionPartial) {
+                    setTextIfChanged(cardRec.applyQuestionBtn, `Все верные (${quickInfo.count})`);
+                    cardRec.questionStatusEl.style.display = 'inline-block';
+                    setAttrIfChanged(cardRec.questionStatusEl, 'data-tone', 'partial');
+                    setTextIfChanged(cardRec.questionStatusEl, qFeedback.text || `Вставлено ${qFeedback.appliedCount} из ${qFeedback.totalCount}`);
                 } else {
                     setTextIfChanged(cardRec.applyQuestionBtn, `Все верные (${quickInfo.count})`);
+                    cardRec.questionStatusEl.style.display = 'none';
                 }
             } else {
                 cardRec.applyQuestionBtn.style.display = 'none';
+                if (hasQuestionOk) {
+                    cardRec.questionStatusEl.style.display = 'inline-block';
+                    setAttrIfChanged(cardRec.questionStatusEl, 'data-tone', 'ok');
+                    const n = Number(qFeedback.appliedCount);
+                    setTextIfChanged(cardRec.questionStatusEl, n > 1 ? `✓ Вставлено (${n})` : '✓ Вставлено');
+                } else if (hasQuestionPartial) {
+                    cardRec.questionStatusEl.style.display = 'inline-block';
+                    setAttrIfChanged(cardRec.questionStatusEl, 'data-tone', 'partial');
+                    setTextIfChanged(cardRec.questionStatusEl, qFeedback.text || `Вставлено ${qFeedback.appliedCount} из ${qFeedback.totalCount}`);
+                } else {
+                    cardRec.questionStatusEl.style.display = 'none';
+                }
             }
+
+            const showQuestionUndo = Boolean(
+                qFeedback
+                && (qFeedback.status === 'ok' || qFeedback.status === 'partial')
+                && qFeedback.canUndo
+                && qFeedback.undoToken
+                && typeof opts.onUndo === 'function'
+            );
+            cardRec.undoQuestionBtn.style.display = showQuestionUndo ? 'inline-block' : 'none';
 
             updateCardAnswers(cardRec, question);
         }
@@ -3922,16 +5164,16 @@ a:focus-visible {
             let countLabel = mergedMeta.label || '';
 
             if (q) {
-                const visibleAnswers = getVisibleAnswersForQuestion(q);
+                const usefulAnswers = getUsefulVisibleAnswersForQuestion(q);
                 if (q.validationError) {
                     tone = 'error';
                     countLabel = '!';
-                } else if (visibleAnswers.some((a) => a.source === ANSWER_SOURCES.VERIFIED)) {
+                } else if (usefulAnswers.some((a) => a.source === ANSWER_SOURCES.VERIFIED)) {
                     tone = 'verified';
-                    countLabel = String(visibleAnswers.length);
-                } else if (visibleAnswers.length > 0) {
+                    countLabel = String(usefulAnswers.length);
+                } else if (usefulAnswers.length > 0) {
                     tone = 'fallback';
-                    countLabel = String(visibleAnswers.length);
+                    countLabel = String(usefulAnswers.length);
                 } else {
                     tone = 'neutral';
                     countLabel = '';
@@ -3983,23 +5225,51 @@ a:focus-visible {
             }
 
             const quickInfo = getQuestionQuickApplyInfo(question);
-            const showQuick = Boolean(
+            const qFeedback = questionApplyFeedbackById.get(question.id);
+            const showQuickBtn = Boolean(
                 quickInfo
                 && question.allowsMultipleAnswers
                 && quickInfo.count >= 2
                 && (typeof opts.onApplyQuestion === 'function' || typeof opts.onApplyAnswer === 'function')
             );
-            if (showQuick) {
+            const showPopoverUndo = Boolean(
+                qFeedback
+                && (qFeedback.status === 'ok' || qFeedback.status === 'partial')
+                && qFeedback.canUndo
+                && qFeedback.undoToken
+                && typeof opts.onUndo === 'function'
+            );
+            const showPopoverStatus = Boolean(qFeedback && (qFeedback.status === 'partial' || (!showQuickBtn && qFeedback.status === 'ok')));
+            if (showQuickBtn || showPopoverUndo || showPopoverStatus) {
                 popoverQuickWrap.style.display = 'flex';
-                const busy = applyingQuestionIds.has(question.id);
-                const qFeedback = questionApplyFeedbackById.get(question.id);
-                popoverApplyQuestionBtn.disabled = busy;
-                if (busy) {
-                    setTextIfChanged(popoverApplyQuestionBtn, 'Применяю…');
-                } else if (qFeedback && qFeedback.status === 'ok') {
-                    setTextIfChanged(popoverApplyQuestionBtn, `✓ Вставлено (${quickInfo.count})`);
+                if (showQuickBtn) {
+                    popoverApplyQuestionBtn.style.display = 'inline-flex';
+                    const busy = applyingQuestionIds.has(question.id);
+                    popoverApplyQuestionBtn.disabled = busy;
+                    if (busy) {
+                        setTextIfChanged(popoverApplyQuestionBtn, 'Применяю…');
+                    } else if (qFeedback && qFeedback.status === 'ok') {
+                        const countLabel = Number(qFeedback.appliedCount) > 1 ? qFeedback.appliedCount : quickInfo.count;
+                        setTextIfChanged(popoverApplyQuestionBtn, `✓ Вставлено (${countLabel})`);
+                    } else {
+                        setTextIfChanged(popoverApplyQuestionBtn, `Все верные (${quickInfo.count})`);
+                    }
                 } else {
-                    setTextIfChanged(popoverApplyQuestionBtn, `Все верные (${quickInfo.count})`);
+                    popoverApplyQuestionBtn.style.display = 'none';
+                }
+                if (showPopoverStatus) {
+                    popoverApplyQuestionStatus.style.display = 'block';
+                    setTextIfChanged(
+                        popoverApplyQuestionStatus,
+                        qFeedback.status === 'partial'
+                            ? (qFeedback.text || `Вставлено ${qFeedback.appliedCount} из ${qFeedback.totalCount}`)
+                            : '✓ Вставлено'
+                    );
+                } else {
+                    popoverApplyQuestionStatus.style.display = 'none';
+                }
+                if (popoverUndoBtn) {
+                    popoverUndoBtn.style.display = showPopoverUndo ? 'inline-block' : 'none';
                 }
             } else {
                 popoverQuickWrap.style.display = 'none';
@@ -4140,14 +5410,38 @@ a:focus-visible {
             if (destroyed) return;
             ensureMounted();
             const nextHidden = Boolean(hidden);
-            if (nextHidden && openPopoverQuestionId) {
-                closePopover({ restoreFocus: false });
+            if (nextHidden) {
+                closeReplaceConfirm();
+                if (openPopoverQuestionId) {
+                    closePopover({ restoreFocus: false });
+                }
             }
             isHidden = nextHidden;
             renderVisibility();
             renderToggleState();
             syncAllInlineTriggers();
             announce(nextHidden ? 'Палочка скрыта.' : 'Палочка показана.');
+        }
+
+        function setHotkeyHint(nextHint) {
+            const cleaned = typeof nextHint === 'string' && nextHint.trim() ? nextHint.trim() : 'Alt+KeyS';
+            hotkeyHint = cleaned;
+            if (footerHotkeyKbdEl) {
+                setTextIfChanged(footerHotkeyKbdEl, formatHotkeyDisplay(hotkeyHint));
+            }
+            if (restorePillBtn) {
+                const label = 'Показать палочку (' + formatHotkeyDisplay(hotkeyHint) + ')';
+                setAttrIfChanged(restorePillBtn, 'title', label);
+                setAttrIfChanged(restorePillBtn, 'aria-label', label);
+            }
+        }
+
+        function getHotkeyHint() {
+            return hotkeyHint;
+        }
+
+        function getPanelSize() {
+            return preferredPanelSize ? Object.assign({}, preferredPanelSize) : null;
         }
 
         function setTheme(theme, themeOpts) {
@@ -4261,6 +5555,7 @@ a:focus-visible {
                 if (lastQuestionIdsSig !== '') {
                     applyAllFeedback = null;
                     lastUndoContext = null;
+                    closeReplaceConfirm();
                 }
                 lastQuestionIdsSig = nextIdsSig;
                 Array.from(questionApplyFeedbackById.keys()).forEach((qId) => {
@@ -4336,20 +5631,23 @@ a:focus-visible {
             if (destroyed || !anchorEl) return null;
             ensureMounted();
             const qId = String(questionId);
+            const placement = (meta && typeof meta.placement === 'string') ? meta.placement : 'append';
+            const referenceNode = (meta && meta.referenceNode) ? meta.referenceNode : null;
             let rec = inlineTriggers.get(qId);
 
             if (rec) {
                 rec.anchorEl = anchorEl;
-                if (!rec.host.isConnected || rec.host.parentNode !== anchorEl) {
-                    applyInlineHostIsolationStyles(rec.host);
-                    anchorEl.appendChild(rec.host);
-                }
+                rec.placement = placement;
+                rec.referenceNode = referenceNode;
+                attachInlineHostToAnchor(rec);
+                syncThemeAttributes();
                 updateInlineTriggerAppearance(rec, meta);
                 return rec.handle;
             }
 
             const host = doc.createElement('span');
             host.setAttribute('data-moodush-host', 'inline-trigger');
+            host.setAttribute('data-moodush-inline-host', 'true');
             host.setAttribute('data-question-id', qId);
             host.setAttribute('data-moodush-instance', instanceId);
             applyInlineHostIsolationStyles(host);
@@ -4369,7 +5667,7 @@ a:focus-visible {
             btn.setAttribute('aria-controls', instanceId + '-popover');
             btn.setAttribute('aria-expanded', 'false');
 
-            const iconEl = createSvgIcon(doc, 'wand', 'ms-icon--xs');
+            const iconEl = createSvgIcon(doc, 'wand', 'ms-icon--inline');
             const dotEl = doc.createElement('span');
             dotEl.className = 'ms-inline-trigger__dot';
             dotEl.setAttribute('aria-hidden', 'true');
@@ -4391,7 +5689,6 @@ a:focus-visible {
             });
 
             tShadow.appendChild(btn);
-            anchorEl.appendChild(host);
 
             const handle = {
                 questionId: qId,
@@ -4409,6 +5706,8 @@ a:focus-visible {
             rec = {
                 questionId: qId,
                 anchorEl,
+                placement,
+                referenceNode,
                 host,
                 shadowRoot: tShadow,
                 button: btn,
@@ -4420,6 +5719,7 @@ a:focus-visible {
                 }
             };
 
+            attachInlineHostToAnchor(rec);
             inlineTriggers.set(qId, rec);
             syncThemeAttributes();
             updateInlineTriggerAppearance(rec, meta);
@@ -4435,30 +5735,47 @@ a:focus-visible {
             inlineTriggers.delete(qId);
         }
 
-        // Keyboard handler (P1-9 & P1-10):
-        // - Single Escape hides EVERYTHING (panel + edge strip + inline triggers + popover); second Escape does nothing.
-        //   Never calls preventDefault() when focus is outside Stick UI so native <dialog> / LMS modals still close.
-        // - ArrowDown / ArrowUp and 1-9 work ONLY when focus is inside the Stick UI panel (outside editable inputs),
-        //   ignore IME/repeat, and exclude incorrect answers.
+        // Keyboard handler (3-state visibility model):
+        // - Escape works ONLY when panel/popover/confirm is open, NEVER in collapsed/hidden,
+        //   NEVER when focus is inside an external LMS input, and NEVER when an external LMS dialog is open.
+        //   Stepwise closes confirm -> popover -> manual search -> collapses panel to clickable edge strip (never hidden!).
+        // - ArrowDown / ArrowUp and 1-9 work ONLY when focus is inside the Stick UI panel (outside editable inputs).
         function handleDocumentKeydown(event) {
             if (destroyed || isHidden || event.isComposing || event.repeat) {
                 return;
             }
 
             if (event.key === 'Escape') {
+                if (!isOpen && !openPopoverQuestionId && !isReplaceConfirmOpen) {
+                    return;
+                }
                 const insideStick = isFocusInsideStickUi();
+                if (!insideStick) {
+                    if (isEditableEventTarget(event) || hasOpenExternalDialog(doc, rootHost)) {
+                        return;
+                    }
+                }
                 if (insideStick) {
                     event.preventDefault();
                 }
+                if (isReplaceConfirmOpen) {
+                    closeReplaceConfirm();
+                    return;
+                }
                 if (openPopoverQuestionId) {
-                    closePopover({ restoreFocus: false });
+                    closePopover({ restoreFocus: true });
+                    return;
+                }
+                if (isOpen && searchManuallyToggled && (searchQuery.trim().length > 0 || shadowRoot?.activeElement === searchInput)) {
+                    searchQuery = '';
+                    if (searchInput) searchInput.value = '';
+                    searchManuallyToggled = false;
+                    applyFiltersToCards();
+                    updateToolbarVisibility();
+                    return;
                 }
                 if (isOpen) {
-                    closePanel({ restoreFocus: false });
-                }
-                setHidden(true);
-                if (typeof opts.onToggleWandsVisibility === 'function') {
-                    opts.onToggleWandsVisibility(true, { source: 'escape', ui: api });
+                    closePanel({ restoreFocus: insideStick });
                 }
                 return;
             }
@@ -4509,6 +5826,9 @@ a:focus-visible {
 
         function handleViewportChange() {
             if (destroyed) return;
+            if (!isDesktopViewport() && activeResizeSession) {
+                endActiveResizeSession(false);
+            }
             if (openPopoverQuestionId) repositionPopover();
             renderVisibility();
         }
@@ -4550,6 +5870,7 @@ a:focus-visible {
         function destroy() {
             if (destroyed) return;
             destroyed = true;
+            endActiveResizeSession(false);
             stopRateLimitTimer();
             if (healObserver) {
                 healObserver.disconnect();
@@ -4591,6 +5912,11 @@ a:focus-visible {
             getTheme,
             setCollapsedMode,
             getCollapsedMode,
+            setHotkeyHint,
+            getHotkeyHint,
+            setPanelSize,
+            getPanelSize,
+            resetPanelSize,
             setShowFallbackStats,
             getShowFallbackStats,
             setUpdateInfo,
@@ -4606,6 +5932,7 @@ a:focus-visible {
                 shadowRoot: r.shadowRoot,
                 button: r.button,
                 anchorEl: r.anchorEl,
+                placement: r.placement,
                 isConnected: r.isConnected()
             })),
             destroy

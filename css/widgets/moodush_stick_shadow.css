@@ -125,6 +125,11 @@ a:focus-visible {
     vertical-align: middle;
 }
 
+.ms-icon--inline {
+    width: 16px;
+    height: 16px;
+}
+
 .ms-icon--sm {
     width: 14px;
     height: 14px;
@@ -170,35 +175,93 @@ a:focus-visible {
 /* @shared-tokens-end */
 
 /* @inline-trigger-start */
-/* Ultra-minimal monochrome 1em stealth trigger inside question blocks */
+/* High-contrast, always-readable inline wand pill next to question prompt */
 .ms-inline-trigger {
     appearance: none;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 3px;
-    min-width: 20px;
-    height: 20px;
-    padding: 0 3px;
-    border: 0;
-    border-radius: 4px;
-    background: transparent;
-    color: var(--ms-text-secondary);
-    font-size: 11px;
-    font-weight: 500;
+    gap: 4px;
+    min-width: 26px;
+    height: 26px;
+    padding: 0 7px;
+    border: 1px solid #8a99a3;
+    border-radius: 6px;
+    background: #ffffff;
+    color: #17232a;
+    box-shadow: 0 1px 2px rgba(23, 35, 42, 0.12);
+    font-size: 12px;
+    font-weight: 600;
     line-height: 1;
     cursor: pointer;
     user-select: none;
-    opacity: 0.42;
-    transition: opacity 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+    opacity: 1;
+    vertical-align: middle;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.ms-inline-trigger[data-tone="verified"] {
+    border-color: #00675e;
+    color: #005a52;
+    background: #f2faf8;
+}
+
+.ms-inline-trigger[data-tone="error"] {
+    border-color: #b91c1c;
+    color: #9f2222;
+    background: #fef2f2;
 }
 
 .ms-inline-trigger:hover,
 .ms-inline-trigger:focus-visible,
 .ms-inline-trigger[aria-expanded="true"] {
     opacity: 1;
-    color: var(--ms-accent);
-    background: var(--ms-bg-hover);
+    border-color: #00675e;
+    background: #e0f3ef;
+    color: #004e47;
+    box-shadow: 0 1px 4px rgba(0, 103, 94, 0.22);
+}
+
+:host([data-resolved-theme="dark"]) .ms-inline-trigger {
+    background: #1f272e;
+    color: #f2f6f8;
+    border-color: #5b6b77;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.34);
+}
+
+:host([data-resolved-theme="dark"]) .ms-inline-trigger[data-tone="verified"] {
+    background: #1b2d2d;
+    color: #8ce7d6;
+    border-color: #4aa89b;
+}
+
+:host([data-resolved-theme="dark"]) .ms-inline-trigger[data-tone="error"] {
+    background: #361d20;
+    color: #f89a9a;
+    border-color: #c86464;
+}
+
+:host([data-resolved-theme="dark"]) .ms-inline-trigger:hover,
+:host([data-resolved-theme="dark"]) .ms-inline-trigger:focus-visible,
+:host([data-resolved-theme="dark"]) .ms-inline-trigger[aria-expanded="true"] {
+    opacity: 1;
+    background: #273b3c;
+    color: #ffffff;
+    border-color: #80e2d0;
+    box-shadow: 0 1px 5px rgba(0, 0, 0, 0.42);
+}
+
+:host([data-resolved-theme="light"][data-page-surface="dark"]) .ms-inline-trigger {
+    background: #f6f8f9;
+    color: #17232a;
+    border-color: #c7d2d8;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.38);
+}
+
+:host([data-resolved-theme="light"][data-page-surface="dark"]) .ms-inline-trigger[data-tone="verified"] {
+    background: #eaf7f4;
+    color: #00544d;
+    border-color: #62b8aa;
 }
 
 .ms-inline-trigger[data-hidden="true"] {
@@ -211,7 +274,8 @@ a:focus-visible {
 
 .ms-inline-trigger__count {
     font-variant-numeric: tabular-nums;
-    font-size: 10.5px;
+    font-size: 11.5px;
+    font-weight: 600;
     line-height: 1;
 }
 
@@ -331,14 +395,16 @@ a:focus-visible {
     color: var(--ms-accent);
 }
 
-/* Main Quiet Sheet Panel (336px, flat, hairline dividers, zero nested cards) */
+/* Main Quiet Sheet Panel (resizable on desktop >= 640px, default 336px, top-right pinned) */
 .ms-panel {
     pointer-events: auto;
     position: fixed;
     right: var(--ms-edge-gap);
     top: var(--ms-edge-gap);
-    width: 336px;
-    max-width: calc(100vw - 24px);
+    width: var(--ms-panel-width, 336px);
+    height: var(--ms-panel-height, auto);
+    min-width: 320px;
+    max-width: calc(100vw - 28px);
     max-height: min(640px, calc(100vh - 28px));
     display: flex;
     flex-direction: column;
@@ -355,6 +421,15 @@ a:focus-visible {
     transition: opacity 0.16s ease, transform 0.16s ease, visibility 0.16s ease;
 }
 
+.ms-panel[data-resized="true"] {
+    max-height: calc(100vh - 28px);
+}
+
+.ms-panel[data-resizing="true"] {
+    transition: none;
+    user-select: none;
+}
+
 .ms-panel[data-open="true"]:not([data-hidden="true"]) {
     opacity: 1;
     visibility: visible;
@@ -369,14 +444,75 @@ a:focus-visible {
     display: none;
 }
 
+/* Desktop Free-Resize Handles (top-right pinned: left edge, bottom edge, bottom-left corner) */
+.ms-resize-handle {
+    position: absolute;
+    z-index: 6;
+    background: transparent;
+    border: 0;
+    padding: 0;
+    margin: 0;
+    touch-action: none;
+    outline: none;
+}
+
+.ms-resize-handle:focus-visible {
+    outline: 2px solid var(--ms-accent);
+    outline-offset: -2px;
+}
+
+.ms-resize-handle--w {
+    top: 8px;
+    bottom: 16px;
+    left: 0;
+    width: 6px;
+    cursor: ew-resize;
+}
+
+.ms-resize-handle--s {
+    left: 16px;
+    right: 8px;
+    bottom: 0;
+    height: 6px;
+    cursor: ns-resize;
+}
+
+.ms-resize-handle--sw {
+    left: 0;
+    bottom: 0;
+    width: 16px;
+    height: 16px;
+    cursor: nesw-resize;
+    display: flex;
+    align-items: flex-end;
+    justify-content: flex-start;
+    padding: 3px;
+    color: var(--ms-border-strong);
+    opacity: 0.7;
+    transition: opacity 0.14s ease, color 0.14s ease;
+}
+
+.ms-resize-handle--sw:hover,
+.ms-resize-handle--sw:focus-visible {
+    opacity: 1;
+    color: var(--ms-accent);
+}
+
+.ms-resize-handle--sw svg {
+    width: 10px;
+    height: 10px;
+    display: block;
+}
+
 /* Single compact 40px top header */
 .ms-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    flex-wrap: wrap;
+    gap: 6px;
     min-height: 40px;
-    padding: 6px 8px 6px 14px;
+    padding: 6px 8px 6px 12px;
     border-bottom: 1px solid var(--ms-border);
     background: var(--ms-bg);
     flex-shrink: 0;
@@ -385,7 +521,7 @@ a:focus-visible {
 .ms-header__left {
     display: flex;
     align-items: baseline;
-    gap: 7px;
+    gap: 6px;
     min-width: 0;
     margin-right: auto;
 }
@@ -411,36 +547,123 @@ a:focus-visible {
     align-items: center;
     gap: 4px;
     flex-shrink: 0;
+    min-width: 0;
 }
 
-/* Primary action button in header: Применить всё */
+/* Primary action button in header: Применить пустые (N) / Заменить всё (M) */
 .ms-apply-all-btn {
     appearance: none;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     height: 28px;
-    padding: 0 10px;
-    border: 0;
+    padding: 0 9px;
+    border: 1px solid transparent;
     border-radius: var(--ms-radius-sm);
     background: var(--ms-primary-btn-bg);
     color: var(--ms-primary-btn-text);
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 600;
     white-space: nowrap;
     cursor: pointer;
-    transition: background-color 0.14s ease, opacity 0.14s ease;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
 }
 
 .ms-apply-all-btn:hover:not(:disabled) {
     background: var(--ms-primary-btn-hover);
 }
 
-.ms-apply-all-btn:disabled {
+.ms-apply-all-btn[data-variant="replace"] {
+    background: var(--ms-bg);
+    color: var(--ms-text);
+    border-color: var(--ms-border-strong);
+}
+
+.ms-apply-all-btn[data-variant="replace"]:hover:not(:disabled) {
+    background: var(--ms-bg-hover);
+    border-color: var(--ms-accent);
+    color: var(--ms-accent);
+}
+
+.ms-apply-all-btn[data-variant="done"] {
+    background: var(--ms-accent-soft);
+    color: var(--ms-accent);
+    border-color: transparent;
+    opacity: 0.92;
+    cursor: default;
+}
+
+.ms-apply-all-btn:disabled:not([data-variant="done"]) {
     background: var(--ms-bg-subtle);
     color: var(--ms-text-secondary);
-    opacity: 0.65;
+    border-color: var(--ms-border);
+    opacity: 0.72;
     cursor: default;
+}
+
+/* Secondary calm outline action: Заменить (M) when both empty & replaceable exist */
+.ms-replace-btn {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 28px;
+    padding: 0 8px;
+    border: 1px solid var(--ms-border-strong);
+    border-radius: var(--ms-radius-sm);
+    background: var(--ms-bg);
+    color: var(--ms-text-secondary);
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.ms-replace-btn:hover:not(:disabled) {
+    background: var(--ms-bg-hover);
+    border-color: var(--ms-accent);
+    color: var(--ms-accent);
+}
+
+.ms-replace-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+}
+
+/* Inline Confirmation Strip for Replace Filled (non-modal, directly under header) */
+.ms-confirm-bar {
+    display: none;
+    flex-direction: column;
+    gap: 5px;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--ms-border);
+    background: var(--ms-bg-subtle);
+    flex-shrink: 0;
+}
+
+.ms-confirm-bar[data-open="true"] {
+    display: flex;
+}
+
+.ms-confirm-bar__title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ms-text);
+    line-height: 1.35;
+}
+
+.ms-confirm-bar__sub {
+    font-size: 11.5px;
+    color: var(--ms-text-secondary);
+    line-height: 1.3;
+}
+
+.ms-confirm-bar__actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 2px;
 }
 
 .ms-icon-btn {
@@ -697,11 +920,10 @@ a:focus-visible {
 
 /* Single Question Row — hairline separated, ZERO nested cards */
 .ms-card {
-    display: grid;
-    grid-template-columns: 20px minmax(0, 1fr);
-    align-items: first baseline;
-    gap: 0 6px;
-    padding: 7px 14px 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 8px 14px 7px;
     border-top: 1px solid var(--ms-border);
     background: var(--ms-bg);
 }
@@ -714,6 +936,54 @@ a:focus-visible {
     display: none;
 }
 
+.ms-card__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 3px 8px;
+}
+
+/* Unified clickable question jump button: number + prompt + visible jump icon */
+.ms-card__jump-btn {
+    appearance: none;
+    display: grid;
+    grid-template-columns: 20px minmax(0, 1fr) auto;
+    align-items: first baseline;
+    column-gap: 6px;
+    flex: 1 1 190px;
+    min-width: 0;
+    margin: -2px -4px;
+    padding: 2px 4px;
+    border: 0;
+    border-radius: var(--ms-radius-xs);
+    background: transparent;
+    text-align: left;
+    color: inherit;
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.ms-card__jump-btn:disabled {
+    cursor: default;
+}
+
+.ms-card__jump-btn:not(:disabled):hover,
+.ms-card__jump-btn:not(:disabled):focus-visible {
+    background: var(--ms-bg-hover);
+}
+
+.ms-card__jump-btn:not(:disabled):hover .ms-card__prompt,
+.ms-card__jump-btn:not(:disabled):focus-visible .ms-card__prompt {
+    color: var(--ms-accent);
+}
+
+.ms-card__jump-btn:not(:disabled):hover .ms-card__jump-icon,
+.ms-card__jump-btn:not(:disabled):focus-visible .ms-card__jump-icon {
+    color: var(--ms-accent);
+    opacity: 1;
+}
+
 .ms-card__num {
     font-size: 12px;
     line-height: 1.36;
@@ -723,36 +993,15 @@ a:focus-visible {
     user-select: none;
 }
 
-.ms-card__main {
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-}
-
-.ms-card__head {
-    display: flex;
-    align-items: first baseline;
-    justify-content: space-between;
-    gap: 8px;
-}
-
 .ms-card__prompt {
     font-size: 13px;
     font-weight: 600;
     line-height: 1.36;
     letter-spacing: -0.008em;
     color: var(--ms-text);
-    overflow-wrap: anywhere;
+    overflow-wrap: break-word;
     min-width: 0;
-}
-
-.ms-card__prompt[data-clickable="true"] {
-    cursor: pointer;
-}
-
-.ms-card__prompt[data-clickable="true"]:hover {
-    color: var(--ms-accent);
+    transition: color 0.12s ease;
 }
 
 .ms-card__prompt[data-clamped="true"] {
@@ -760,6 +1009,60 @@ a:focus-visible {
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
+}
+
+.ms-card__jump-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    margin-top: 2px;
+    color: var(--ms-text-secondary);
+    opacity: 0.65;
+    flex-shrink: 0;
+    transition: color 0.12s ease, opacity 0.12s ease;
+}
+
+.ms-card__jump-btn:disabled .ms-card__jump-icon {
+    display: none;
+}
+
+.ms-card__head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+    padding-top: 1px;
+    padding-left: 26px;
+}
+
+.ms-card__status {
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    color: var(--ms-accent);
+}
+
+.ms-card__status[data-tone="partial"] {
+    color: var(--ms-warn);
+}
+
+.ms-card__status[data-tone="error"] {
+    color: var(--ms-danger);
+}
+
+.ms-card__status[data-tone="muted"] {
+    color: var(--ms-text-secondary);
+    font-weight: 500;
+}
+
+.ms-card__body {
+    padding-left: 26px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
 }
 
 .ms-card__group-btn {
@@ -1176,6 +1479,31 @@ a:focus-visible {
     font-weight: 500;
 }
 
+.ms-footer__right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.ms-footer__reset-size {
+    appearance: none;
+    padding: 0 4px;
+    border: 0;
+    border-radius: var(--ms-radius-xs);
+    background: transparent;
+    color: var(--ms-text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.ms-footer__reset-size:hover {
+    color: var(--ms-accent);
+    background: var(--ms-bg-hover);
+}
+
 .ms-footer__hint {
     display: inline-flex;
     align-items: center;
@@ -1283,13 +1611,20 @@ a:focus-visible {
         right: 0;
         top: auto;
         bottom: 0;
-        width: 100%;
+        width: 100% !important;
+        min-width: 0;
+        height: auto !important;
         max-width: 100%;
-        max-height: 78vh;
+        max-height: 78vh !important;
         border-left: 0;
         border-right: 0;
         border-bottom: 0;
         border-radius: 12px 12px 0 0;
+    }
+
+    .ms-resize-handle,
+    .ms-footer__reset-size {
+        display: none !important;
     }
 
     .ms-panel__sheet-handle {

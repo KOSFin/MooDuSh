@@ -37,20 +37,25 @@ document.addEventListener('DOMContentLoaded', async () => {
         appScreen: $('appScreen'),
         currentSiteCaption: $('currentSiteCaption'),
         currentSiteTitle: $('currentSiteTitle'),
+        hiddenStickStrip: $('hiddenStickStrip'),
         showStickBtn: $('showStickBtn'),
         saveStatus: $('saveStatus'),
         platformSearchWrap: $('platformSearchWrap'),
         platformSearchInput: $('platformSearchInput'),
         platformList: $('platformList'),
         platformSearchEmpty: $('platformSearchEmpty'),
+        openBadgeOpenedu: $('openBadgeOpenedu'),
+        openBadgeMoodle: $('openBadgeMoodle'),
         toggleOpenedu: $('toggleOpenedu'),
         toggleMoodle: $('toggleMoodle'),
+        platformTabs: $('platformTabs'),
+        tabOpenedu: $('tabOpenedu'),
+        tabMoodle: $('tabMoodle'),
 
         openeduSettings: $('openeduSettings'),
+        openeduDisabledHint: $('openeduDisabledHint'),
         openeduMode: $('openeduMode'),
-        openeduStickOptions: $('openeduStickOptions'),
         openeduHotkey: $('openeduHotkey'),
-        openeduCollapsedMode: $('openeduCollapsedMode'),
         openeduAssistOptions: $('openeduAssistOptions'),
         openeduAutoAccuracy: $('openeduAutoAccuracy'),
         openeduAutoCheckRow: $('openeduAutoCheckRow'),
@@ -62,6 +67,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         openeduAutoAdvanceDelaySec: $('openeduAutoAdvanceDelaySec'),
 
         moodleSettings: $('moodleSettings'),
+        moodleDisabledHint: $('moodleDisabledHint'),
         moodleMode: $('moodleMode'),
         autoSolveControls: $('autoSolveControls'),
         btnMoodleAutoToggle: $('btnMoodleAutoToggle'),
@@ -138,7 +144,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     let setupReturnScreen = null;
     let setupIntent = 'connect'; // 'connect' | 'replace'
     let selectedPlatform = settings.ui?.lastTab === 'moodle' ? 'moodle' : 'openedu';
-    let detectedTab = { platform: 'none', host: '', tabId: null, confirmed: false, canShow: false, autoSolving: false };
+    let detectedTab = { platform: 'none', host: '', tabId: null, confirmed: false, canShow: false, hidden: false, autoSolving: false };
     let activeTabMoodleAutoSolving = false;
     let saveStatusClearTimer = 0;
     let startupEventsReported = false;
@@ -372,7 +378,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     async function detectActiveTab() {
-        const result = { platform: 'none', host: '', tabId: null, confirmed: false, canShow: false, autoSolving: false };
+        const result = { platform: 'none', host: '', tabId: null, confirmed: false, canShow: false, hidden: false, autoSolving: false };
         if (!chrome.tabs || typeof chrome.tabs.query !== 'function') {
             return result;
         }
@@ -396,6 +402,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 result.host = String(ping.host || '');
                 result.confirmed = true;
                 result.canShow = ping.canShow !== undefined ? Boolean(ping.canShow) : Boolean(ping.enabled !== false);
+                result.hidden = Boolean(ping.hidden === true);
                 result.autoSolving = Boolean(ping.autoSolving);
                 return result;
             }
@@ -422,21 +429,24 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     function renderCurrentSiteBanner() {
+        let showRestore = false;
         if (detectedTab.platform === 'openedu') {
             const enabled = settings.platforms?.openedu?.enabled !== false;
             refs.currentSiteCaption.textContent = 'Сейчас открыт OpenEdu';
             refs.currentSiteTitle.textContent = detectedTab.host || 'openedu.ru';
-            refs.showStickBtn.classList.toggle('hidden', !(detectedTab.confirmed && detectedTab.canShow && enabled));
+            showRestore = Boolean(detectedTab.confirmed && detectedTab.canShow && detectedTab.hidden === true && enabled);
         } else if (detectedTab.platform === 'moodle') {
             const enabled = settings.platforms?.moodle?.enabled !== false;
             refs.currentSiteCaption.textContent = 'Сейчас открыт Moodle';
             refs.currentSiteTitle.textContent = detectedTab.host || 'Moodle';
-            refs.showStickBtn.classList.toggle('hidden', !(detectedTab.confirmed && detectedTab.canShow && enabled));
+            showRestore = Boolean(detectedTab.confirmed && detectedTab.canShow && detectedTab.hidden === true && enabled);
         } else {
             refs.currentSiteCaption.textContent = 'Текущая вкладка';
             refs.currentSiteTitle.textContent = 'На этой странице расширение не работает';
-            refs.showStickBtn.classList.add('hidden');
+            showRestore = false;
         }
+        refs.hiddenStickStrip?.classList.toggle('hidden', !showRestore);
+        refs.showStickBtn.classList.toggle('hidden', !showRestore);
     }
 
     function renderPlatformList() {
@@ -444,12 +454,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         const showSearch = rows.length > 3;
         refs.platformSearchWrap.classList.toggle('hidden', !showSearch);
 
-        if (detectedTab.platform === 'moodle' || detectedTab.platform === 'openedu') {
-            const firstRow = refs.platformList.querySelector(`.platform-row[data-platform="${detectedTab.platform}"]`);
-            if (firstRow && refs.platformList.firstElementChild !== firstRow) {
-                refs.platformList.prepend(firstRow);
-            }
-        }
+        // Stable order (OpenEdu, Moodle) — NEVER reorder rows on open!
+        refs.openBadgeOpenedu?.classList.toggle('hidden', detectedTab.platform !== 'openedu');
+        refs.openBadgeMoodle?.classList.toggle('hidden', detectedTab.platform !== 'moodle');
 
         const openeduEnabled = settings.platforms?.openedu?.enabled !== false;
         const moodleEnabled = settings.platforms?.moodle?.enabled !== false;
@@ -458,14 +465,23 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         rows.forEach((row) => {
             const id = row.getAttribute('data-platform');
-            const isSel = id === selectedPlatform;
-            row.setAttribute('data-selected', String(isSel));
-            const btn = row.querySelector('.platform-select');
-            if (btn) btn.setAttribute('aria-current', String(isSel));
+            row.setAttribute('data-selected', String(id === selectedPlatform));
         });
 
-        refs.openeduSettings.classList.toggle('hidden', selectedPlatform !== 'openedu');
-        refs.moodleSettings.classList.toggle('hidden', selectedPlatform !== 'moodle');
+        const isOpeneduTab = selectedPlatform === 'openedu';
+        if (refs.tabOpenedu) {
+            refs.tabOpenedu.setAttribute('aria-selected', String(isOpeneduTab));
+            refs.tabOpenedu.setAttribute('tabindex', isOpeneduTab ? '0' : '-1');
+        }
+        if (refs.tabMoodle) {
+            refs.tabMoodle.setAttribute('aria-selected', String(!isOpeneduTab));
+            refs.tabMoodle.setAttribute('tabindex', !isOpeneduTab ? '0' : '-1');
+        }
+
+        refs.openeduSettings.classList.toggle('hidden', !isOpeneduTab);
+        refs.moodleSettings.classList.toggle('hidden', isOpeneduTab);
+        refs.openeduDisabledHint?.classList.toggle('hidden', openeduEnabled);
+        refs.moodleDisabledHint?.classList.toggle('hidden', moodleEnabled);
     }
 
     function renderConnectionStrip() {
@@ -577,7 +593,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const openeduMode = refs.openeduMode.value || settings.openedu.mode;
         const moodleMode = refs.moodleMode.value || settings.moodle.mode;
 
-        refs.openeduStickOptions.classList.toggle('hidden', openeduMode !== 'stick');
+        // Hotkey field (#openeduHotkey) stays ALWAYS visible in all 3 OpenEdu modes!
         refs.openeduAssistOptions.classList.toggle('hidden', openeduMode === 'stick');
         refs.openeduAutoOptions.classList.toggle('hidden', openeduMode !== 'autoSolve');
 
@@ -613,7 +629,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         // CRITICAL: Never pre-fill stored token into #backendApiToken!
         refs.openeduMode.value = settings.openedu.mode || 'stick';
         setHotkeyInputValue(refs.openeduHotkey, settings.openedu.stickHotkey || 'Alt+KeyS');
-        refs.openeduCollapsedMode.value = settings.openedu.collapsedMode === 'hidden' ? 'hidden' : 'strip';
 
         const accuracyPolicy = typeof facade.getAutoAccuracyPolicy === 'function'
             ? facade.getAutoAccuracyPolicy(settings.openedu)
@@ -1170,15 +1185,36 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     });
 
-    // Main screen platform selection & independent switches (P1-11 serialized worker port patches!)
-    refs.platformList.querySelectorAll('[data-select-platform]').forEach((btn) => {
+    // Explicit segmented tabs for platform settings (OpenEdu | Moodle) with arrow navigation
+    const selectPlatformTab = (p, focusTab = false) => {
+        if (p !== 'openedu' && p !== 'moodle') return;
+        selectedPlatform = p;
+        renderPlatformList();
+        updateModeVisibility();
+        if (focusTab) {
+            const targetTab = p === 'openedu' ? refs.tabOpenedu : refs.tabMoodle;
+            targetTab?.focus();
+        }
+        void patchSettings({ ui: { lastTab: p } }, 'select-platform');
+    };
+
+    const tabButtons = Array.from(refs.platformTabs?.querySelectorAll('[data-select-platform]') || []);
+    tabButtons.forEach((btn) => {
         btn.addEventListener('click', () => {
-            const p = btn.getAttribute('data-select-platform');
-            if (p !== 'openedu' && p !== 'moodle') return;
-            selectedPlatform = p;
-            renderPlatformList();
-            updateModeVisibility();
-            void patchSettings({ ui: { lastTab: p } }, 'select-platform');
+            selectPlatformTab(btn.getAttribute('data-select-platform'), false);
+        });
+        btn.addEventListener('keydown', (event) => {
+            if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+                event.preventDefault();
+                const next = selectedPlatform === 'openedu' ? 'moodle' : 'openedu';
+                selectPlatformTab(next, true);
+            } else if (event.key === 'Home') {
+                event.preventDefault();
+                selectPlatformTab('openedu', true);
+            } else if (event.key === 'End') {
+                event.preventDefault();
+                selectPlatformTab('moodle', true);
+            }
         });
     });
 
@@ -1213,6 +1249,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         const resp = await sendToTab(detectedTab.tabId, { type: 'MOODUSH_SHOW_STICK' });
         if (!resp || resp.ok !== true) {
             showSaveStatus('Не удалось показать на этой вкладке', true);
+        } else {
+            detectedTab.hidden = false;
+            renderCurrentSiteBanner();
         }
     });
 
@@ -1522,10 +1561,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         const val = refs.openeduMode.value;
         updateModeVisibility();
         void patchSettings({ openedu: { mode: val } }, 'openedu-mode');
-    });
-    refs.openeduCollapsedMode?.addEventListener('change', () => {
-        const val = refs.openeduCollapsedMode.value === 'hidden' ? 'hidden' : 'strip';
-        void patchSettings({ openedu: { collapsedMode: val } }, 'openedu-collapsed-mode');
     });
     refs.openeduAutoAccuracy?.addEventListener('change', () => {
         const val = refs.openeduAutoAccuracy.value;

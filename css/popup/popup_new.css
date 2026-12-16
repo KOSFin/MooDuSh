@@ -516,6 +516,24 @@ input[type="checkbox"] {
     overflow-wrap: anywhere;
 }
 
+/* Contextual bar shown ONLY when active tab confirms stick is hidden */
+.hidden-stick-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 18px;
+    border-top: 1px solid var(--line);
+    background-color: var(--wash);
+    font-size: 12.5px;
+    color: var(--ink);
+}
+
+.hidden-stick-strip__label {
+    font-weight: 500;
+    color: var(--ink);
+}
+
 /* Hairline blocks */
 .block {
     border-top: 1px solid var(--line);
@@ -583,7 +601,7 @@ input[type="checkbox"] {
     outline: none;
 }
 
-/* Platform Rows with Independent Toggles — exact vertical alignment on one center axis */
+/* Platform Rows with Independent Toggles — exact 0.00px vertical center alignment */
 .platform-list {
     display: flex;
     flex-direction: column;
@@ -596,48 +614,113 @@ input[type="checkbox"] {
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    min-height: 38px;
+    height: 36px;
     padding: 0;
-}
-
-.platform-row[data-selected="true"]::before {
-    content: "";
-    position: absolute;
-    left: -10px;
-    top: 50%;
-    transform: translateY(-50%);
-    height: 20px;
-    width: 2px;
-    border-radius: 2px;
-    background-color: var(--accent);
 }
 
 .platform-select {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 10px;
+    justify-content: flex-start;
+    gap: 8px;
     flex: 1;
     min-width: 0;
-    min-height: 38px;
+    height: 36px;
     padding: 0;
     text-align: left;
     background-color: transparent;
 }
 
-.platform-select:hover .platform-name {
-    color: var(--accent);
-}
-
 .platform-name {
+    display: inline-flex;
+    align-items: center;
     font-size: 14px;
-    line-height: 1.3;
+    line-height: 20px;
     font-weight: 500;
     color: var(--ink);
 }
 
-.platform-row[data-selected="true"] .platform-name {
+.platform-open-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: 999px;
+    background-color: var(--wash);
+    color: var(--accent);
+    font-size: 11px;
     font-weight: 600;
+    line-height: 1;
+    white-space: nowrap;
+}
+
+/* Explicit Segmented Tabs for Platform Settings (OpenEdu | Moodle) */
+.platform-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 3px;
+    margin-bottom: 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    background-color: var(--surface-subtle);
+}
+
+.platform-tab {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 30px;
+    padding: 0 10px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-xs);
+    background-color: transparent;
+    color: var(--sub);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.platform-tab:hover:not([aria-selected="true"]) {
+    background-color: var(--hover);
+    color: var(--ink);
+}
+
+.platform-tab[aria-selected="true"] {
+    background-color: var(--surface);
+    color: var(--ink);
+    border-color: var(--control);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(23, 35, 42, 0.08);
+}
+
+html[data-resolved-theme="dark"] .platform-tab[aria-selected="true"] {
+    background-color: var(--hover);
+    border-color: var(--accent);
+    color: var(--ink);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+}
+
+.platform-tab:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
+.tabpanel {
+    display: block;
+}
+
+.platform-disabled-note {
+    font-size: 12px;
+    line-height: 1.35;
+    color: var(--sub);
+    background-color: var(--surface-subtle);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-xs);
+    padding: 6px 9px;
+    margin-bottom: 8px;
 }
 
 /* Accessible role="switch" toggle */
