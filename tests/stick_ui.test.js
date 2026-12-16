@@ -241,7 +241,7 @@ test('Explicit state machine covers all 11 states including 422 details, 429 cou
             cachedAt: new Date('2026-12-10T18:30:00Z')
         });
         assert.equal(banner.getAttribute('data-state'), 'offline-with-cache');
-        assert.ok(meta.textContent.includes('локальный кэш'));
+        assert.ok(meta.textContent.toLowerCase().includes('локальный кэш'));
         assert.ok(meta.textContent.includes('2026'));
         sr.querySelector('[data-testid="state-action-refresh-offline-with-cache"]').click();
         assert.equal(refreshed, 1);
@@ -288,17 +288,17 @@ test('Keyed rendering preserves open popover, focused control, filter, search, a
         showMoreBtn.click();
         assert.equal(q2Card.querySelectorAll('.ms-answer').length, 9);
 
-        // Background sync pushes updated counts for same questions
+        // Background sync pushes updated text for same questions
         const updated = sampleQuestions();
-        updated[0].answers[0].count = 99;
+        updated[0].answers[0].text = 'Принцип фальсифицируемости научных теорий (обновлено)';
         ui.setQuestions(updated);
 
-        // Verify popover stayed open, same DOM button node kept focus, count updated in place!
+        // Verify popover stayed open, same DOM button node kept focus, text updated in place!
         assert.equal(popover.getAttribute('data-open'), 'true');
         const popoverApplyBtnAfter = popover.querySelector('[data-answer-id="a-1"] [data-testid="apply-answer-btn"]');
         assert.equal(popoverApplyBtnAfter, popoverApplyBtn, 'DOM node identity preserved by keyed update');
         assert.equal(sr.activeElement, popoverApplyBtn, 'keyboard focus not lost on rerender');
-        assert.ok(popover.querySelector('[data-answer-id="a-1"] .ms-answer__count').textContent.includes('99 подтв.'));
+        assert.ok(popover.querySelector('[data-answer-id="a-1"] .ms-answer__text').textContent.includes('(обновлено)'));
 
         // Filter, search, scrollTop, and expanded 9-answer list preserved
         assert.equal(sr.querySelector('[data-filter="answered"]').getAttribute('aria-pressed'), 'true');
@@ -360,7 +360,7 @@ test('Apply All Verified button and Popover "Показать все N вари�
     }
 });
 
-test('Expandable long answers avoid permanent ellipsis truncation & source badges are distinct', () => {
+test('Expandable long answers avoid permanent ellipsis truncation & quiet source labels are distinct', () => {
     const { document } = createDomEnv();
     const ui = createMoodushStickUI({ document, initialOpen: true });
 
@@ -368,15 +368,14 @@ test('Expandable long answers avoid permanent ellipsis truncation & source badge
         ui.setQuestions(sampleQuestions());
         const sr = ui.getShadowRoot();
 
-        // Check source badges
-        const q1Badges = Array.from(sr.querySelectorAll('[data-question-id="q-1"] .ms-answer .ms-badge'))
-            .map((el) => el.textContent);
-        assert.ok(q1Badges.includes('Проверено'));
-        assert.ok(q1Badges.includes('Неверный'));
-        assert.ok(q1Badges.includes('Выбирали'));
+        // Check quiet source labels in v3.3.0
+        const q1Meta = Array.from(sr.querySelectorAll('[data-question-id="q-1"] .ms-answer [data-testid="answer-meta"]'))
+            .map((el) => el.textContent.trim());
+        assert.ok(q1Meta.includes('неверный'));
+        assert.ok(q1Meta.includes('не проверено'));
 
-        const q2SimilarBadge = sr.querySelector('[data-question-id="q-2"] [data-answer-id="b-1"] .ms-badge');
-        assert.equal(q2SimilarBadge.textContent, 'Похожий вопрос (92%)');
+        const q2SimilarMeta = sr.querySelector('[data-question-id="q-2"] [data-answer-id="b-1"] [data-testid="answer-meta"]');
+        assert.equal(q2SimilarMeta.textContent.trim(), 'похожий · 92%');
 
         // Expand long answer text
         const longTextEl = sr.querySelector('[data-question-id="q-2"] [data-answer-id="b-1"] .ms-answer__text');
@@ -445,44 +444,8 @@ test('Portal overlay popover flip/shift positioning handles bottom/right viewpor
     }
 });
 
-test('Accessibility: Escape closes popover then panel with focus return, and outside pointerdown closes popover', () => {
+test('Accessibility: single Escape hides panel, popover, edge strip and inline triggers (second Escape does not reopen), outside pointerdown closes popover', () => {
     const { document, window } = createDomEnv();
-    const ui = createMoodushStickUI({ document, initialOpen: true });
-
-    try {
-        ui.setQuestions(sampleQuestions());
-        const sr = ui.getShadowRoot();
-        const anchor = document.getElementById('q1-anchor');
-        const trigger = ui.mountInlineTrigger(anchor, 'q-1');
-
-        // Open popover via inline trigger
-        trigger.button.click();
-        assert.equal(ui.getState().openPopoverQuestionId, 'q-1');
-
-        // Escape closes popover first (panel stays open) and returns focus to trigger button
-        document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-        assert.equal(ui.getState().openPopoverQuestionId, null);
-        assert.equal(ui.getState().isOpen, true);
-        assert.equal(trigger.shadowRoot.activeElement, trigger.button);
-
-        // Second Escape closes panel and returns focus to floating toggle
-        document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-        assert.equal(ui.getState().isOpen, false);
-        assert.equal(sr.activeElement, sr.querySelector('[data-testid="stick-toggle"]'));
-
-        // Re-open popover and click outside to close
-        trigger.button.click();
-        assert.equal(ui.getState().openPopoverQuestionId, 'q-1');
-        const outsideEl = document.getElementById('q2-anchor');
-        outsideEl.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true, composed: true }));
-        assert.equal(ui.getState().openPopoverQuestionId, null);
-    } finally {
-        ui.destroy();
-    }
-});
-
-test('Collapse panel vs Hide wands visibility separation, persistent restore pill, and public registry', () => {
-    const { document } = createDomEnv();
     const visibilityEvents = [];
     const ui = createMoodushStickUI({
         document,
@@ -491,27 +454,72 @@ test('Collapse panel vs Hide wands visibility separation, persistent restore pil
     });
 
     try {
+        ui.setQuestions(sampleQuestions());
         const sr = ui.getShadowRoot();
         const anchor = document.getElementById('q1-anchor');
         const trigger = ui.mountInlineTrigger(anchor, 'q-1');
 
-        // 1. Collapse panel only: toggle & inline trigger stay visible
+        // Open popover via inline trigger and close via outside pointerdown
+        trigger.button.click();
+        assert.equal(ui.getState().openPopoverQuestionId, 'q-1');
+        const outsideEl = document.getElementById('q2-anchor');
+        outsideEl.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true, composed: true }));
+        assert.equal(ui.getState().openPopoverQuestionId, null);
+
+        // Re-open popover and press Escape once -> hides EVERYTHING (popover, panel, edge strip, triggers)
+        trigger.button.click();
+        assert.equal(ui.getState().openPopoverQuestionId, 'q-1');
+        document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.equal(ui.getState().openPopoverQuestionId, null);
+        assert.equal(ui.getState().isOpen, false);
+        assert.equal(ui.isHidden(), true);
+        assert.equal(sr.querySelector('[data-testid="stick-toggle"]').getAttribute('data-hidden'), 'true');
+        assert.equal(trigger.button.getAttribute('data-hidden'), 'true');
+        assert.deepEqual(visibilityEvents, [true]);
+
+        // Second Escape MUST NOT reopen anything
+        document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.equal(ui.isHidden(), true);
+        assert.equal(ui.getState().isOpen, false);
+        assert.deepEqual(visibilityEvents, [true]);
+    } finally {
+        ui.destroy();
+    }
+});
+
+test('Collapse panel to stealth edge strip vs hidden mode, optional restore pill, and public registry', () => {
+    const { document } = createDomEnv();
+    const visibilityEvents = [];
+    const ui = createMoodushStickUI({
+        document,
+        initialOpen: true,
+        showRestorePill: true,
+        onToggleWandsVisibility: (hidden) => visibilityEvents.push(hidden)
+    });
+
+    try {
+        const sr = ui.getShadowRoot();
+        const anchor = document.getElementById('q1-anchor');
+        const trigger = ui.mountInlineTrigger(anchor, 'q-1');
+
+        // 1. Collapse panel in default 'strip' mode: panel closes, 3-4px edge strip & inline trigger stay visible
         sr.querySelector('[data-testid="collapse-panel-btn"]').click();
         assert.equal(ui.getState().isOpen, false);
         assert.equal(ui.isHidden(), false);
         assert.equal(sr.querySelector('[data-testid="stick-toggle"]').getAttribute('data-hidden'), 'false');
         assert.equal(trigger.button.getAttribute('data-hidden'), 'false');
 
-        // 2. Open panel and click "Hide wands"
+        // 2. Open panel and switch collapsedMode to 'hidden' -> collapse hides everything
         ui.openPanel();
-        sr.querySelector('[data-testid="hide-wands-btn"]').click();
+        ui.setCollapsedMode('hidden');
+        sr.querySelector('[data-testid="collapse-panel-btn"]').click();
         assert.equal(ui.isHidden(), true);
         assert.deepEqual(visibilityEvents, [true]);
         assert.equal(sr.querySelector('[data-testid="stick-toggle"]').getAttribute('data-hidden'), 'true');
         assert.equal(trigger.button.getAttribute('data-hidden'), 'true');
         assert.equal(sr.querySelector('[data-testid="restore-wands-pill"]').getAttribute('data-visible'), 'true');
 
-        // 3. Click persistent restore pill to bring everything back
+        // 3. Click restore pill to bring everything back
         sr.querySelector('[data-testid="restore-wands-pill"]').click();
         assert.equal(ui.isHidden(), false);
         assert.deepEqual(visibilityEvents, [true, false]);
@@ -530,7 +538,7 @@ test('Collapse panel vs Hide wands visibility separation, persistent restore pil
     }
 });
 
-test('Theme switching (auto | light | dark) syncs root host and inline triggers', () => {
+test('Theme switching (auto | light | dark) syncs root host, color-scheme, and inline triggers', () => {
     const { document } = createDomEnv({ prefersDark: true });
     const themeChanges = [];
     const ui = createMoodushStickUI({
@@ -553,11 +561,10 @@ test('Theme switching (auto | light | dark) syncs root host and inline triggers'
         assert.equal(ui.getRootHost().getAttribute('data-resolved-theme'), 'light');
         assert.equal(trigger.host.getAttribute('data-resolved-theme'), 'light');
 
-        // Toggle button cycles light -> dark -> auto
-        const themeBtn = ui.getShadowRoot().querySelector('[data-testid="theme-toggle-btn"]');
-        themeBtn.click();
+        ui.setTheme('dark');
         assert.equal(ui.getTheme().preference, 'dark');
-        themeBtn.click();
+        assert.equal(ui.getRootHost().getAttribute('data-resolved-theme'), 'dark');
+        ui.setTheme('auto');
         assert.equal(ui.getTheme().preference, 'auto');
         assert.equal(themeChanges.length, 3);
     } finally {
@@ -565,7 +572,7 @@ test('Theme switching (auto | light | dark) syncs root host and inline triggers'
     }
 });
 
-test('Per-answer Apply displays replace/add mode, "Заполнено X из Y" result, and Undo callback', async () => {
+test('Direct-click answer row applies immediately, displays "Заполнено X из Y", and supports Undo callback', async () => {
     const { document } = createDomEnv();
     const applied = [];
     const undone = [];
@@ -586,19 +593,15 @@ test('Per-answer Apply displays replace/add mode, "Заполнено X из Y" 
         ui.setQuestions(sampleQuestions());
         const sr = ui.getShadowRoot();
         const row = sr.querySelector('[data-question-id="q-1"] [data-answer-id="a-1"]');
+        const rowBtn = row.querySelector('[data-testid="apply-answer-btn"]');
 
-        // Mode indicator explicitly warns about replacing existing answer
-        assert.ok(row.querySelector('.ms-answer__mode').textContent.includes('Заменит'));
-        assert.equal(row.querySelector('[data-testid="apply-answer-btn"]').textContent, 'Заменить');
-
-        // Click apply and await async resolution
-        row.querySelector('[data-testid="apply-answer-btn"]').click();
+        // Direct click on answer row applies immediately
+        rowBtn.click();
         await new Promise((r) => setTimeout(r, 15));
 
         assert.equal(applied.length, 1);
-        const resultEl = row.querySelector('[data-testid="apply-result"]');
-        assert.equal(resultEl.textContent, 'Заполнено 2 из 3');
-        assert.equal(resultEl.getAttribute('data-status'), 'partial');
+        const metaEl = row.querySelector('[data-testid="answer-meta"]');
+        assert.equal(metaEl.textContent, 'Заполнено 2 из 3');
 
         const undoBtn = row.querySelector('[data-testid="undo-answer-btn"]');
         assert.notEqual(undoBtn.style.display, 'none');
@@ -606,14 +609,13 @@ test('Per-answer Apply displays replace/add mode, "Заполнено X из Y" 
         undoBtn.click();
         assert.equal(undone.length, 1);
         assert.equal(undone[0].result.undoToken, 'tok-1');
-        assert.equal(resultEl.textContent, 'Отменено');
-        assert.equal(resultEl.getAttribute('data-status'), 'undone');
+        assert.equal(metaEl.textContent, 'Отменено');
     } finally {
         ui.destroy();
     }
 });
 
-test('Top sticky Apply All bar shows Применить всё (N) / Применить подбор (N), live busy state, honest partial/full totals, and marks applied rows', async () => {
+test('Header Apply All strictly applies verified answers only, shows live busy state, honest partial/full totals, and marks applied rows', async () => {
     const { document } = createDomEnv();
     let resolveBatch = null;
     const calls = [];
@@ -666,25 +668,12 @@ test('Top sticky Apply All bar shows Применить всё (N) / Приме�
         ui.setState(STATES.READY);
 
         const panel = sr.querySelector('[data-testid="stick-panel"]');
-        const actionBar = sr.querySelector('[data-testid="apply-all-bar"]');
-        const body = sr.querySelector('[data-testid="stick-body"]');
-        assert.ok(actionBar, 'top action bar exists');
-        assert.ok(
-            Boolean(actionBar.compareDocumentPosition(body) & document.DOCUMENT_POSITION_FOLLOWING),
-            'Apply All bar must appear ABOVE scrollable cards body'
-        );
-
         const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
         assert.equal(applyAllBtn.textContent, 'Применить всё (3)');
         assert.equal(applyAllBtn.disabled, false);
 
         // Zero bare "Добавить" labels anywhere in rendered UI
         assert.ok(!panel.textContent.includes('Добавить'), 'must not render unclear "Добавить" label');
-
-        // Verify per-type clear labels before apply
-        assert.equal(sr.querySelector('[data-question-id="q-single"] [data-answer-id="a1"] [data-testid="apply-answer-btn"]').textContent, 'Применить');
-        assert.equal(sr.querySelector('[data-question-id="q-multi"] [data-answer-id="m1"] [data-testid="apply-answer-btn"]').textContent, 'Выбрать');
-        assert.equal(sr.querySelector('[data-question-id="q-table"] [data-answer-id="t1"] [data-testid="apply-answer-btn"]').textContent, 'Подставить');
 
         // Click Apply All -> live busy state
         applyAllBtn.click();
@@ -694,7 +683,7 @@ test('Top sticky Apply All bar shows Применить всё (N) / Приме�
         assert.equal(applyAllBtn.disabled, true);
         assert.equal(applyAllBtn.textContent, 'Применяю…');
 
-        // Resolve with partial failure (2 applied, 1 failed) -> honest status
+        // Resolve with partial failure (2 applied, 1 failed) -> honest status in role="status" footer
         resolveBatch({
             ok: false,
             appliedCount: 2,
@@ -711,18 +700,18 @@ test('Top sticky Apply All bar shows Применить всё (N) / Приме�
         assert.equal(applyAllBtn.disabled, false);
         assert.equal(applyAllBtn.textContent, 'Применить всё (3)');
         const statusEl = sr.querySelector('[data-testid="apply-all-status"]');
-        assert.equal(statusEl.textContent, 'Применено 2 из 3 (ошибки: 1)');
+        assert.equal(statusEl.textContent, 'Вставлено 2 из 3 (ошибки: 1)');
         assert.equal(statusEl.getAttribute('data-status'), 'partial');
 
-        // Applied buttons reflect ✓ Применено / ✓ Выбрано while staying clickable
-        const singleBtn = sr.querySelector('[data-question-id="q-single"] [data-answer-id="a1"] [data-testid="apply-answer-btn"]');
-        const multiBtn = sr.querySelector('[data-question-id="q-multi"] [data-answer-id="m1"] [data-testid="apply-answer-btn"]');
-        assert.equal(singleBtn.textContent, '✓ Применено');
-        assert.equal(singleBtn.disabled, false);
-        assert.equal(multiBtn.textContent, '✓ Выбрано');
-        assert.equal(multiBtn.disabled, false);
+        // Applied rows reflect "Вставлено" while staying clickable
+        const singleRow = sr.querySelector('[data-question-id="q-single"] [data-answer-id="a1"] [data-testid="apply-answer-btn"]');
+        const multiRow = sr.querySelector('[data-question-id="q-multi"] [data-answer-id="m1"] [data-testid="apply-answer-btn"]');
+        assert.equal(singleRow.getAttribute('data-applied'), 'true');
+        assert.ok(singleRow.textContent.includes('Вставлено'));
+        assert.equal(singleRow.disabled, false);
+        assert.equal(multiRow.getAttribute('data-applied'), 'true');
 
-        // When 0 verified answers exist, secondary "Применить подбор (N)" appears
+        // When 0 verified answers exist (only fallback/similar), Apply All MUST stay disabled!
         ui.setQuestions([
             {
                 id: 'q-fb',
@@ -731,15 +720,14 @@ test('Top sticky Apply All bar shows Применить всё (N) / Приме�
                 answers: [{ id: 'f1', text: 'Популярный вариант', source: 'fallback', count: 4 }]
             }
         ]);
-        assert.equal(applyAllBtn.disabled, false);
-        assert.equal(applyAllBtn.getAttribute('data-apply-mode'), 'suggested');
-        assert.equal(applyAllBtn.textContent, 'Применить подбор (1)');
+        assert.equal(applyAllBtn.disabled, true);
+        assert.equal(applyAllBtn.textContent, 'Применить всё (0)');
     } finally {
         ui.destroy();
     }
 });
 
-test('Per-question group button renders Применить все верные (N) on multi-answer card/popover and Применить ответ on single popover', async () => {
+test('Per-question group button renders Все верные (N) on multi-answer card and popover', async () => {
     const { document } = createDomEnv();
     const questionCalls = [];
 
@@ -779,18 +767,18 @@ test('Per-question group button renders Применить все верные (
 
         const sr = ui.getShadowRoot();
 
-        // Multi-answer card has group button Применить все верные (3)
+        // Multi-answer card has compact inline group button Все верные (3)
         const cardBtn = sr.querySelector('[data-question-id="q-2"] [data-testid="card-apply-question-btn"]');
         assert.ok(cardBtn);
-        assert.equal(cardBtn.textContent, 'Применить все верные (3)');
+        assert.equal(cardBtn.textContent, 'Все верные (3)');
 
-        // Open popover for q-2 -> top button is Применить все верные (3)
+        // Open popover for q-2 -> top button is Все верные (3)
         const anchor2 = document.getElementById('q2-anchor');
         ui.mountInlineTrigger(anchor2, 'q-2');
         ui.openPopover('q-2', anchor2);
 
         const popBtn = sr.querySelector('[data-testid="popover-apply-question-btn"]');
-        assert.equal(popBtn.textContent, 'Применить все верные (3)');
+        assert.equal(popBtn.textContent, 'Все верные (3)');
         popBtn.click();
         await new Promise((r) => setTimeout(r, 15));
 
@@ -798,20 +786,14 @@ test('Per-question group button renders Применить все верные (
         assert.equal(questionCalls[0].questionId, 'q-2');
         assert.equal(questionCalls[0].mode, 'set-all');
         assert.equal(questionCalls[0].normalizedAnswers.length, 3);
-        assert.equal(popBtn.textContent, '✓ Применено (3)');
-        assert.equal(cardBtn.textContent, '✓ Применено (3)');
-
-        // Open popover for single-answer q-1 -> top button is Применить ответ
-        const anchor1 = document.getElementById('q1-anchor');
-        ui.mountInlineTrigger(anchor1, 'q-1');
-        ui.openPopover('q-1', anchor1);
-        assert.equal(popBtn.textContent, 'Применить ответ');
+        assert.equal(popBtn.textContent, '✓ Вставлено (3)');
+        assert.equal(cardBtn.textContent, '✓ Вставлено (3)');
     } finally {
         ui.destroy();
     }
 });
 
-test('MoodushStickUI excludes known incorrect answers from Применить подбор (N) and group apply while keeping manual Выбрать всё равно', () => {
+test('MoodushStickUI excludes fallback and incorrect answers from Apply All while keeping deliberate manual click on incorrect row', () => {
     const { document } = createDomEnv();
     const applyAllCalls = [];
     const applyAnswerCalls = [];
@@ -851,9 +833,9 @@ test('MoodushStickUI excludes known incorrect answers from Применить п
         applyAllBtn.click();
         assert.equal(applyAllCalls.length, 0);
 
-        const dangerBtn = sr.querySelector('[data-question-id="q-inc-overlap"] [data-source="incorrect"] [data-testid="apply-answer-btn"]');
-        assert.equal(dangerBtn.textContent, 'Выбрать всё равно');
-        dangerBtn.click();
+        const dangerRow = sr.querySelector('[data-question-id="q-inc-overlap"] [data-source="incorrect"] [data-testid="apply-answer-btn"]');
+        assert.ok(dangerRow.textContent.includes('неверный'));
+        dangerRow.click();
         assert.equal(applyAnswerCalls.length, 1);
     } finally {
         ui.destroy();
@@ -873,7 +855,6 @@ test('Hardening: background setQuestions during async onApplyQuestion preserves 
         onApplyAnswer: () => ({ ok: true, appliedCount: 1, totalCount: 1 }),
         onApplyQuestion: () => {
             questionCalls += 1;
-            // Attempt synchronous re-entry via DOM click
             ui.getShadowRoot().querySelector('[data-question-id="q-live"] [data-testid="card-apply-question-btn"]').click();
             return new Promise((resolve) => {
                 resolveQuestionApply = resolve;
@@ -881,7 +862,6 @@ test('Hardening: background setQuestions during async onApplyQuestion preserves 
         },
         onApplyAll: () => {
             applyAllCalls += 1;
-            // Attempt synchronous re-entry via DOM click
             ui.getShadowRoot().querySelector('[data-testid="apply-all-btn"]').click();
             return { ok: true, appliedCount: 1, totalCount: 1, failedCount: 0 };
         }
@@ -908,7 +888,7 @@ test('Hardening: background setQuestions during async onApplyQuestion preserves 
         assert.equal(questionCalls, 1, 'synchronous re-entry inside onApplyQuestion must be blocked');
         assert.equal(cardBtn.textContent, 'Применяю…');
 
-        // Background sync updates prompt and counts while Promise is still pending
+        // Background sync updates prompt and text while Promise is still pending
         ui.setQuestions([
             {
                 id: 'q-live',
@@ -917,22 +897,20 @@ test('Hardening: background setQuestions during async onApplyQuestion preserves 
                 allowsMultipleAnswers: true,
                 prompt: 'Обновлённый текст вопроса из фонового sync',
                 answers: [
-                    { id: 'v1', text: 'Ответ 1', source: 'verified', count: 99 },
+                    { id: 'v1', text: 'Ответ 1 (свежий)', source: 'verified', count: 99 },
                     { id: 'v2', text: 'Ответ 2', source: 'verified', count: 88 }
                 ]
             }
         ]);
 
-        // Now resolve onApplyQuestion -> must NOT roll back prompt or counts to old snapshot!
         resolveQuestionApply({ ok: true, appliedCount: 2, totalCount: 2 });
         await new Promise((r) => setTimeout(r, 15));
 
         const card = sr.querySelector('[data-question-id="q-live"]');
         assert.equal(card.querySelector('.ms-card__prompt').textContent, 'Обновлённый текст вопроса из фонового sync');
-        assert.ok(card.querySelector('[data-answer-id="v1"] .ms-answer__count').textContent.includes('99 подтв.'));
-        assert.equal(cardBtn.textContent, '✓ Применено (2)');
+        assert.equal(card.querySelector('[data-answer-id="v1"] .ms-answer__text').textContent, 'Ответ 1 (свежий)');
+        assert.equal(cardBtn.textContent, '✓ Вставлено (2)');
 
-        // Verify synchronous re-entry guard on Apply All too
         sr.querySelector('[data-testid="apply-all-btn"]').click();
         assert.equal(applyAllCalls, 1, 'synchronous re-entry inside onApplyAll must be blocked');
     } finally {

@@ -1,215 +1,388 @@
 <!DOCTYPE html>
-<html lang="ru"><head>
+<html lang="ru" data-theme="auto" data-resolved-theme="light">
+<head>
     <meta charset="UTF-8">
+    <meta name="color-scheme" content="light dark">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MooDuSh</title>
-    <link href="../../css/bootstrap.min.css" rel="stylesheet">
     <link href="../../css/popup/popup_new.css" rel="stylesheet">
 </head>
 <body>
-    <main class="popup-shell">
-        <header class="popup-header">
-            <div class="brand">
-                <img src="../../logo_main.png" alt="MooDuSh" class="logo" id="mainLogo">
-                <div>
-                    <h1>MooDuSh</h1>
-                    <p id="headerStatus">OpenEdu и Moodle</p>
-                </div>
+    <main class="popup-shell" id="popupShell">
+        <header class="brand-bar" id="mainBrandBar">
+            <div class="brand-left">
+                <img src="../../logo_main.png" alt="" width="22" height="22" class="brand-logo" id="mainLogo">
+                <h1 class="brand-title" translate="no">MooDuSh</h1>
             </div>
-            <div class="header-actions">
-                <a href="#" id="telegramChannelLink" class="icon-btn telegram-btn" target="_blank" rel="noopener" title="Telegram-канал MooDuSh" aria-label="Telegram-канал MooDuSh">
-                    <img src="../../icons/telegram.png" alt="">
+            <div class="brand-right">
+                <a href="#" id="telegramChannelLink" class="icon-link hidden" target="_blank" rel="noopener noreferrer" title="Telegram-канал MooDuSh" aria-label="Telegram-канал MooDuSh">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 5 2 12.5l7 2.5 2.5 6.5 3.5-4 4.5 3.5L21 5Z"/><path d="m9 15 12-10"/></svg>
                 </a>
-                <button type="button" id="openSetupBtn" class="icon-btn" title="Как получить токен?" aria-label="Как получить токен?">Токен?</button>
-                <div class="version-pill" id="versionPill">v...</div>
+                <label class="theme-picker">
+                    <span class="sr-only">Тема оформления</span>
+                    <select id="themeSelect" aria-label="Тема оформления">
+                        <option value="auto">Как в системе</option>
+                        <option value="light">Светлая</option>
+                        <option value="dark">Тёмная</option>
+                    </select>
+                </label>
             </div>
         </header>
 
-        <aside id="updateNoticeBanner" class="update-notice hidden" role="status" aria-live="polite" data-testid="popup-update-notice">
-            <div class="update-notice__copy">
-                <strong id="updateNoticeTitle" class="update-notice__title"></strong>
-                <span id="updateNoticeSub" class="update-notice__sub"></span>
-            </div>
-            <div class="update-notice__actions">
-                <a id="updateNoticeLink" class="update-notice__download" href="#" target="_blank" rel="noopener noreferrer">Скачать</a>
-                <button type="button" id="updateNoticeDismiss" class="update-notice__dismiss" aria-label="Скрыть уведомление для этой версии" title="Скрыть уведомление для этой версии">×</button>
-            </div>
-        </aside>
-
-        <section id="privacyScreen" class="screen">
-            <div class="screen-copy">
-                <span class="screen-kicker">Первый запуск</span>
-                <h2>Нужно принять политику данных</h2>
-                <p>Согласие открывается на отдельной странице расширения. После принятия вернитесь сюда и продолжите настройку.</p>
-            </div>
-            <div class="screen-actions">
-                <button type="button" id="openPrivacyBtn" class="btn btn-dark w-100">Открыть политику</button>
-                <button type="button" id="refreshPrivacyBtn" class="btn btn-outline-dark w-100">Я уже принял</button>
+        <!-- Privacy consent screen -->
+        <section id="privacyScreen" class="screen hidden" aria-label="Согласие на обработку данных">
+            <div class="section-pad">
+                <h2 class="screen-title">Примите политику данных</h2>
+                <p class="hint">Согласие открывается на отдельной странице расширения. После принятия вернитесь сюда и продолжите настройку.</p>
+                <div class="btn-stack">
+                    <button type="button" id="openPrivacyBtn" class="btn btn-primary">Открыть политику</button>
+                    <button type="button" id="refreshPrivacyBtn" class="btn btn-outline">Я уже принял</button>
+                </div>
             </div>
         </section>
 
-        <section id="setupScreen" class="screen hidden">
-            <div class="screen-copy">
-                <span class="screen-kicker">Подключение</span>
-                <h2>Подключите OpenEdu</h2>
-                <ol id="setupDescription" class="setup-steps"><li><span class="step-num">1.</span><span>Откройте бота @paramext_bot в Telegram.</span></li><li><span class="step-num">2.</span><span>Нажмите /start и скопируйте ваш личный токен.</span></li><li><span class="step-num">3.</span><span>Вставьте токен ниже и нажмите «Подключить».</span></li></ol>
+        <!-- Screen 1: Onboarding / Token Connect / Replace Token -->
+        <section id="setupScreen" class="screen hidden" aria-label="Подключение OpenEdu">
+            <div class="sub-header hidden" id="setupSubHeader">
+                <button type="button" id="setupBackBtn" class="back-btn" aria-label="Назад">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                </button>
+                <h2 id="setupTitle" class="sub-title">Подключить OpenEdu</h2>
             </div>
-            <a id="botLink" href="https://t.me/paramext_bot" target="_blank" rel="noopener noreferrer" class="bot-link btn btn-outline-dark w-100">Открыть @paramext_bot</a>
-            <label class="field">
-                <span>Личный токен</span>
-                <input type="password" id="backendApiToken" placeholder="Вставьте токен из @paramext_bot">
-            </label>
-            
-            
-            
-            
-            
-            <div class="screen-actions">
-                <button type="button" id="setupBackBtn" class="btn btn-outline-secondary w-100 hidden">Назад</button>
-                <button type="button" id="setupContinueBtn" class="btn btn-dark w-100">Подключить</button>
-                <button type="button" id="setupMoodleOnlyBtn" class="btn btn-outline-dark w-100">Мне нужен только Moodle (без токена)</button>
+            <div class="section-pad">
+                <h2 id="setupOnboardingTitle" class="screen-title">Подключить OpenEdu</h2>
+                <ol id="setupDescription" class="setup-steps">
+                    <li>Откройте <a id="botLink" href="https://t.me/paramext_bot" target="_blank" rel="noopener noreferrer" translate="no">@paramext_bot</a> в Telegram.</li>
+                    <li>Отправьте <strong>/start</strong> и скопируйте токен из ответа бота.</li>
+                    <li>Вставьте токен в поле ниже.</li>
+                </ol>
+                <label class="field-stack" for="backendApiToken">
+                    <span class="field-label">Личный токен</span>
+                    <input type="password" id="backendApiToken" name="openedu_token" autocomplete="off" spellcheck="false" placeholder="Токен из Telegram…">
+                </label>
+                <p id="setupError" class="field-error hidden" role="alert"></p>
+                <p id="setupMoodleHint" class="hint">Для Moodle токен не нужен.</p>
+                <div class="setup-actions">
+                    <button type="button" id="setupMoodleOnlyBtn" class="btn btn-ghost">Мне нужен только Moodle (без токена)</button>
+                    <button type="button" id="setupContinueBtn" class="btn btn-primary">Подключить</button>
+                </div>
             </div>
         </section>
 
-        <section id="appScreen" class="app-screen hidden">
-            <nav class="tabs" aria-label="Разделы расширения">
-                <button type="button" class="tab active" data-tab="openedu">OpenEdu</button>
-                <button type="button" class="tab" data-tab="moodle">Moodle</button>
-                <button type="button" class="tab" data-tab="stats">Статистика</button>
-                
-            </nav>
+        <!-- Main Screen -->
+        <section id="appScreen" class="screen hidden" aria-label="Главный экран">
+            <div class="site-banner" id="currentSiteBlock">
+                <div class="site-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/><path d="M7 6.5h.01"/></svg>
+                </div>
+                <div class="site-copy">
+                    <p id="currentSiteCaption" class="site-caption">Сейчас открыта страница</p>
+                    <h2 id="currentSiteTitle" class="site-title">На этой странице расширение не работает</h2>
+                </div>
+                <button type="button" id="showStickBtn" class="text-btn hidden">Показать</button>
+            </div>
 
-            <section id="openeduSettings" class="panel tab-panel">
-                <div class="panel-head">
-                    <h2>OpenEdu</h2>
-                    <button type="button" id="platformOpenedu" class="platform-btn active">Активно</button>
+            <div class="block">
+                <div class="group-head">
+                    <h3 class="group-title">Поддерживаемые платформы</h3>
+                    <span id="saveStatus" class="save-status" role="status" aria-live="polite"></span>
                 </div>
-                <div class="segmented" role="radiogroup" aria-label="Режим OpenEdu">
-                    <label><input type="radio" name="openeduMode" value="stick"><span>Палочка</span></label>
-                    <label><input type="radio" name="openeduMode" value="assist"><span>Авто-вставка</span></label>
-                    <label><input type="radio" name="openeduMode" value="autoSolve"><span>Авто-прохождение</span></label>
+                <label id="platformSearchWrap" class="search-field hidden">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                    <input type="search" id="platformSearchInput" placeholder="Поиск платформы…" autocomplete="off" aria-label="Найти платформу">
+                </label>
+                <div id="platformList" class="platform-list" role="list">
+                    <div class="platform-row" data-platform="openedu" role="listitem">
+                        <button type="button" class="platform-select" data-select-platform="openedu" aria-current="true">
+                            <span class="platform-name" translate="no">OpenEdu</span>
+                            <span id="openeduTokenBadge" class="platform-meta">Токен подключён</span>
+                        </button>
+                        <button type="button" id="toggleOpenedu" class="switch" role="switch" aria-checked="true" aria-label="Включить OpenEdu"></button>
+                    </div>
+                    <div class="platform-row" data-platform="moodle" role="listitem">
+                        <button type="button" class="platform-select" data-select-platform="moodle" aria-current="false">
+                            <span class="platform-name" translate="no">Moodle</span>
+                            <span id="moodleTokenBadge" class="platform-meta">Без токена</span>
+                        </button>
+                        <button type="button" id="toggleMoodle" class="switch" role="switch" aria-checked="true" aria-label="Включить Moodle"></button>
+                    </div>
                 </div>
-                <div id="openeduStickOptions" class="option-block">
-                    <label class="field">
-                        <span>Горячая клавиша</span>
-                        <input type="text" id="openeduHotkey" class="hotkey-input" readonly="">
-                    </label>
+                <p id="platformSearchEmpty" class="hint hidden">Нет совпадений. Измените запрос.</p>
+            </div>
+
+            <!-- Selected Platform Quick Settings (instant auto-save, no Save button) -->
+            <section id="openeduSettings" class="block" aria-label="Настройки OpenEdu">
+                <h3 class="group-title">На странице теста · OpenEdu</h3>
+                <div class="setting-row">
+                    <label for="openeduMode">Режим</label>
+                    <select id="openeduMode" class="inline-select">
+                        <option value="stick">Палочка</option>
+                        <option value="assist">Авто-вставка</option>
+                        <option value="autoSolve">Авто-прохождение</option>
+                    </select>
                 </div>
-                <div id="openeduAssistOptions" class="option-block hidden">
-                    <label class="check-row"><input type="checkbox" id="openeduAutoUseSimilarAnswers"><span>Использовать похожие вопросы</span></label>
-                    <label class="check-row"><input type="checkbox" id="openeduAutoUseFallbackAnswers"><span>Использовать популярные ответы без подтверждения</span></label>
-                    <label class="check-row"><input type="checkbox" id="openeduAutoCheckAnswers"><span>Нажимать «Проверить», если кнопка доступна</span></label>
-                    <label class="field">
-                        <span>Если ответа нет</span>
-                        <select id="openeduMissingAnswerAction">
+
+                <div id="openeduStickOptions">
+                    <div class="setting-row">
+                        <span>Скрыть палочку</span>
+                        <kbd class="kbd">Esc</kbd>
+                    </div>
+                    <div class="setting-row">
+                        <label for="openeduHotkey">Показать / скрыть</label>
+                        <input type="text" id="openeduHotkey" class="hotkey-input" readonly aria-label="Горячая клавиша OpenEdu">
+                    </div>
+                    <div class="setting-row">
+                        <label for="openeduCollapsedMode">В свёрнутом виде</label>
+                        <select id="openeduCollapsedMode" class="inline-select">
+                            <option value="strip">Полоска</option>
+                            <option value="hidden">Скрыть</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div id="openeduAssistOptions" class="hidden">
+                    <div class="setting-row setting-row--stack">
+                        <label for="openeduAutoAccuracy">Точность ответов</label>
+                        <select id="openeduAutoAccuracy" class="full-select">
+                            <option value="verified_only">Только проверенные здесь</option>
+                            <option value="verified_and_similar">Проверенные + похожие</option>
+                            <option value="allow_fallback">Разрешить популярные без проверки</option>
+                        </select>
+                    </div>
+                    <div class="setting-row">
+                        <label class="check-label"><input type="checkbox" id="openeduAutoCheckAnswers"><span>Нажимать «Проверить»</span></label>
+                    </div>
+                    <div class="setting-row">
+                        <label for="openeduMissingAnswerAction">Если ответа нет</label>
+                        <select id="openeduMissingAnswerAction" class="inline-select">
                             <option value="stop">Остановиться</option>
                             <option value="alert">Показать вопрос</option>
                             <option value="advance">Перейти дальше</option>
                         </select>
-                    </label>
+                    </div>
                 </div>
-                <div id="openeduAutoOptions" class="option-block hidden">
-                    <label class="check-row"><input type="checkbox" id="openeduAutoAdvanceEnabled"><span>Переходить к следующему разделу</span></label>
-                    <label class="check-row dependent" id="requiredCompletionRow"><input type="checkbox" id="openeduRequiredCompletionOnly"><span>Только когда текущий раздел выполнен</span></label>
-                </div>
-                <div class="option-block reminders-block">
-                    <div class="panel-head">
-                        <h3>Напоминания OpenEdu</h3>
-                        <button id="open-reminders" class="btn btn-sm btn-outline-dark" type="button">Задания для ручного решения</button>
+
+                <div id="openeduAutoOptions" class="hidden">
+                    <div class="setting-row">
+                        <label for="openeduAutoAdvancePolicy">Переход к разделу</label>
+                        <select id="openeduAutoAdvancePolicy" class="inline-select">
+                            <option value="off">Не переходить</option>
+                            <option value="after_completion">После выполнения</option>
+                            <option value="always">Всегда</option>
+                        </select>
+                    </div>
+                    <div class="setting-row">
+                        <label for="openeduAutoAdvanceDelaySec">Пауза перехода, сек</label>
+                        <input type="number" id="openeduAutoAdvanceDelaySec" class="num-input" min="0.5" max="60" step="0.1" inputmode="decimal">
                     </div>
                 </div>
             </section>
 
-            <section id="moodleSettings" class="panel tab-panel hidden">
-                <div class="panel-head">
-                    <h2>Moodle</h2>
-                    <button type="button" id="platformMoodle" class="platform-btn">Сделать активным</button>
+            <section id="moodleSettings" class="block hidden" aria-label="Настройки Moodle">
+                <h3 class="group-title">На странице теста · Moodle</h3>
+                <div class="setting-row">
+                    <label for="moodleMode">Режим</label>
+                    <select id="moodleMode" class="inline-select">
+                        <option value="wand">Палочка</option>
+                        <option value="autoInsert">Авто-вставка</option>
+                        <option value="autoSolve">Авто-прохождение</option>
+                    </select>
                 </div>
-                <div class="segmented" role="radiogroup" aria-label="Режим Moodle">
-                    <label><input type="radio" name="moodleMode" value="wand"><span>Палочка</span></label>
-                    <label><input type="radio" name="moodleMode" value="autoInsert"><span>Авто-вставка</span></label>
-                    <label><input type="radio" name="moodleMode" value="autoSolve"><span>Авто-прохождение</span></label>
+                <div id="autoSolveControls" class="setting-row hidden">
+                    <span>Авто-прохождение</span>
+                    <button id="btnMoodleAutoToggle" class="btn btn-sm btn-primary" type="button">Старт</button>
                 </div>
-                <div id="autoSolveControls" class="action-row hidden">
-                    <button id="btnStart" class="btn btn-sm btn-success" type="button">Старт</button>
-                    <button id="btnStop" class="btn btn-sm btn-danger hidden" type="button">Стоп</button>
+                <div class="setting-row">
+                    <label for="wandKey">Клавиша палочки</label>
+                    <input type="text" id="wandKey" class="hotkey-input" readonly aria-label="Клавиша палочки Moodle">
                 </div>
-                <label class="field">
-                    <span>Клавиша палочки</span>
-                    <input type="text" id="wandKey" class="hotkey-input" readonly="">
-                </label>
-                <label class="check-row">
-                    <input type="checkbox" id="moodleAutoInsertOnLoad">
-                    <span>Вставлять ответы после загрузки</span>
-                </label>
-                <label class="field">
-                    <span>Клавиша вставки ответов</span>
-                    <input type="text" id="moodleInsertKey" class="hotkey-input" readonly="">
-                </label>
-                <label class="field">
-                    <span>Текст кнопки далее</span>
-                    <input type="text" id="nextBtnSelector">
-                </label>
-            </section>
-
-            <section id="statsPanel" class="panel tab-panel hidden">
-                <div class="panel-head">
-                    <h2>Статистика</h2>
-                    <button type="button" id="statsRefreshBtn" class="btn btn-sm btn-outline-dark">Обновить</button>
+                <div class="setting-row" id="moodleAutoInsertRow">
+                    <label class="check-label"><input type="checkbox" id="moodleAutoInsertOnLoad"><span>Вставлять ответы при открытии</span></label>
                 </div>
-                <div id="statsGrid" class="stats-grid">
-                    <div><span>Курсы</span><strong id="statCourses">0</strong></div>
-                    <div><span>Тесты</span><strong id="statTests">0</strong></div>
-                    <div><span>Вопросы</span><strong id="statQuestions">0</strong></div>
-                    <div><span>Верно</span><strong id="statCompletions">0</strong></div>
+                <div class="setting-row" id="moodleInsertKeyRow">
+                    <label for="moodleInsertKey">Клавиша вставки</label>
+                    <input type="text" id="moodleInsertKey" class="hotkey-input" readonly aria-label="Клавиша вставки Moodle">
+                </div>
+                <div class="setting-row setting-row--stack hidden" id="moodleNextBtnRow">
+                    <label for="nextBtnSelector">Текст кнопки «Далее»</label>
+                    <input type="text" id="nextBtnSelector" class="text-input" autocomplete="off">
                 </div>
             </section>
 
-            
-
-            <button id="btnSave" class="btn btn-dark w-100" type="button">Сохранить</button>
+            <footer class="tools-bar">
+                <button type="button" id="openStatsBtn" class="tool-btn">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19V9m7 10V4m7 15v-6"/></svg>
+                    <span>Статистика</span>
+                </button>
+                <button type="button" id="openSettingsBtn" class="tool-btn">
+                    <span>Настройки</span>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
+                </button>
+            </footer>
         </section>
-    <details class="dev-drawer panel"><summary>Для разработчиков</summary><p class="dev-meta">Версия <span id="devVersion">3.2.4</span> · <span id="rulesVersion">Встроенные правила</span></p><button id="btn-reset-rules" type="button" class="btn btn-outline-secondary w-100">Сбросить кэш правил</button><label class="field">
-                <span>Версия OpenEdu backend</span>
-                <select id="openeduBackendVersion">
-                    <option value="v2">V2: новая база и parser reports</option>
-                    <option value="v1">V1: legacy-режим</option>
-                </select>
-            </label><label class="check-row">
-                <input type="checkbox" id="customBackendToggle">
-                <span>Использовать свой backend</span>
-            </label><input type="number" id="backendRequestTimeoutMs" class="hidden" min="1000" step="250"><div class="backend-check">
-                <button type="button" id="backendResetUrlBtn" class="btn btn-outline-secondary">Сбросить URL</button>
-                <span id="backendPingStatus" class="status-text">Не проверено</span>
-            </div><label class="check-row"><input type="checkbox" id="openeduDebugOverlay"><span>Показывать разметку вопросов на OpenEdu</span></label><label class="check-row"><input id="reminders-auto-open" type="checkbox"><span>Автоматически открывать напоминания</span></label><label class="field">
-                        <span>Задержка перехода, мс</span>
-                        <input type="number" min="500" step="100" id="openeduAutoAdvanceDelayMs">
-                    </label><label class="check-row"><input type="checkbox" id="openeduActiveTabRefreshEnabled"><span>Обновлять активный раздел</span></label><label class="check-row"><input type="checkbox" id="openeduActiveTabPostSubmitRefreshEnabled"><span>Обновлять после проверки</span></label><label class="check-row"><input type="checkbox" id="openeduShowFallbackStats"><span>Показывать резервную статистику</span></label><div id="customBackendFields" class="hidden">
-                <label class="field">
-                    <span>OpenEdu API URL</span>
-                    <input type="text" id="backendApiBaseUrl" placeholder="https://api.example.com">
+
+        <!-- Screen 2: Settings -->
+        <section id="settingsScreen" class="screen hidden" aria-label="Настройки">
+            <div class="sub-header">
+                <button type="button" id="settingsBackBtn" class="back-btn" aria-label="Назад">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                </button>
+                <h2 class="sub-title">Настройки</h2>
+            </div>
+
+            <div class="connection-strip" id="connectionRow">
+                <div class="connection-status" id="connectionStatusText">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12l5 5L20 6"/></svg>
+                    <span id="connectionStatusLabel">Токен OpenEdu подключён</span>
+                </div>
+                <div class="connection-actions" id="connectionActionsConnected">
+                    <button type="button" id="changeTokenBtn" class="text-btn">Изменить</button>
+                    <button type="button" id="disconnectTokenBtn" class="text-btn text-btn--danger">Отвязать</button>
+                </div>
+                <div class="connection-actions hidden" id="connectionActionsDisconnected">
+                    <button type="button" id="connectTokenBtn" class="text-btn">Подключить</button>
+                </div>
+            </div>
+
+            <div id="disconnectConfirmRow" class="confirm-strip hidden" role="alert">
+                <p>Удалить локальный токен OpenEdu? Настройки Moodle сохранятся.</p>
+                <div class="confirm-actions">
+                    <button type="button" id="cancelDisconnectBtn" class="btn btn-sm btn-outline">Отмена</button>
+                    <button type="button" id="confirmDisconnectBtn" class="btn btn-sm btn-danger">Отвязать</button>
+                </div>
+            </div>
+
+            <div class="block">
+                <h3 class="group-title">Ответы</h3>
+                <div class="setting-row">
+                    <label class="check-label"><input type="checkbox" id="openeduShowFallbackStats"><span>Показывать популярные ответы</span></label>
+                </div>
+                <p class="hint indent">У них будет пометка «Не проверено».</p>
+                <div class="setting-row setting-row--stack">
+                    <label for="openeduRefreshPolicy">Когда обновлять раздел</label>
+                    <select id="openeduRefreshPolicy" class="full-select">
+                        <option value="after_submit_or_empty">После проверки или если раздел пуст</option>
+                        <option value="after_submit">Только после проверки</option>
+                        <option value="never">Не обновлять</option>
+                    </select>
+                </div>
+            </div>
+
+            <div class="block">
+                <h3 class="group-title">Напоминания OpenEdu</h3>
+                <div class="setting-row">
+                    <label class="check-label"><input type="checkbox" id="reminders-auto-open"><span>Открывать напоминания автоматически</span></label>
+                </div>
+                <div class="setting-row">
+                    <button type="button" id="open-reminders" class="nav-row-btn">
+                        <span>Задания для ручного решения</span>
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
+                    </button>
+                </div>
+            </div>
+
+            <footer class="tools-bar">
+                <button type="button" id="openDevBtn" class="nav-row-btn nav-row-btn--muted">
+                    <span>Свой сервер и диагностика</span>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
+                </button>
+            </footer>
+        </section>
+
+        <!-- Screen 3: Self-host & Diagnostics -->
+        <section id="devScreen" class="screen hidden" aria-label="Свой сервер и диагностика">
+            <div class="sub-header">
+                <button type="button" id="devBackBtn" class="back-btn" aria-label="Назад">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                </button>
+                <h2 class="sub-title">Свой сервер и диагностика</h2>
+            </div>
+
+            <div class="block block--first">
+                <div class="setting-row">
+                    <label for="openeduBackendVersion">Версия API</label>
+                    <select id="openeduBackendVersion" class="inline-select">
+                        <option value="v2">V2</option>
+                        <option value="v1">V1</option>
+                    </select>
+                </div>
+                <label class="field-stack" for="backendApiBaseUrl">
+                    <span class="field-label">Адрес сервера</span>
+                    <input type="url" id="backendApiBaseUrl" autocomplete="off" spellcheck="false" placeholder="https://api.example.com">
                 </label>
-            </div><section id="diagnosticsPanel" class="panel">
-                <div class="panel-head">
-                    <h2>Диагностика</h2>
-                    <button type="button" id="updateCheckBtn" class="btn btn-sm btn-outline-dark">Обновления</button>
+                <p class="hint">Оставьте поле пустым, чтобы использовать стандартный сервер.</p>
+                <div class="setting-row">
+                    <button type="button" id="backendPingBtn" class="text-btn">Проверить подключение</button>
+                    <span id="backendPingStatus" class="status-text">Не проверено</span>
                 </div>
-                
-                <div class="diagnostics-list">
-                    <div><span>Backend</span><strong id="backendCompactStatus">Не проверено</strong></div>
-                    <div><span>OpenEdu API</span><strong id="backendVersionStatus">V2</strong></div>
-                    <div><span>Update</span><strong id="updateStatus">Не проверено</strong></div>
-                    <div><span>Build</span><strong id="buildStatus">local</strong></div>
+                <div class="setting-row">
+                    <label class="check-label"><input type="checkbox" id="openeduDebugOverlay"><span>Подсветить найденные вопросы</span></label>
                 </div>
-            </section></details></main>
+                <p class="hint indent">Пока подсветка включена, новые ответы не загружаются.</p>
+            </div>
+
+            <div class="block" id="diagnosticsPanel">
+                <h3 class="group-title">Диагностика</h3>
+                <div class="setting-row">
+                    <span>Версия MooDuSh</span>
+                    <span id="devVersion" class="mono-val">3.2.4</span>
+                </div>
+                <div class="setting-row">
+                    <span>Правила</span>
+                    <span id="rulesVersion" class="mono-val">Встроенные правила</span>
+                </div>
+                <div class="setting-row">
+                    <span>Обновления</span>
+                    <div class="inline-pair">
+                        <span id="updateStatus" class="status-text">Не проверено</span>
+                        <button type="button" id="updateCheckBtn" class="text-btn">Проверить</button>
+                    </div>
+                </div>
+                <div class="setting-row">
+                    <span>Сборка</span>
+                    <span id="buildStatus" class="mono-val">local</span>
+                </div>
+                <div class="setting-row">
+                    <button type="button" id="btn-reset-rules" class="text-btn">Сбросить кэш правил</button>
+                </div>
+            </div>
+        </section>
+
+        <!-- Stats Subscreen -->
+        <section id="statsScreen" class="screen hidden" aria-label="Статистика">
+            <div class="sub-header">
+                <button type="button" id="statsBackBtn" class="back-btn" aria-label="Назад">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                </button>
+                <h2 class="sub-title">Статистика OpenEdu</h2>
+                <button type="button" id="statsRefreshBtn" class="text-btn sub-header-action">Обновить</button>
+            </div>
+            <div class="section-pad">
+                <p id="statsEmptyHint" class="hint hidden">Подключите токен OpenEdu, чтобы видеть статистику.</p>
+                <div id="statsGrid" class="stats-grid">
+                    <div class="stat-cell"><span>Курсы</span><strong id="statCourses">0</strong></div>
+                    <div class="stat-cell"><span>Тесты</span><strong id="statTests">0</strong></div>
+                    <div class="stat-cell"><span>Вопросы</span><strong id="statQuestions">0</strong></div>
+                    <div class="stat-cell"><span>Верно</span><strong id="statCompletions">0</strong></div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Subtle 1-line Update Notice Bar (no icon badges!) -->
+        <aside id="updateNoticeBanner" class="update-notice hidden" role="status" aria-live="polite" data-testid="popup-update-notice">
+            <span id="updateNoticeTitle" class="update-notice__title"></span>
+            <span class="update-notice__sep" aria-hidden="true">·</span>
+            <a id="updateNoticeLink" class="update-notice__download" href="#" target="_blank" rel="noopener noreferrer">Скачать</a>
+            <button type="button" id="updateNoticeDismiss" class="update-notice__dismiss" aria-label="Скрыть уведомление для этой версии" title="Скрыть уведомление для этой версии">×</button>
+        </aside>
+    </main>
 
     <script src="../../js/build_config.js"></script>
+    <script src="../../js/core/settings_facade.js"></script>
     <script src="../../js/platform_settings.js"></script>
     <script src="../../js/telemetry.js"></script>
     <script src="../../js/openedu_rules_client.js"></script>
     <script src="../../js/ui/moodush_update_notice.js"></script>
     <script src="../../js/popup_new.js"></script>
-
-
-
-</body></html>
+</body>
+</html>

@@ -1626,7 +1626,14 @@
         }
     }
 
+    function isOpeneduPlatformEnabled() {
+        return settings?.platforms?.openedu?.enabled !== false;
+    }
+
     function scheduleCycle(force, source, options) {
+        if (!isOpeneduPlatformEnabled()) {
+            return;
+        }
         const allowNetwork = options?.allowNetwork !== false;
         if (cyclesStopped || scheduledCycleTimer) {
             scheduledCycleForce = scheduledCycleForce || Boolean(force);
@@ -10077,6 +10084,7 @@
         shadowStickUI?.setUpdateInfo?.(null);
     }
     async function syncShadowUpdateNotice() {
+        if (!isOpeneduPlatformEnabled()) return;
         const ui = shadowStickUI;
         const notice = window.MoodushUpdateNotice;
         const visible = () => { const state = ui?.getState?.(); return isTopFrame && !state?.inlineOnly && state?.isOpen && !state.isHidden && !wandsHidden; };
@@ -10123,11 +10131,40 @@
         }
     }
 
+    function syncShadowStickPreferences() {
+        if (!shadowStickUI) return;
+        const themePref = settings?.ui?.theme;
+        if ((themePref === 'auto' || themePref === 'light' || themePref === 'dark') && typeof shadowStickUI.setTheme === 'function') {
+            if (shadowStickUI.getTheme?.().preference !== themePref) {
+                shadowStickUI.setTheme(themePref, { silent: true });
+            }
+        }
+        if (typeof shadowStickUI.setCollapsedMode === 'function') {
+            shadowStickUI.setCollapsedMode(settings?.openedu?.collapsedMode === 'hidden' ? 'hidden' : 'strip');
+        }
+        if (typeof shadowStickUI.setShowFallbackStats === 'function') {
+            shadowStickUI.setShowFallbackStats(settings?.openedu?.showFallbackStats !== false);
+        }
+    }
+
     function ensureShadowStickUI() {
         if (!window.MoodushStickUI) return null;
         if (!shadowStickUI) shadowStickUI = window.MoodushStickUI.createMoodushStickUI({
             subtitle: 'OpenEdu',
+            theme: settings?.ui?.theme || 'auto',
+            collapsedMode: settings?.openedu?.collapsedMode === 'hidden' ? 'hidden' : 'strip',
+            showFallbackStats: settings?.openedu?.showFallbackStats !== false,
+            showRestorePill: false,
+            hotkeyHint: settings?.openedu?.stickHotkey || 'Alt+KeyS',
             onPanelToggle: (open) => { if (open) void syncShadowUpdateNotice(); },
+            onThemeChange: (themeState) => {
+                const pref = themeState?.preference;
+                if (!pref || !settings || settings.ui?.theme === pref) return;
+                settings.ui = Object.assign({}, settings.ui || {}, { theme: pref });
+                if (typeof window.ParamExtSettings?.saveSettings === 'function') {
+                    void window.ParamExtSettings.saveSettings(settings).catch(() => {});
+                }
+            },
             onDismissUpdate: (version) => {
                 const targetVer = normalizeUpdateNoticeVersion(version || cachedUpdateNotice?.latestVersion || cachedUpdateNotice?.version || '');
                 if (targetVer) {
@@ -10250,25 +10287,32 @@
             onToggleWandsVisibility: hidden => setWandsHidden(hidden, true)
         });
         shadowStickUI.ensureMounted();
+        syncShadowStickPreferences();
         return shadowStickUI;
     }
 
     function renderShadowStick(stats, questions) {
+        if (!isOpeneduPlatformEnabled()) return;
         const ui = ensureShadowStickUI();
         if (!ui) return;
+        const showFallback = settings?.openedu?.showFallbackStats !== false;
+        if (typeof ui.setShowFallbackStats === 'function') {
+            ui.setShowFallbackStats(showFallback);
+        }
         if (isTopFrame && !questions?.length && topFrameIframeQuestions?.length) { questions = topFrameIframeQuestions; stats = topFrameIframeStats; }
         shadowQuestions = questions || [];
         shadowStats = stats || {};
         const models = shadowQuestions.map((q, index) => {
             const presentation = getQuestionPresentationState(shadowStats[q.questionKey] || createEmptyStatsEntry());
             const buckets = getShadowQuestionSafeBuckets(presentation);
+            const sources = showFallback ? ['verified', 'fallback', 'incorrect'] : ['verified', 'incorrect'];
             return {id:q.questionKey, number:index+1, prompt:q.prompt || q.questionText || q.questionKey,
                 questionType: q.questionType || q.type || '',
                 allowsMultipleAnswers: Boolean(q.allowsMultipleAnswers),
                 hasExistingValue: Boolean(q.options?.some(o => o.selected)),
                 matchKind: presentation.matchKind,
                 validationError: shadowStats[q.questionKey]?.error || null,
-                answers:['verified','fallback','incorrect'].flatMap(source => buckets[source].map((a, n) => ({
+                answers:sources.flatMap(source => buckets[source].map((a, n) => ({
                     id:source+':'+(a.answerKey || n), answerKey:a.answerKey || '', text:a.answerText, source: presentation.isSimilar && source !== "incorrect" ? "similar" : source, matchKind:presentation.matchKind, original:a, count:a.count
                 })))};
         });
@@ -11369,6 +11413,9 @@
     }
 
     async function runStickCycle(force, options) {
+        if (!isOpeneduPlatformEnabled()) {
+            return;
+        }
         let allowNetwork = options?.allowNetwork !== false;
         const source = String(options?.source || 'generic');
 
@@ -12001,6 +12048,7 @@
     }
 
     function maybeClickNextOnSequencePage() {
+        if (typeof isOpeneduPlatformEnabled === 'function' && !isOpeneduPlatformEnabled()) return;
         if (lastRenderedQuestions.some(q => !q.correct && failedApplyQuestionKeys.has(q.questionKey))) return;
         if (!isTopFrame) {
             return;
@@ -12279,8 +12327,115 @@
         });
     }
 
+    let openeduBootstrapped = false;
+    let autoAdvanceIntervalId = null;
+
+    function deactivateOpeneduRuntime() {
+        cyclesStopped = true;
+        if (scheduledCycleTimer) {
+            clearTimeout(scheduledCycleTimer);
+            scheduledCycleTimer = null;
+        }
+        if (autoAdvanceIntervalId) {
+            clearInterval(autoAdvanceIntervalId);
+            autoAdvanceIntervalId = null;
+        }
+        resetUpdateNoticeCache();
+        if (window.ParamExtOpeneduDebugOverlay) {
+            window.ParamExtOpeneduDebugOverlay.render([], false);
+        }
+        if (shadowStickUI) {
+            shadowStickUI.setHidden(true);
+        }
+        applyWandsVisibilityToDocument(document, false);
+    }
+
+    function activateOpeneduRuntime() {
+        void window.ParamExtOpeneduRules?.start(settings?.backend?.openedu?.apiBaseUrl || window.ParamExtBuildConfig.openeduApiBaseUrl);
+
+        if (!openeduBootstrapped) {
+            openeduBootstrapped = true;
+
+            if (window.ParamExtTelemetry) {
+                window.ParamExtTelemetry.push('system_state', {
+                    platform: 'openedu',
+                    mode: settings.openedu.mode,
+                    autoAdvanceEnabled: settings.openedu.autoAdvanceEnabled,
+                    locationHost: location.host,
+                    frame: isTopFrame ? 'top' : 'iframe'
+                }, 'openedu-content');
+            }
+
+            ensureStickUi();
+            setWandsHidden(wandsHidden, false);
+            installKeyboardToggle();
+            installPageMonitors();
+            scheduleBootstrapSyncs();
+        } else {
+            syncShadowStickPreferences();
+            setWandsHidden(wandsHidden, false);
+        }
+
+        if (isTopFrame) {
+            if (!hasOpeneduApiToken()) {
+                setStickOnline(false, OPENEDU_TOKEN_REQUIRED_TITLE);
+            } else if (!normalizeApiBaseUrl()) {
+                setStickOnline(false, 'Не указан API URL');
+            } else {
+                setStickOnline(false, 'Ожидание данных из iframe');
+            }
+            if (!autoAdvanceIntervalId) {
+                autoAdvanceIntervalId = setInterval(() => {
+                    if (isOpeneduPlatformEnabled() && isAutoAdvanceEnabled()) {
+                        maybeClickNextOnSequencePage();
+                    }
+                }, 3000);
+            }
+        }
+
+        clearSyncBlock();
+        consecutiveCycleFailures = 0;
+        cyclesStopped = false;
+        runStickCycle(true, { source: 'boot', allowNetwork: true });
+    }
+
+    function installRuntimeMessageBridge() {
+        if (!chrome?.runtime?.onMessage?.addListener) {
+            return;
+        }
+        chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+            if (!message || typeof message !== 'object') {
+                return;
+            }
+            if (message.type === 'MOODUSH_PING_TAB' && isTopFrame) {
+                if (typeof sendResponse === 'function') {
+                    sendResponse({
+                        platform: 'openedu',
+                        host: location.host,
+                        enabled: isOpeneduPlatformEnabled(),
+                        hidden: Boolean(wandsHidden)
+                    });
+                }
+                return;
+            }
+            if (message.type === 'MOODUSH_SHOW_STICK' && isTopFrame) {
+                if (isOpeneduPlatformEnabled()) {
+                    setWandsHidden(false, true);
+                    ensureShadowStickUI()?.openPanel?.();
+                    void syncShadowUpdateNotice();
+                }
+                if (typeof sendResponse === 'function') {
+                    sendResponse({ ok: isOpeneduPlatformEnabled() });
+                }
+            }
+        });
+    }
+
     function installKeyboardToggle() {
         document.addEventListener('keydown', (event) => {
+            if (!isOpeneduPlatformEnabled()) {
+                return;
+            }
             if (event.composedPath().some(node => node?.matches?.("input, textarea, select, [contenteditable]:not([contenteditable=false])"))) {
                 return;
             }
@@ -12297,6 +12452,7 @@
 
     function installStorageSync() {
         window.ParamExtOpeneduRules?.onChange(() => {
+            if (!isOpeneduPlatformEnabled()) return;
             runStickCycle(true, { source: 'rules', allowNetwork: false });
         });
         chrome.storage.onChanged.addListener(async (changes, areaName) => {
@@ -12322,8 +12478,22 @@
 
             if (hasSettingsChange) {
                 const previousSettings = settings;
+                const wasEnabled = previousSettings?.platforms?.openedu?.enabled !== false;
                 settings = await window.ParamExtSettings.getSettings();
-        void window.ParamExtOpeneduRules?.start(settings?.backend?.openedu?.apiBaseUrl || window.ParamExtBuildConfig.openeduApiBaseUrl);
+                const nowEnabled = isOpeneduPlatformEnabled();
+
+                if (!nowEnabled) {
+                    deactivateOpeneduRuntime();
+                    return;
+                }
+
+                syncShadowStickPreferences();
+                if (!wasEnabled || !openeduBootstrapped) {
+                    activateOpeneduRuntime();
+                    return;
+                }
+
+                void window.ParamExtOpeneduRules?.start(settings?.backend?.openedu?.apiBaseUrl || window.ParamExtBuildConfig.openeduApiBaseUrl);
                 const backendChanged =
                     String(previousSettings?.backend?.openedu?.apiBaseUrl || '') !== String(settings?.backend?.openedu?.apiBaseUrl || '')
                     || String(previousSettings?.backend?.openedu?.apiToken || '') !== String(settings?.backend?.openedu?.apiToken || '')
@@ -12339,7 +12509,7 @@
                 runStickCycle(true, { source: 'settings', allowNetwork: true });
             }
 
-            if (hasWandVisibilityChange) {
+            if (hasWandVisibilityChange && isOpeneduPlatformEnabled()) {
                 const hidden = Boolean(changes[WAND_VISIBILITY_KEY]?.newValue);
                 setWandsHidden(hidden, false);
             }
@@ -12348,45 +12518,16 @@
 
     async function boot() {
         settings = await window.ParamExtSettings.getSettings();
-        void window.ParamExtOpeneduRules?.start(settings?.backend?.openedu?.apiBaseUrl || window.ParamExtBuildConfig.openeduApiBaseUrl);
         wandsHidden = await loadWandsHiddenState();
-
-        if (window.ParamExtTelemetry) {
-            window.ParamExtTelemetry.push('system_state', {
-                activePlatform: settings.activePlatform,
-                mode: settings.openedu.mode,
-                autoAdvanceEnabled: settings.openedu.autoAdvanceEnabled,
-                locationHost: location.host,
-                frame: isTopFrame ? 'top' : 'iframe'
-            }, 'openedu-content');
-        }
-
-        ensureStickUi();
-        setWandsHidden(wandsHidden, false);
-        installKeyboardToggle();
-        installPageMonitors();
         installStorageSync();
+        installRuntimeMessageBridge();
 
-        if (isTopFrame) {
-            if (!hasOpeneduApiToken()) {
-                setStickOnline(false, OPENEDU_TOKEN_REQUIRED_TITLE);
-            } else if (!normalizeApiBaseUrl()) {
-                setStickOnline(false, 'Не указан API URL');
-            } else {
-                setStickOnline(false, 'Ожидание данных из iframe');
-            }
+        if (!isOpeneduPlatformEnabled()) {
+            cyclesStopped = true;
+            return;
         }
 
-        runStickCycle(true, { source: 'boot', allowNetwork: true });
-        scheduleBootstrapSyncs();
-
-        if (isTopFrame) {
-            setInterval(() => {
-                if (isAutoAdvanceEnabled()) {
-                    maybeClickNextOnSequencePage();
-                }
-            }, 3000);
-        }
+        activateOpeneduRuntime();
     }
 
     boot();

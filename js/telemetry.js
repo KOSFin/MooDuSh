@@ -118,7 +118,7 @@
             clientId = 'client_ephemeral';
         }
         return {
-            platform: getPlatformFromScope(scope, 'unknown'),
+            platform: getPlatformFromScope(scope),
             extensionVersion: safeGetExtensionVersion(),
             buildId: String(buildConfig.buildId || 'local-dev'),
             parserVersion: String(buildConfig.parserVersion || 'openedu-parser-v2'),
@@ -166,28 +166,30 @@
         });
     }
 
-    function getPlatformFromScope(scope, activePlatform) {
+    function getPlatformFromScope(scope) {
         if (typeof scope === 'string') {
-            if (scope.includes('moodle')) {
+            const lower = scope.toLowerCase();
+            if (lower.includes('moodle')) {
                 return 'moodle';
             }
-            if (scope.includes('openedu')) {
+            if (lower.includes('openedu')) {
                 return 'openedu';
             }
         }
-        return activePlatform === 'moodle' ? 'moodle' : 'openedu';
+        return 'unknown';
     }
 
     function pickBackendConfig(settings, scope) {
-        const platform = getPlatformFromScope(scope, settings?.activePlatform);
+        const platform = getPlatformFromScope(scope);
+        const backendPlatform = platform === 'moodle' ? 'moodle' : 'openedu';
 
         if (global.ParamExtSettings && typeof global.ParamExtSettings.getBackendByPlatform === 'function') {
-            return global.ParamExtSettings.getBackendByPlatform(settings, platform);
+            return global.ParamExtSettings.getBackendByPlatform(settings, backendPlatform);
         }
 
         const backend = settings?.backend || {};
         if (backend.moodle || backend.openedu) {
-            return platform === 'moodle' ? (backend.moodle || {}) : (backend.openedu || {});
+            return backendPlatform === 'moodle' ? (backend.moodle || {}) : (backend.openedu || {});
         }
 
         return backend;

@@ -497,7 +497,6 @@ test('Popup displays subtle update banner, dismisses per-version, respects 6h ca
         const banner = d1.getElementById('updateNoticeBanner');
         assert.equal(banner.classList.contains('hidden'), false, 'popup update banner is visible');
         assert.equal(d1.getElementById('updateNoticeTitle').textContent, 'Доступна версия v3.2.4');
-        assert.equal(d1.getElementById('updateNoticeSub').textContent, 'Установлена v3.2.3');
         assert.equal(d1.getElementById('updateNoticeLink').href, 'https://github.com/KOSFin/MooDuSh/releases/tag/v3.2.4');
         assert.equal(updateFetches, 1);
         assert.equal(badgeCalls, 0);

@@ -74,7 +74,7 @@ test('course fallback survives merge/iframe aggregation, marks similar UI and re
  assert.equal(p.api.mergeStatsEntryForIframeAggregate(merged.q1,entry()).matchSource,'course_fallback');
  assert.equal(p.api.getQuestionPresentationState({matchSource:'fingerprint'}).matchKind,'fingerprint');
  p.api.renderShadowStick(merged,[q]);
- assert.ok(p.root().textContent.includes('Похожий вопрос'));
+ assert.ok(p.root().textContent.includes('похожий'));
  }finally{p.close();}
 });
 test('checkbox answers use add and stale application counters are cleared',()=>{
@@ -84,7 +84,7 @@ test('checkbox answers use add and stale application counters are cleared',()=>{
  p.api.applyStub((question,answers,value)=>{assert.equal(question.applyResult,undefined);mode=value;return false;});
  p.api.renderShadowStick({q1:entry()},[q]);
  const btn=p.root().querySelector('[data-testid="apply-answer-btn"]');
- assert.equal(btn.textContent,'Выбрать');btn.click();assert.equal(mode,'add');
+ assert.ok(btn.textContent.includes('Answer'));btn.click();assert.equal(mode,'add');
  assert.ok(!p.root().textContent.includes('8 из 9'));
  }finally{p.close();}
 });

@@ -25,6 +25,7 @@
          ],
          "js": [
             "js/build_config.js",
+            "js/core/settings_facade.js",
             "js/platform_settings.js",
             "js/telemetry.js",
             "js/commons.js",
@@ -43,6 +44,7 @@
          ],
          "js": [
             "js/build_config.js",
+            "js/core/settings_facade.js",
             "js/platform_settings.js",
             "js/commons.js",
             "js/quiz_overview.js"
@@ -58,6 +60,7 @@
          ],
          "js": [
             "js/build_config.js",
+            "js/core/settings_facade.js",
             "js/platform_settings.js",
             "js/commons.js",
             "js/quiz_board.js"
@@ -91,6 +94,7 @@
          ],
          "js": [
             "js/build_config.js",
+            "js/core/settings_facade.js",
             "js/platform_settings.js",
             "js/telemetry.js",
             "js/openedu_rules_client.js",

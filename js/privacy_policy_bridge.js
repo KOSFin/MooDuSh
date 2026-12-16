@@ -17,7 +17,10 @@
 
     function defaultSettings() {
         return {
-            activePlatform: 'openedu',
+            platforms: {
+                openedu: { enabled: true },
+                moodle: { enabled: true }
+            },
             backend: {
                 moodle: { apiBaseUrl: 'https://syncshare.naloaty.me/api', apiToken: '', requestTimeoutMs: 4000 },
                 openedu: { apiBaseUrl: 'https://paramext.ruka.me/api', apiToken: '', requestTimeoutMs: 4000 }
@@ -29,11 +32,14 @@
                 moodleOnly: false
             },
             ui: {
-                lastTab: 'openedu'
+                lastTab: 'openedu',
+                theme: 'auto'
             },
             moodle: {
                 mode: 'wand',
                 wandHotkey: 'Escape',
+                insertHotkey: 'Alt+KeyA',
+                autoInsertOnLoad: true,
                 nextButtonText: 'Следующая страница',
                 autoSolving: false,
                 hideWidgetByDefault: false
@@ -42,6 +48,7 @@
                 mode: 'stick',
                 backendVersion: 'v2',
                 stickHotkey: 'Alt+KeyS',
+                collapsedMode: 'strip',
                 autoAdvanceEnabled: false,
                 activeTabRefreshEnabled: true,
                 activeTabPostSubmitRefreshEnabled: false,
@@ -62,6 +69,8 @@
     async function markAccepted() {
         const payload = await storageGet([V2_KEY, LEGACY_KEY, OLD_SETTINGS_KEY]);
         const settings = Object.assign(defaultSettings(), payload[V2_KEY] || {});
+        delete settings.activePlatform;
+        settings.platforms = Object.assign(defaultSettings().platforms, settings.platforms || {});
         settings.onboarding = Object.assign(defaultSettings().onboarding, settings.onboarding || {}, {
             privacyAccepted: true,
             allowTechnicalDataCollection: document.getElementById('technicalConsent')?.checked !== false

@@ -5,7 +5,7 @@ const {JSDOM}=require('jsdom');
 function setup(){ const dom=new JSDOM('<body><table><tr><td><input type="text" value="secret@example.com"></td></tr></table><script>token=secret</script></body>',{runScripts:'outside-only',url:'https://courses.openedu.ru/test'});dom.window.TextEncoder=TextEncoder;for(const f of ['openedu_rules_client','openedu_unknown_capture'])dom.window.eval(fs.readFileSync('js/'+f+'.js','utf8'));return dom; }
 test('rules validate fallback, bounded limits and broken regex safely',()=>{const d=setup(),r=d.window.ParamExtOpeneduRules;assert.equal(r.validate(null).schemaVersion,1);const v=r.validate({schemaVersion:1,genericInstructionPatterns:['[','^choose'],uiNoisePhrases:['noise'],limits:{maxAnswersPerQuestion:5}});assert.equal(v.genericInstructionPatterns.length,1);assert.equal(v.limits.maxAnswersPerQuestion,5);d.window.close();});
 test('DOM snapshots omit answer values and scripts and retain table/control counts',()=>{const d=setup();const api=d.window.ParamExtOpeneduUnknownCapture;const a=api.buildSanitizedDomSnapshot(d.window.document.body);assert.equal(a.structureSummary.tableCount,1);assert.equal(a.structureSummary.inputTypes.text,1);assert.ok(!JSON.stringify(a).includes('secret'));assert.equal(a.structureHash,api.buildSanitizedDomSnapshot(d.window.document.body).structureHash);assert.ok(Buffer.byteLength(JSON.stringify(a))<24000);d.window.close();});
-test('popup has explicit bot onboarding and closed developer settings',()=>{const d=new JSDOM(fs.readFileSync('html/popup/popup_new.html','utf8'));assert.match(d.window.document.getElementById('setupDescription').textContent,/1\..*2\..*3\./);const drawer=d.window.document.querySelector('details.dev-drawer');assert.ok(!drawer.hasAttribute('open'));for(const id of ['backendApiBaseUrl','openeduDebugOverlay','reminders-auto-open'])assert.ok(drawer.querySelector('#'+id));assert.equal(require('../manifest.json').version,'3.2.4');d.window.close();});
+test('popup has explicit bot onboarding and hidden developer settings subscreen',()=>{const d=new JSDOM(fs.readFileSync('html/popup/popup_new.html','utf8'));assert.equal(d.window.document.querySelectorAll('#setupDescription li').length,3);assert.match(d.window.document.getElementById('setupDescription').textContent,/@paramext_bot.*\/start/s);const devScreen=d.window.document.getElementById('devScreen');assert.ok(devScreen.classList.contains('hidden'));for(const id of ['backendApiBaseUrl','openeduDebugOverlay'])assert.ok(devScreen.querySelector('#'+id));assert.ok(d.window.document.getElementById('settingsScreen').querySelector('#reminders-auto-open'));assert.equal(require('../manifest.json').version,'3.2.4');d.window.close();});
 test('rules cache uses conditional ETag and retains cached rules on 304',async()=>{const d=setup(),w=d.window;let cached;w.chrome={storage:{local:{get:async()=>({openeduRulesCache:cached}),set:async o=>{cached=o.openeduRulesCache;}}},runtime:{sendMessage:async m=>{if(cached){assert.equal(m.request.headers['If-None-Match'],'v1');return {status:304};}return {status:200,etag:'v1',json:{schemaVersion:1,rulesVersion:'test',limits:{maxQuestionsPerBatch:4}}};}}};await w.ParamExtOpeneduRules.refresh('https://test');await w.ParamExtOpeneduRules.refresh('https://test');assert.equal(w.ParamExtOpeneduRules.get().limits.maxQuestionsPerBatch,4);assert.equal(cached.etag,'v1');d.window.close();});
 function fragment(name){const source=fs.readFileSync('js/openedu_content.js','utf8');const start=source.indexOf('    function '+name+'(');return source.slice(start,source.indexOf('\n    }',start)+6);}
 test('unknown envelope, parse triggers, session dedup, flags and cooldowns',async()=>{
@@ -90,11 +90,10 @@ test('popup reads rule version and reset updates storage and visible status',asy
  w.document.getElementById('btn-reset-rules').click();await new Promise(resolve=>setTimeout(resolve,20));
  assert.equal(store.openeduRulesCache,undefined);assert.equal(w.document.getElementById('rulesVersion').textContent,'Встроенные правила');
  store.openeduRulesCache={rulesVersion:'server-43'};changeListener({openeduRulesCache:{}},'local');await new Promise(resolve=>setTimeout(resolve,20));assert.equal(w.document.getElementById('rulesVersion').textContent,'Правила: server-43');
- assert.match(w.document.getElementById('setupDescription').textContent,/1\..*2\..*3\./);
  assert.equal(w.document.querySelectorAll('#setupDescription li').length,3);
- assert.ok(w.document.getElementById('openeduSettings').querySelector('#open-reminders'));
+ assert.ok(w.document.getElementById('settingsScreen').querySelector('#open-reminders'));
  assert.equal(w.document.getElementById('moodleSettings').querySelector('#open-reminders'),null);
- assert.ok(!w.document.getElementById('diagnosticsPanel').classList.contains('hidden'));
+ assert.ok(w.document.getElementById('diagnosticsPanel'));
  d.window.close();
 });
 test('popup live-refreshes server rules version and dark-mode CSS tokens exist',async()=>{
@@ -102,15 +101,16 @@ test('popup live-refreshes server rules version and dark-mode CSS tokens exist',
  let store={};
  w.chrome={runtime:{getManifest:()=>({version:'3.2.4'}),getURL:s=>s,sendMessage:async msg=>{if(msg?.type==='PARAMEXT_HTTP'&&String(msg.request?.url).includes('/v2/openedu/rules'))return {ok:true,status:200,etag:'"r1"',json:{rulesVersion:1,rules:{schemaVersion:1}}};return {};},lastError:null},storage:{local:{get:(key,cb)=>{const value=typeof key==='string'?{[key]:store[key]}:store;cb?.(value);return Promise.resolve(value);},set:(o,cb)=>{Object.assign(store,o);cb?.();return Promise.resolve();},remove:async key=>{delete store[key];}},onChanged:{addListener:()=>{}}},tabs:{query:(q,cb)=>cb([])}};
  w.fetch=async()=>({ok:true,status:200,json:async()=>({stats:{}})});
- for(const name of ['build_config','platform_settings','openedu_rules_client','popup_new'])w.eval(fs.readFileSync('js/'+name+'.js','utf8'));
+ for(const name of ['build_config','core/settings_facade','platform_settings','openedu_rules_client','popup_new'])w.eval(fs.readFileSync('js/'+name+'.js','utf8'));
  await new Promise(resolve=>setTimeout(resolve,80));
  assert.equal(w.document.getElementById('rulesVersion').textContent,'Правила сервера v1');
- assert.equal(w.document.getElementById('openSetupBtn').textContent.trim(),'Токен?');
+ assert.equal(w.document.getElementById('openSetupBtn'),null);
+ assert.ok(!html.includes('bootstrap.min.css'));
  assert.equal(require('../manifest.json').version,'3.2.4');
  assert.equal(require('../package.json').version,'3.2.4');
  const popupCss=fs.readFileSync('css/popup/popup_new.css','utf8');
  assert.match(popupCss,/@media\s*\(prefers-color-scheme:\s*dark\)/);
- for(const token of ['--btn-primary-bg','--btn-outline-text','--btn-secondary-text','--tab-bg','.btn-outline-dark','.btn-dark','.setup-steps'])assert.ok(popupCss.includes(token),'missing '+token);
+ for(const token of ['--surface','--ink','--sub','--accent','color-scheme: only dark','color-scheme: only light','.setup-steps'])assert.ok(popupCss.includes(token),'missing '+token);
  const remindersCss=fs.readFileSync('css/reminders.css','utf8');
  assert.match(remindersCss,/@media\s*\(prefers-color-scheme:\s*dark\)/);
  d.window.close();

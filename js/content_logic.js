@@ -5,6 +5,7 @@
 
     let autoSolveTimer = null;
     let settings = {
+        enabled: true,
         mode: 'wand',
         wandHotkey: 'Escape',
         insertHotkey: 'Alt+KeyA',
@@ -13,17 +14,25 @@
         autoSolving: false
     };
 
+    function extractMoodleSettings(merged) {
+        if (merged && merged.moodle) {
+            return {
+                enabled: merged.platforms?.moodle?.enabled !== false,
+                mode: merged.moodle.mode || settings.mode,
+                wandHotkey: merged.moodle.wandHotkey || settings.wandHotkey,
+                insertHotkey: merged.moodle.insertHotkey || settings.insertHotkey,
+                autoInsertOnLoad: merged.moodle.autoInsertOnLoad !== false,
+                nextButtonText: merged.moodle.nextButtonText || settings.nextButtonText,
+                autoSolving: Boolean(merged.moodle.autoSolving)
+            };
+        }
+        return settings;
+    }
+
     async function loadSettings() {
         if (window.ParamExtSettings) {
             const merged = await window.ParamExtSettings.getSettings();
-            settings = {
-                mode: merged.moodle.mode,
-                wandHotkey: merged.moodle.wandHotkey,
-                insertHotkey: merged.moodle.insertHotkey,
-                autoInsertOnLoad: merged.moodle.autoInsertOnLoad,
-                nextButtonText: merged.moodle.nextButtonText,
-                autoSolving: merged.moodle.autoSolving
-            };
+            settings = extractMoodleSettings(merged);
             return;
         }
 
@@ -31,6 +40,7 @@
             const data = await chrome.storage.local.get('paramExtSettings');
             if (data.paramExtSettings) {
                 settings = {
+                    enabled: data.paramExtSettings.moodleEnabled !== false,
                     mode: data.paramExtSettings.mode || settings.mode,
                     wandHotkey: data.paramExtSettings.wandKey || settings.wandHotkey,
                     insertHotkey: data.paramExtSettings.insertKey || settings.insertHotkey,
@@ -141,36 +151,53 @@
     function applySettings() {
         clearTimeout(autoSolveTimer);
         autoSolveTimer = null;
+
+        if (!settings.enabled) {
+            setWandsVisible(false);
+            return;
+        }
+
         if (settings.mode === 'wand') {
             setWandsVisible(true);
         }
 
         if (settings.mode === 'autoSolve' && settings.autoSolving) {
             autoSolveTimer = setTimeout(() => {
-                if (settings.autoSolving && settings.mode === 'autoSolve' && hasAnsweredDataOnPage()) {
+                if (settings.enabled && settings.autoSolving && settings.mode === 'autoSolve' && hasAnsweredDataOnPage()) {
                     clickNextButton();
                 }
             }, 3500);
         }
     }
 
-    chrome.runtime.onMessage.addListener((message) => {
+    chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         if (!message || typeof message !== 'object') {
+            return;
+        }
+
+        if (message.type === 'MOODUSH_PING_TAB') {
+            if (typeof sendResponse === 'function') {
+                sendResponse({ platform: 'moodle', host: location.host, enabled: settings.enabled });
+            }
+            return;
+        }
+
+        if (message.type === 'MOODUSH_SHOW_STICK') {
+            if (settings.enabled) {
+                setWandsVisible(true);
+            }
+            if (typeof sendResponse === 'function') {
+                sendResponse({ ok: settings.enabled });
+            }
             return;
         }
 
         if (message.type === 'SETTINGS_UPDATED') {
             if (message.settings && message.settings.moodle) {
-                settings = {
-                    mode: message.settings.moodle.mode,
-                    wandHotkey: message.settings.moodle.wandHotkey,
-                    insertHotkey: message.settings.moodle.insertHotkey,
-                    autoInsertOnLoad: message.settings.moodle.autoInsertOnLoad,
-                    nextButtonText: message.settings.moodle.nextButtonText,
-                    autoSolving: Boolean(message.settings.moodle.autoSolving)
-                };
+                settings = extractMoodleSettings(message.settings);
             } else if (message.settings) {
                 settings = {
+                    enabled: message.settings.moodleEnabled !== false,
                     mode: message.settings.mode || settings.mode,
                     wandHotkey: message.settings.wandKey || settings.wandHotkey,
                     insertHotkey: message.settings.insertKey || settings.insertHotkey,
@@ -183,6 +210,9 @@
         }
 
         if (message.type === 'START_AUTO_SOLVE') {
+            if (!settings.enabled) {
+                return;
+            }
             settings.autoSolving = true;
             if (settings.mode === 'autoSolve') {
                 window.location.reload();
@@ -196,7 +226,24 @@
         }
     });
 
+    if (chrome?.storage?.onChanged?.addListener) {
+        chrome.storage.onChanged.addListener((changes, areaName) => {
+            if (areaName !== 'local') {
+                return;
+            }
+            const v2Key = window.ParamExtSettings?.STORAGE_KEY || 'paramExtPlatformSettingsV2';
+            const watchKey = window.ParamExtSettings ? v2Key : 'paramExtSettings';
+            if (!Object.prototype.hasOwnProperty.call(changes, watchKey)) {
+                return;
+            }
+            loadSettings().then(() => applySettings()).catch(() => {});
+        });
+    }
+
     document.addEventListener('keydown', (event) => {
+        if (!settings.enabled) {
+            return;
+        }
         if (event.composedPath().some(node => node?.matches?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])'))) return;
         if (window.ParamExtSettings) {
             if (window.ParamExtSettings.hotkeyMatches(event, settings.insertHotkey)) {
@@ -223,8 +270,9 @@
 
     await loadSettings();
 
-    if (window.ParamExtTelemetry) {
+    if (settings.enabled && window.ParamExtTelemetry) {
         window.ParamExtTelemetry.push('system_state', {
+            platform: 'moodle',
             mode: settings.mode,
             autoSolving: settings.autoSolving,
             autoInsertOnLoad: settings.autoInsertOnLoad,

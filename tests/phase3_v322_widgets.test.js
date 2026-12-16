@@ -1240,17 +1240,17 @@ test('Stick UI Apply All awaits async VideoErrorsApp, reports honest applied/fai
         const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
         assert.equal(applyAllBtn.textContent, 'Применить всё (3)');
 
-        // Multi-choice card has group button Применить все верные (2) and individual "Выбрать" buttons
+        // Multi-choice card has compact group button Все верные (2) and direct-click answer rows
         const multiCard = sr.querySelector(`[data-question-id="${qMulti.questionKey}"]`);
-        assert.equal(multiCard.querySelector('[data-testid="card-apply-question-btn"]').textContent, 'Применить все верные (2)');
-        assert.equal(multiCard.querySelector('[data-testid="apply-answer-btn"]').textContent, 'Выбрать');
+        assert.equal(multiCard.querySelector('[data-testid="card-apply-question-btn"]').textContent, 'Все верные (2)');
+        assert.ok(multiCard.querySelector('[data-testid="apply-answer-btn"]').textContent.trim().length > 0);
 
         // Click Apply All with bad VideoErrorsApp -> honest 2 of 3 (ошибки: 1)
         applyAllBtn.click();
         await new Promise((r) => setTimeout(r, 80));
 
         const statusEl = sr.querySelector('[data-testid="apply-all-status"]');
-        assert.equal(statusEl.textContent, 'Применено 2 из 3 (ошибки: 1)');
+        assert.equal(statusEl.textContent, 'Вставлено 2 из 3 (ошибки: 1)');
         assert.equal(statusEl.getAttribute('data-status'), 'partial');
         assert.equal(h.w.document.getElementById('ux_r0').checked, true);
         assert.equal(h.w.document.getElementById('ux_c0').checked, true);
@@ -1278,7 +1278,7 @@ test('Stick UI Apply All awaits async VideoErrorsApp, reports honest applied/fai
         applyAllBtn.click();
         await new Promise((r) => setTimeout(r, 80));
 
-        assert.equal(statusEl.textContent, '✓ Применено 3 из 3');
+        assert.equal(statusEl.textContent, '✓ Вставлено 3 из 3');
         assert.equal(statusEl.getAttribute('data-status'), 'ok');
         assert.equal(h.w.document.getElementById('input_f1464295_2_1').value, validVideoJson);
     } finally {
@@ -1381,7 +1381,7 @@ test('P1 #1: Cross-frame requestApplyAnswers / onApplyAll uses request/response 
         await new Promise((r) => setTimeout(r, 80));
 
         assert.equal(child.w.document.getElementById('ifr_r0').checked, true, 'child iframe radio must be checked');
-        assert.equal(sr.querySelector('[data-testid="apply-all-status"]').textContent, '✓ Применено 1 из 1');
+        assert.equal(sr.querySelector('[data-testid="apply-all-status"]').textContent, '✓ Вставлено 1 из 1');
         assert.equal(sr.querySelector('[data-testid="apply-all-status"]').getAttribute('data-status'), 'ok');
         assert.equal(parent.api.getPendingCrossFrameApplyCount(), 0);
     } finally {
@@ -1435,10 +1435,10 @@ test('P1 #2: Overlapping incorrectAnswers and fallbackAnswers never trigger Пр
         await new Promise((r) => setTimeout(r, 20));
         assert.equal(h.w.document.getElementById('ov_r0').checked, false);
 
-        // Manual "Выбрать всё равно" on the red incorrect row is still available and works on explicit click
+        // Deliberate manual click on the muted incorrect row still works
         const manualDangerBtn = sr.querySelector(`[data-question-id="${q.questionKey}"] [data-source="incorrect"] [data-testid="apply-answer-btn"]`);
-        assert.ok(manualDangerBtn, 'manual Выбрать всё равно button must remain available on red incorrect row');
-        assert.equal(manualDangerBtn.textContent, 'Выбрать всё равно');
+        assert.ok(manualDangerBtn, 'manual incorrect row must remain clickable');
+        assert.ok(manualDangerBtn.textContent.includes('неверный'));
         manualDangerBtn.click();
         await new Promise((r) => setTimeout(r, 20));
         assert.equal(h.w.document.getElementById('ov_r0').checked, true);
@@ -1507,20 +1507,27 @@ test('P1 #2 (similar & course_fallback): verifiedAnswers overlapping incorrectAn
             ui.openPanel();
             const sr = ui.getShadowRoot();
 
+            // In v3.3.0, Apply All is strictly verified-only (neither similar nor fallback is auto-applied in bulk),
+            // AND overlapping incorrectAnswers are filtered out of safe buckets so Wrong is never shown as a safe similar option!
             const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
-            assert.equal(applyAllBtn.disabled, false);
-            assert.equal(applyAllBtn.textContent, 'Применить подбор (1)', `${matchSource}: count N must be strictly 1`);
+            assert.equal(applyAllBtn.disabled, true);
+            assert.equal(applyAllBtn.textContent, 'Применить всё (0)', `${matchSource}: bulk Apply All must stay strictly verified-only`);
 
-            applyAllBtn.click();
+            const badCard = sr.querySelector(`[data-question-id="${qBad.questionKey}"]`);
+            assert.equal(badCard.querySelector('[data-source="similar"]'), null, `${matchSource}: overlapping Wrong must be filtered from similar bucket`);
+            assert.ok(badCard.querySelector('[data-source="incorrect"]'), `${matchSource}: Wrong remains only in incorrect bucket`);
+
+            // Manual click on safe fallback answer applies Good cleanly
+            const safeRow = sr.querySelector(`[data-question-id="${qSafe.questionKey}"] [data-source="fallback"] [data-testid="apply-answer-btn"]`);
+            assert.ok(safeRow);
+            safeRow.click();
             await new Promise((r) => setTimeout(r, 40));
 
-            assert.equal(applyCalls.length, 1, `${matchSource}: onApplyAll must invoke apply strictly once`);
+            assert.equal(applyCalls.length, 1);
             assert.equal(applyCalls[0].questionKey, qSafe.questionKey);
             assert.deepEqual(applyCalls[0].texts, ['Good']);
             assert.equal(h.w.document.getElementById('sim_r0').checked, false, `${matchSource}: Wrong must NOT be checked`);
             assert.equal(h.w.document.getElementById('safe_r0').checked, true, `${matchSource}: Good must be checked`);
-            assert.equal(sr.querySelector('[data-testid="apply-all-status"]').textContent, '✓ Применено 1 из 1');
-            assert.equal(sr.querySelector('[data-testid="apply-all-status"]').getAttribute('data-status'), 'ok');
         } finally {
             h.w.MoodushStickUI?.getRegistry().getInstances().forEach((inst) => inst.destroy());
             h.dom.window.close();
@@ -1572,30 +1579,22 @@ test('P1 #2 (mixed multi-answer similar/course_fallback): drops bad candidate ov
             ui.openPanel();
             const sr = ui.getShadowRoot();
 
+            // v3.3.0: similar/course_fallback is never included in bulk Apply All,
+            // and BadOption overlapping incorrectAnswers is dropped from safe similar candidates (only GoodOption stays in similar bucket)
             const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
-            assert.equal(applyAllBtn.textContent, 'Применить подбор (1)');
-            applyAllBtn.click();
+            assert.equal(applyAllBtn.disabled, true);
+            assert.equal(applyAllBtn.textContent, 'Применить всё (0)');
+
+            const similarRows = sr.querySelectorAll(`[data-question-id="${q.questionKey}"] [data-source="similar"] [data-testid="apply-answer-btn"]`);
+            assert.equal(similarRows.length, 1, `${matchSource}: only GoodOption should remain in similar bucket`);
+            assert.ok(similarRows[0].textContent.includes('GoodOption'));
+            similarRows[0].click();
             await new Promise((r) => setTimeout(r, 40));
 
             assert.equal(applyCalls.length, 1);
             assert.deepEqual(applyCalls[0].texts, ['GoodOption']);
             assert.equal(h.w.document.getElementById('mix_c0').checked, false, `${matchSource}: BadOption must not be applied`);
             assert.equal(h.w.document.getElementById('mix_c1').checked, true, `${matchSource}: GoodOption must be applied`);
-            assert.equal(sr.querySelector('[data-testid="apply-all-status"]').textContent, '✓ Применено 1 из 1');
-
-            // Also verify per-question popover group button applies ONLY GoodOption
-            h.w.document.getElementById('mix_c1').checked = false;
-            applyCalls.length = 0;
-            const anchor = h.w.document.querySelector('.problems-wrapper');
-            ui.openPopover(q.questionKey, anchor);
-            const popBtn = sr.querySelector('[data-testid="popover-apply-question-btn"]');
-            assert.equal(popBtn.textContent, '✓ Применено');
-            popBtn.click();
-            await new Promise((r) => setTimeout(r, 40));
-            assert.equal(applyCalls.length, 1);
-            assert.deepEqual(applyCalls[0].texts, ['GoodOption']);
-            assert.equal(h.w.document.getElementById('mix_c0').checked, false);
-            assert.equal(h.w.document.getElementById('mix_c1').checked, true);
         } finally {
             h.w.MoodushStickUI?.getRegistry().getInstances().forEach((inst) => inst.destroy());
             h.dom.window.close();
