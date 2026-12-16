@@ -98,7 +98,13 @@ function mountOpenEduHarness(html, options = {}) {
         backend: { openedu: { apiBaseUrl: 'https://api.example.test', apiToken: 'tok-331' } },
         openedu: { mode: 'stick', stickHotkey: 'Alt+KeyS' }
     });
-    const contentCode = fs.readFileSync(path.join(REPO, 'js/openedu_content.js'), 'utf8').replace(
+    let contentCode = fs.readFileSync(path.join(REPO, 'js/openedu_content.js'), 'utf8');
+    if (options.isChildFrame) {
+        contentCode = contentCode
+            .replace('const isTopFrame = window === window.top;', 'const isTopFrame = false;')
+            .replace(/window\.top\.postMessage/g, '(window.__PARAMEXT_TOP_PROXY || window.top).postMessage');
+    }
+    contentCode = contentCode.replace(
         '    boot();',
         `settings = window.ParamExtSettings.normalizeSettings(${settingsInit});
          installKeyboardToggle();
@@ -112,8 +118,23 @@ function mountOpenEduHarness(html, options = {}) {
              inspectQuestionVerifiedPlan,
              resolveInlineTriggerPlacement,
              scrollToQuestion,
+             requestScrollToQuestion,
              setWandsHidden,
-             showStickPanel
+             showStickPanel,
+             maybeAutoApplyVerifiedAnswers,
+             applyAnswersToQuestion,
+             normalizeAnswerStatsList,
+             mergeAnswerStatsLists,
+             syncIframeStateToTop,
+             getFrameSyncId: () => frameSyncId,
+             setCrossFrameApplyTimeoutMs: (ms) => { crossFrameApplyTimeoutMs = ms; },
+             captureQuestionControlStateSignature,
+             captureQuestionDomSnapshot,
+             restoreQuestionDomSnapshot,
+             executeUndoRecord,
+             setIframeQuestionsCache: (qs) => { iframeQuestionsCache = qs; },
+             setLastMergedStatsByQuestion: (st) => { lastMergedStatsByQuestion = st; },
+             getTopFrameLocalQuestions: () => topFrameLocalQuestions
          };`
     );
     w.eval(contentCode);
@@ -273,7 +294,7 @@ test('v3.3.1 #1: unified planner accounts for input[type=number], alreadyMatches
         // Open inline confirmation -> simulate fresh manual edit on num-1 AFTER opening confirmation -> must skip!
         applyBtn.click();
         assert.equal(sr.querySelector('[data-testid="replace-confirm-bar"]').getAttribute('data-open'), 'true');
-        assert.equal(sr.querySelector('[data-testid="replace-confirm-title"]').textContent, 'Заменим 1 заполненных');
+        assert.equal(sr.querySelector('[data-testid="replace-confirm-title"]').textContent, 'Заменим 1 заполненный');
         h.w.document.getElementById('num-1').value = '999';
         sr.querySelector('[data-testid="confirm-replace-btn"]').click();
         await new Promise((r) => setTimeout(r, 80));
@@ -666,6 +687,729 @@ test('v3.3.1 #6: free panel resize with pointer capture, clamping, 639/640px bou
         const jumpMissing = sr.querySelector('[data-question-id="q-missing"] [data-testid="jump-question-btn"]');
         jumpMissing.click();
         assert.equal(sr.querySelector('[data-testid="apply-all-status"]').textContent, 'Вопрос не найден на странице');
+    } finally {
+        ui.destroy();
+        dom.window.close();
+    }
+});
+
+// =============================================================================
+// Round 2 Review Regression Tests (ALL 3 P0 + ALL 9 P1 + ALL 5 P2)
+// =============================================================================
+
+test('P0-1: MatchingTableVueApp filled hidden input is detected, protected from Применить пустые, replaced via Заменить всё, and restored cleanly via Undo; drag widget excluded from bulk', async () => {
+    const initialData = JSON.stringify({
+        table: [
+            [{ isFixed: true, value: ['Строка 1'] }, { id: 'cell1', isFixed: false }]
+        ],
+        answers: [
+            { id: 'a1', title: 'Ответ 1' },
+            { id: 'a2', title: 'Ответ 2' }
+        ]
+    }).replace(/"/g, '&quot;');
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p-match-p01">
+            <div class="problem">
+                <p>Сопоставьте строку с верным ответом</p>
+                <div class="adv-app" data-type="MatchingTableVueApp" data-initial-data="${initialData}">
+                    <table class="matching-table">
+                        <tr><th>Категория</th><th>Ответ</th></tr>
+                        <tr><td>Строка 1</td><td id="cell1" class="conf-answers-place conf-inputable input-place"><div class="answer" id="a2">Ответ 2</div></td></tr>
+                    </table>
+                    <div class="answers"><div class="answer" id="a1">Ответ 1</div></div>
+                </div>
+                <div id="matching_table_input"><input type="hidden" name="input_m1" value='{"answer":{"cell1":"a2"}}'></div>
+            </div>
+        </div>
+        <div class="problems-wrapper" data-problem-id="p-drag-excluded">
+            <div class="problem">
+                <p>Перетащите элемент</p>
+                <div class="drag-matching-container">
+                    <table class="drag-table"><tr><td>Позиция 1</td><td id="dc1" class="cell"></td></tr></table>
+                    <div id="allAnswers"><div class="dragAnswer" id="da1">Карточка 1</div></div>
+                    <textarea name="drag_in"></textarea>
+                </div>
+            </div>
+        </div>`;
+
+    const h = mountOpenEduHarness(html);
+    try {
+        const qs = h.api.parseQuestions();
+        assert.equal(qs.length, 2);
+        const qMatch = qs.find((q) => String(q.prompt || '').includes('Сопоставьте'));
+        const qDrag = qs.find((q) => String(q.prompt || '').includes('Перетащите'));
+        assert.ok(qMatch && qDrag);
+        const hiddenInput = h.w.document.querySelector('#matching_table_input input[type="hidden"]');
+
+        assert.equal(h.api.questionHasAnyUserAnswer(qMatch), true, 'filled hidden matching input counts as answered');
+        const stats = {
+            [qMatch.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: 'match:cell1:a1', answerText: 'Строка 1: Ответ 1', count: 6 }]
+            },
+            [qDrag.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: 'drag:dc1:da1', answerText: 'Позиция 1: Карточка 1', count: 4 }]
+            }
+        };
+
+        const planMatch = h.api.inspectQuestionVerifiedPlan(qMatch, { verifiedAnswers: stats[qMatch.questionKey].verifiedAnswers, fallbackAnswers: [], incorrectAnswers: [] }, stats[qMatch.questionKey]);
+        assert.equal(planMatch.hasExistingValue, true);
+        assert.equal(planMatch.alreadyMatchesVerified, false);
+        assert.equal(planMatch.canApplyEmpty, false, 'filled matching must NOT be in Применить пустые');
+        assert.equal(planMatch.canReplaceFilled, true);
+        assert.ok(planMatch.stateSignature.includes('cell1=a2'), 'canonical signature captures hidden matching state');
+
+        const planDrag = h.api.inspectQuestionVerifiedPlan(qDrag, { verifiedAnswers: stats[qDrag.questionKey].verifiedAnswers, fallbackAnswers: [], incorrectAnswers: [] }, stats[qDrag.questionKey]);
+        assert.equal(planDrag.canApplyEmpty, false, 'drag widget excluded from bulk write');
+        assert.equal(planDrag.canReplaceFilled, false, 'drag widget excluded from bulk replace');
+
+        h.api.renderShadowStick(stats, qs);
+        const ui = h.api.ensureShadowStickUI();
+        ui.openPanel();
+        const sr = ui.getShadowRoot();
+        const applyBtn = sr.querySelector('[data-testid="apply-all-btn"]');
+        assert.equal(applyBtn.textContent, 'Заменить всё (1)', 'only matching is replaceable, NOT empty');
+
+        // Confirm Replace All -> overwrites a2 with a1 and provides working Undo
+        applyBtn.click();
+        sr.querySelector('[data-testid="confirm-replace-btn"]').click();
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(JSON.parse(hiddenInput.value).answer.cell1, 'a1');
+        assert.equal(applyBtn.textContent, 'Всё вставлено', 'after replace, matching matches verified');
+
+        const footerUndo = sr.querySelector('[data-testid="footer-undo-btn"]');
+        assert.equal(footerUndo.style.display, 'inline-block', 'Undo available for MatchingTableVueApp');
+        footerUndo.click();
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(JSON.parse(hiddenInput.value).answer.cell1, 'a2', 'Undo restores backing hidden input');
+        assert.ok(h.w.document.getElementById('cell1').contains(h.w.document.getElementById('a2')), 'Undo restores visual matching item');
+    } finally {
+        h.close();
+    }
+});
+
+test('P0-3: select[multiple] compares full selectedOptions set, restores ALL selected options on Undo, and always verifies post-restore signature', async () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p-multi-sel">
+            <div class="problem">
+                <p>Выберите методы обработки данных</p>
+                <div class="wrapper-problem-response">
+                    <select id="msel" name="msel" multiple>
+                        <option value="">-- выберите --</option>
+                        <option value="comb" selected>скомбинировать</option>
+                        <option value="pick" selected>отобрать</option>
+                        <option value="design">спроектировать</option>
+                    </select>
+                </div>
+            </div>
+        </div>`;
+
+    const h = mountOpenEduHarness(html);
+    try {
+        const [q] = h.api.parseQuestions();
+        const sel = h.w.document.getElementById('msel');
+        assert.equal(q.allowsMultipleAnswers, true);
+
+        // 1. Verified is ONLY 1st option -> must NOT report alreadyMatchesVerified=true!
+        const planOne = h.api.inspectQuestionVerifiedPlan(q, {
+            verifiedAnswers: [{ answerKey: q.options[0].answerKey, answerText: 'скомбинировать', count: 5 }],
+            fallbackAnswers: [],
+            incorrectAnswers: []
+        }, null);
+        assert.equal(planOne.alreadyMatchesVerified, false, '2 selected != 1 verified');
+        assert.equal(planOne.canReplaceFilled, true);
+
+        // 2. Verified is BOTH selected options -> alreadyMatchesVerified=true!
+        const planBoth = h.api.inspectQuestionVerifiedPlan(q, {
+            verifiedAnswers: [
+                { answerKey: q.options[0].answerKey, answerText: 'скомбинировать', count: 5 },
+                { answerKey: q.options[1].answerKey, answerText: 'отобрать', count: 5 }
+            ],
+            fallbackAnswers: [],
+            incorrectAnswers: []
+        }, null);
+        assert.equal(planBoth.alreadyMatchesVerified, true, 'exact 2-option set matches');
+        assert.equal(planBoth.canReplaceFilled, false);
+
+        // 3. Replace with "спроектировать", then Undo -> restores BOTH "скомбинировать" and "отобрать"!
+        const replaceStats = {
+            [q.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: q.options[2].answerKey, answerText: 'спроектировать', count: 9 }]
+            }
+        };
+        h.api.renderShadowStick(replaceStats, [q]);
+        const ui = h.api.ensureShadowStickUI();
+        ui.openPanel();
+        const sr = ui.getShadowRoot();
+        sr.querySelector('[data-testid="apply-all-btn"]').click();
+        sr.querySelector('[data-testid="confirm-replace-btn"]').click();
+        await new Promise((r) => setTimeout(r, 30));
+        assert.deepEqual(Array.from(sel.selectedOptions).map((o) => o.value), ['design']);
+
+        sr.querySelector('[data-testid="footer-undo-btn"]').click();
+        await new Promise((r) => setTimeout(r, 30));
+        assert.deepEqual(Array.from(sel.selectedOptions).map((o) => o.value), ['comb', 'pick'], 'Undo restores ALL selected options');
+
+        // 4. If select becomes disabled before Undo, post-restore signature check catches it (no fake "Отменено")
+        sr.querySelector('[data-testid="apply-all-btn"]').click();
+        sr.querySelector('[data-testid="confirm-replace-btn"]').click();
+        await new Promise((r) => setTimeout(r, 30));
+        sel.disabled = true;
+        sr.querySelector('[data-testid="footer-undo-btn"]').click();
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(sr.querySelector('[data-testid="apply-all-status"]').getAttribute('data-status'), 'error');
+        assert.deepEqual(Array.from(sel.selectedOptions).map((o) => o.value), ['design']);
+    } finally {
+        h.close();
+    }
+});
+
+test('P0-2 + P1-1 + P1-7 + P2-4: real cross-frame postMessage Replace All, PARAMEXT_UNDO_APPLY (single/batch/modified), mixed 19+1 merge without wiping Undo, and honest scroll ACK', async () => {
+    const localProblems = Array.from({ length: 19 }, (_, idx) => `
+        <div class="problems-wrapper" data-problem-id="p-local-${idx + 1}">
+            <div class="problem">
+                <fieldset>
+                    <legend>Локальный вопрос ${idx + 1}</legend>
+                    <label><input type="radio" name="loc_${idx + 1}" id="loc_${idx + 1}_0" value="a"> Верно ${idx + 1}</label>
+                    <label><input type="radio" name="loc_${idx + 1}" id="loc_${idx + 1}_1" value="b"> Неверно ${idx + 1}</label>
+                </fieldset>
+            </div>
+        </div>`).join('\n');
+
+    const childHtml = `
+        <div class="problems-wrapper" data-problem-id="p-iframe-20">
+            <div class="problem">
+                <fieldset>
+                    <legend>Вопрос 20 из iframe</legend>
+                    <label><input type="radio" name="ifr_20" id="r20_0" value="a"> Верный из iframe</label>
+                    <label><input type="radio" name="ifr_20" id="r20_1" value="b" checked> Ручной из iframe</label>
+                </fieldset>
+            </div>
+        </div>`;
+
+    const parent = mountOpenEduHarness(`${localProblems}<iframe id="child-frame"></iframe><iframe id="other-frame"></iframe>`, { withPageMonitors: true });
+    const child = mountOpenEduHarness(childHtml, { isChildFrame: true, withPageMonitors: true });
+
+    try {
+        parent.api.setCrossFrameApplyTimeoutMs(80);
+        const childIframe = parent.w.document.getElementById('child-frame');
+        const otherIframe = parent.w.document.getElementById('other-frame');
+        let otherScrolled = 0;
+        otherIframe.scrollIntoView = () => { otherScrolled += 1; };
+        let childScrolled = 0;
+        childIframe.scrollIntoView = () => { childScrolled += 1; };
+
+        const parentProxy = {
+            postMessage(data) {
+                parent.w.dispatchEvent(new parent.w.MessageEvent('message', { data, source: childProxy }));
+            }
+        };
+        const childProxy = {
+            postMessage(data) {
+                child.w.dispatchEvent(new child.w.MessageEvent('message', { data, source: parentProxy }));
+            }
+        };
+        Object.defineProperty(childIframe, 'contentWindow', { value: childProxy, configurable: true });
+        child.w.__PARAMEXT_TOP_PROXY = parentProxy;
+
+        // 1. Top frame renders its 19 local questions first
+        const localQs = parent.api.parseQuestions();
+        assert.equal(localQs.length, 19);
+        const localStats = {};
+        localQs.forEach((q, idx) => {
+            localStats[q.questionKey] = {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: q.options[0].answerKey, answerText: `Верно ${idx + 1}`, count: 5 }]
+            };
+        });
+        parent.api.renderShadowStick(localStats, localQs);
+        const ui = parent.api.ensureShadowStickUI();
+        ui.openPanel();
+        const sr = ui.getShadowRoot();
+
+        // Apply Q1 locally so local Undo context is active
+        const q1Row = sr.querySelector(`[data-question-id="${localQs[0].questionKey}"] [data-testid="apply-answer-btn"]`);
+        q1Row.click();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(sr.querySelector('[data-testid="footer-undo-btn"]').style.display, 'inline-block');
+
+        // 2. Child iframe parses Q20 and pushes PARAMEXT_OPENEDU_QUESTIONS_SYNC with canonical stateSignature
+        const childQs = child.api.parseQuestions();
+        assert.equal(childQs.length, 1);
+        child.api.setIframeQuestionsCache(childQs);
+        const childStats = {
+            [childQs[0].questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: childQs[0].options[0].answerKey, answerText: 'Верный из iframe', count: 7 }]
+            }
+        };
+        child.api.setLastMergedStatsByQuestion(childStats);
+        child.api.syncIframeStateToTop(childStats, childQs, { online: true, text: 'OK' });
+
+        // P1-7: Mixed page MUST keep all 19 local questions + 1 iframe question (= 20) AND preserve local Undo!
+        assert.equal(ui.getQuestions().length, 20, 'mixed sync preserves 19 local + 1 iframe = 20 questions');
+        assert.equal(sr.querySelector('[data-testid="footer-undo-btn"]').style.display, 'inline-block', 'local Undo survives iframe sync');
+        const q20Model = ui.getQuestions().find((m) => m.id === childQs[0].questionKey);
+        assert.ok(q20Model && q20Model.stateSignature && !q20Model.stateSignature.startsWith('iframe:'), 'child sends canonical DOM stateSignature');
+        assert.equal(q20Model.canReplaceFilled, true);
+
+        // 3. P1-1 + P0-2: Replace All works across iframe WITHOUT false user_modified, and PARAMEXT_UNDO_APPLY restores r20_1!
+        const waitForUndoReady = async (timeoutMs = 2000) => {
+            const deadline = Date.now() + timeoutMs;
+            while (Date.now() < deadline) {
+                if (sr.querySelector('[data-testid="footer-undo-btn"]').style.display === 'inline-block') return;
+                await new Promise((r) => setTimeout(r, 20));
+            }
+        };
+        const waitForStatusNot = async (prevText, timeoutMs = 2000) => {
+            const deadline = Date.now() + timeoutMs;
+            while (Date.now() < deadline) {
+                if (sr.querySelector('[data-testid="apply-all-status"]').textContent !== prevText) return;
+                await new Promise((r) => setTimeout(r, 20));
+            }
+        };
+
+        sr.querySelector('[data-testid="replace-all-btn"]').click();
+        sr.querySelector('[data-testid="confirm-replace-btn"]').click();
+        await waitForUndoReady();
+        assert.equal(child.w.document.getElementById('r20_0').checked, true, 'iframe Q20 replaced to verified r20_0');
+        assert.equal(child.w.document.getElementById('r20_1').checked, false);
+
+        // Batch Undo restores BOTH local AND iframe Q20!
+        const beforeBatchUndo = sr.querySelector('[data-testid="apply-all-status"]').textContent;
+        sr.querySelector('[data-testid="footer-undo-btn"]').click();
+        await waitForStatusNot(beforeBatchUndo);
+        assert.equal(child.w.document.getElementById('r20_1').checked, true, 'PARAMEXT_UNDO_APPLY restored r20_1 in iframe');
+        assert.equal(child.w.document.getElementById('r20_0').checked, false);
+
+        // 4. Re-apply Q20 individually, then manually change it in child iframe -> Undo must reject with modified (NOT overwrite manual edit!)
+        const q20Row = sr.querySelector(`[data-question-id="${childQs[0].questionKey}"] [data-testid="apply-answer-btn"]`);
+        q20Row.click();
+        await waitForUndoReady();
+        assert.equal(child.w.document.getElementById('r20_0').checked, true);
+        // Simulate manual edit in iframe
+        child.w.document.getElementById('r20_1').checked = true;
+        child.w.document.getElementById('r20_1').dispatchEvent(new child.w.Event('change', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 120));
+        // Undo must fail with modified and preserve r20_1
+        const beforeModUndo = sr.querySelector('[data-testid="apply-all-status"]').textContent;
+        sr.querySelector('[data-testid="footer-undo-btn"]').click();
+        await waitForStatusNot(beforeModUndo);
+        assert.equal(child.w.document.getElementById('r20_1').checked, true, 'manual edit in iframe preserved on Undo rejection');
+        assert.equal(sr.querySelector('[data-testid="apply-all-status"]').getAttribute('data-status'), 'error');
+
+        // 5. P1-7: Mixed batch Undo where iframe detaches -> returns partial (NOT ok:true) and clears only restored local questions
+        sr.querySelector('[data-testid="replace-all-btn"]').click();
+        sr.querySelector('[data-testid="confirm-replace-btn"]').click();
+        await waitForUndoReady();
+        // Detach child iframe question block before batch Undo
+        child.w.document.querySelector('[data-problem-id="p-iframe-20"]').remove();
+        const beforePartialUndo = sr.querySelector('[data-testid="apply-all-status"]').textContent;
+        sr.querySelector('[data-testid="footer-undo-btn"]').click();
+        await waitForStatusNot(beforePartialUndo);
+        assert.equal(sr.querySelector('[data-testid="apply-all-status"]').getAttribute('data-status'), 'partial', 'mixed batch Undo reports partial when iframe fails');
+        assert.match(sr.querySelector('[data-testid="apply-all-status"]').textContent, /не удалось: 1/);
+
+        // 6. P2-4: Cross-frame scroll ACK — unknown frameId must NOT scroll unrelated iframe and must report false
+        const badScroll = await parent.api.requestScrollToQuestion({
+            questionKey: 'missing-q',
+            frameId: 'non-existent-frame',
+            fromIframe: true
+        });
+        assert.equal(badScroll, false, 'unknown frameId returns false');
+        assert.equal(otherScrolled, 0, 'must NOT scroll random unrelated iframe');
+    } finally {
+        child.close();
+        parent.close();
+    }
+});
+
+test('P1-2: maybeAutoApplyVerifiedAnswers protects manually answered question in assist AND autoSolve modes', async () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p-auto-skip">
+            <div class="problem">
+                <fieldset>
+                    <legend>Вопрос с ручным ответом</legend>
+                    <label><input type="radio" name="q7" id="r7_0" value="a"> Проверенный вариант</label>
+                    <label><input type="radio" name="q7" id="r7_1" value="b" checked> Ручной выбор студента</label>
+                </fieldset>
+            </div>
+        </div>`;
+
+    for (const mode of ['assist', 'autoSolve']) {
+        const h = mountOpenEduHarness(html, {
+            settings: {
+                backend: { openedu: { apiBaseUrl: 'https://api.example.test', apiToken: 'tok-331' } },
+                openedu: { mode, stickHotkey: 'Alt+KeyS' }
+            }
+        });
+        try {
+            const [q] = h.api.parseQuestions();
+            const stats = {
+                [q.questionKey]: {
+                    matchSource: 'exact',
+                    verifiedAnswers: [{ answerKey: q.options[0].answerKey, answerText: 'Проверенный вариант', count: 10 }]
+                }
+            };
+            const summary = await h.api.maybeAutoApplyVerifiedAnswers([q], stats);
+            assert.equal(summary.appliedCount, 0, `${mode}: must NOT overwrite manual answer`);
+            assert.equal(summary.readyCount, 0, `${mode}: skipped manual answer must NOT count as ready for auto-submit`);
+            assert.equal(summary.skippedCount, 1, `${mode}: reports skippedCount=1`);
+            assert.equal(h.w.document.getElementById('r7_1').checked, true, `${mode}: manual choice preserved`);
+            assert.equal(h.w.document.getElementById('r7_0').checked, false);
+        } finally {
+            h.close();
+        }
+    }
+});
+
+test('P1-3: normalizeAnswerStatsList -> renderShadowStick preserves identical "Да" across distinct slots/fields', () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p-slots">
+            <div class="problem">
+                <p>Выберите ответы в двух полях</p>
+                <div class="wrapper-problem-response">
+                    <div class="multi-inputs-group">
+                        <select id="f1" name="f1"><option value="">--</option><option value="y1">Да</option><option value="n1">Нет</option></select>
+                        <select id="f2" name="f2"><option value="">--</option><option value="y2">Да</option><option value="n2">Нет</option></select>
+                    </div>
+                </div>
+            </div>
+        </div>`;
+
+    const h = mountOpenEduHarness(html);
+    try {
+        const [q] = h.api.parseQuestions();
+        const rawVerified = h.api.normalizeAnswerStatsList([
+            { answerKey: 'A', answerText: 'Да', slotKey: 'f1', orderIndex: 0, count: 5 },
+            { answerKey: 'B', answerText: 'Да', slotKey: 'f2', orderIndex: 1, count: 5 }
+        ]);
+        assert.equal(rawVerified.length, 2);
+        assert.equal(rawVerified[0].slotKey, 'f1', 'normalizeAnswerStatsList preserves slotKey');
+        assert.equal(rawVerified[1].slotKey, 'f2');
+
+        h.api.renderShadowStick({
+            [q.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: rawVerified,
+                fallbackAnswers: [{ answerKey: 'A', answerText: 'Да', slotKey: 'f1', orderIndex: 0, count: 2 }]
+            }
+        }, [q]);
+        const ui = h.api.ensureShadowStickUI();
+        const model = ui.getQuestions()[0];
+        assert.equal(model.answers.length, 2, 'both distinct slot "Да" answers survive full pipeline; duplicate in f1 removed');
+        assert.notEqual(model.answers[0].id, model.answers[1].id, 'distinct slots get distinct answer IDs');
+    } finally {
+        h.close();
+    }
+});
+
+test('P1-4 + P1-5: partially disabled checkbox group blocks false full ok, and partial 3/4 marks ONLY 3 rows with working Undo', async () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p-extra-locked">
+            <div class="problem">
+                <fieldset class="choicegroup">
+                    <legend>Группа с лишним disabled checkbox</legend>
+                    <label><input type="checkbox" name="el_grp" id="el1" value="a"> Цель 1</label>
+                    <label><input type="checkbox" name="el_grp" id="el2" value="b"> Цель 2</label>
+                    <label><input type="checkbox" name="el_grp" id="el3" value="c" checked disabled> Заблокированный лишний</label>
+                </fieldset>
+            </div>
+        </div>
+        <div class="problems-wrapper" data-problem-id="p-partial-34">
+            <div class="problem">
+                <fieldset class="choicegroup">
+                    <legend>Группа partial 3 из 4</legend>
+                    <label><input type="checkbox" name="p_grp" id="p1" value="1"> Пункт 1</label>
+                    <label><input type="checkbox" name="p_grp" id="p2" value="2"> Пункт 2</label>
+                    <label><input type="checkbox" name="p_grp" id="p3" value="3"> Пункт 3</label>
+                    <label><input type="checkbox" name="p_grp" id="p4" value="4" disabled> Пункт 4 (locked)</label>
+                </fieldset>
+            </div>
+        </div>`;
+
+    const h = mountOpenEduHarness(html);
+    try {
+        const [qLocked, qPartial] = h.api.parseQuestions();
+        const stats = {
+            [qLocked.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [
+                    { answerKey: qLocked.options[0].answerKey, answerText: 'Цель 1', count: 5 },
+                    { answerKey: qLocked.options[1].answerKey, answerText: 'Цель 2', count: 5 }
+                ]
+            },
+            [qPartial.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: qPartial.options.map((o) => ({ answerKey: o.answerKey, answerText: o.answerText, count: 5 }))
+            }
+        };
+
+        // P1-4: Extra checked+disabled checkbox makes plan locked (no endless Заменить всё (1) loop!)
+        const lockedPlan = h.api.inspectQuestionVerifiedPlan(qLocked, {
+            verifiedAnswers: stats[qLocked.questionKey].verifiedAnswers,
+            fallbackAnswers: [],
+            incorrectAnswers: []
+        }, stats[qLocked.questionKey]);
+        assert.equal(lockedPlan.isLocked, true);
+        assert.equal(lockedPlan.canReplaceFilled, false);
+        const directRes = h.api.applyAnswersToQuestion(qLocked, stats[qLocked.questionKey].verifiedAnswers, 'set-all');
+        assert.equal(directRes, false, 'cannot report ok=true when extra disabled checkbox remains checked');
+
+        // P1-5: Partial 3/4 via group button marks ONLY the 3 applied rows and provides working Undo!
+        h.api.renderShadowStick(stats, [qLocked, qPartial]);
+        const ui = h.api.ensureShadowStickUI();
+        ui.openPanel();
+        const sr = ui.getShadowRoot();
+        const partialCard = sr.querySelector(`[data-question-id="${qPartial.questionKey}"]`);
+        partialCard.querySelector('[data-testid="card-apply-question-btn"]').click();
+        await new Promise((r) => setTimeout(r, 30));
+
+        assert.equal(partialCard.querySelector('[data-testid="question-apply-status"]').textContent, 'Вставлено 3 из 4');
+        const appliedRows = partialCard.querySelectorAll('[data-testid="apply-answer-btn"][data-applied="true"]');
+        assert.equal(appliedRows.length, 3, 'ONLY the 3 actually applied rows get ✓');
+        const qUndoBtn = partialCard.querySelector('[data-testid="undo-question-btn"]');
+        assert.equal(qUndoBtn.style.display, 'inline-block', 'Undo button is enabled on partial 3/4');
+
+        qUndoBtn.click();
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(h.w.document.getElementById('p1').checked, false, 'partial Undo unchecks p1');
+        assert.equal(h.w.document.getElementById('p2').checked, false, 'partial Undo unchecks p2');
+        assert.equal(h.w.document.getElementById('p3').checked, false, 'partial Undo unchecks p3');
+    } finally {
+        h.close();
+    }
+});
+
+test('P1-6: frozen confirm plan rejects verified answer change A -> C between open and confirm', async () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p-frozen">
+            <div class="problem">
+                <fieldset>
+                    <legend>Вопрос для проверки заморозки плана</legend>
+                    <label><input type="radio" name="fz" id="fz_a" value="a"> Вариант A</label>
+                    <label><input type="radio" name="fz" id="fz_b" value="b" checked> Вариант B</label>
+                    <label><input type="radio" name="fz" id="fz_c" value="c"> Вариант C</label>
+                </fieldset>
+            </div>
+        </div>`;
+
+    const h = mountOpenEduHarness(html);
+    try {
+        const [q] = h.api.parseQuestions();
+        const statsA = {
+            [q.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: q.options[0].answerKey, answerText: 'Вариант A', count: 5 }]
+            }
+        };
+        const statsC = {
+            [q.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: q.options[2].answerKey, answerText: 'Вариант C', count: 9 }]
+            }
+        };
+        h.api.renderShadowStick(statsA, [q]);
+        const ui = h.api.ensureShadowStickUI();
+        ui.openPanel();
+        const sr = ui.getShadowRoot();
+
+        // Open confirm when verified is A
+        sr.querySelector('[data-testid="apply-all-btn"]').click();
+        assert.equal(sr.querySelector('[data-testid="replace-confirm-bar"]').getAttribute('data-open'), 'true');
+
+        // Backend changes verified from A -> C before user clicks confirm!
+        h.api.renderShadowStick(statsC, [q]);
+        // Click confirm button even if invoked programmatically -> must NOT write C!
+        sr.querySelector('[data-testid="confirm-replace-btn"]').click();
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(h.w.document.getElementById('fz_c').checked, false, 'stale confirm must NEVER silently write changed verified C');
+        assert.equal(h.w.document.getElementById('fz_b').checked, true, 'original manual choice B untouched');
+    } finally {
+        h.close();
+    }
+});
+
+test('P1-8: real parseQuestions discovers input[type=number] and invalid "1,5" never clears existing "512"', () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p-num-real">
+            <div class="problem">
+                <p>Сколько байт в половине килобайта?</p>
+                <div class="wrapper-problem-response">
+                    <input type="number" id="num512" name="num512" value="512">
+                </div>
+            </div>
+        </div>`;
+
+    const h = mountOpenEduHarness(html);
+    try {
+        const qs = h.api.parseQuestions();
+        assert.equal(qs.length, 1, 'real parseQuestions detects input[type="number"]');
+        const q = qs[0];
+        const numInput = h.w.document.getElementById('num512');
+
+        const badPlan = h.api.inspectQuestionVerifiedPlan(q, {
+            verifiedAnswers: [{ answerKey: 'bad_comma', answerText: '1,5', count: 5 }],
+            fallbackAnswers: [],
+            incorrectAnswers: []
+        }, null);
+        assert.equal(badPlan.isLocked, true, 'non-HTML number "1,5" rejected by planner');
+        assert.equal(badPlan.canReplaceFilled, false);
+
+        const ok = h.api.applyAnswersToQuestion(q, [{ answerKey: 'bad_comma', answerText: '1,5' }], 'set-all');
+        assert.equal(ok, false);
+        assert.equal(numInput.value, '512', 'invalid "1,5" must NEVER wipe existing 512 to empty string');
+    } finally {
+        h.close();
+    }
+});
+
+test('P1-9: inline wand never anchors into post-answer attempts text ("Вы использовали 1 из 2 попыток") or score=0 node', () => {
+    const html = `
+        <div class="problem" data-problem-id="p-attempts-below">
+            <p>Выберите правильный вариант ответа</p>
+            <fieldset class="choicegroup" id="cg-p19">
+                <label><input type="radio" name="p19" value="a"> Да</label>
+                <label><input type="radio" name="p19" value="b"> Нет</label>
+            </fieldset>
+            <p class="attempts-note">Вы использовали 1 из 2 попыток</p>
+            <div class="action"><button class="submit">Отправить</button></div>
+        </div>`;
+
+    const h = mountOpenEduHarness(html);
+    try {
+        const [q] = h.api.parseQuestions();
+        const block = h.w.document.getElementById('cg-p19');
+        const placement = h.api.resolveInlineTriggerPlacement(q, block);
+        assert.ok(placement && placement.anchorEl);
+        const attemptsEl = h.w.document.querySelector('.attempts-note');
+        assert.notEqual(placement.anchorEl, attemptsEl, 'must NEVER anchor into post-answer attempts paragraph');
+        assert.equal(placement.placement, 'before', 'falls back strictly before choicegroup');
+        assert.equal(placement.referenceNode, block);
+    } finally {
+        h.close();
+    }
+});
+
+test('P2-1 + P2-2 + P2-3 + P2-5: Esc auto-search & <dialog open>, inline-from-collapsed opens panel, cold-start 639->1250 resize, left-only max-height, stickCollapsedMode migration, 1-row header + dual bulk row', async () => {
+    // P2-3: legacy stickCollapsedMode migration
+    const mig1 = SettingsFacade.normalizeSettings({ openedu: { stickCollapsedMode: 'hidden' } });
+    assert.equal(mig1.openedu.collapsedMode, 'hidden');
+    const mig2 = SettingsFacade.normalizeSettings({ stickCollapsedMode: 'hidden' });
+    assert.equal(mig2.openedu.collapsedMode, 'hidden');
+
+    // P2-5: popup heading "Настройки платформы" & Escape message
+    const p = await mountPopupHarness({ openedu: { mode: 'stick', stickHotkey: 'Alt+KeyS' } });
+    try {
+        assert.equal(p.w.document.querySelector('#platformSettingsBlock .group-title').textContent.trim(), 'Настройки платформы');
+        const hkInput = p.w.document.getElementById('openeduHotkey');
+        hkInput.dispatchEvent(new p.w.KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+        assert.equal(p.w.document.getElementById('saveStatus').textContent, 'Esc зарезервирован для сворачивания панели');
+    } finally {
+        p.close();
+    }
+
+    // P2-1 + P2-2 + P2-5 (Stick UI)
+    const dom = new JSDOM('<!doctype html><html><body><div id="a1">Q1</div><dialog id="lms-dlg"></dialog></body></html>', {
+        url: 'https://courses.openedu.ru/test'
+    });
+    const w = dom.window;
+    Object.defineProperty(w, 'innerWidth', { value: 639, configurable: true, writable: true });
+    Object.defineProperty(w, 'innerHeight', { value: 800, configurable: true, writable: true });
+    w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+
+    const persisted = [];
+    const ui = MoodushStickUI.createMoodushStickUI({
+        document: w.document,
+        initialOpen: false,
+        onApplyAll: () => ({ ok: true, appliedCount: 1, totalCount: 1 }),
+        onPanelResize: (s) => persisted.push(s)
+    });
+
+    try {
+        // Cold-start size load at 639px -> expanding to 1250px restores FULL 770x700!
+        ui.setPanelSize({ width: 770, height: 700 }, { silent: true });
+        const sr = ui.getShadowRoot();
+        const panel = sr.querySelector('[data-testid="stick-panel"]');
+        assert.equal(panel.style.getPropertyValue('--ms-panel-width'), '', 'mobile < 640 ignores custom width');
+        w.innerWidth = 1250;
+        w.dispatchEvent(new w.Event('resize'));
+        assert.equal(panel.style.getPropertyValue('--ms-panel-width'), '770px', 'expanding 639->1250 restores full 770px');
+        assert.equal(panel.style.getPropertyValue('--ms-panel-height'), '700px', 'expanding 639->1250 restores full 700px');
+        assert.equal(panel.getAttribute('data-resized-height'), 'true');
+
+        // Reset, then left-edge-only drag -> data-resized-height stays "false" (preserves max-height: 640px!)
+        ui.resetPanelSize({ silent: true });
+        panel.getBoundingClientRect = () => ({ width: 336, height: 400, top: 14, right: 1236, bottom: 414, left: 900 });
+        const handleW = sr.querySelector('[data-testid="resize-handle-w"]');
+        const mkPtr = (type, init) => {
+            const ev = new w.MouseEvent(type, Object.assign({ bubbles: true }, init));
+            Object.defineProperty(ev, 'pointerId', { value: init.pointerId ?? 1 });
+            return ev;
+        };
+        handleW.dispatchEvent(mkPtr('pointerdown', { clientX: 900, clientY: 200, button: 0, pointerId: 1 }));
+        // Foreign pointerId=2 must be ignored!
+        handleW.dispatchEvent(mkPtr('pointermove', { clientX: 700, clientY: 200, pointerId: 2 }));
+        assert.equal(panel.style.getPropertyValue('--ms-panel-width'), '');
+        handleW.dispatchEvent(mkPtr('pointermove', { clientX: 800, clientY: 200, pointerId: 1 }));
+        // Unexpected lostpointercapture without pointerup cancels without committing!
+        handleW.dispatchEvent(mkPtr('lostpointercapture', { pointerId: 1 }));
+        assert.equal(persisted.length, 0, 'lostpointercapture without pointerup does NOT commit');
+        assert.equal(panel.style.getPropertyValue('--ms-panel-width'), '');
+
+        // Real left-edge drag + pointerup commits width only -> data-resized-height="false"!
+        handleW.dispatchEvent(mkPtr('pointerdown', { clientX: 900, clientY: 200, button: 0, pointerId: 3 }));
+        handleW.dispatchEvent(mkPtr('pointermove', { clientX: 800, clientY: 200, pointerId: 3 }));
+        handleW.dispatchEvent(mkPtr('pointerup', { clientX: 800, clientY: 200, pointerId: 3 }));
+        assert.equal(persisted.length, 1);
+        assert.deepEqual(persisted[0], { width: 436, height: null });
+        assert.equal(panel.getAttribute('data-resized-height'), 'false', 'left-only drag preserves max-height: 640px');
+
+        // 8 questions (> 6 -> auto-shown search toolbar!) with both empty + replaceable -> dual bulk row active!
+        const qs8 = Array.from({ length: 8 }, (_, idx) => ({
+            id: `q-${idx + 1}`,
+            number: idx + 1,
+            prompt: `Вопрос ${idx + 1}`,
+            hasExistingValue: idx >= 2,
+            canApplyEmpty: idx < 2,
+            canReplaceFilled: idx >= 2,
+            answers: [{ id: `a-${idx + 1}`, text: `Ответ ${idx + 1}`, source: 'verified', count: 3 }]
+        }));
+        ui.setQuestions(qs8);
+        const bulkRow = sr.querySelector('[data-testid="header-bulk-row"]');
+        assert.equal(bulkRow.getAttribute('data-visible'), 'true', 'dual buttons move into dedicated bulk row below 1-row header');
+        assert.equal(sr.querySelector('[data-testid="apply-all-btn"]').parentNode, bulkRow);
+        assert.equal(sr.querySelector('[data-testid="replace-all-btn"]').parentNode, bulkRow);
+
+        // P2-1: Clicking inline trigger while collapsed opens panel (isOpen === true)!
+        const trigger = ui.mountInlineTrigger(w.document.getElementById('a1'), 'q-1');
+        assert.equal(ui.getState().isOpen, false);
+        trigger.button.click();
+        assert.equal(ui.getState().isOpen, true, 'inline trigger click from collapsed opens panel');
+        // Close popover so we test auto-search Esc cleanly
+        ui.closePopover({ restoreFocus: false });
+
+        // P2-1: Esc clears non-empty auto-shown search FIRST, then 2nd Esc collapses panel
+        const searchEl = sr.querySelector('[data-testid="search-input"]');
+        searchEl.value = 'Вопрос 3';
+        searchEl.dispatchEvent(new w.Event('input', { bubbles: true }));
+        w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.equal(searchEl.value, '', '1st Esc clears auto-shown search text');
+        assert.equal(ui.getState().isOpen, true, 'panel stays open after clearing search');
+
+        // P2-1: Open external <dialog open> blocks Esc even when focus is inside the panel!
+        const dlg = w.document.getElementById('lms-dlg');
+        dlg.setAttribute('open', '');
+        searchEl.focus();
+        w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.equal(ui.getState().isOpen, true, 'Esc does NOT collapse panel when external LMS dialog is open');
+        dlg.removeAttribute('open');
+
+        // Without dialog, Esc collapses panel
+        w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.equal(ui.getState().isOpen, false, 'Esc collapses panel when no dialog is open');
     } finally {
         ui.destroy();
         dom.window.close();

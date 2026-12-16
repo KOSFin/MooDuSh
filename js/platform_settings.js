@@ -241,7 +241,8 @@
             if (openedu.mode === 'stick' || openedu.mode === 'assist' || openedu.mode === 'autoSolve') next.openedu.mode = openedu.mode;
             if (openedu.backendVersion === 'v1' || openedu.backendVersion === 'v2') next.openedu.backendVersion = openedu.backendVersion;
             next.openedu.stickHotkey = normalizeToggleHotkey(openedu.stickHotkey, next.openedu.stickHotkey);
-            if (openedu.collapsedMode === 'strip' || openedu.collapsedMode === 'hidden') next.openedu.collapsedMode = openedu.collapsedMode;
+            const rawCollapsedMode = openedu.collapsedMode ?? openedu.stickCollapsedMode ?? source.stickCollapsedMode;
+            if (rawCollapsedMode === 'strip' || rawCollapsedMode === 'hidden') next.openedu.collapsedMode = rawCollapsedMode;
             if (Object.prototype.hasOwnProperty.call(openedu, 'autoAdvanceEnabled')) next.openedu.autoAdvanceEnabled = Boolean(openedu.autoAdvanceEnabled);
             if (Object.prototype.hasOwnProperty.call(openedu, 'activeTabRefreshEnabled')) next.openedu.activeTabRefreshEnabled = Boolean(openedu.activeTabRefreshEnabled);
             if (Object.prototype.hasOwnProperty.call(openedu, 'activeTabPostSubmitRefreshEnabled')) next.openedu.activeTabPostSubmitRefreshEnabled = Boolean(openedu.activeTabPostSubmitRefreshEnabled);
@@ -253,6 +254,8 @@
             if (Object.prototype.hasOwnProperty.call(openedu, 'autoCheckAnswers')) next.openedu.autoCheckAnswers = Boolean(openedu.autoCheckAnswers);
             if (openedu.missingAnswerAction === 'stop' || openedu.missingAnswerAction === 'advance' || openedu.missingAnswerAction === 'alert') next.openedu.missingAnswerAction = openedu.missingAnswerAction;
             next.openedu.autoAdvanceDelayMs = Math.max(500, toNumberOrFallback(openedu.autoAdvanceDelayMs, next.openedu.autoAdvanceDelayMs));
+        } else if (source.stickCollapsedMode === 'strip' || source.stickCollapsedMode === 'hidden') {
+            next.openedu.collapsedMode = source.stickCollapsedMode;
         }
 
         if (source.onboarding && typeof source.onboarding === 'object') {
@@ -333,16 +336,27 @@
 
     async function getSettings() {
         try {
-            const payload = await storageGet([STORAGE_KEY, LEGACY_KEY]);
+            const payload = await storageGet([STORAGE_KEY, LEGACY_KEY, 'stickCollapsedMode']);
+            const rawLegacyMode = payload.stickCollapsedMode;
+            const applyLegacyMode = (obj) => {
+                if ((rawLegacyMode === 'strip' || rawLegacyMode === 'hidden')
+                    && obj && typeof obj === 'object'
+                    && !(obj.openedu && (obj.openedu.collapsedMode === 'strip' || obj.openedu.collapsedMode === 'hidden'))) {
+                    return Object.assign({}, obj, {
+                        openedu: Object.assign({}, obj.openedu || {}, { collapsedMode: rawLegacyMode })
+                    });
+                }
+                return obj;
+            };
             if (payload[STORAGE_KEY]) {
-                const normalized = normalizeSettings(payload[STORAGE_KEY]);
+                const normalized = normalizeSettings(applyLegacyMode(payload[STORAGE_KEY]));
                 const nextLegacy = toLegacySettings(normalized);
                 if (JSON.stringify(payload[LEGACY_KEY] || null) !== JSON.stringify(nextLegacy)) {
                     await storageSet({ [LEGACY_KEY]: nextLegacy });
                 }
                 return normalized;
             }
-            const defaults = createDefaultSettings();
+            const defaults = normalizeSettings(applyLegacyMode(createDefaultSettings()));
             await storageSet({ [STORAGE_KEY]: defaults, [LEGACY_KEY]: toLegacySettings(defaults) });
             return deepClone(defaults);
         } catch (_) {

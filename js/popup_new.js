@@ -1026,9 +1026,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
             const value = facade.serializeHotkey(event);
             if (!value) return;
-            // P1-10: Reserve Escape strictly for idempotent hide — never allow binding it as toggle!
+            // Reserve Escape strictly for collapsing an open panel — never allow binding it as toggle!
             if (options.disallowEscape && (value.toLowerCase() === 'escape' || event.key === 'Escape' || event.code === 'Escape')) {
-                showSaveStatus('Esc всегда скрывает палочку', false);
+                showSaveStatus('Esc зарезервирован для сворачивания панели', false);
                 return;
             }
             setHotkeyInputValue(input, value);

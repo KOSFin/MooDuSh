@@ -6,7 +6,7 @@
     const INLINE_WAND_ATTR = 'data-moodush-openedu-inline-wand';
     const INLINE_MENU_CLASS = 'moodush-openedu-inline-menu';
     const WAND_VISIBILITY_KEY = 'paramExtOpeneduWandsHidden';
-    const QUESTION_INPUT_SELECTOR = 'input[type="radio"], input[type="checkbox"], input[type="text"], input[type="hidden"], select, textarea.answer, textarea[name="answer"]';
+    const QUESTION_INPUT_SELECTOR = 'input[type="radio"], input[type="checkbox"], input[type="text"], input[type="number"], input[type="hidden"], select, textarea.answer, textarea[name="answer"]';
     const QUESTION_ROOT_SELECTOR = '[data-problem-id], .problem, .xblock-student_view-problem, .problems-wrapper, .wrapper-problem-response, fieldset, [role="group"], .choicegroup, [id^="problem_"]';
     const QUESTION_GROUP_SELECTOR = 'fieldset, .question, .subquestion, .problem-question, .wrapper-problem-response, .choicegroup, .answers, .options, .response, .answer, .inputtype.option-input, .inline[role="group"]';
     const PROBLEM_BOUNDARY_SELECTOR = '.problem, .problems-wrapper, .xblock-student_view-problem, [data-problem-id]';
@@ -226,6 +226,8 @@
     let openeduCapturedCourseTitlesById = {};
 
     let iframeQuestionsCache = [];
+    let topFrameLocalQuestions = [];
+    let topFrameLocalStats = {};
     let topFrameIframeQuestions = null;
     let topFrameIframeStats = null;
     let topFrameIframeSyncAt = 0;
@@ -529,6 +531,11 @@
             return;
         }
 
+        if (event.data.type === 'paramext-openedu-scroll-result') {
+            handleCrossFrameScrollResult(event);
+            return;
+        }
+
         if (event.data.type === 'PARAMEXT_OPENEDU_WANDS_VISIBILITY') {
             if (!isOpeneduPlatformEnabled()) return;
             const nextHidden = Boolean(event.data.hidden);
@@ -605,7 +612,14 @@
                     msSinceSequenceNavigation: lastSequenceNavigationAt > 0 ? topFrameIframeSyncAt - lastSequenceNavigationAt : 0,
                     frameCount: topFrameIframeSnapshots.size
                 });
-                renderStick(topFrameIframeStats, topFrameIframeQuestions);
+                const combined = getTopFrameCombinedState(topFrameLocalStats, topFrameLocalQuestions);
+                renderStick(combined.stats, combined.questions);
+            } else if (event.data.type === 'PARAMEXT_OPENEDU_OPEN_PANEL') {
+                showStickPanel({ forceOpen: true, propagate: true });
+                const targetKey = String(event.data.questionId || event.data.questionKey || '').trim();
+                if (targetKey) {
+                    shadowStickUI?.focusQuestion?.(targetKey);
+                }
             } else if (event.data.type === 'PARAMEXT_OPENEDU_STICK_ONLINE') {
                 topFrameOnlineState = { online: Boolean(event.data.online), text: String(event.data.text || '') };
                 window.__PARAMEXT_TOPFRAME_ONLINE_STATE = topFrameOnlineState;
@@ -634,6 +648,18 @@
             if (!isTopFrame && event.data.frameId && event.data.frameId !== frameSyncId) {
                 return;
             }
+            const requestId = String(event.data.requestId || '').trim();
+            const replyScroll = (ok) => {
+                if (!requestId || !event.source || typeof event.source.postMessage !== 'function') return;
+                try {
+                    event.source.postMessage({
+                        type: 'paramext-openedu-scroll-result',
+                        requestId,
+                        frameId: frameSyncId,
+                        ok: ok === true
+                    }, '*');
+                } catch (_) {}
+            };
             const reference = event.data.question || {
                 questionKey: event.data.questionKey,
                 domId: event.data.domId || '',
@@ -644,9 +670,8 @@
                 iframeQuestionsCache = parseQuestions();
                 question = findQuestionByExactOrReference(iframeQuestionsCache, reference);
             }
-            if (question) {
-                scrollToQuestion(question);
-            }
+            const scrolled = Boolean(question && scrollToQuestion(question));
+            replyScroll(scrolled);
         } else if (event.data.type === 'PARAMEXT_UNDO_APPLY') {
             const targetFrameId = String(event.data.frameId || '').trim();
             if (!isTopFrame && targetFrameId && targetFrameId !== frameSyncId) {
@@ -662,26 +687,36 @@
                         requestId,
                         frameId: frameSyncId,
                         ok: outcome === true || Boolean(outcome && outcome.ok === true),
+                        partial: Boolean(outcome && outcome.partial === true),
                         reason: (outcome && outcome.reason) || '',
-                        message: (outcome && outcome.message) || ''
+                        message: (outcome && outcome.message) || '',
+                        restoredQuestionIds: Array.isArray(outcome?.restoredQuestionIds) ? outcome.restoredQuestionIds : [],
+                        failedCount: Number.isFinite(Number(outcome?.failedCount)) ? Number(outcome.failedCount) : 0
                     }, '*');
                 } catch (_) {}
             };
             const frameUndoToken = String(event.data.frameUndoToken || '').trim();
             if (!frameUndoToken || !undoSnapshots.has(frameUndoToken)) {
-                replyUndo({ ok: false, reason: 'missing_snapshot' });
+                replyUndo({ ok: false, reason: 'missing_snapshot', message: 'Не удалось отменить' });
                 return;
             }
-            const snapshot = undoSnapshots.get(frameUndoToken);
-            const outcome = restoreQuestionDomSnapshot(snapshot);
-            if (outcome && outcome.ok === true) {
-                undoSnapshots.delete(frameUndoToken);
-                quickRerender();
-                scheduleCycle(false, 'iframe-undo', { allowNetwork: false });
-            } else if (outcome && outcome.reason === 'modified') {
-                undoSnapshots.delete(frameUndoToken);
-            }
-            replyUndo(outcome);
+            (async () => {
+                let outcome;
+                try {
+                    outcome = await executeUndoRecord(frameUndoToken);
+                } catch (_) {
+                    outcome = { ok: false, reason: 'restore_failed', message: 'Не удалось отменить' };
+                }
+                if (outcome && (outcome.ok === true || outcome.partial === true)) {
+                    quickRerender();
+                    if (!isTopFrame) {
+                        const freshQuestions = parseQuestions();
+                        if (freshQuestions.length > 0) iframeQuestionsCache = freshQuestions;
+                        syncIframeStateToTop(lastMergedStatsByQuestion || {}, iframeQuestionsCache, topFrameOnlineState);
+                    }
+                }
+                replyUndo(outcome);
+            })();
             return;
         } else if (event.data.type === 'PARAMEXT_APPLY_ANSWERS' || event.data.type === 'PARAMEXT_APPLY_ANSWER') {
             const targetFrameId = String(event.data.frameId || '').trim();
@@ -706,7 +741,8 @@
                         skipped: Boolean(extra.skipped),
                         reason: String(extra.reason || ''),
                         frameUndoToken: String(extra.frameUndoToken || ''),
-                        replacedExisting: Boolean(extra.replacedExisting)
+                        replacedExisting: Boolean(extra.replacedExisting),
+                        appliedTargets: Array.isArray(extra.appliedTargets) ? extra.appliedTargets : []
                     }, '*');
                 } catch (_) {}
             };
@@ -740,6 +776,10 @@
                 }
                 const block = locateQuestionBlock(question);
                 const expectedSig = typeof event.data.expectedStateSignature === 'string' ? event.data.expectedStateSignature : '';
+                if (event.data.requireStateSignature === true && !expectedSig) {
+                    replyToApplySource(false, { skipped: true, reason: 'missing_state_signature', applied: 0, total: Math.max(1, answers.length) });
+                    return;
+                }
                 if (expectedSig && block) {
                     const liveSig = captureQuestionControlStateSignature(block);
                     if (liveSig !== expectedSig) {
@@ -772,6 +812,11 @@
                                 });
                             }
                         }
+                        if (!isTopFrame && (ok || (question.applyResult?.applied || 0) > 0)) {
+                            const freshQuestions = parseQuestions();
+                            if (freshQuestions.length > 0) iframeQuestionsCache = freshQuestions;
+                            syncIframeStateToTop(lastMergedStatsByQuestion || {}, iframeQuestionsCache, topFrameOnlineState);
+                        }
                     } catch (_) {
                         ok = false;
                     }
@@ -779,7 +824,8 @@
                         applied: question.applyResult?.applied ?? (ok ? answers.length : 0),
                         total: question.applyResult?.total ?? Math.max(1, answers.length),
                         frameUndoToken,
-                        replacedExisting: Boolean(preSnapshot?.hadExisting)
+                        replacedExisting: Boolean(preSnapshot?.hadExisting),
+                        appliedTargets: Array.isArray(question.applyResult?.appliedTargets) ? question.applyResult.appliedTargets : []
                     });
                 })();
                 return;
@@ -2204,7 +2250,7 @@
         if (root.matches('.wrapper-problem-response, [role="group"], .inputtype.option-input') && root.querySelector('select')) {
             return true;
         }
-        if (root.matches('.wrapper-problem-response') && root.querySelector('input[type="text"], textarea') && root.querySelector('p, label, legend')) {
+        if (root.matches('.wrapper-problem-response') && root.querySelector('input[type="text"], input[type="number"], textarea') && root.querySelector('p, label, legend')) {
             return true;
         }
 
@@ -3910,7 +3956,7 @@
         }
 
         const type = String(node.type || '').toLowerCase();
-        if (type === 'radio' || type === 'checkbox' || type === 'text') {
+        if (type === 'radio' || type === 'checkbox' || type === 'text' || type === 'number') {
             return true;
         }
 
@@ -4179,12 +4225,19 @@
             || /^(?:выберите|отметьте)\s+(?:правильн[а-яё]+|верн[а-яё]+)\s+вариант(?:ы)?(?:\s+ответ(?:а|ов)?)?$/i.test(text);
     }
 
+    function isInlinePromptNoiseText(value) {
+        if (isPromptNoiseText(value)) return true;
+        const text = normalizeText(String(value || ''));
+        if (!text) return true;
+        return /(?:вы\s+использовали|использовано)\s+\d+\s+из\s+\d+\s+попыт/i.test(text)
+            || /you\s+have\s+used\s+\d+\s+of\s+\d+\s+attempt/i.test(text)
+            || /^\d+\s*(?:из|\/)\s*\d+\s*балл/i.test(text);
+    }
+
     function isVisiblePromptAnchorElement(el) {
         if (!(el instanceof HTMLElement) || !el.isConnected) return false;
-        if (el.matches('label, button, input, select, textarea, script, style, noscript, template, [hidden], [aria-hidden="true"], .sr, .sr-only, [data-moodush-host], [data-moodush-inline-host]')) {
-            return false;
-        }
-        if (el.closest('label, button, [hidden], [aria-hidden="true"], .sr, .sr-only, [data-moodush-host], [data-moodush-inline-host]')) {
+        const excluded = 'label, button, input, select, textarea, script, style, noscript, template, [hidden], [aria-hidden="true"], .sr, .sr-only, [data-moodush-host], [data-moodush-inline-host], .submission-feedback, .action, .actions, .problem-action-buttons-wrapper, .problem-progress, .problem-results, .attempts, .status, .notification, .feedback';
+        if (el.matches(excluded) || el.closest(excluded)) {
             return false;
         }
         if (el.querySelector('input, select, textarea, .choicegroup, fieldset, table.drag-table, table.answerPlaceStudent')) {
@@ -4202,9 +4255,29 @@
         return true;
     }
 
+    function findFirstAnswerBoundaryInBlock(root) {
+        if (!(root instanceof HTMLElement)) return null;
+        if (root.matches('.choicegroup, fieldset, table.matching-table, table.conf-table, table.drag-table, table.answerPlaceStudent, .multi-inputs-group')) {
+            const firstCtrl = root.querySelector('.choicegroup, input:not([type="hidden"]), select, textarea, table');
+            return firstCtrl instanceof HTMLElement ? firstCtrl : root;
+        }
+        const boundary = root.querySelector('.choicegroup, fieldset, table.matching-table, table.conf-table, table.drag-table, table.answerPlaceStudent, .multi-inputs-group, .capa_inputtype, input:not([type="hidden"]), select, textarea');
+        return boundary instanceof HTMLElement ? boundary : null;
+    }
+
+    function isNodeStrictlyBefore(candidate, boundary) {
+        if (!(candidate instanceof Element) || !(boundary instanceof Element)) return true;
+        if (candidate === boundary || candidate.contains(boundary) || boundary.contains(candidate)) {
+            return false;
+        }
+        const pos = candidate.compareDocumentPosition(boundary);
+        return Boolean(pos & Node.DOCUMENT_POSITION_FOLLOWING);
+    }
+
     function resolveQuestionPromptElement(root, promptText, fallbackRoot) {
         if (!(root instanceof HTMLElement)) return null;
         const targetNorm = normalizeText(String(promptText || ''));
+        const firstAnswerBoundary = findFirstAnswerBoundaryInBlock(root);
         const scopes = [];
         const pushScope = (s) => {
             if (s instanceof HTMLElement && !scopes.includes(s)) scopes.push(s);
@@ -4230,11 +4303,13 @@
         ];
 
         let firstValid = null;
+        let lastPrecedingInOuter = null;
         let bestMatch = null;
-        let bestScore = -1;
+        let bestScore = 0;
 
         for (let scopeIdx = 0; scopeIdx < scopes.length; scopeIdx += 1) {
             const scope = scopes[scopeIdx];
+            const isLocalScope = scope === root || (responseWrap && scope === responseWrap);
             for (const selector of selectors) {
                 let nodes;
                 try { nodes = scope.querySelectorAll(selector); } catch (_) { continue; }
@@ -4242,18 +4317,33 @@
                     if (!(node instanceof HTMLElement)) continue;
                     if (selector === 'p' && node.closest('.card-item')) continue;
                     if (!isVisiblePromptAnchorElement(node)) continue;
-                    const rawText = promptTextOf(node);
-                    const cleaned = normalizePromptLikeText(rawText);
-                    if (!cleaned || isGenericInlineAnchorInstructionText(cleaned) || isPromptNoiseText(cleaned)) {
+                    if (firstAnswerBoundary && !isNodeStrictlyBefore(node, firstAnswerBoundary)) {
                         continue;
                     }
-                    if (!firstValid && (scope === root || (responseWrap && scope === responseWrap))) {
+                    const rawText = promptTextOf(node);
+                    const cleaned = normalizePromptLikeText(rawText);
+                    if (!cleaned || isGenericInlineAnchorInstructionText(cleaned) || isInlinePromptNoiseText(cleaned)) {
+                        continue;
+                    }
+                    if (!firstValid && isLocalScope) {
                         firstValid = node;
                     }
-                    const nodeNorm = normalizeText(cleaned);
                     if (!targetNorm) {
-                        return node;
+                        if (isLocalScope) {
+                            return node;
+                        }
+                        // In outer problem wrapper, remember the last valid prompt node strictly before this question's answers
+                        // provided no other answer control sits between node and firstAnswerBoundary.
+                        const hasInterveningControl = firstAnswerBoundary && Array.from(
+                            scope.querySelectorAll('.choicegroup, fieldset, table.matching-table, table.conf-table, table.drag-table, input:not([type="hidden"]), select, textarea')
+                        ).some((ctrl) => ctrl !== firstAnswerBoundary && !firstAnswerBoundary.contains(ctrl) && !ctrl.contains(firstAnswerBoundary)
+                            && isNodeStrictlyBefore(node, ctrl) && isNodeStrictlyBefore(ctrl, firstAnswerBoundary));
+                        if (!hasInterveningControl) {
+                            lastPrecedingInOuter = node;
+                        }
+                        continue;
                     }
+                    const nodeNorm = normalizeText(cleaned);
                     let score = 0;
                     if (nodeNorm === targetNorm) {
                         score = 100 - scopeIdx * 5;
@@ -4272,7 +4362,15 @@
             }
             if (bestScore >= 95) break;
         }
-        return bestMatch || firstValid || null;
+        return bestMatch || firstValid || (!targetNorm ? lastPrecedingInOuter : null) || null;
+    }
+
+    function liftOutOfInteractiveInlineAncestor(targetEl) {
+        let el = targetEl;
+        while (el instanceof HTMLElement && el.matches('label, button')) {
+            el = el.parentElement;
+        }
+        return el instanceof HTMLElement ? el : null;
     }
 
     function resolveInlineTriggerPlacement(question, block) {
@@ -4288,13 +4386,26 @@
             return { anchorEl: promptEl, placement: 'append', referenceNode: null };
         }
         if (block.matches('.choicegroup, fieldset, table, .multi-inputs-group') && block.parentElement) {
-            return { anchorEl: block.parentElement, placement: 'before', referenceNode: block };
+            const safeParent = liftOutOfInteractiveInlineAncestor(block.parentElement);
+            if (safeParent && safeParent.contains(block)) {
+                const ref = safeParent === block.parentElement ? block : null;
+                return ref
+                    ? { anchorEl: safeParent, placement: 'before', referenceNode: ref }
+                    : { anchorEl: safeParent, placement: 'prepend', referenceNode: null };
+            }
         }
         const firstGroup = block.querySelector('.choicegroup, fieldset, table, .wrapper-problem-response, .multi-inputs-group');
         if (firstGroup instanceof HTMLElement && firstGroup.parentElement && firstGroup !== block) {
-            return { anchorEl: firstGroup.parentElement, placement: 'before', referenceNode: firstGroup };
+            const safeParent = liftOutOfInteractiveInlineAncestor(firstGroup.parentElement);
+            if (safeParent && safeParent.contains(firstGroup)) {
+                const ref = safeParent === firstGroup.parentElement ? firstGroup : null;
+                return ref
+                    ? { anchorEl: safeParent, placement: 'before', referenceNode: ref }
+                    : { anchorEl: safeParent, placement: 'prepend', referenceNode: null };
+            }
         }
-        return { anchorEl: block, placement: 'prepend', referenceNode: null };
+        const safeBlock = liftOutOfInteractiveInlineAncestor(block) || block;
+        return { anchorEl: safeBlock, placement: 'prepend', referenceNode: null };
     }
 
     function getQuestionPrompt(root) {
@@ -4899,7 +5010,7 @@
             return null;
         }
 
-        return group.querySelectorAll('select, input[type="text"], textarea').length > 1 ? group : null;
+        return group.querySelectorAll('select, input[type="text"], input[type="number"], textarea').length > 1 ? group : null;
     }
 
     function getMultiInputPrompt(root) {
@@ -4912,7 +5023,7 @@
             return '';
         }
 
-        clone.querySelectorAll('select, input[type="text"], textarea').forEach((node) => {
+        clone.querySelectorAll('select, input[type="text"], input[type="number"], textarea').forEach((node) => {
             node.replaceWith((clone.ownerDocument || document).createTextNode(' ____ '));
         });
         clone.querySelectorAll('.indicator-container, .status, .status-icon, .answer, .message').forEach((node) => {
@@ -5090,7 +5201,7 @@
                     break;
                 }
                 if (current.matches('div, ul, ol, .wrapper-problem-response')) {
-                    const hasOtherControlTypes = Boolean(current.querySelector('input[type="radio"], input[type="text"], textarea, select'));
+                    const hasOtherControlTypes = Boolean(current.querySelector('input[type="radio"], input[type="text"], input[type="number"], textarea, select'));
                     if (hasOtherControlTypes) {
                         break;
                     }
@@ -5238,8 +5349,8 @@
                 return;
             }
 
-            // Skip labels paired with text inputs — handled separately below.
-            if (input instanceof HTMLInputElement && input.type === 'text') {
+            // Skip labels paired with text/number inputs — handled separately below.
+            if (input instanceof HTMLInputElement && (input.type === 'text' || input.type === 'number')) {
                 return;
             }
 
@@ -5280,13 +5391,13 @@
                     return;
                 }
                 const hasChoiceInputsInRoot = Boolean(root.querySelector('input[type="radio"], input[type="checkbox"]'));
-                if (!hasChoiceInputsInRoot && root.querySelector('input[type="text"], textarea, select')) {
+                if (!hasChoiceInputsInRoot && root.querySelector('input[type="text"], input[type="number"], textarea, select')) {
                     return;
                 }
                 const labelRow = label.closest('tr');
                 if (
                     labelRow instanceof HTMLElement
-                    && labelRow.querySelector('input[type="text"], textarea, select')
+                    && labelRow.querySelector('input[type="text"], input[type="number"], textarea, select')
                     && !labelRow.querySelector('input[type="radio"], input[type="checkbox"]')
                 ) {
                     return;
@@ -5427,8 +5538,8 @@
             delete options[i]._inputNode;
         }
 
-        // Text inputs: each input produces one option with the typed value.
-        const textInputs = root.querySelectorAll('input[type="text"]');
+        // Text & numeric inputs: each input produces one option with the typed value.
+        const textInputs = root.querySelectorAll('input[type="text"], input[type="number"]');
         textInputs.forEach((input, tidx) => {
             if (!(input instanceof HTMLInputElement)) {
                 return;
@@ -5585,6 +5696,32 @@
         };
     }
 
+    const ANSWER_SLOT_META_FIELDS = [
+        'slotKey',
+        'fieldKey',
+        'matchingCellId',
+        'inputId',
+        'inputName',
+        'rowKey',
+        'rowId',
+        'rowIndex',
+        'position'
+    ];
+
+    function copyAnswerSlotMetadata(source, target) {
+        if (!source || typeof source !== 'object' || !target || typeof target !== 'object') return target;
+        ANSWER_SLOT_META_FIELDS.forEach((field) => {
+            const val = source[field];
+            if (val !== undefined && val !== null && String(val).trim() !== '') {
+                target[field] = val;
+            }
+        });
+        if (source.orderIndex !== undefined && source.orderIndex !== null && Number.isFinite(Number(source.orderIndex))) {
+            target.orderIndex = Number(source.orderIndex);
+        }
+        return target;
+    }
+
     function normalizeAnswerStatsList(items) {
         if (!Array.isArray(items)) {
             return [];
@@ -5597,18 +5734,22 @@
                 return;
             }
 
-            normalized.push({
+            const entry = {
                 answerKey: typeof item?.answerKey === 'string' ? item.answerKey : '',
                 answerText,
                 count: Math.max(0, Number(item?.count || 0)),
-                orderIndex: Number.isFinite(Number(item?.orderIndex)) ? Number(item.orderIndex) : null,
+                orderIndex: (item?.orderIndex !== undefined && item?.orderIndex !== null && Number.isFinite(Number(item.orderIndex)))
+                    ? Number(item.orderIndex)
+                    : null,
                 _sourceIndex: normalized.length
-            });
+            };
+            copyAnswerSlotMetadata(item, entry);
+            normalized.push(entry);
         });
 
         normalized.sort((a, b) => {
-            const aOrder = Number.isFinite(Number(a.orderIndex)) ? Number(a.orderIndex) : null;
-            const bOrder = Number.isFinite(Number(b.orderIndex)) ? Number(b.orderIndex) : null;
+            const aOrder = (a.orderIndex !== null && Number.isFinite(Number(a.orderIndex))) ? Number(a.orderIndex) : null;
+            const bOrder = (b.orderIndex !== null && Number.isFinite(Number(b.orderIndex))) ? Number(b.orderIndex) : null;
             if (aOrder !== null || bOrder !== null) {
                 if (aOrder === null) {
                     return 1;
@@ -5632,9 +5773,7 @@
                 answerText: item.answerText,
                 count: item.count
             };
-            if (Number.isFinite(Number(item.orderIndex))) {
-                clean.orderIndex = Number(item.orderIndex);
-            }
+            copyAnswerSlotMetadata(item, clean);
             return clean;
         });
     }
@@ -5650,24 +5789,30 @@
                 }
 
                 const answerKey = typeof item?.answerKey === 'string' ? item.answerKey : '';
-                const sig = answerKey + '|' + normalizeText(answerText);
+                const slot = getAnswerSlotQualifier(item);
+                const sig = slot + '|' + answerKey + '|' + normalizeText(answerText);
                 const count = Math.max(0, Number(item?.count || 0));
-                const orderIndex = Number.isFinite(Number(item?.orderIndex)) ? Number(item.orderIndex) : null;
+                const orderIndex = (item?.orderIndex !== undefined && item?.orderIndex !== null && Number.isFinite(Number(item.orderIndex)))
+                    ? Number(item.orderIndex)
+                    : null;
                 const previous = map.get(sig);
                 if (previous) {
                     previous.count = Math.max(previous.count, count);
                     if (previous.orderIndex === null || (orderIndex !== null && orderIndex < previous.orderIndex)) {
                         previous.orderIndex = orderIndex;
                     }
+                    copyAnswerSlotMetadata(item, previous);
                     return;
                 }
 
-                map.set(sig, {
+                const created = {
                     answerKey,
                     answerText,
                     count,
-                    orderIndex: Number.isFinite(Number(item?.orderIndex)) ? Number(item.orderIndex) : null
-                });
+                    orderIndex
+                };
+                copyAnswerSlotMetadata(item, created);
+                map.set(sig, created);
             });
         });
 
@@ -5681,25 +5826,21 @@
             const selectedOptions = question.options
                 .filter((option) => option.selected)
                 .slice(0, MAX_ANSWERS_PER_QUESTION);
-            const selected = selectedOptions.map((option) => ({
+            const toStatEntry = (option, idx) => copyAnswerSlotMetadata(option, {
                 answerKey: option.answerKey,
                 answerText: option.answerText,
-                count: 1
-            }));
+                count: 1,
+                orderIndex: (option.orderIndex !== undefined && option.orderIndex !== null && Number.isFinite(Number(option.orderIndex)))
+                    ? Number(option.orderIndex)
+                    : (option.inputType === 'select' || option.inputType === 'text' ? idx : undefined)
+            });
+            const selected = selectedOptions.map((option, idx) => toStatEntry(option, idx));
             const verified = selectedOptions
                 .filter((option) => option.correct)
-                .map((option) => ({
-                    answerKey: option.answerKey,
-                    answerText: option.answerText,
-                    count: 1
-                }));
+                .map((option, idx) => toStatEntry(option, idx));
             const incorrect = selectedOptions
                 .filter((option) => option.incorrect)
-                .map((option) => ({
-                    answerKey: option.answerKey,
-                    answerText: option.answerText,
-                    count: 1
-                }));
+                .map((option, idx) => toStatEntry(option, idx));
 
             if (selected.length === 0) {
                 return;
@@ -6109,7 +6250,7 @@
 
         const firstOptForAnchor = Array.isArray(groupOptions) ? groupOptions[0] : null;
         const innerControl = (firstOptForAnchor?.inputPath ? getElementByPath(block, firstOptForAnchor.inputPath) : null)
-            || block.querySelector('.wrapper-problem-response, input[type="text"], textarea, select');
+            || block.querySelector('.wrapper-problem-response, input[type="text"], input[type="number"], textarea, select');
 
         if (localBefore.length === 0) {
             const cell = block.closest('td, th') || (innerControl instanceof Element ? innerControl.closest('td, th') : null);
@@ -6998,11 +7139,96 @@
         });
     }
 
+    function getQuestionInstanceKey(question) {
+        if (!question) return '';
+        return String(question.frameId || 'top') + '::' + String(question.domId || '') + '::' + String(question.questionKey || '');
+    }
+
+    function getTopFrameCombinedState(localStats, localQuestions) {
+        const localList = Array.isArray(localQuestions) ? localQuestions : [];
+        if (!isTopFrame) {
+            return {
+                stats: localStats && typeof localStats === 'object' ? localStats : {},
+                questions: localList
+            };
+        }
+        const iframeList = Array.isArray(topFrameIframeQuestions) ? topFrameIframeQuestions : [];
+        if (!localList.length && iframeList.length) {
+            return {
+                stats: topFrameIframeStats && typeof topFrameIframeStats === 'object' ? topFrameIframeStats : {},
+                questions: iframeList
+            };
+        }
+        if (!iframeList.length) {
+            return {
+                stats: localStats && typeof localStats === 'object' ? localStats : {},
+                questions: localList
+            };
+        }
+        const mergedQuestions = [];
+        const seen = new Set();
+        localList.forEach((q) => {
+            const k = getQuestionInstanceKey(q);
+            if (!seen.has(k)) {
+                seen.add(k);
+                mergedQuestions.push(q);
+            }
+        });
+        iframeList.forEach((q) => {
+            const k = getQuestionInstanceKey(q);
+            if (!seen.has(k)) {
+                seen.add(k);
+                mergedQuestions.push(q);
+            }
+        });
+        const mergedStats = {};
+        const srcLocal = localStats && typeof localStats === 'object' ? localStats : {};
+        const srcIframe = topFrameIframeStats && typeof topFrameIframeStats === 'object' ? topFrameIframeStats : {};
+        Object.keys(srcLocal).forEach((qk) => {
+            mergedStats[qk] = srcLocal[qk];
+        });
+        Object.keys(srcIframe).forEach((qk) => {
+            mergedStats[qk] = mergedStats[qk]
+                ? mergeStatsEntryForIframeAggregate(mergedStats[qk], srcIframe[qk])
+                : srcIframe[qk];
+        });
+        return { stats: mergedStats, questions: mergedQuestions };
+    }
+
     const CROSS_FRAME_APPLY_TIMEOUT_MS = 4000;
     let crossFrameApplyTimeoutMs = CROSS_FRAME_APPLY_TIMEOUT_MS;
     let crossFrameApplySeq = 0;
     const pendingCrossFrameApplies = new Map();
     const pendingCrossFrameUndos = new Map();
+    const pendingCrossFrameScrolls = new Map();
+
+    function handleCrossFrameScrollResult(event) {
+        const data = event?.data;
+        if (!data || data.type !== 'paramext-openedu-scroll-result') {
+            return;
+        }
+        const requestId = String(data.requestId || '').trim();
+        if (!requestId) return;
+        const record = pendingCrossFrameScrolls.get(requestId);
+        if (!record || record.settled) return;
+        if (!event.source || !record.sentWindows.has(event.source)) return;
+        const respFrameId = String(data.frameId || '').trim();
+        if (record.targetFrameId && respFrameId && respFrameId !== record.targetFrameId) {
+            return;
+        }
+        if (data.ok === true) {
+            record.settle({ ok: true, frameId: respFrameId });
+            return;
+        }
+        if (record.targetFrameId) {
+            record.settle({ ok: false, frameId: respFrameId });
+            return;
+        }
+        record.respondedWindows.add(event.source);
+        if (record.respondedWindows.size >= record.sentWindows.size) {
+            record.settle({ ok: false, frameId: respFrameId });
+        }
+    }
 
     function handleCrossFrameUndoResult(event) {
         const data = event?.data;
@@ -7018,11 +7244,14 @@
         if (record.targetFrameId && respFrameId && respFrameId !== record.targetFrameId) {
             return;
         }
-        if (data.ok === true || record.targetFrameId) {
+        if (data.ok === true || data.partial === true || record.targetFrameId) {
             record.settle({
                 ok: data.ok === true,
+                partial: data.partial === true,
                 reason: String(data.reason || ''),
-                message: String(data.message || '')
+                message: String(data.message || ''),
+                restoredQuestionIds: Array.isArray(data.restoredQuestionIds) ? data.restoredQuestionIds : [],
+                failedCount: Number.isFinite(Number(data.failedCount)) ? Number(data.failedCount) : 0
             });
             return;
         }
@@ -7106,7 +7335,8 @@
             skipped: Boolean(data.skipped),
             reason: String(data.reason || ''),
             frameUndoToken: String(data.frameUndoToken || ''),
-            replacedExisting: Boolean(data.replacedExisting)
+            replacedExisting: Boolean(data.replacedExisting),
+            appliedTargets: Array.isArray(data.appliedTargets) ? data.appliedTargets : []
         };
         if (record.targetFrameId) {
             if (respFrameId !== record.targetFrameId) {
@@ -7208,6 +7438,7 @@
         const skipIfAnswered = Boolean(extraOptions?.skipIfAnswered);
         const detailed = Boolean(extraOptions?.detailed);
         const expectedStateSignature = typeof extraOptions?.expectedStateSignature === 'string' ? extraOptions.expectedStateSignature : '';
+        const requireStateSignature = Boolean(extraOptions?.requireStateSignature);
 
         if (question.fromVirtualContent || (isTopFrame && question.fromIframe)) {
             return isTopFrame
@@ -7224,6 +7455,7 @@
                     mode: typeof mode === 'string' ? mode : 'add',
                     skipIfAnswered,
                     expectedStateSignature,
+                    requireStateSignature,
                     frameId: question.frameId || ''
                 }, { detailed })
                 : false;
@@ -7262,7 +7494,7 @@
         // (the label is the prompt, not the answer text).
         if (option.inputType === 'text') {
             if (option.inputName) {
-                const byName = block.querySelector('input[type="text"][name="' + escapeSelector(option.inputName) + '"]');
+                const byName = block.querySelector('input[type="text"][name="' + escapeSelector(option.inputName) + '"], input[type="number"][name="' + escapeSelector(option.inputName) + '"]');
                 if (byName instanceof HTMLInputElement) {
                     return byName;
                 }
@@ -8347,10 +8579,18 @@
         const failureReason = readbackMismatch
             ? 'table_readback_mismatch'
             : (persistedApplied < expectedTotal ? 'partial_apply' : '');
+        const appliedTargets = targets
+            .filter((t) => persistedHas(t.cellId, t.answerId))
+            .map((t) => ({
+                answerKey: 'match:' + t.cellId + ':' + t.answerId,
+                answerText: t.answerText,
+                matchingCellId: t.cellId
+            }));
         question.applyResult = {
             applied: readbackMismatch && hasUnexpectedPersisted ? Math.min(persistedApplied, Math.max(0, expectedTotal - 1)) : persistedApplied,
             total: expectedTotal,
-            failureReason
+            failureReason,
+            appliedTargets
         };
         notifyQuestionAnswerChanged(block, matchingData.input);
         highlightQuestionBlock(block);
@@ -8526,6 +8766,7 @@
 
         let appliedCount = 0;
         let disabledSelects = 0;
+        const appliedTargets = [];
         targetsBySelect.forEach((selectTargets, select) => {
             if (select.disabled) {
                 disabledSelects += 1;
@@ -8583,7 +8824,17 @@
             select.dispatchEvent(new Event('input', { bubbles: true }));
             select.dispatchEvent(new Event('change', { bubbles: true }));
             select.dispatchEvent(new Event('blur', { bubbles: true }));
-            if (optionNodes.filter(shouldSelectOption).length && optionNodes.every(o => o.selected === (shouldSelectOption(o) || (select.multiple && modeName !== 'set-all' && o.selected)))) appliedCount++;
+            if (optionNodes.filter(shouldSelectOption).length && optionNodes.every(o => o.selected === (shouldSelectOption(o) || (select.multiple && modeName !== 'set-all' && o.selected)))) {
+                appliedCount++;
+                selectTargets.forEach((t) => {
+                    appliedTargets.push({
+                        answerKey: t.answerKey || '',
+                        answerText: t.answerText || '',
+                        inputId: t.inputId || '',
+                        inputName: t.inputName || ''
+                    });
+                });
+            }
             notifyQuestionAnswerChanged(block, select);
         });
 
@@ -8600,7 +8851,7 @@
             : (appliedCount > 0
                 ? 'partial_apply'
                 : (disabledSelects > 0 && disabledSelects === targetsBySelect.size ? 'disabled_controls' : 'no_targets_matched'));
-        question.applyResult = { applied: appliedCount, total: expectedSelects, failureReason: selectFailureReason };
+        question.applyResult = { applied: appliedCount, total: expectedSelects, failureReason: selectFailureReason, appliedTargets };
         if (appliedCount !== question.applyResult.total) {
             debugSync('apply_answers_failed', {
                 reason: 'select_option_not_found',
@@ -9030,7 +9281,9 @@
             const requested = Array.isArray(answers) ? answers : [answers];
             let applied = 0;
             let disabledCount = 0;
+            let invalidNumberCount = 0;
             let nonEmptyRequested = 0;
+            const appliedTargets = [];
             textInputs.forEach((input, index) => {
                 const target = requested[index];
                 const value = String(target?.answerText ?? target ?? '').trim();
@@ -9040,19 +9293,43 @@
                     disabledCount += 1;
                     return;
                 }
+                const isNumberInput = String(input?.type || '').toLowerCase() === 'number';
+                const validNum = !isNumberInput || (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value) && Number.isFinite(Number(value)));
+                if (!validNum) {
+                    invalidNumberCount += 1;
+                    return;
+                }
+                const prevValue = String(input.value ?? '');
                 setNativeInputValue(input, value);
+                const writeAccepted = isNumberInput
+                    ? (String(input.value || '').trim() !== '' && Number(input.value) === Number(value))
+                    : (input.value === value);
+                if (!writeAccepted) {
+                    setNativeInputValue(input, prevValue);
+                    if (isNumberInput) invalidNumberCount += 1;
+                    return;
+                }
                 input.dispatchEvent(new Event('input', { bubbles: true }));
                 input.dispatchEvent(new Event('change', { bubbles: true }));
                 input.dispatchEvent(new Event('blur', { bubbles: true }));
                 notifyQuestionAnswerChanged(block, input);
-                if (input.value === value) applied++;
+                applied++;
+                appliedTargets.push({
+                    answerKey: target?.answerKey || '',
+                    answerText: value,
+                    inputId: input.id || '',
+                    inputName: input.name || '',
+                    orderIndex: index
+                });
             });
             const textFailureReason = applied === textInputs.length
                 ? ''
                 : (applied > 0
                     ? 'partial_apply'
-                    : (disabledCount > 0 && disabledCount === nonEmptyRequested ? 'disabled_controls' : 'no_targets_matched'));
-            question.applyResult = { applied, total: textInputs.length, failureReason: textFailureReason };
+                    : (invalidNumberCount > 0 && invalidNumberCount === nonEmptyRequested
+                        ? 'invalid_number'
+                        : (disabledCount > 0 && disabledCount === nonEmptyRequested ? 'disabled_controls' : 'no_targets_matched')));
+            question.applyResult = { applied, total: textInputs.length, failureReason: textFailureReason, appliedTargets };
             debugSync('apply_text_result', question.applyResult);
             return applied === textInputs.length;
         }
@@ -9060,7 +9337,7 @@
         const options = getAnswerOptions(block);
         const targets = resolveTargetOptions(options, answers);
         if (targets.length === 0) {
-            question.applyResult = { applied: 0, total: Math.max(1, countImportedAnswerTargets(answers)), failureReason: 'no_targets_matched' };
+            question.applyResult = { applied: 0, total: Math.max(1, countImportedAnswerTargets(answers)), failureReason: 'no_targets_matched', appliedTargets: [] };
             debugSync('apply_answers_failed', {
                 reason: 'target_answers_not_resolved',
                 questionKey: question?.questionKey || '',
@@ -9075,12 +9352,16 @@
         const multi = questionAllowsMultipleAnswers(block);
         const radioGroups = new Set(Array.from(block.querySelectorAll('input[type="radio"]')).map(i => i.name));
         if (!multi && radioGroups.size > 1) {
-            const inputs = targets.map(t => findInputForOption(block, t)).filter(i => i instanceof HTMLInputElement);
+            const targetInputPairs = targets
+                .map((t) => ({ target: t, input: findInputForOption(block, t) }))
+                .filter((pair) => pair.input instanceof HTMLInputElement);
+            const inputs = targetInputPairs.map((pair) => pair.input);
             for (const input of inputs) {
                 if (!input.disabled && !input.checked) input.click();
                 for (const event of ['input', 'change', 'blur']) input.dispatchEvent(new Event(event, { bubbles: true }));
             }
-            const applied = inputs.filter(i => i.checked).length;
+            const appliedPairs = targetInputPairs.filter((pair) => pair.input.checked);
+            const applied = appliedPairs.length;
             const total = Math.max(radioGroups.size, countImportedAnswerTargets(answers));
             const anyDisabledUnchecked = inputs.some(i => i.disabled && !i.checked);
             const failureReason = applied === total
@@ -9088,14 +9369,24 @@
                 : (inputs.length === 0
                     ? 'missing_input'
                     : (applied === 0 && anyDisabledUnchecked ? 'disabled_controls' : (applied > 0 ? 'partial_apply' : 'no_targets_matched')));
-            question.applyResult = { applied, total, failureReason };
+            question.applyResult = {
+                applied,
+                total,
+                failureReason,
+                appliedTargets: appliedPairs.map(({ target }) => ({
+                    answerKey: target.answerKey || '',
+                    answerText: target.answerText || '',
+                    inputId: target.inputId || '',
+                    inputName: target.inputName || ''
+                }))
+            };
             notifyQuestionAnswerChanged(block, inputs[0] || null);
             return question.applyResult.applied === question.applyResult.total;
         }
         if (!multi) {
             const input = findInputForOption(block, targets[0]);
             if (!(input instanceof HTMLInputElement)) {
-                question.applyResult = { applied: 0, total: 1, failureReason: 'missing_input' };
+                question.applyResult = { applied: 0, total: 1, failureReason: 'missing_input', appliedTargets: [] };
                 debugSync('apply_answers_failed', {
                     reason: 'input_not_found_single',
                     questionKey: question?.questionKey || '',
@@ -9113,7 +9404,10 @@
             question.applyResult = {
                 applied,
                 total: 1,
-                failureReason: applied === 1 ? '' : (input.disabled ? 'disabled_controls' : 'no_targets_matched')
+                failureReason: applied === 1 ? '' : (input.disabled ? 'disabled_controls' : 'no_targets_matched'),
+                appliedTargets: applied === 1
+                    ? [{ answerKey: targets[0]?.answerKey || '', answerText: targets[0]?.answerText || '', inputId: targets[0]?.inputId || '' }]
+                    : []
             };
             input.dispatchEvent(new Event('change', { bubbles: true }));
             input.dispatchEvent(new Event('blur', { bubbles: true }));
@@ -9131,15 +9425,19 @@
         }
 
         const selectedInputs = new Set();
+        const targetByInput = new Map();
         targets.forEach((target) => {
             const input = findInputForOption(block, target);
             if (input instanceof HTMLInputElement && input.type === 'checkbox') {
                 selectedInputs.add(input);
+                if (!targetByInput.has(input)) {
+                    targetByInput.set(input, target);
+                }
             }
         });
 
         if (selectedInputs.size === 0) {
-            question.applyResult = { applied: 0, total: Math.max(1, targets.length), failureReason: 'missing_input' };
+            question.applyResult = { applied: 0, total: Math.max(1, targets.length), failureReason: 'missing_input', appliedTargets: [] };
             debugSync('apply_answers_failed', {
                 reason: 'no_checkbox_inputs_resolved',
                 questionKey: question?.questionKey || ''
@@ -9148,12 +9446,10 @@
         }
 
         const modeName = typeof mode === 'string' ? mode : 'add';
+        const allCheckboxes = Array.from(block.querySelectorAll('input[type="checkbox"]')).filter((i) => i instanceof HTMLInputElement);
         if (modeName === 'set-all') {
-            const allCheckboxes = block.querySelectorAll('input[type="checkbox"]');
             allCheckboxes.forEach((input) => {
-                if (input instanceof HTMLInputElement) {
-                    dispatchInputState(input, selectedInputs.has(input));
-                }
+                dispatchInputState(input, selectedInputs.has(input));
             });
         } else {
             selectedInputs.forEach((input) => {
@@ -9161,22 +9457,42 @@
             });
         }
 
-        const checkboxApplied = [...selectedInputs].filter(i => i.checked).length;
+        const checkedTargetInputs = [...selectedInputs].filter((i) => i.checked);
+        const checkboxApplied = checkedTargetInputs.length;
         const checkboxTotal = Math.max(targets.length, countImportedAnswerTargets(answers));
-        const anyDisabledCheckbox = [...selectedInputs].some(i => i.disabled && !i.checked);
+        const extraStillChecked = modeName === 'set-all'
+            ? allCheckboxes.filter((i) => !selectedInputs.has(i) && i.checked)
+            : [];
+        const anyDisabledTarget = [...selectedInputs].some((i) => i.disabled && !i.checked);
+        const anyDisabledExtra = extraStillChecked.some((i) => i.disabled);
+        const exactMatch = checkboxApplied === checkboxTotal && extraStillChecked.length === 0;
+        const failureReason = exactMatch
+            ? ''
+            : (anyDisabledExtra
+                ? 'disabled_controls'
+                : (checkboxApplied === 0 && anyDisabledTarget
+                    ? 'disabled_controls'
+                    : (checkboxApplied > 0 ? 'partial_apply' : 'no_targets_matched')));
         question.applyResult = {
             applied: checkboxApplied,
             total: checkboxTotal,
-            failureReason: checkboxApplied === checkboxTotal
-                ? ''
-                : (checkboxApplied === 0 && anyDisabledCheckbox
-                    ? 'disabled_controls'
-                    : (checkboxApplied > 0 ? 'partial_apply' : 'no_targets_matched'))
+            extraRemaining: extraStillChecked.length,
+            failureReason,
+            appliedTargets: checkedTargetInputs.map((input) => {
+                const t = targetByInput.get(input);
+                return {
+                    answerKey: t?.answerKey || '',
+                    answerText: t?.answerText || '',
+                    inputId: t?.inputId || input.id || '',
+                    inputName: t?.inputName || input.name || ''
+                };
+            })
         };
         for (const input of selectedInputs) { input.dispatchEvent(new Event('input', { bubbles: true })); input.dispatchEvent(new Event('change', { bubbles: true })); input.dispatchEvent(new Event('blur', { bubbles: true })); }
         notifyQuestionAnswerChanged(block, selectedInputs.values().next().value || null);
         highlightQuestionBlock(block);
-        debugSync('apply_answers_success', {
+        debugSync(exactMatch ? 'apply_answers_success' : 'apply_answers_failed', {
+            reason: failureReason || undefined,
             questionKey: question?.questionKey || '',
             mode: modeName,
             selected: targets.map((item) => ({
@@ -9184,7 +9500,7 @@
                 answerText: item.answerText
             }))
         });
-        return question.applyResult.applied === question.applyResult.total;
+        return exactMatch;
     }
 
     function applyAnswerToQuestion(question, answer) {
@@ -9633,8 +9949,8 @@
 
     function findIframeElementForFrameId(frameId) {
         const frames = Array.from(document.querySelectorAll('iframe, frame'));
-        if (!frames.length) return null;
-        if (frameId && topFrameIframeSnapshots.has(frameId)) {
+        if (!frames.length || !frameId) return null;
+        if (topFrameIframeSnapshots.has(frameId)) {
             const srcWin = topFrameIframeSnapshots.get(frameId)?.sourceWindow;
             if (srcWin) {
                 const match = frames.find((f) => {
@@ -9643,7 +9959,7 @@
                 if (match) return match;
             }
         }
-        return frames.find((f) => f.offsetHeight > 40) || frames[0] || null;
+        return null;
     }
 
     function requestScrollToQuestion(question) {
@@ -9652,24 +9968,75 @@
         }
 
         if (isTopFrame && question.fromIframe) {
-            const iframeEl = findIframeElementForFrameId(question.frameId || '');
-            if (iframeEl && typeof iframeEl.scrollIntoView === 'function') {
-                const behavior = prefersReducedMotion(document) ? 'auto' : 'smooth';
-                try {
-                    iframeEl.scrollIntoView({ behavior, block: 'nearest' });
-                } catch (_) {
-                    iframeEl.scrollIntoView();
-                }
+            const targetFrameId = String(question.frameId || '').trim();
+            const frames = Array.from(document.querySelectorAll('iframe, frame'));
+            const matchedFrame = targetFrameId ? findIframeElementForFrameId(targetFrameId) : null;
+            if (targetFrameId && !matchedFrame) {
+                return Promise.resolve(false);
             }
-            return broadcastOpeneduMessageToChildFrames({
+            const targetFrames = matchedFrame ? [matchedFrame] : frames;
+            if (!targetFrames.length) {
+                return Promise.resolve(false);
+            }
+            const requestId = 'scroll_' + frameSyncId + '_' + (++crossFrameApplySeq) + '_' + Date.now();
+            const sentWindows = new Set();
+            const payload = {
                 type: 'PARAMEXT_OPENEDU_SCROLL_QUESTION',
+                requestId,
                 question: {
                     questionKey: question.questionKey,
                     domId: question.domId,
                     prompt: question.prompt,
                     options: Array.isArray(question.options) ? question.options : []
                 },
-                frameId: question.frameId || ''
+                frameId: targetFrameId
+            };
+            targetFrames.forEach((frame) => {
+                try {
+                    if (frame.contentWindow && typeof frame.contentWindow.postMessage === 'function') {
+                        frame.contentWindow.postMessage(payload, '*');
+                        sentWindows.add(frame.contentWindow);
+                    }
+                } catch (_) {}
+            });
+            if (!sentWindows.size) {
+                return Promise.resolve(false);
+            }
+            const timeoutMs = Math.max(10, Math.min(1800, Number(crossFrameApplyTimeoutMs) || CROSS_FRAME_APPLY_TIMEOUT_MS));
+            return new Promise((resolve) => {
+                const record = {
+                    requestId,
+                    targetFrameId,
+                    sentWindows,
+                    respondedWindows: new Set(),
+                    settled: false,
+                    timerId: null,
+                    settle(res) {
+                        if (this.settled) return;
+                        this.settled = true;
+                        if (this.timerId) {
+                            clearTimeout(this.timerId);
+                            this.timerId = null;
+                        }
+                        pendingCrossFrameScrolls.delete(requestId);
+                        if (res && res.ok === true) {
+                            const scrollFrame = matchedFrame || findIframeElementForFrameId(res.frameId || targetFrameId);
+                            if (scrollFrame && typeof scrollFrame.scrollIntoView === 'function') {
+                                const behavior = prefersReducedMotion(document) ? 'auto' : 'smooth';
+                                try {
+                                    scrollFrame.scrollIntoView({ behavior, block: 'nearest' });
+                                } catch (_) {
+                                    scrollFrame.scrollIntoView();
+                                }
+                            }
+                            resolve(true);
+                        } else {
+                            resolve(false);
+                        }
+                    }
+                };
+                record.timerId = setTimeout(() => record.settle({ ok: false, reason: 'timeout' }), timeoutMs);
+                pendingCrossFrameScrolls.set(requestId, record);
             });
         }
 
@@ -9689,10 +10056,84 @@
         return selected.some((option) => !isSelectPlaceholderOption(option));
     }
 
+    function isValidHtmlNumberString(raw) {
+        const s = String(raw ?? '').trim();
+        if (!s) return false;
+        if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(s)) {
+            return false;
+        }
+        return Number.isFinite(Number(s));
+    }
+
+    function readMatchingTableSemanticState(block) {
+        const matchingData = getMatchingTableData(block);
+        if (!matchingData) {
+            return null;
+        }
+        const pairsByCell = {};
+        if (matchingData.input && typeof matchingData.input.value === 'string' && matchingData.input.value.trim()) {
+            const parsed = parseOpenEduDataLiteral(matchingData.input.value) || {};
+            const ansObj = parsed?.answer && typeof parsed.answer === 'object' ? parsed.answer : {};
+            Object.keys(ansObj).sort().forEach((cellId) => {
+                const rawVal = ansObj[cellId];
+                const ids = (Array.isArray(rawVal)
+                    ? rawVal
+                    : (typeof rawVal === 'string' ? [rawVal] : []))
+                    .map((id) => String(id || '').trim())
+                    .filter(Boolean);
+                const uniqueSorted = Array.from(new Set(ids)).sort();
+                if (uniqueSorted.length > 0) {
+                    pairsByCell[String(cellId).trim()] = uniqueSorted;
+                }
+            });
+        }
+        const visualPlacements = [];
+        const tableEl = matchingData.app?.querySelector?.('table.conf-table, table.matching-table, table');
+        if (tableEl instanceof HTMLTableElement) {
+            const itemSelector = '.conf-item[id], .answer[id], [data-problem-type="answer"][id]';
+            Array.from(tableEl.rows || []).forEach((tr, rowIndex) => {
+                Array.from(tr.cells || []).forEach((cell, colIndex) => {
+                    const cellId = String(cell.id || '').trim() || ('cell_r' + String(rowIndex) + '_c' + String(colIndex));
+                    const ids = Array.from(cell.querySelectorAll(itemSelector))
+                        .map((item) => String(item.id || '').trim())
+                        .filter(Boolean)
+                        .sort();
+                    if (ids.length > 0) {
+                        visualPlacements.push(cellId + '=' + ids.join(','));
+                    }
+                });
+            });
+        }
+        const backingParts = Object.keys(pairsByCell).sort().map((cellId) => cellId + '=' + pairsByCell[cellId].join(','));
+        const hasAnyPair = backingParts.length > 0 || visualPlacements.length > 0;
+        const canonicalSignature = 'm:' + backingParts.join(';') + '|mv:' + visualPlacements.sort().join(';');
+        return {
+            matchingData,
+            inputDisabled: Boolean(matchingData.input?.disabled),
+            pairsByCell,
+            hasAnyPair,
+            visualPlacements,
+            canonicalSignature
+        };
+    }
+
     function questionHasAnyUserAnswer(question) {
         const block = locateQuestionBlock(question);
         if (!(block instanceof HTMLElement)) {
             return false;
+        }
+
+        const matchingState = readMatchingTableSemanticState(block);
+        if (matchingState) {
+            return matchingState.hasAnyPair;
+        }
+
+        const videoData = typeof getVideoErrorsAppData === 'function' ? getVideoErrorsAppData(block) : null;
+        if (videoData) {
+            const parsedVideo = typeof validateVideoErrorsPayload === 'function'
+                ? validateVideoErrorsPayload(String(videoData.input?.value || ''))
+                : null;
+            return Array.isArray(parsedVideo) && parsedVideo.length > 0;
         }
 
         if (block.querySelector('input[type="radio"]:checked, input[type="checkbox"]:checked')) {
@@ -10107,12 +10548,13 @@
 
     function maybeAutoApplyVerifiedAnswers(questions, statsByQuestion) {
         if (!isOpeneduAutoInsertMode()) {
-            return { appliedCount: 0, readyCount: 0, knownCount: 0 };
+            return { appliedCount: 0, readyCount: 0, knownCount: 0, skippedCount: 0 };
         }
 
         let appliedCount = 0;
         let readyCount = 0;
         let knownCount = 0;
+        let skippedCount = 0;
         const pendingPromises = [];
 
         (Array.isArray(questions) ? questions : []).forEach((question) => {
@@ -10163,6 +10605,15 @@
                 return;
             }
 
+            if (questionHasAnyUserAnswer(question)) {
+                skippedCount += 1;
+                debugSync('auto_apply_skipped_answered', {
+                    questionKey: question.questionKey,
+                    mode: settings?.openedu?.mode || ''
+                });
+                return;
+            }
+
             const recordOutcome = (resolvedOk) => {
                 if (resolvedOk) {
                     failedApplyQuestionKeys.delete(question.questionKey);
@@ -10180,7 +10631,14 @@
                 }
             };
 
-            const applied = requestApplyAnswers(question, payload, mode, 'auto', statsByQuestion[question.questionKey]?.matchSource || 'local');
+            const applied = requestApplyAnswers(
+                question,
+                payload,
+                mode,
+                'auto',
+                statsByQuestion[question.questionKey]?.matchSource || 'local',
+                { skipIfAnswered: true }
+            );
             if (applied && typeof applied.then === 'function') {
                 pendingPromises.push(
                     applied.then(
@@ -10194,15 +10652,16 @@
         });
 
         const finalizeSummary = () => {
-            if (appliedCount > 0 || knownCount > 0) {
+            if (appliedCount > 0 || knownCount > 0 || skippedCount > 0) {
                 debugSync('auto_apply_verified_answers', {
                     appliedCount,
                     readyCount,
                     knownCount,
+                    skippedCount,
                     mode: settings?.openedu?.mode || ''
                 });
             }
-            return { appliedCount, readyCount, knownCount };
+            return { appliedCount, readyCount, knownCount, skippedCount };
         };
 
         if (pendingPromises.length > 0) {
@@ -10644,8 +11103,13 @@
 
     function getAnswerSlotQualifier(item) {
         if (!item || typeof item !== 'object') return '';
-        const slot = item.slotKey ?? item.fieldKey ?? item.inputId ?? item.inputName ?? item.rowKey ?? item.rowId ?? item.rowIndex ?? item.position ?? '';
-        return String(slot).trim().toLowerCase();
+        const explicit = item.slotKey ?? item.fieldKey ?? item.matchingCellId ?? item.inputId ?? item.inputName ?? item.rowKey ?? item.rowId ?? item.rowIndex ?? item.position ?? '';
+        const explicitStr = String(explicit).trim().toLowerCase();
+        if (explicitStr) return explicitStr;
+        if (item.orderIndex !== undefined && item.orderIndex !== null && Number.isFinite(Number(item.orderIndex))) {
+            return 'ord:' + String(Number(item.orderIndex));
+        }
+        return '';
     }
 
     function normalizeAnswerDedupeText(value) {
@@ -10654,24 +11118,37 @@
 
     function deduplicateAnswersWithinBucket(list) {
         const result = [];
-        const seenKeys = new Set();
-        const seenSlotTexts = new Set();
+        const seenSlotKeys = new Set();
+        const seenSlotTextEntries = new Map();
         for (const item of (Array.isArray(list) ? list : [])) {
             if (!item) continue;
             const key = String(item?.answerKey || '').trim().toLowerCase();
             const slot = getAnswerSlotQualifier(item);
             const normText = normalizeAnswerDedupeText(item?.answerText ?? item?.text ?? '');
+            const slotKeyId = key ? (slot + '::' + key) : '';
             const slotTextId = normText ? (slot + '::' + normText) : '';
-            if (key && seenKeys.has(key)) continue;
-            if (slotTextId && seenSlotTexts.has(slotTextId)) continue;
-            if (key) seenKeys.add(key);
-            if (slotTextId) seenSlotTexts.add(slotTextId);
+            if (slotKeyId && seenSlotKeys.has(slotKeyId)) continue;
+            if (slotTextId && seenSlotTextEntries.has(slotTextId)) {
+                const existingKeys = seenSlotTextEntries.get(slotTextId);
+                // Only collapse by text within a bucket if either item lacks an answerKey or shares a key.
+                // Never merge two items with explicitly distinct non-empty answerKeys by text alone!
+                if (!key || existingKeys.has('') || existingKeys.has(key)) {
+                    continue;
+                }
+            }
+            if (slotKeyId) seenSlotKeys.add(slotKeyId);
+            if (slotTextId) {
+                if (!seenSlotTextEntries.has(slotTextId)) {
+                    seenSlotTextEntries.set(slotTextId, new Set());
+                }
+                seenSlotTextEntries.get(slotTextId).add(key);
+            }
             result.push(item);
         }
         return result;
     }
 
-    function getShadowQuestionSafeBuckets(presentation) {
+    function getShadowQuestionSafeBuckets(presentation, question) {
         const verifiedRaw = Array.isArray(presentation?.verifiedAnswers) ? presentation.verifiedAnswers : [];
         const fallbackRaw = Array.isArray(presentation?.fallbackAnswers) ? presentation.fallbackAnswers : [];
         const incorrectRaw = Array.isArray(presentation?.incorrectAnswers) ? presentation.incorrectAnswers : [];
@@ -10679,25 +11156,66 @@
         const verifiedSafe = deduplicateAnswersWithinBucket(filterOutKnownIncorrectAnswers(verifiedRaw, incorrectRaw));
         const fallbackSafeRaw = filterOutKnownIncorrectAnswers(fallbackRaw, incorrectRaw);
 
-        // 2. Remove from fallback any answer already represented in verified (by answerKey or slot+normalizedText).
-        const verifiedKeys = new Set();
-        const verifiedSlotTexts = new Set();
+        // Optional DOM option ambiguity map (prevents collapsing two distinct DOM options sharing label text).
+        const optionTextCounts = new Map();
+        const optionKeysByText = new Map();
+        if (Array.isArray(question?.options)) {
+            question.options.forEach((opt) => {
+                const nt = normalizeAnswerDedupeText(opt?.answerText || '');
+                if (!nt) return;
+                optionTextCounts.set(nt, (optionTextCounts.get(nt) || 0) + 1);
+                const ok = String(opt?.answerKey || '').trim().toLowerCase();
+                if (ok) {
+                    if (!optionKeysByText.has(nt)) optionKeysByText.set(nt, new Set());
+                    optionKeysByText.get(nt).add(ok);
+                }
+            });
+        }
+
+        // 2. Remove from fallback any answer already represented in verified (slot-qualified key or unambiguous slot+text).
+        const verifiedSlotKeys = new Set();
+        const verifiedSlotTextInfo = new Map();
         verifiedSafe.forEach((item) => {
             const key = String(item?.answerKey || '').trim().toLowerCase();
-            if (key) verifiedKeys.add(key);
             const slot = getAnswerSlotQualifier(item);
+            if (key) verifiedSlotKeys.add(slot + '::' + key);
             const normText = normalizeAnswerDedupeText(item?.answerText ?? item?.text ?? '');
-            if (normText) verifiedSlotTexts.add(slot + '::' + normText);
+            if (normText) {
+                const slotTextId = slot + '::' + normText;
+                if (!verifiedSlotTextInfo.has(slotTextId)) {
+                    verifiedSlotTextInfo.set(slotTextId, { count: 0, keys: new Set(), hasKeyless: false, normText });
+                }
+                const info = verifiedSlotTextInfo.get(slotTextId);
+                info.count += 1;
+                if (key) info.keys.add(key);
+                else info.hasKeyless = true;
+            }
         });
 
         const fallbackUnique = deduplicateAnswersWithinBucket(
             fallbackSafeRaw.filter((item) => {
                 const key = String(item?.answerKey || '').trim().toLowerCase();
-                if (key && verifiedKeys.has(key)) return false;
                 const slot = getAnswerSlotQualifier(item);
+                if (key && verifiedSlotKeys.has(slot + '::' + key)) return false;
                 const normText = normalizeAnswerDedupeText(item?.answerText ?? item?.text ?? '');
-                if (normText && verifiedSlotTexts.has(slot + '::' + normText)) return false;
-                return true;
+                if (!normText) return true;
+                const slotTextId = slot + '::' + normText;
+                const info = verifiedSlotTextInfo.get(slotTextId);
+                if (!info) return true;
+                if (!key || info.hasKeyless || info.keys.has(key)) {
+                    return false;
+                }
+                // Distinct non-empty answerKeys with same text and same slot:
+                // only treat as duplicate if text is unambiguous in DOM options and neither key identifies another option.
+                const domCount = optionTextCounts.get(normText) || 0;
+                const domKeys = optionKeysByText.get(normText);
+                const itemMatchesDistinctDomOption = Boolean(domKeys && domKeys.has(key) && !info.keys.has(key));
+                if (domCount > 1 || info.count > 1 || itemMatchesDistinctDomOption) {
+                    return true;
+                }
+                // Without DOM options (e.g. direct bucket call with distinct keys in same empty slot),
+                // keep distinct non-empty answerKeys when slot metadata is absent unless it's clearly a legacy alias.
+                return false;
             })
         );
 
@@ -10708,6 +11226,18 @@
         };
     }
 
+    function buildVerifiedTargetsFingerprint(targets) {
+        return (Array.isArray(targets) ? targets : [])
+            .map((t) => {
+                const slot = getAnswerSlotQualifier(t);
+                const key = String(t?.answerKey || '').trim().toLowerCase();
+                const text = normalizeAnswerDedupeText(t?.answerText ?? t ?? '');
+                return slot + '::' + key + '::' + text;
+            })
+            .sort()
+            .join('||');
+    }
+
     function hasLiveQuestionUserAnswer(question) {
         if (!question) {
             return false;
@@ -10715,12 +11245,19 @@
         if (questionHasAnyUserAnswer(question)) {
             return true;
         }
+        if (question.fromIframe && typeof question.hasExistingValue === 'boolean') {
+            return question.hasExistingValue;
+        }
         return Boolean(question.fromIframe && question.options?.some((o) => o.selected));
     }
 
     function captureQuestionControlStateSignature(block) {
         if (!(block instanceof HTMLElement) || !block.isConnected) return '';
         const parts = [];
+        const matchingState = readMatchingTableSemanticState(block);
+        if (matchingState) {
+            parts.push(matchingState.canonicalSignature);
+        }
         block.querySelectorAll('input[type="radio"], input[type="checkbox"]').forEach((el, idx) => {
             parts.push('c:' + idx + ':' + (el.id || el.name || '') + '=' + (el.checked ? '1' : '0'));
         });
@@ -10728,7 +11265,7 @@
             parts.push('t:' + idx + ':' + (el.id || el.name || '') + '=' + String(el.value || '').trim());
         });
         block.querySelectorAll('select').forEach((el, idx) => {
-            const selected = Array.from(el.options || []).filter((o) => o.selected).map((o) => o.value).join(',');
+            const selected = Array.from(el.options || []).map((o, oi) => (o.selected ? (oi + ':' + o.value) : '')).filter(Boolean).join(',');
             parts.push('s:' + idx + ':' + (el.id || el.name || '') + '=' + selected);
         });
         block.querySelectorAll('table.drag-table td.cell, table.answerPlaceStudent td.cell').forEach((cell, idx) => {
@@ -10747,13 +11284,14 @@
             canApplyEmpty: false,
             canReplaceFilled: false,
             verifiedTargets: [],
+            verifiedTargetsFingerprint: '',
             stateSignature: '',
             reason: ''
         };
         if (!question || !presentation || entry?.error) {
             return base;
         }
-        const buckets = getShadowQuestionSafeBuckets(presentation);
+        const buckets = getShadowQuestionSafeBuckets(presentation, question);
         if (presentation.isSimilar || !buckets.verified.length) {
             return base;
         }
@@ -10761,34 +11299,133 @@
         const verifiedTargets = question.allowsMultipleAnswers ? buckets.verified : [buckets.verified[0]];
         base.hasVerified = true;
         base.verifiedTargets = verifiedTargets;
+        base.verifiedTargetsFingerprint = buildVerifiedTargetsFingerprint(verifiedTargets);
 
         const block = locateQuestionBlock(question);
         if (block instanceof HTMLElement && block.isConnected) {
             base.stateSignature = captureQuestionControlStateSignature(block);
 
-            // Check complex custom widgets conservatively
-            if (getMatchingTableData(block) || getDragMatchingTableData(block) || (typeof getVideoErrorsAppData === 'function' && getVideoErrorsAppData(block))) {
-                base.canApplyEmpty = !base.hasExistingValue;
-                base.canReplaceFilled = base.hasExistingValue && !base.alreadyMatchesVerified;
-                return base;
-            }
-
-            // Select controls
-            const selects = Array.from(block.querySelectorAll('select'));
-            if (selects.length > 0 && Array.isArray(question.options) && question.options.some((o) => o.inputType === 'select')) {
-                const allDisabled = selects.every((s) => s.disabled);
-                if (allDisabled) {
+            // MatchingTableVueApp: full semantic state check + exact target comparison
+            const matchingState = readMatchingTableSemanticState(block);
+            if (matchingState) {
+                base.hasExistingValue = matchingState.hasAnyPair;
+                if (!matchingState.matchingData.input || matchingState.inputDisabled) {
                     base.isLocked = true;
                     base.reason = 'disabled_controls';
                     return base;
                 }
-                const expectedTexts = verifiedTargets.map((t) => canonicalChoiceText(t?.answerText ?? t ?? '')).filter(Boolean);
-                const actualTexts = selects.map((s) => {
-                    const opt = Array.from(s.options || []).find((o) => o.selected && !isSelectPlaceholderOption(o));
-                    return opt ? canonicalChoiceText(textOf(opt) || opt.label || opt.value || '') : '';
+                const resolvedMatching = resolveMatchingTargets(block, verifiedTargets, { matchSource: question?.matchSource || '' });
+                if (resolvedMatching.failureReason === 'table_mapping_ambiguous' || resolvedMatching.length === 0 || resolvedMatching.length < verifiedTargets.length) {
+                    base.isLocked = true;
+                    base.reason = resolvedMatching.failureReason || 'unmatched_targets';
+                    return base;
+                }
+                const expectedByCell = {};
+                resolvedMatching.forEach((t) => {
+                    if (!expectedByCell[t.cellId]) expectedByCell[t.cellId] = [];
+                    if (!expectedByCell[t.cellId].includes(t.answerId)) {
+                        expectedByCell[t.cellId].push(t.answerId);
+                    }
                 });
-                const matches = expectedTexts.length === selects.length
-                    && expectedTexts.every((exp, idx) => Boolean(exp) && actualTexts[idx] === exp);
+                const expectedCells = Object.keys(expectedByCell).sort();
+                const actualCells = Object.keys(matchingState.pairsByCell).sort();
+                const exactMatch = expectedCells.length === actualCells.length
+                    && expectedCells.every((cellId, idx) => {
+                        if (cellId !== actualCells[idx]) return false;
+                        const expIds = expectedByCell[cellId].slice().sort();
+                        const actIds = (matchingState.pairsByCell[cellId] || []).slice().sort();
+                        return expIds.length === actIds.length && expIds.every((id, i) => id === actIds[i]);
+                    });
+                base.alreadyMatchesVerified = exactMatch;
+                base.canApplyEmpty = !base.hasExistingValue && !exactMatch;
+                base.canReplaceFilled = base.hasExistingValue && !exactMatch;
+                return base;
+            }
+
+            // Drag matching widget: full semantic snapshot/restore/order-compare is not guaranteed -> exclude from bulk write
+            if (getDragMatchingTableData(block)) {
+                base.isLocked = true;
+                base.reason = 'unsupported_bulk_widget';
+                base.canApplyEmpty = false;
+                base.canReplaceFilled = false;
+                return base;
+            }
+
+            // VideoErrorsApp: allow empty bulk apply (async apply verified by readback), never blindly replace filled without full Undo
+            const videoData = typeof getVideoErrorsAppData === 'function' ? getVideoErrorsAppData(block) : null;
+            if (videoData) {
+                if (!videoData.input || videoData.input.disabled) {
+                    base.isLocked = true;
+                    base.reason = 'disabled_controls';
+                    return base;
+                }
+                const parsedVideo = typeof validateVideoErrorsPayload === 'function'
+                    ? validateVideoErrorsPayload(String(videoData.input.value || ''))
+                    : null;
+                base.hasExistingValue = Array.isArray(parsedVideo) && parsedVideo.length > 0;
+                base.alreadyMatchesVerified = areVideoErrorsAnswersApplied(block, verifiedTargets);
+                base.canApplyEmpty = !base.hasExistingValue && !base.alreadyMatchesVerified;
+                base.canReplaceFilled = false;
+                return base;
+            }
+
+            // Select controls (single & multiple, full selectedOptions set comparison)
+            const selects = Array.from(block.querySelectorAll('select'));
+            if (selects.length > 0 && (selects.some((s) => s.options?.length > 0) || (Array.isArray(question.options) && question.options.some((o) => o.inputType === 'select')))) {
+                if (selects.some((s) => s.disabled)) {
+                    base.isLocked = true;
+                    base.reason = 'disabled_controls';
+                    return base;
+                }
+                const options = getAnswerOptions(block);
+                const directTargets = resolveTargetOptions(options, verifiedTargets);
+                const orderedTargets = resolveOrderedSelectTargets(block, options, verifiedTargets);
+                const resolvedTargets = verifiedTargets.length > 1
+                    && orderedTargets.length >= directTargets.length
+                    && orderedTargets.length >= Math.min(verifiedTargets.length, selects.length)
+                    ? orderedTargets
+                    : directTargets;
+                const hasMultipleSelect = selects.some((s) => s.multiple);
+                if (resolvedTargets.length === 0 || ((hasMultipleSelect || selects.length > 1) && resolvedTargets.length < verifiedTargets.length)) {
+                    base.isLocked = true;
+                    base.reason = 'unmatched_targets';
+                    return base;
+                }
+                const expectedBySelect = new Map();
+                selects.forEach((s) => expectedBySelect.set(s, []));
+                let unmatchedSelect = false;
+                resolvedTargets.forEach((target) => {
+                    const sel = findSelectForOption(block, target);
+                    if (!(sel instanceof HTMLSelectElement) || sel.disabled || !expectedBySelect.has(sel)) {
+                        unmatchedSelect = true;
+                        return;
+                    }
+                    expectedBySelect.get(sel).push(target);
+                });
+                if (unmatchedSelect) {
+                    base.isLocked = true;
+                    base.reason = 'disabled_controls';
+                    return base;
+                }
+                const matches = selects.every((sel) => {
+                    const expectedTargets = expectedBySelect.get(sel) || [];
+                    const selectedOpts = Array.from(sel.options || []).filter((o) => o.selected && !isSelectPlaceholderOption(o));
+                    if (selectedOpts.length !== expectedTargets.length) return false;
+                    const matchedTargetIndices = new Set();
+                    return selectedOpts.every((opt) => {
+                        const optVal = normalizeText(opt.value || '');
+                        const optTxt = canonicalChoiceText(getSelectOptionAnswerText(opt));
+                        const idx = expectedTargets.findIndex((t, ti) => {
+                            if (matchedTargetIndices.has(ti)) return false;
+                            const tVal = normalizeText(t.inputValue || '');
+                            const tTxt = canonicalChoiceText(t.answerText || '');
+                            return (tVal && optVal === tVal) || (tTxt && optTxt === tTxt);
+                        });
+                        if (idx < 0) return false;
+                        matchedTargetIndices.add(idx);
+                        return true;
+                    });
+                });
                 base.alreadyMatchesVerified = matches;
                 base.canApplyEmpty = !base.hasExistingValue && !matches;
                 base.canReplaceFilled = base.hasExistingValue && !matches;
@@ -10798,8 +11435,7 @@
             // Text / Number / Textarea controls
             const textInputs = Array.from(block.querySelectorAll('input[type="text"], input[type="number"], textarea'));
             if (textInputs.length > 0) {
-                const editableInputs = textInputs.filter((el) => !el.disabled && !el.readOnly);
-                if (editableInputs.length === 0) {
+                if (textInputs.some((el) => el.disabled || el.readOnly)) {
                     base.isLocked = true;
                     base.reason = 'disabled_controls';
                     return base;
@@ -10809,8 +11445,26 @@
                     base.reason = 'incomplete_mapping';
                     return base;
                 }
+                for (let idx = 0; idx < textInputs.length; idx += 1) {
+                    const el = textInputs[idx];
+                    const expected = String(verifiedTargets[idx]?.answerText ?? verifiedTargets[idx] ?? '').trim();
+                    if (!expected) {
+                        base.isLocked = true;
+                        base.reason = 'incomplete_mapping';
+                        return base;
+                    }
+                    if (String(el?.type || '').toLowerCase() === 'number' && !isValidHtmlNumberString(expected)) {
+                        base.isLocked = true;
+                        base.reason = 'invalid_number';
+                        return base;
+                    }
+                }
                 const matches = textInputs.every((el, idx) => {
                     const expected = String(verifiedTargets[idx]?.answerText ?? verifiedTargets[idx] ?? '').trim();
+                    if (String(el?.type || '').toLowerCase() === 'number') {
+                        const cur = String(el.value || '').trim();
+                        return cur.length > 0 && Number(cur) === Number(expected);
+                    }
                     return expected.length > 0 && String(el.value || '').trim() === expected;
                 });
                 base.alreadyMatchesVerified = matches;
@@ -10830,39 +11484,81 @@
                     return base;
                 }
                 const targetInputs = resolvedTargets.map((opt) => findInputForOption(block, opt)).filter((i) => i instanceof HTMLInputElement);
-                if (targetInputs.length !== resolvedTargets.length || targetInputs.some((i) => i.disabled)) {
+                if (targetInputs.length !== resolvedTargets.length) {
+                    base.isLocked = true;
+                    base.reason = 'missing_input';
+                    return base;
+                }
+                const targetSet = new Set(targetInputs);
+                const checkedInputs = choiceInputs.filter((i) => i.checked);
+                const matches = checkedInputs.length === targetSet.size && checkedInputs.every((i) => targetSet.has(i));
+                if (matches) {
+                    base.alreadyMatchesVerified = true;
+                    base.canApplyEmpty = false;
+                    base.canReplaceFilled = false;
+                    return base;
+                }
+                const anyTargetLocked = targetInputs.some((i) => !i.checked && i.disabled);
+                const anyExtraCheckboxLocked = choiceInputs.some((i) => i.type === 'checkbox' && i.checked && !targetSet.has(i) && i.disabled);
+                if (anyTargetLocked || anyExtraCheckboxLocked) {
                     base.isLocked = true;
                     base.reason = 'disabled_controls';
                     return base;
                 }
-                const checkedInputs = choiceInputs.filter((i) => i.checked);
-                const targetSet = new Set(targetInputs);
-                const matches = checkedInputs.length === targetSet.size && checkedInputs.every((i) => targetSet.has(i));
+                base.alreadyMatchesVerified = false;
+                base.canApplyEmpty = !base.hasExistingValue;
+                base.canReplaceFilled = base.hasExistingValue;
+                return base;
+            }
+        } else if (question.fromIframe) {
+            const childSig = typeof question.stateSignature === 'string' ? question.stateSignature : '';
+            base.stateSignature = childSig;
+            if (typeof question.hasExistingValue === 'boolean') {
+                base.hasExistingValue = question.hasExistingValue;
+            }
+            const childPlan = question.iframePlan && typeof question.iframePlan === 'object' ? question.iframePlan : null;
+            if (childSig && childPlan && childPlan.verifiedTargetsFingerprint && childPlan.verifiedTargetsFingerprint === base.verifiedTargetsFingerprint) {
+                base.alreadyMatchesVerified = Boolean(childPlan.alreadyMatchesVerified);
+                base.isLocked = Boolean(childPlan.isLocked);
+                base.canApplyEmpty = Boolean(childPlan.canApplyEmpty);
+                base.canReplaceFilled = Boolean(childPlan.canReplaceFilled);
+                base.reason = String(childPlan.reason || '');
+                return base;
+            }
+            if (question.controlsDisabled) {
+                base.isLocked = true;
+                base.reason = 'disabled_controls';
+                return base;
+            }
+            if (Array.isArray(question.options) && question.options.length > 0) {
+                const resolvedTargets = resolveTargetOptions(question.options, verifiedTargets);
+                if (resolvedTargets.length === 0 || (question.allowsMultipleAnswers && resolvedTargets.length < verifiedTargets.length)) {
+                    base.isLocked = true;
+                    base.reason = 'unmatched_targets';
+                    return base;
+                }
+                const selectedOptions = question.options.filter((o) => o.selected);
+                const targetKeys = new Set(resolvedTargets.map((o) => String(o.answerKey || canonicalChoiceText(o.answerText || ''))));
+                const selectedKeys = selectedOptions.map((o) => String(o.answerKey || canonicalChoiceText(o.answerText || '')));
+                const matches = selectedKeys.length === targetKeys.size && selectedKeys.every((k) => targetKeys.has(k));
                 base.alreadyMatchesVerified = matches;
                 base.canApplyEmpty = !base.hasExistingValue && !matches;
-                base.canReplaceFilled = base.hasExistingValue && !matches;
+                // Replacing filled answers in an iframe strictly requires a canonical stateSignature from child!
+                base.canReplaceFilled = Boolean(childSig) && base.hasExistingValue && !matches;
+                if (!childSig && base.hasExistingValue && !matches) {
+                    base.reason = 'missing_state_signature';
+                }
                 return base;
             }
-        } else if (question.fromIframe && Array.isArray(question.options) && question.options.length > 0) {
-            const resolvedTargets = resolveTargetOptions(question.options, verifiedTargets);
-            if (resolvedTargets.length === 0 || (question.allowsMultipleAnswers && resolvedTargets.length < verifiedTargets.length)) {
-                base.isLocked = true;
-                base.reason = 'unmatched_targets';
-                return base;
-            }
-            const selectedOptions = question.options.filter((o) => o.selected);
-            const targetKeys = new Set(resolvedTargets.map((o) => String(o.answerKey || canonicalChoiceText(o.answerText || ''))));
-            const selectedKeys = selectedOptions.map((o) => String(o.answerKey || canonicalChoiceText(o.answerText || '')));
-            const matches = selectedKeys.length === targetKeys.size && selectedKeys.every((k) => targetKeys.has(k));
-            base.stateSignature = 'iframe:' + selectedKeys.sort().join(',');
-            base.alreadyMatchesVerified = matches;
-            base.canApplyEmpty = !base.hasExistingValue && !matches;
-            base.canReplaceFilled = base.hasExistingValue && !matches;
+            base.isLocked = true;
+            base.reason = childSig ? 'unmatched_targets' : 'missing_state_signature';
             return base;
         }
 
-        base.canApplyEmpty = !base.hasExistingValue;
-        base.canReplaceFilled = base.hasExistingValue && !base.alreadyMatchesVerified;
+        base.isLocked = true;
+        base.reason = 'unsupported_control';
+        base.canApplyEmpty = false;
+        base.canReplaceFilled = false;
         return base;
     }
 
@@ -10872,7 +11568,7 @@
         }
         const isSuggestedMode = mode === 'suggested';
         const replaceFilled = Boolean(options?.replaceFilled) && !isSuggestedMode;
-        const buckets = getShadowQuestionSafeBuckets(presentation);
+        const buckets = getShadowQuestionSafeBuckets(presentation, question);
         if (!isSuggestedMode) {
             const plan = inspectQuestionVerifiedPlan(question, presentation, null);
             if (!plan.hasVerified || plan.isLocked || plan.alreadyMatchesVerified) {
@@ -10909,6 +11605,19 @@
         if (!(block instanceof HTMLElement) || !block.isConnected) {
             return null;
         }
+        const matchingState = readMatchingTableSemanticState(block);
+        const matching = matchingState && matchingState.matchingData?.input
+            ? {
+                input: matchingState.matchingData.input,
+                value: String(matchingState.matchingData.input.value || ''),
+                visualItems: Array.from(
+                    matchingState.matchingData.app?.querySelectorAll?.('.conf-item[id], .answer[id], [data-problem-type="answer"][id]') || []
+                ).map((el) => ({
+                    el,
+                    parent: el.parentElement
+                }))
+            }
+            : null;
         const checks = Array.from(block.querySelectorAll('input[type="radio"], input[type="checkbox"]')).map((el) => ({
             el,
             checked: Boolean(el.checked)
@@ -10919,22 +11628,27 @@
         }));
         const selects = Array.from(block.querySelectorAll('select')).map((el) => ({
             el,
+            multiple: Boolean(el.multiple),
             value: String(el.value || ''),
-            selectedIndex: el.selectedIndex
+            selectedIndex: el.selectedIndex,
+            selectedIndices: Array.from(el.options || []).map((o, idx) => (o.selected ? idx : -1)).filter((idx) => idx >= 0),
+            selectedValues: Array.from(el.options || []).filter((o) => o.selected).map((o) => String(o.value || ''))
         }));
         const drags = Array.from(block.querySelectorAll('.dragAnswer')).map((el) => ({
             el,
             parent: el.parentElement
         }));
-        if (!checks.length && !texts.length && !selects.length && !drags.length) {
+        if (!matching && !checks.length && !texts.length && !selects.length && !drags.length) {
             return null;
         }
-        const hadExisting = checks.some((c) => c.checked)
+        const hadExisting = Boolean(matchingState?.hasAnyPair)
+            || checks.some((c) => c.checked)
             || texts.some((t) => t.value.trim().length > 0)
             || selects.some((s) => selectHasMeaningfulAnswer(s.el))
             || Boolean(block.querySelector('table.drag-table td.cell .dragAnswer, table.answerPlaceStudent td.cell .dragAnswer'));
         return {
             block,
+            matching,
             checks,
             texts,
             selects,
@@ -10955,13 +11669,25 @@
                 return { ok: false, reason: 'modified', message: 'Ответ уже изменён вручную' };
             }
         }
-        let restored = false;
+        if (snapshot.matching) {
+            const { input, value, visualItems } = snapshot.matching;
+            if (input && input.isConnected && !input.disabled && input.value !== value) {
+                setNativeInputValue(input, value);
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                input.dispatchEvent(new Event('change', { bubbles: true }));
+                input.dispatchEvent(new Event('blur', { bubbles: true }));
+            }
+            (visualItems || []).forEach(({ el, parent }) => {
+                if (el && el.isConnected && parent && parent.isConnected && el.parentElement !== parent) {
+                    parent.appendChild(el);
+                }
+            });
+        }
         snapshot.checks.forEach(({ el, checked }) => {
             if (el && el.isConnected && !el.disabled && el.checked !== checked) {
                 el.checked = checked;
                 el.dispatchEvent(new Event('input', { bubbles: true }));
                 el.dispatchEvent(new Event('change', { bubbles: true }));
-                restored = true;
             }
         });
         snapshot.texts.forEach(({ el, value }) => {
@@ -10969,33 +11695,47 @@
                 setNativeInputValue(el, value);
                 el.dispatchEvent(new Event('input', { bubbles: true }));
                 el.dispatchEvent(new Event('change', { bubbles: true }));
-                restored = true;
             }
         });
-        snapshot.selects.forEach(({ el, value, selectedIndex }) => {
+        snapshot.selects.forEach(({ el, multiple, value, selectedIndex, selectedIndices }) => {
             if (el && el.isConnected && !el.disabled) {
-                const changed = el.value !== value || (typeof selectedIndex === 'number' && el.selectedIndex !== selectedIndex);
-                if (changed) {
-                    el.value = value;
-                    if (typeof selectedIndex === 'number') {
-                        el.selectedIndex = selectedIndex;
+                if (multiple || el.multiple) {
+                    const targetSet = new Set(Array.isArray(selectedIndices) ? selectedIndices : []);
+                    const opts = Array.from(el.options || []);
+                    let changed = false;
+                    opts.forEach((opt, idx) => {
+                        const want = targetSet.has(idx);
+                        if (opt.selected !== want) {
+                            opt.selected = want;
+                            changed = true;
+                        }
+                    });
+                    if (changed) {
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
                     }
-                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                    restored = true;
+                } else {
+                    const changed = el.value !== value || (typeof selectedIndex === 'number' && el.selectedIndex !== selectedIndex);
+                    if (changed) {
+                        el.value = value;
+                        if (typeof selectedIndex === 'number') {
+                            el.selectedIndex = selectedIndex;
+                        }
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                    }
                 }
             }
         });
         (snapshot.drags || []).forEach(({ el, parent }) => {
             if (el && el.isConnected && parent && parent.isConnected && el.parentElement !== parent) {
                 parent.appendChild(el);
-                restored = true;
             }
         });
-        if (!restored) {
-            const afterSig = captureQuestionControlStateSignature(snapshot.block);
-            if (afterSig !== snapshot.preApplySignature) {
-                return { ok: false, reason: 'restore_failed', message: 'Не удалось отменить' };
-            }
+        // Always verify final canonical signature against preApplySignature (catches disabled/partial failures!).
+        const afterSig = captureQuestionControlStateSignature(snapshot.block);
+        if (afterSig !== snapshot.preApplySignature) {
+            return { ok: false, reason: 'restore_failed', message: 'Не удалось отменить' };
         }
         notifyQuestionAnswerChanged(snapshot.block, null);
         return { ok: true };
@@ -11023,13 +11763,15 @@
                 undoSnapshots.delete(token);
             }
             if (outcome?.ok) {
-                scheduleCycle(false, 'iframe-undo-top', { allowNetwork: false });
+                scheduleShadowModelRefresh(0);
             }
             return outcome || { ok: false, reason: 'failed', message: 'Не удалось отменить' };
         }
         if (record.kind === 'batch' && Array.isArray(record.entries)) {
-            let restoredCount = 0;
+            const restoredQuestionIds = [];
             let modifiedCount = 0;
+            let failedCount = 0;
+            const failedReasons = [];
             for (const entry of record.entries) {
                 let res;
                 if (entry.kind === 'iframe') {
@@ -11037,25 +11779,70 @@
                 } else {
                     res = restoreQuestionDomSnapshot(entry.snapshot);
                 }
-                if (res && res.ok) restoredCount += 1;
-                else if (res && res.reason === 'modified') modifiedCount += 1;
+                if (res && res.ok === true) {
+                    if (entry.questionId) restoredQuestionIds.push(entry.questionId);
+                } else if (res && res.reason === 'modified') {
+                    modifiedCount += 1;
+                    failedCount += 1;
+                    failedReasons.push('modified');
+                } else {
+                    failedCount += 1;
+                    failedReasons.push(String(res?.reason || 'restore_failed'));
+                }
             }
             undoSnapshots.delete(token);
+            const restoredCount = restoredQuestionIds.length;
             if (restoredCount > 0) {
                 scheduleShadowModelRefresh(0);
+            }
+            if (restoredCount > 0 && failedCount === 0) {
                 return {
                     ok: true,
+                    partial: false,
                     restoredCount,
-                    modifiedCount,
-                    message: modifiedCount > 0
-                        ? `Отменено: ${restoredCount} (изменённые вручную сохранены: ${modifiedCount})`
-                        : 'Отменено'
+                    restoredQuestionIds,
+                    modifiedCount: 0,
+                    failedCount: 0,
+                    message: 'Отменено'
                 };
             }
-            if (modifiedCount > 0) {
-                return { ok: false, reason: 'modified', message: 'Ответ уже изменён вручную' };
+            if (restoredCount > 0 && failedCount > 0) {
+                const onlyModified = modifiedCount === failedCount;
+                return {
+                    ok: false,
+                    partial: true,
+                    restoredCount,
+                    restoredQuestionIds,
+                    modifiedCount,
+                    failedCount,
+                    reason: onlyModified ? 'modified' : 'partial_restore',
+                    message: onlyModified
+                        ? `Отменено: ${restoredCount} (изменённые вручную сохранены: ${modifiedCount})`
+                        : `Отменено: ${restoredCount}, не удалось: ${failedCount}`
+                };
             }
-            return { ok: false, reason: 'restore_failed', message: 'Не удалось отменить' };
+            if (modifiedCount > 0 && modifiedCount === failedCount) {
+                return {
+                    ok: false,
+                    partial: false,
+                    restoredCount: 0,
+                    restoredQuestionIds: [],
+                    modifiedCount,
+                    failedCount,
+                    reason: 'modified',
+                    message: 'Ответ уже изменён вручную'
+                };
+            }
+            return {
+                ok: false,
+                partial: false,
+                restoredCount: 0,
+                restoredQuestionIds: [],
+                modifiedCount,
+                failedCount,
+                reason: failedReasons[0] || 'restore_failed',
+                message: 'Не удалось отменить'
+            };
         }
         undoSnapshots.delete(token);
         return { ok: false, reason: 'invalid_record', message: 'Не удалось отменить' };
@@ -11203,6 +11990,86 @@
         }
     }
 
+    function findShadowQuestionByUiRef(ref) {
+        if (!ref) return null;
+        if (typeof ref === 'string') {
+            return shadowQuestions.find((q) => getQuestionInstanceKey(q) === ref || q.questionKey === ref) || null;
+        }
+        const instanceKey = String(ref.instanceKey || '').trim();
+        if (instanceKey) {
+            const byInst = shadowQuestions.find((q) => getQuestionInstanceKey(q) === instanceKey);
+            if (byInst) return byInst;
+        }
+        const qKey = String(ref.questionKey || ref.questionId || ref.id || '').trim();
+        const frameId = String(ref.frameId || '').trim();
+        const domId = String(ref.domId || '').trim();
+        if (qKey && frameId && domId) {
+            const exact = shadowQuestions.find((q) => q.questionKey === qKey && String(q.frameId || '') === frameId && String(q.domId || '') === domId);
+            if (exact) return exact;
+        }
+        if (qKey && frameId) {
+            const byFrame = shadowQuestions.find((q) => q.questionKey === qKey && String(q.frameId || '') === frameId);
+            if (byFrame) return byFrame;
+        }
+        if (qKey && domId) {
+            const byDom = shadowQuestions.find((q) => q.questionKey === qKey && String(q.domId || '') === domId);
+            if (byDom) return byDom;
+        }
+        if (qKey) {
+            return shadowQuestions.find((q) => getQuestionInstanceKey(q) === qKey || q.questionKey === qKey) || null;
+        }
+        return null;
+    }
+
+    function matchUiAnswerToTarget(uiAnswer, target) {
+        if (!uiAnswer || !target) return false;
+        const orig = uiAnswer.raw?.original || uiAnswer.original || null;
+        if (orig && orig === target) return true;
+        const uiSlot = getAnswerSlotQualifier(orig || uiAnswer);
+        const tSlot = getAnswerSlotQualifier(target);
+        if (uiSlot && tSlot && uiSlot !== tSlot) return false;
+        const uiKey = String(orig?.answerKey || uiAnswer.answerKey || '').trim().toLowerCase();
+        const tKey = String(target.answerKey || '').trim().toLowerCase();
+        if (uiKey && tKey && uiKey === tKey) return true;
+        const uiText = normalizeAnswerDedupeText(orig?.answerText || uiAnswer.text || '');
+        const tText = normalizeAnswerDedupeText(target.answerText ?? target ?? '');
+        if (uiText && tText && uiText === tText) {
+            if (uiKey && tKey && uiKey !== tKey) return false;
+            return true;
+        }
+        return false;
+    }
+
+    function resolveAppliedUiAnswerIds(uiQuestion, candidateAnswers, appliedTargets, appliedOk, appliedCount, totalCount) {
+        if (!uiQuestion || !Array.isArray(uiQuestion.answers)) return [];
+        const usableAnswers = uiQuestion.answers.filter((a) => a && a.source !== 'incorrect');
+        if (Array.isArray(appliedTargets) && appliedTargets.length > 0) {
+            const matchedIds = [];
+            const usedIds = new Set();
+            appliedTargets.forEach((target) => {
+                const match = usableAnswers.find((a) => !usedIds.has(a.id) && matchUiAnswerToTarget(a, target));
+                if (match) {
+                    usedIds.add(match.id);
+                    matchedIds.push(match.id);
+                }
+            });
+            return matchedIds;
+        }
+        if (appliedOk && appliedCount >= totalCount && Array.isArray(candidateAnswers) && candidateAnswers.length > 0) {
+            const matchedIds = [];
+            const usedIds = new Set();
+            candidateAnswers.forEach((c) => {
+                const match = usableAnswers.find((a) => !usedIds.has(a.id) && matchUiAnswerToTarget(a, c));
+                if (match) {
+                    usedIds.add(match.id);
+                    matchedIds.push(match.id);
+                }
+            });
+            return matchedIds;
+        }
+        return [];
+    }
+
     function ensureShadowStickUI() {
         if (!window.MoodushStickUI) return null;
         if (isTopFrame) loadSavedPanelSizeForTopFrame();
@@ -11215,6 +12082,16 @@
             initialPanelSize: isTopFrame ? cachedSavedPanelSize : null,
             onPanelResize: isTopFrame ? (size) => persistPanelSizeForTopFrame(size) : undefined,
             onPanelToggle: (open) => { if (open) void syncShadowUpdateNotice(); },
+            onInlineTriggerOpen: !isTopFrame ? ({ questionId }) => {
+                try {
+                    window.top.postMessage({
+                        type: 'PARAMEXT_OPENEDU_OPEN_PANEL',
+                        frameId: frameSyncId,
+                        questionId: String(questionId || ''),
+                        questionKey: String(questionId || '')
+                    }, '*');
+                } catch (_) {}
+            } : undefined,
             onThemeChange: (themeState) => {
                 const pref = themeState?.preference;
                 if (!pref || !settings || settings.ui?.theme === pref) return;
@@ -11240,10 +12117,10 @@
                 }
             },
             inlineOnly: !isTopFrame,
-            onApplyAnswer: ({questionId, answer, mode}) => {
-                if (!isOpeneduPlatformEnabled()) return {ok:false, appliedCount:0, totalCount:1};
-                const question = shadowQuestions.find(q => q.questionKey === questionId);
-                if (!question) return {ok:false, appliedCount:0, totalCount:1};
+            onApplyAnswer: ({questionId, questionKey, frameId, domId, instanceKey, answer, mode}) => {
+                if (!isOpeneduPlatformEnabled()) return {ok:false, appliedCount:0, totalCount:1, appliedAnswerIds: [], undoToken: ''};
+                const question = findShadowQuestionByUiRef({ questionId, questionKey, frameId, domId, instanceKey });
+                if (!question) return {ok:false, appliedCount:0, totalCount:1, appliedAnswerIds: [], undoToken: ''};
                 const preSnapshot = captureQuestionDomSnapshot(question);
                 delete question.applyResult;
                 const isIframeTarget = Boolean(question.fromVirtualContent || (isTopFrame && question.fromIframe));
@@ -11271,6 +12148,7 @@
                             undoToken = saveUndoSnapshotRecord({ kind: 'single', snapshot: preSnapshot });
                         }
                     }
+                    const appliedAnswerIds = (appliedOk || appliedCount > 0) && answer?.id ? [answer.id] : [];
                     if (appliedOk || appliedCount > 0) {
                         scheduleShadowModelRefresh(0);
                     }
@@ -11278,6 +12156,7 @@
                         ok: appliedOk,
                         appliedCount,
                         totalCount,
+                        appliedAnswerIds,
                         replacedExisting: isObj ? Boolean(resolved.replacedExisting) : Boolean(appliedOk && preSnapshot?.hadExisting),
                         undoToken
                     };
@@ -11285,7 +12164,7 @@
                 if (rawRes && typeof rawRes.then === 'function') {
                     return rawRes.then(
                         finalizeSingle,
-                        () => ({ ok: false, appliedCount: 0, totalCount: question.applyResult?.total ?? 1, undoToken: '' })
+                        () => ({ ok: false, appliedCount: 0, totalCount: question.applyResult?.total ?? 1, appliedAnswerIds: [], undoToken: '' })
                     );
                 }
                 return finalizeSingle(rawRes);
@@ -11293,15 +12172,15 @@
             onUndo: ({ undoToken } = {}) => {
                 return executeUndoRecord(undoToken);
             },
-            onApplyQuestion: async ({questionId, answers, mode}) => {
-                if (!isOpeneduPlatformEnabled()) return {ok:false, appliedCount:0, totalCount:1};
-                const question = shadowQuestions.find(q => q.questionKey === questionId);
+            onApplyQuestion: async ({questionId, questionKey, frameId, domId, instanceKey, answers, mode}) => {
+                if (!isOpeneduPlatformEnabled()) return {ok:false, appliedCount:0, totalCount:1, appliedAnswerIds: [], undoToken: ''};
+                const question = findShadowQuestionByUiRef({ questionId, questionKey, frameId, domId, instanceKey });
                 let list = Array.isArray(answers) ? answers.map(a => a?.original || a).filter(Boolean) : [];
                 if (question) {
                     const presentation = getQuestionPresentationState(shadowStats[question.questionKey] || createEmptyStatsEntry());
                     list = filterOutKnownIncorrectAnswers(list, presentation.incorrectAnswers);
                 }
-                if (!question || !list.length) return {ok:false, appliedCount:0, totalCount:Math.max(1, list.length), undoToken: ''};
+                if (!question || !list.length) return {ok:false, appliedCount:0, totalCount:Math.max(1, list.length), appliedAnswerIds: [], undoToken: ''};
                 const payload = question.allowsMultipleAnswers ? list : [list[0]];
                 const preSnapshot = captureQuestionDomSnapshot(question);
                 delete question.applyResult;
@@ -11318,6 +12197,9 @@
                     const totalCount = isObj
                         ? Number(resolved.total || payload.length)
                         : (question.applyResult?.total ?? payload.length);
+                    const appliedTargets = isObj
+                        ? (Array.isArray(resolved.appliedTargets) ? resolved.appliedTargets : [])
+                        : (Array.isArray(question.applyResult?.appliedTargets) ? question.applyResult.appliedTargets : []);
                     let undoToken = '';
                     if (isObj && resolved.frameUndoToken) {
                         undoToken = saveUndoSnapshotRecord({
@@ -11332,12 +12214,8 @@
                             undoToken = saveUndoSnapshotRecord({ kind: 'single', snapshot: preSnapshot });
                         }
                     }
-                    const uiQuestion = shadowStickUI?.getQuestions?.().find((item) => item.id === question.questionKey);
-                    const appliedAnswerIds = (appliedOk && appliedCount >= totalCount && uiQuestion)
-                        ? uiQuestion.answers
-                            .filter((a) => a.source !== 'incorrect' && payload.some((c) => a.raw?.original === c || (c.answerKey && a.raw?.original?.answerKey === c.answerKey) || a.text === c.answerText))
-                            .map((a) => a.id)
-                        : [];
+                    const uiQuestion = shadowStickUI?.getQuestions?.().find((item) => item.id === questionId || (item.instanceKey && item.instanceKey === getQuestionInstanceKey(question)) || item.id === question.questionKey);
+                    const appliedAnswerIds = resolveAppliedUiAnswerIds(uiQuestion, payload, appliedTargets, appliedOk, appliedCount, totalCount);
                     if (appliedOk || appliedCount > 0) {
                         scheduleShadowModelRefresh(0);
                     }
@@ -11353,6 +12231,7 @@
                         ok: false,
                         appliedCount: 0,
                         totalCount: question.applyResult?.total ?? payload.length,
+                        appliedAnswerIds: [],
                         undoToken: ''
                     };
                 }
@@ -11362,40 +12241,89 @@
                     return { ok: false, appliedCount: 0, skippedCount: 0, totalCount: 0, failedCount: 0, undoToken: '', results: [] };
                 }
                 const allowReplace = Boolean(replaceFilled) && mode === 'verified';
-                const planMap = new Map();
-                if (Array.isArray(targetPlan)) {
-                    targetPlan.forEach((entry) => {
-                        if (entry && entry.questionId) {
-                            planMap.set(String(entry.questionId), entry);
-                        }
-                    });
-                }
                 const uiQuestions = shadowStickUI?.getQuestions?.() || [];
                 const targets = [];
-                for (const q of shadowQuestions) {
-                    if (planMap.size > 0 && !planMap.has(q.questionKey)) continue;
-                    const entry = shadowStats[q.questionKey] || createEmptyStatsEntry();
-                    if (entry?.error) continue;
-                    const presentation = getQuestionPresentationState(entry);
-                    const candidateAnswers = getShadowQuestionApplyCandidates(q, presentation, mode, { replaceFilled: allowReplace });
-                    if (!candidateAnswers.length) continue;
-                    const uiQuestion = uiQuestions.find(item => item.id === q.questionKey);
-                    const answerIds = uiQuestion
-                        ? uiQuestion.answers
-                            .filter(a => a.source !== 'incorrect' && candidateAnswers.some(c => a.raw?.original === c || (c.answerKey && a.raw?.original?.answerKey === c.answerKey) || a.text === c.answerText))
-                            .map(a => a.id)
-                        : [];
-                    const planned = planMap.get(q.questionKey) || null;
-                    targets.push({
-                        question: q,
-                        answers: candidateAnswers,
-                        answerIds,
-                        expectedStateSignature: planned?.stateSignature || ''
-                    });
+                let preSkippedCount = 0;
+
+                if (Array.isArray(targetPlan) && targetPlan.length > 0) {
+                    // Execute strictly the frozen plan (never re-scan unrelated questions!)
+                    for (const planned of targetPlan) {
+                        if (!planned) continue;
+                        const q = findShadowQuestionByUiRef(planned);
+                        if (!q) {
+                            preSkippedCount += 1;
+                            continue;
+                        }
+                        const entry = shadowStats[q.questionKey] || createEmptyStatsEntry();
+                        if (entry?.error) {
+                            preSkippedCount += 1;
+                            continue;
+                        }
+                        const presentation = getQuestionPresentationState(entry);
+                        const livePlan = inspectQuestionVerifiedPlan(q, presentation, entry);
+                        if (mode === 'verified') {
+                            if (!livePlan.hasVerified || livePlan.isLocked || livePlan.alreadyMatchesVerified) {
+                                preSkippedCount += 1;
+                                continue;
+                            }
+                            if (!allowReplace && livePlan.hasExistingValue) {
+                                preSkippedCount += 1;
+                                continue;
+                            }
+                            if (planned.stateSignature && livePlan.stateSignature && livePlan.stateSignature !== planned.stateSignature) {
+                                preSkippedCount += 1;
+                                continue;
+                            }
+                            if (allowReplace && q.fromIframe && (!planned.stateSignature || !livePlan.stateSignature || livePlan.stateSignature !== planned.stateSignature)) {
+                                preSkippedCount += 1;
+                                continue;
+                            }
+                            if (planned.targetAnswersFingerprint && livePlan.verifiedTargetsFingerprint !== planned.targetAnswersFingerprint) {
+                                preSkippedCount += 1;
+                                continue;
+                            }
+                        }
+                        const candidateAnswers = mode === 'verified'
+                            ? livePlan.verifiedTargets
+                            : getShadowQuestionApplyCandidates(q, presentation, mode, { replaceFilled: allowReplace });
+                        if (!candidateAnswers.length) {
+                            preSkippedCount += 1;
+                            continue;
+                        }
+                        const instKey = getQuestionInstanceKey(q);
+                        const uiQuestion = uiQuestions.find((item) => (planned.questionId && item.id === planned.questionId) || item.instanceKey === instKey || item.id === q.questionKey);
+                        targets.push({
+                            question: q,
+                            uiQuestion,
+                            uiQuestionId: uiQuestion?.id || planned.questionId || q.questionKey,
+                            answers: candidateAnswers,
+                            expectedStateSignature: planned.stateSignature || livePlan.stateSignature || '',
+                            expectedTargetsFingerprint: planned.targetAnswersFingerprint || livePlan.verifiedTargetsFingerprint || ''
+                        });
+                    }
+                } else {
+                    for (const q of shadowQuestions) {
+                        const entry = shadowStats[q.questionKey] || createEmptyStatsEntry();
+                        if (entry?.error) continue;
+                        const presentation = getQuestionPresentationState(entry);
+                        const livePlan = inspectQuestionVerifiedPlan(q, presentation, entry);
+                        const candidateAnswers = getShadowQuestionApplyCandidates(q, presentation, mode, { replaceFilled: allowReplace });
+                        if (!candidateAnswers.length) continue;
+                        const instKey = getQuestionInstanceKey(q);
+                        const uiQuestion = uiQuestions.find((item) => item.instanceKey === instKey || item.id === q.questionKey);
+                        targets.push({
+                            question: q,
+                            uiQuestion,
+                            uiQuestionId: uiQuestion?.id || q.questionKey,
+                            answers: candidateAnswers,
+                            expectedStateSignature: livePlan.stateSignature || '',
+                            expectedTargetsFingerprint: livePlan.verifiedTargetsFingerprint || ''
+                        });
+                    }
                 }
 
                 let appliedCount = 0;
-                let skippedCount = 0;
+                let skippedCount = preSkippedCount;
                 let failedCount = 0;
                 const results = [];
                 const batchUndoEntries = [];
@@ -11417,8 +12345,11 @@
                             skippedCount += 1;
                             continue;
                         }
-                        if (allowReplace && item.expectedStateSignature && livePlan.stateSignature && livePlan.stateSignature !== item.expectedStateSignature) {
-                            // User manually modified this question after opening confirmation — skip!
+                        if (item.expectedStateSignature && livePlan.stateSignature && livePlan.stateSignature !== item.expectedStateSignature) {
+                            skippedCount += 1;
+                            continue;
+                        }
+                        if (item.expectedTargetsFingerprint && livePlan.verifiedTargetsFingerprint !== item.expectedTargetsFingerprint) {
                             skippedCount += 1;
                             continue;
                         }
@@ -11431,12 +12362,14 @@
                     let skipped = false;
                     let itemApplied = 0;
                     let itemTotal = item.answers.length;
+                    let itemAppliedTargets = [];
                     try {
                         const res = await Promise.resolve(
                             requestApplyAnswers(item.question, item.answers, 'set-all', 'manual', undefined, {
                                 skipIfAnswered: !allowReplace && mode !== 'suggested',
                                 detailed: isIframeTarget,
-                                expectedStateSignature: allowReplace ? item.expectedStateSignature : ''
+                                expectedStateSignature: item.expectedStateSignature || '',
+                                requireStateSignature: allowReplace && isIframeTarget && mode === 'verified'
                             })
                         );
                         const isObj = Boolean(res && typeof res === 'object');
@@ -11444,9 +12377,13 @@
                         ok = (isObj ? res.ok === true : res === true) && isRuntimeCurrent(applyGen, applyConn);
                         itemApplied = isObj ? Number(res.applied || 0) : (item.question.applyResult?.applied ?? (ok ? item.answers.length : 0));
                         itemTotal = isObj ? Number(res.total || item.answers.length) : (item.question.applyResult?.total ?? item.answers.length);
+                        itemAppliedTargets = isObj
+                            ? (Array.isArray(res.appliedTargets) ? res.appliedTargets : [])
+                            : (Array.isArray(item.question.applyResult?.appliedTargets) ? item.question.applyResult.appliedTargets : []);
                         if (isObj && res.frameUndoToken) {
                             batchUndoEntries.push({
                                 kind: 'iframe',
+                                questionId: item.uiQuestionId,
                                 frameId: res.frameId || item.question.frameId || '',
                                 frameUndoToken: res.frameUndoToken
                             });
@@ -11454,7 +12391,11 @@
                             const postSig = captureQuestionControlStateSignature(preSnapshot.block);
                             if (postSig !== preSnapshot.preApplySignature) {
                                 preSnapshot.postApplySignature = postSig;
-                                batchUndoEntries.push({ kind: 'single', snapshot: preSnapshot });
+                                batchUndoEntries.push({
+                                    kind: 'single',
+                                    questionId: item.uiQuestionId,
+                                    snapshot: preSnapshot
+                                });
                             }
                         }
                     } catch (_) {
@@ -11469,19 +12410,28 @@
                     } else {
                         failedCount += 1;
                     }
+                    const appliedAnswerIds = resolveAppliedUiAnswerIds(
+                        item.uiQuestion,
+                        item.answers,
+                        itemAppliedTargets,
+                        ok,
+                        itemApplied,
+                        itemTotal
+                    );
                     results.push({
-                        questionId: item.question.questionKey,
+                        questionId: item.uiQuestionId,
                         ok,
                         appliedCount: itemApplied,
                         totalCount: itemTotal,
-                        answerIds: ok && itemApplied >= itemTotal ? item.answerIds : []
+                        appliedAnswerIds,
+                        answerIds: appliedAnswerIds
                     });
                 }
 
                 const batchUndoToken = batchUndoEntries.length > 0
                     ? saveUndoSnapshotRecord({ kind: 'batch', entries: batchUndoEntries })
                     : '';
-                if (appliedCount > 0) {
+                if (appliedCount > 0 || batchUndoEntries.length > 0) {
                     scheduleShadowModelRefresh(0);
                 }
                 const attemptedTotal = appliedCount + failedCount;
@@ -11497,12 +12447,13 @@
             },
             onScrollToQuestion: (q) => {
                 const ref = {
-                    questionKey: q?.id || q?.questionKey || '',
+                    instanceKey: q?.instanceKey || '',
+                    questionKey: q?.questionKey || q?.id || '',
                     frameId: q?.frameId || '',
                     domId: q?.domId || '',
                     prompt: q?.prompt || ''
                 };
-                const question = findQuestionByExactOrReference(shadowQuestions, ref);
+                const question = findShadowQuestionByUiRef(ref) || findQuestionByExactOrReference(shadowQuestions, ref);
                 if (question) {
                     return requestScrollToQuestion(question);
                 }
@@ -11525,20 +12476,38 @@
         if (typeof ui.setShowFallbackStats === 'function') {
             ui.setShowFallbackStats(showFallback);
         }
-        if (isTopFrame && !questions?.length && topFrameIframeQuestions?.length) { questions = topFrameIframeQuestions; stats = topFrameIframeStats; }
+        if (isTopFrame) {
+            const incoming = Array.isArray(questions) ? questions : [];
+            const incomingLocals = incoming.filter((q) => q && !q.fromIframe);
+            if (incomingLocals.length > 0) {
+                topFrameLocalQuestions = incomingLocals;
+                topFrameLocalStats = Object.assign({}, topFrameLocalStats || {}, stats || {});
+            } else if (!incoming.length && topFrameIframeQuestions?.length) {
+                questions = topFrameIframeQuestions;
+                stats = topFrameIframeStats;
+            }
+        }
         shadowQuestions = questions || [];
         shadowStats = stats || {};
+        const keyCounts = new Map();
+        shadowQuestions.forEach((q) => {
+            const k = String(q?.questionKey || '');
+            keyCounts.set(k, (keyCounts.get(k) || 0) + 1);
+        });
         const models = shadowQuestions.map((q, index) => {
             const entry = shadowStats[q.questionKey] || createEmptyStatsEntry();
             const presentation = getQuestionPresentationState(entry);
-            const buckets = getShadowQuestionSafeBuckets(presentation);
+            const buckets = getShadowQuestionSafeBuckets(presentation, q);
             const plan = inspectQuestionVerifiedPlan(q, presentation, entry);
             const sources = ['verified', 'fallback', 'incorrect'];
             const similarity = presentation.isSimilar && presentation.matchedScore > 0
                 ? presentation.matchedScore
                 : null;
+            const instanceKey = getQuestionInstanceKey(q);
+            const modelId = (keyCounts.get(String(q.questionKey || '')) || 0) > 1 ? instanceKey : q.questionKey;
             return {
-                id: q.questionKey,
+                id: modelId,
+                instanceKey,
                 questionKey: q.questionKey,
                 domId: q.domId || '',
                 frameId: q.frameId || '',
@@ -11551,6 +12520,7 @@
                 canApplyEmpty: plan.canApplyEmpty,
                 canReplaceFilled: plan.canReplaceFilled,
                 stateSignature: plan.stateSignature,
+                verifiedTargetsFingerprint: plan.verifiedTargetsFingerprint,
                 matchKind: presentation.matchKind,
                 isSimilar: Boolean(presentation.isSimilar),
                 similarity,
@@ -11559,9 +12529,16 @@
                     const effectiveSource = (presentation.isSimilar && bucketName === 'verified')
                         ? 'similar'
                         : bucketName;
+                    const slotPart = getAnswerSlotQualifier(a);
+                    const baseKeyPart = a.answerKey ? a.answerKey : String(n);
+                    const ansId = bucketName + ':' + (slotPart ? (slotPart + ':' + baseKeyPart) : baseKeyPart);
                     return {
-                        id: bucketName + ':' + (a.answerKey || n),
+                        id: ansId,
                         answerKey: a.answerKey || '',
+                        slotKey: slotPart,
+                        orderIndex: (a.orderIndex !== undefined && a.orderIndex !== null && Number.isFinite(Number(a.orderIndex)))
+                            ? Number(a.orderIndex)
+                            : null,
                         text: a.answerText,
                         source: effectiveSource,
                         trust: bucketName,
@@ -11587,15 +12564,16 @@
         ui.setState({status, matchedCount, totalCount:models.length, cachedAt:shadowCachedAt,
             retryAfterSeconds:Math.max(1, Math.ceil(((rateLimitUntil || (Date.now() + (result?.retryAfterSec || 1) * 1000)) - Date.now()) / 1000)),
             errors:(result?.isolated || []).map(x => ({questionId:x.questionKey, title:x.questionKey, reason:x.error})).concat(result?.status === 422 ? [{reason:describeRequestError(result)}] : [])});
-        const activeInlineKeys = new Set(shadowQuestions.map(q => q.questionKey));
+        const activeInlineKeys = new Set(models.map((m) => m.id));
         shadowInlineKeys.forEach(key => { if (!activeInlineKeys.has(key)) ui.unmountInlineTrigger(key); });
         shadowInlineKeys = activeInlineKeys;
-        shadowQuestions.forEach(q => {
+        shadowQuestions.forEach((q, idx) => {
             const block = locateQuestionBlock(q);
             if (!block) return;
             const placement = resolveInlineTriggerPlacement(q, block);
             if (placement && placement.anchorEl) {
-                ui.mountInlineTrigger(placement.anchorEl, q.questionKey, {
+                const targetId = models[idx]?.id || q.questionKey;
+                ui.mountInlineTrigger(placement.anchorEl, targetId, {
                     placement: placement.placement,
                     referenceNode: placement.referenceNode
                 });
@@ -11606,7 +12584,7 @@
     function getInlineInputPrompt(block, options) {
         const type = options[0]?.inputType;
         if (!['text', 'select'].includes(type) || options.some(option => option.inputType !== type)) return '';
-        const selector = type === 'select' ? 'select' : 'input[type="text"], textarea';
+        const selector = type === 'select' ? 'select' : 'input[type="text"], input[type="number"], textarea';
         const scopeSelector = type === 'select' ? '.inline-optionresponse-text-wrap, .inline-optionresponse' : '.inline-input-task';
         const target = [...block.querySelectorAll(selector)].find(control => options.some(option =>
             (option.inputId && control.id === option.inputId)
@@ -11615,7 +12593,7 @@
         return scope ? (readInputContext(scope, options, selector)?.text || '') : '';
     }
 
-    function readInputContext(scope, options, selector = 'input[type="text"], textarea') {
+    function readInputContext(scope, options, selector = 'input[type="text"], input[type="number"], textarea') {
         const controls = [...scope.querySelectorAll(selector)];
         const targets = controls.filter(control => options.some(option =>
             (option.inputId && control.id === option.inputId)
@@ -12626,34 +13604,53 @@
         }
 
         try {
-            const simplifiedQuestions = (Array.isArray(questions) ? questions : []).map((question) => ({
-                questionKey: question.questionKey,
-                frameId: frameSyncId,
-                domId: question.domId,
-                correct: question.correct,
-                hasVerifiedAnswer: question.hasVerifiedAnswer,
-                allowsMultipleAnswers: Boolean(question.allowsMultipleAnswers),
-                orderIndex: question.orderIndex,
-                prompt: sanitizeQuestionPromptText(
-                    question.prompt,
-                    Array.isArray(question.options) ? question.options.map((option) => option.answerText) : [],
-                ),
-                fromIframe: true,
-                fromVirtualContent: Boolean(question.fromVirtualContent),
-                course: resolveCourseRefForQuestion(question),
-                options: (Array.isArray(question.options) ? question.options : []).map((option) => ({
-                    answerKey: option.answerKey,
-                    answerText: sanitizeAnswerText(option.answerText),
-                    selected: option.selected,
-                    correct: option.correct,
-                    incorrect: option.incorrect,
-                    inputType: option.inputType || '',
-                    inputId: option.inputId || '',
-                    inputName: option.inputName || '',
-                    matchingCellId: option.matchingCellId || '',
-                    matchingAnswerId: option.matchingAnswerId || ''
-                }))
-            }));
+            const simplifiedQuestions = (Array.isArray(questions) ? questions : []).map((question) => {
+                const block = locateQuestionBlock(question);
+                const stateSignature = block ? captureQuestionControlStateSignature(block) : '';
+                const hasExistingValue = questionHasAnyUserAnswer(question);
+                const entry = statsByQuestion?.[question.questionKey] || createEmptyStatsEntry();
+                const presentation = getQuestionPresentationState(entry);
+                const plan = inspectQuestionVerifiedPlan(question, presentation, entry);
+                return {
+                    questionKey: question.questionKey,
+                    frameId: frameSyncId,
+                    domId: question.domId,
+                    correct: question.correct,
+                    hasVerifiedAnswer: question.hasVerifiedAnswer,
+                    allowsMultipleAnswers: Boolean(question.allowsMultipleAnswers),
+                    orderIndex: question.orderIndex,
+                    stateSignature,
+                    hasExistingValue,
+                    controlsDisabled: block ? areAllQuestionControlsDisabled(block, question) : false,
+                    iframePlan: {
+                        alreadyMatchesVerified: plan.alreadyMatchesVerified,
+                        isLocked: plan.isLocked,
+                        canApplyEmpty: plan.canApplyEmpty,
+                        canReplaceFilled: plan.canReplaceFilled,
+                        verifiedTargetsFingerprint: plan.verifiedTargetsFingerprint,
+                        reason: plan.reason
+                    },
+                    prompt: sanitizeQuestionPromptText(
+                        question.prompt,
+                        Array.isArray(question.options) ? question.options.map((option) => option.answerText) : [],
+                    ),
+                    fromIframe: true,
+                    fromVirtualContent: Boolean(question.fromVirtualContent),
+                    course: resolveCourseRefForQuestion(question),
+                    options: (Array.isArray(question.options) ? question.options : []).map((option) => ({
+                        answerKey: option.answerKey,
+                        answerText: sanitizeAnswerText(option.answerText),
+                        selected: option.selected,
+                        correct: option.correct,
+                        incorrect: option.incorrect,
+                        inputType: option.inputType || '',
+                        inputId: option.inputId || '',
+                        inputName: option.inputName || '',
+                        matchingCellId: option.matchingCellId || '',
+                        matchingAnswerId: option.matchingAnswerId || ''
+                    }))
+                };
+            });
 
             window.top.postMessage({
                 type: 'PARAMEXT_OPENEDU_QUESTIONS_SYNC',
@@ -12777,6 +13774,8 @@
                 lastRenderedQuestions = [];
 
                 if (isTopFrame) {
+                    topFrameLocalQuestions = [];
+                    topFrameLocalStats = {};
                     if (topFrameIframeQuestions && topFrameIframeQuestions.length > 0) {
                         const iframeOnlineState = (typeof topFrameOnlineState !== 'undefined' && topFrameOnlineState)
                             || window.__PARAMEXT_TOPFRAME_ONLINE_STATE
@@ -12815,8 +13814,11 @@
                 window.__PARAMEXT_TOPFRAME_ONLINE_STATE = topFrameOnlineState;
 
                 if (isTopFrame) {
+                    topFrameLocalQuestions = questions;
+                    topFrameLocalStats = {};
                     setStickOnline(false, onlineState.text);
-                    renderStick({}, questions);
+                    const combined = getTopFrameCombinedState(topFrameLocalStats, topFrameLocalQuestions);
+                    renderStick(combined.stats, combined.questions);
                 } else {
                     syncIframeStateToTop({}, questions, onlineState);
                 }
@@ -12861,8 +13863,11 @@
                     window.__PARAMEXT_TOPFRAME_ONLINE_STATE = topFrameOnlineState;
 
                     if (isTopFrame) {
+                        topFrameLocalQuestions = questions;
+                        topFrameLocalStats = mergedStatsByQuestion;
                         setStickOnline(false, onlineState.text);
-                        renderStick(mergedStatsByQuestion, questions);
+                        const combined = getTopFrameCombinedState(topFrameLocalStats, topFrameLocalQuestions);
+                        renderStick(combined.stats, combined.questions);
                     } else {
                         syncIframeStateToTop(mergedStatsByQuestion, questions, onlineState);
                     }
@@ -12913,8 +13918,11 @@
                 window.__PARAMEXT_TOPFRAME_ONLINE_STATE = topFrameOnlineState;
 
                 if (isTopFrame) {
+                    topFrameLocalQuestions = questions;
+                    topFrameLocalStats = mergedStatsByQuestion;
                     setStickOnline(false, onlineState.text);
-                    renderStick(mergedStatsByQuestion, questions);
+                    const combined = getTopFrameCombinedState(topFrameLocalStats, topFrameLocalQuestions);
+                    renderStick(combined.stats, combined.questions);
                 } else {
                     syncIframeStateToTop(mergedStatsByQuestion, questions, onlineState);
                 }
@@ -13118,8 +14126,11 @@
             window.__PARAMEXT_TOPFRAME_ONLINE_STATE = topFrameOnlineState;
 
             if (isTopFrame) {
+                topFrameLocalQuestions = questions;
+                topFrameLocalStats = mergedStatsByQuestion;
                 setStickOnline(onlineState.online, onlineState.text);
-                renderStick(mergedStatsByQuestion, questions);
+                const combined = getTopFrameCombinedState(topFrameLocalStats, topFrameLocalQuestions);
+                renderStick(combined.stats, combined.questions);
             } else {
                 syncIframeStateToTop(mergedStatsByQuestion, questions, onlineState);
             }
@@ -13405,11 +14416,38 @@
         markSequenceNavigation('auto-next');
     }
 
+    let iframeSnapshotPushTimer = null;
+    function scheduleIframeSnapshotPush(delayMs = 60) {
+        if (isTopFrame || !isOpeneduPlatformEnabled()) return;
+        if (iframeSnapshotPushTimer) {
+            clearTimeout(iframeSnapshotPushTimer);
+            iframeSnapshotPushTimer = null;
+        }
+        const push = () => {
+            iframeSnapshotPushTimer = null;
+            if (isTopFrame || !isOpeneduPlatformEnabled()) return;
+            const freshQuestions = parseQuestions();
+            if (freshQuestions.length > 0) {
+                iframeQuestionsCache = freshQuestions;
+            }
+            const list = freshQuestions.length > 0 ? freshQuestions : iframeQuestionsCache;
+            syncIframeStateToTop(lastMergedStatsByQuestion || {}, list, topFrameOnlineState);
+        };
+        if (delayMs <= 0) {
+            push();
+        } else {
+            iframeSnapshotPushTimer = setTimeout(push, delayMs);
+        }
+    }
+
     function installPageMonitors() {
         const handleManualAnswerInput = (event) => {
             const target = event.target instanceof Element ? event.target : null;
             if (target && !target.closest('[data-moodush-host], [data-moodush-inline-host]') && target.matches('input, textarea, select')) {
                 scheduleShadowModelRefresh(80);
+                if (!isTopFrame) {
+                    scheduleIframeSnapshotPush(60);
+                }
             }
             if (!pendingManualAnswerQuestion || !isEventInsideQuestion(event, pendingManualAnswerQuestion)) {
                 return;
@@ -13509,6 +14547,9 @@
 
         const isRelevantMutationNode = (node) => {
             if (!(node instanceof Element)) {
+                return false;
+            }
+            if (node.matches(PARAMEXT_WIDGET_SELECTOR) || node.closest(PARAMEXT_WIDGET_SELECTOR)) {
                 return false;
             }
 
@@ -13653,6 +14694,8 @@
         window.ParamExtOpeneduUnknownCapture?.resetConnection?.();
         window.ParamExtTelemetry?.resetConnection?.();
         topFrameIframeSnapshots.clear();
+        topFrameLocalQuestions = [];
+        topFrameLocalStats = {};
         topFrameIframeQuestions = [];
         topFrameIframeStats = {};
         iframeQuestionsCache = [];

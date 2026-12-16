@@ -468,8 +468,9 @@
                 next.openedu.backendVersion = openedu.backendVersion;
             }
             next.openedu.stickHotkey = normalizeToggleHotkey(openedu.stickHotkey, next.openedu.stickHotkey);
-            if (openedu.collapsedMode === 'strip' || openedu.collapsedMode === 'hidden') {
-                next.openedu.collapsedMode = openedu.collapsedMode;
+            const rawCollapsedMode = openedu.collapsedMode ?? openedu.stickCollapsedMode ?? source.stickCollapsedMode;
+            if (rawCollapsedMode === 'strip' || rawCollapsedMode === 'hidden') {
+                next.openedu.collapsedMode = rawCollapsedMode;
             }
             if (Object.prototype.hasOwnProperty.call(openedu, 'autoAdvanceEnabled')) {
                 next.openedu.autoAdvanceEnabled = Boolean(openedu.autoAdvanceEnabled);
@@ -514,6 +515,8 @@
                 500,
                 toNumberOrFallback(openedu.autoAdvanceDelayMs, next.openedu.autoAdvanceDelayMs)
             );
+        } else if (source.stickCollapsedMode === 'strip' || source.stickCollapsedMode === 'hidden') {
+            next.openedu.collapsedMode = source.stickCollapsedMode;
         }
 
         if (source.onboarding && typeof source.onboarding === 'object') {
@@ -907,10 +910,21 @@
      * final snapshot and reads delegate initialization to worker ensureMigrated.
      */
     async function readLatestSettingsRaw(overrideStorage) {
-        const payload = await storageGet([STORAGE_KEY, LEGACY_KEY, OLD_SETTINGS_KEY], overrideStorage);
+        const payload = await storageGet([STORAGE_KEY, LEGACY_KEY, OLD_SETTINGS_KEY, 'stickCollapsedMode'], overrideStorage);
+        const applyLegacyCollapsedMode = (obj) => {
+            const rawLegacyMode = payload.stickCollapsedMode;
+            if ((rawLegacyMode === 'strip' || rawLegacyMode === 'hidden')
+                && obj && typeof obj === 'object'
+                && !(obj.openedu && (obj.openedu.collapsedMode === 'strip' || obj.openedu.collapsedMode === 'hidden'))) {
+                return Object.assign({}, obj, {
+                    openedu: Object.assign({}, obj.openedu || {}, { collapsedMode: rawLegacyMode })
+                });
+            }
+            return obj;
+        };
         if (payload[STORAGE_KEY]) {
             return {
-                settings: normalizeSettings(payload[STORAGE_KEY]),
+                settings: normalizeSettings(applyLegacyCollapsedMode(payload[STORAGE_KEY])),
                 legacyInStore: payload[LEGACY_KEY] || null,
                 hadV2: true
             };
@@ -920,12 +934,12 @@
         const migrated = convertLegacyToV2(legacy, oldSettings);
         if (migrated) {
             return {
-                settings: migrated,
+                settings: normalizeSettings(applyLegacyCollapsedMode(migrated)),
                 legacyInStore: legacy || null,
                 hadV2: false
             };
         }
-        const defaults = createDefaultSettings();
+        const defaults = normalizeSettings(applyLegacyCollapsedMode(createDefaultSettings()));
         return {
             settings: defaults,
             legacyInStore: null,

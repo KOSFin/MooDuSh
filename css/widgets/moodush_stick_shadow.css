@@ -421,7 +421,7 @@ a:focus-visible {
     transition: opacity 0.16s ease, transform 0.16s ease, visibility 0.16s ease;
 }
 
-.ms-panel[data-resized="true"] {
+.ms-panel[data-resized-height="true"] {
     max-height: calc(100vh - 28px);
 }
 
@@ -504,18 +504,41 @@ a:focus-visible {
     display: block;
 }
 
-/* Single compact 40px top header */
+/* Single compact 40px top header (title/count left + search/collapse ALWAYS on row 1) */
 .ms-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     gap: 6px;
     min-height: 40px;
     padding: 6px 8px 6px 12px;
     border-bottom: 1px solid var(--ms-border);
     background: var(--ms-bg);
     flex-shrink: 0;
+}
+
+/* Dedicated compact bulk-action bar directly under header when dual actions are shown */
+.ms-header-bulk-row {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--ms-border);
+    background: var(--ms-bg);
+    flex-shrink: 0;
+}
+
+.ms-header-bulk-row[data-visible="true"] {
+    display: flex;
+}
+
+.ms-header-bulk-row .ms-apply-all-btn {
+    flex: 1 1 auto;
+}
+
+.ms-header-bulk-row .ms-replace-btn {
+    flex: 0 0 auto;
 }
 
 .ms-header__left {
