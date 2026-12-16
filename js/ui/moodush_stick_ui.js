@@ -852,6 +852,20 @@ a:focus-visible {
     background: var(--ms-accent-soft);
 }
 
+.ms-ans-row--incorrect {
+    cursor: default;
+}
+
+.ms-ans-row--incorrect:hover,
+.ms-ans-row--incorrect:focus-visible {
+    background: transparent;
+}
+
+.ms-ans-row--incorrect:hover .ms-answer__text,
+.ms-ans-row--incorrect:focus-visible .ms-answer__text {
+    color: var(--ms-text-secondary);
+}
+
 .ms-ans-row:disabled {
     opacity: 0.65;
     cursor: default;
@@ -3222,16 +3236,28 @@ a:focus-visible {
             updateToolbarVisibility();
         }
 
-        function createAnswerRow(questionId, answerKey) {
+        function createAnswerRow(questionId, answerKey, isIncorrectRow = false) {
             const li = doc.createElement('li');
             li.className = 'ms-answer';
             li.setAttribute('data-answer-id', answerKey);
 
-            // Direct-click answer row button (Astra A + Crisp Sheet 2-column grid)
-            const rowBtn = doc.createElement('button');
-            rowBtn.type = 'button';
-            rowBtn.className = 'ms-ans-row';
-            rowBtn.setAttribute('data-testid', 'apply-answer-btn');
+            // P1-9: Incorrect answers render as non-interactive informational rows (<div role="note">),
+            // never focusable/activatable via Tab+Enter, Space, or accidental click.
+            const buildRowContainer = (incorrectMode) => {
+                const el = doc.createElement(incorrectMode ? 'div' : 'button');
+                if (incorrectMode) {
+                    el.className = 'ms-ans-row ms-ans-row--incorrect';
+                    el.setAttribute('role', 'note');
+                    el.setAttribute('data-testid', 'incorrect-answer-row');
+                } else {
+                    el.type = 'button';
+                    el.className = 'ms-ans-row';
+                    el.setAttribute('data-testid', 'apply-answer-btn');
+                }
+                return el;
+            };
+
+            const rowBtn = buildRowContainer(Boolean(isIncorrectRow));
 
             const textEl = doc.createElement('span');
             textEl.className = 'ms-answer__text';
@@ -3285,6 +3311,8 @@ a:focus-visible {
             const rowRec = {
                 root: li,
                 rowBtn,
+                isIncorrectRow: Boolean(isIncorrectRow),
+                buildRowContainer,
                 textEl,
                 rightEl,
                 countEl,
@@ -3355,10 +3383,10 @@ a:focus-visible {
                 runUndo();
             });
 
-            rowBtn.addEventListener('click', () => {
+            const handleRowClick = () => {
                 const q = rowRec.boundQuestion;
                 const a = rowRec.boundAnswer;
-                if (!q || !a || typeof opts.onApplyAnswer !== 'function') return;
+                if (!q || !a || a.source === ANSWER_SOURCES.INCORRECT || rowRec.isIncorrectRow || typeof opts.onApplyAnswer !== 'function') return;
                 const payload = {
                     questionId: q.id,
                     question: q.raw,
@@ -3400,14 +3428,14 @@ a:focus-visible {
                 try {
                     const res = opts.onApplyAnswer(payload);
                     if (res && typeof res.then === 'function') {
-                        rowBtn.disabled = true;
+                        rowRec.rowBtn.disabled = true;
                         res.then((resolved) => {
                             if (destroyed) return;
-                            rowBtn.disabled = false;
+                            rowRec.rowBtn.disabled = false;
                             onResolved(resolved);
                         }, (err) => {
                             if (destroyed) return;
-                            rowBtn.disabled = false;
+                            rowRec.rowBtn.disabled = false;
                             onRejected(err);
                         });
                     } else {
@@ -3416,7 +3444,14 @@ a:focus-visible {
                 } catch (err) {
                     onRejected(err);
                 }
-            });
+            };
+
+            rowRec.attachInteractiveHandler = (el) => {
+                el.addEventListener('click', handleRowClick);
+            };
+            if (!rowRec.isIncorrectRow) {
+                rowRec.attachInteractiveHandler(rowBtn);
+            }
 
             return rowRec;
         }
@@ -3437,6 +3472,20 @@ a:focus-visible {
             rowRec.boundQuestion = question;
             rowRec.boundAnswer = answer;
             rowRec.boundIndex = index;
+
+            const wantsIncorrect = answer.source === ANSWER_SOURCES.INCORRECT;
+            if (rowRec.isIncorrectRow !== wantsIncorrect) {
+                const nextEl = rowRec.buildRowContainer(wantsIncorrect);
+                nextEl.appendChild(rowRec.textEl);
+                nextEl.appendChild(rowRec.rightEl);
+                nextEl.appendChild(rowRec.metaEl);
+                if (!wantsIncorrect) {
+                    rowRec.attachInteractiveHandler(nextEl);
+                }
+                rowRec.root.replaceChild(nextEl, rowRec.rowBtn);
+                rowRec.rowBtn = nextEl;
+                rowRec.isIncorrectRow = wantsIncorrect;
+            }
 
             const compositeKey = question.id + '::' + answer.id;
             setAttrIfChanged(rowRec.root, 'data-source', answer.source);
@@ -3514,9 +3563,11 @@ a:focus-visible {
                 metaText = SOURCE_LABELS[answer.source] || '';
             }
 
-            const ariaParts = [`Вставить ответ на вопрос ${question.number}: ${answer.text}`];
+            const ariaParts = answer.source === ANSWER_SOURCES.INCORRECT
+                ? [`Неверный ответ на вопрос ${question.number}: ${answer.text}`]
+                : [`Вставить ответ на вопрос ${question.number}: ${answer.text}`];
             if (answer.source === ANSWER_SOURCES.VERIFIED) ariaParts.push('проверенный');
-            else if (metaText) ariaParts.push(metaText);
+            else if (metaText && answer.source !== ANSWER_SOURCES.INCORRECT) ariaParts.push(metaText);
             if (positiveCount > 0) {
                 ariaParts.push(answer.source === ANSWER_SOURCES.INCORRECT
                     ? `отмечен неверным: ${positiveCount}`
@@ -3584,7 +3635,7 @@ a:focus-visible {
                 visibleAnswers.forEach((answer, idx) => {
                     let rowRec = rowMap.get(answer.id);
                     if (!rowRec) {
-                        rowRec = createAnswerRow(question.id, answer.id);
+                        rowRec = createAnswerRow(question.id, answer.id, answer.source === ANSWER_SOURCES.INCORRECT);
                         rowMap.set(answer.id, rowRec);
                     }
                     updateAnswerRow(rowRec, question, answer, idx);

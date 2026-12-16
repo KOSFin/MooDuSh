@@ -3,12 +3,15 @@
         window.ParamExtTelemetry.installGlobalHandlers('moodle-content');
     }
 
-    const TAB_AUTOSOLVE_KEY = 'moodush_moodle_autosolve_attempt';
     let autoSolveTimer = null;
+    let autoSolveQueueTimer = null;
     let disabledHideObserver = null;
     let tabAutoSolving = false;
+    let appliedQueueOnThisPage = false;
     let userHiddenWands = false;
     let lastAppliedEnabled = null;
+    const observedShadowRoots = new WeakMap();
+
     let settings = {
         enabled: true,
         mode: 'wand',
@@ -29,31 +32,40 @@
         }
     }
 
-    function loadTabAutoSolving() {
-        try {
-            const raw = sessionStorage.getItem(TAB_AUTOSOLVE_KEY);
-            if (!raw) return false;
-            const parsed = JSON.parse(raw);
-            return Boolean(parsed && parsed.active === true && parsed.attemptKey === getMoodleAttemptKey());
-        } catch (_) {
-            return false;
-        }
-    }
-
-    function saveTabAutoSolving(active) {
-        tabAutoSolving = Boolean(active);
-        try {
-            if (tabAutoSolving) {
-                sessionStorage.setItem(TAB_AUTOSOLVE_KEY, JSON.stringify({
-                    active: true,
-                    attemptKey: getMoodleAttemptKey()
-                }));
-            } else {
-                sessionStorage.removeItem(TAB_AUTOSOLVE_KEY);
+    /**
+     * P1-5: Tab-scoped Moodle auto-solve state coordinated by background_worker.js
+     * keyed strictly by (sender.tab.id, attemptId) — NEVER stored in sessionStorage
+     * (which would leak into window.open() child tabs with opener).
+     */
+    function queryWorkerAutoSolve(action) {
+        return new Promise((resolve) => {
+            if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') {
+                resolve(null);
+                return;
             }
-        } catch (_) {
-            // Ignore sessionStorage restrictions.
-        }
+            try {
+                let settled = false;
+                const done = (resp) => {
+                    if (settled) return;
+                    settled = true;
+                    if (chrome.runtime?.lastError) {
+                        resolve(null);
+                        return;
+                    }
+                    resolve(resp || null);
+                };
+                const maybePromise = chrome.runtime.sendMessage({
+                    type: 'MOODUSH_MOODLE_AUTOSOLVE_STATE',
+                    action,
+                    attemptId: getMoodleAttemptKey()
+                }, done);
+                if (maybePromise && typeof maybePromise.then === 'function') {
+                    maybePromise.then(done, () => done(null));
+                }
+            } catch (_) {
+                resolve(null);
+            }
+        });
     }
 
     function normalizeToggleHotkey(raw, fallback) {
@@ -104,7 +116,101 @@
         }
     }
 
+    function shouldWandsBeVisible() {
+        return Boolean(settings.enabled && !userHiddenWands);
+    }
+
+    function applyVisibilityToShadowRoot(root, visible) {
+        if (!root || typeof root.querySelectorAll !== 'function') return;
+        root.querySelectorAll('.icon.magic').forEach((button) => {
+            button.style.display = visible ? '' : 'none';
+        });
+    }
+
+    /**
+     * P1-4: Observe each registered (including closed) shadow root directly so dynamically
+     * inserted .icon.magic buttons are immediately hidden when Moodle is disabled or Esc-hidden.
+     */
+    function watchShadowRoot(root) {
+        if (!root || typeof root !== 'object') return;
+        applyVisibilityToShadowRoot(root, shouldWandsBeVisible());
+        if (observedShadowRoots.has(root) || typeof MutationObserver !== 'function') {
+            return;
+        }
+        try {
+            const obs = new MutationObserver(() => {
+                if (!shouldWandsBeVisible()) {
+                    applyVisibilityToShadowRoot(root, false);
+                }
+            });
+            obs.observe(root, { childList: true, subtree: true });
+            observedShadowRoots.set(root, obs);
+        } catch (_) {
+            // Ignore non-Node mocks.
+        }
+    }
+
+    function wrapShadowRootsCollection(collection) {
+        if (!collection || typeof collection !== 'object') return collection;
+        if (typeof collection.forEach === 'function') {
+            collection.forEach((root) => watchShadowRoot(root));
+        }
+        if (typeof collection.add === 'function' && !collection.__moodushWrapped) {
+            const origAdd = collection.add.bind(collection);
+            collection.add = function wrappedAdd(root) {
+                const res = origAdd(root);
+                watchShadowRoot(root);
+                return res;
+            };
+            try {
+                Object.defineProperty(collection, '__moodushWrapped', { value: true, enumerable: false });
+            } catch (_) {
+                collection.__moodushWrapped = true;
+            }
+        }
+        if (typeof collection.push === 'function' && !collection.__moodushWrapped) {
+            const origPush = collection.push.bind(collection);
+            collection.push = function wrappedPush(...items) {
+                const res = origPush(...items);
+                items.forEach((root) => watchShadowRoot(root));
+                return res;
+            };
+            try {
+                Object.defineProperty(collection, '__moodushWrapped', { value: true, enumerable: false });
+            } catch (_) {
+                collection.__moodushWrapped = true;
+            }
+        }
+        return collection;
+    }
+
+    function installShadowRootsHook() {
+        let currentSet = wrapShadowRootsCollection(window.ParamExtMoodleShadowRoots || new Set());
+        try {
+            const desc = Object.getOwnPropertyDescriptor(window, 'ParamExtMoodleShadowRoots');
+            if (!desc || desc.configurable) {
+                Object.defineProperty(window, 'ParamExtMoodleShadowRoots', {
+                    configurable: true,
+                    enumerable: true,
+                    get() {
+                        return currentSet;
+                    },
+                    set(nextVal) {
+                        currentSet = wrapShadowRootsCollection(nextVal || new Set());
+                    }
+                });
+            } else {
+                window.ParamExtMoodleShadowRoots = currentSet;
+            }
+        } catch (_) {
+            window.ParamExtMoodleShadowRoots = currentSet;
+        }
+    }
+
+    installShadowRootsHook();
+
     function getAllShadowRoots(node) {
+        if (typeof document === 'undefined' || !document) return [];
         const rootNode = node || document.body;
         if (!rootNode) return [];
         const shadowRoots = [];
@@ -112,6 +218,7 @@
         while (walker.nextNode()) {
             const element = walker.currentNode;
             if (element.shadowRoot) {
+                watchShadowRoot(element.shadowRoot);
                 shadowRoots.push(element.shadowRoot);
                 const nested = getAllShadowRoots(element.shadowRoot);
                 nested.forEach((item) => shadowRoots.push(item));
@@ -121,10 +228,22 @@
     }
 
     function getMagicButtons() {
+        if (typeof document === 'undefined' || !document) return [];
         const buttons = [];
         const seen = new Set();
         const registered = window.ParamExtMoodleShadowRoots || new Set();
-        for (const root of registered) if (!root.host || !root.host.isConnected) registered.delete(root);
+        for (const root of registered) {
+            if (!root.host || !root.host.isConnected) {
+                const obs = observedShadowRoots.get(root);
+                if (obs) {
+                    try { obs.disconnect(); } catch (_) {}
+                    observedShadowRoots.delete(root);
+                }
+                if (typeof registered.delete === 'function') registered.delete(root);
+            } else {
+                watchShadowRoot(root);
+            }
+        }
         const roots = [...getAllShadowRoots(), ...registered];
         roots.forEach((root) => {
             const found = root.querySelectorAll ? root.querySelectorAll('.icon.magic') : [];
@@ -145,6 +264,7 @@
     }
 
     function setWandsVisible(visible, options) {
+        if (typeof document === 'undefined' || !document) return;
         const show = Boolean(visible);
         if (options && options.fromUser) {
             userHiddenWands = !show;
@@ -162,11 +282,12 @@
     }
 
     function ensureDisabledHideObserver() {
-        if (disabledHideObserver || typeof MutationObserver !== 'function' || !document.documentElement) {
+        if (disabledHideObserver || typeof MutationObserver !== 'function' || typeof document === 'undefined' || !document?.documentElement) {
             return;
         }
         disabledHideObserver = new MutationObserver(() => {
-            if (!settings.enabled) {
+            if (typeof document === 'undefined' || !document || !document.body) return;
+            if (!shouldWandsBeVisible()) {
                 setWandsVisible(false, { fromUser: false });
             }
         });
@@ -180,6 +301,17 @@
         if (disabledHideObserver) {
             try { disabledHideObserver.disconnect(); } catch (_) {}
             disabledHideObserver = null;
+        }
+    }
+
+    function clearAutoSolveTimers() {
+        if (autoSolveTimer !== null) {
+            clearTimeout(autoSolveTimer);
+            autoSolveTimer = null;
+        }
+        if (autoSolveQueueTimer !== null) {
+            clearTimeout(autoSolveQueueTimer);
+            autoSolveQueueTimer = null;
         }
     }
 
@@ -238,19 +370,76 @@
         });
     }
 
+    function scheduleAutoSolveNextPage() {
+        if (autoSolveTimer !== null) {
+            clearTimeout(autoSolveTimer);
+            autoSolveTimer = null;
+        }
+        if (!settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
+            return;
+        }
+        autoSolveTimer = setTimeout(() => {
+            autoSolveTimer = null;
+            if (settings.enabled && tabAutoSolving && settings.mode === 'autoSolve' && hasAnsweredDataOnPage()) {
+                clickNextButton();
+            }
+        }, 3500);
+    }
+
+    /**
+     * P1-5: On every page of an active tab's auto-solve attempt (including page 2+),
+     * wait for ParamExtMoodleAutoInsert queue readiness, apply it once, and only then
+     * schedule navigation after verifying full page completion.
+     */
+    function runTabAutoSolveStep(attemptCount = 0) {
+        if (!settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
+            return;
+        }
+        if (hasAnsweredDataOnPage()) {
+            scheduleAutoSolveNextPage();
+            return;
+        }
+        if (!appliedQueueOnThisPage) {
+            const applied = applyQueuedAnswers();
+            if (applied > 0) {
+                appliedQueueOnThisPage = true;
+                if (hasAnsweredDataOnPage()) {
+                    scheduleAutoSolveNextPage();
+                    return;
+                }
+            }
+        }
+        if (attemptCount < 15) {
+            autoSolveQueueTimer = setTimeout(() => {
+                autoSolveQueueTimer = null;
+                runTabAutoSolveStep(attemptCount + 1);
+            }, 200);
+            return;
+        }
+        if (hasAnsweredDataOnPage()) {
+            scheduleAutoSolveNextPage();
+        }
+    }
+
     function applySettings() {
-        clearTimeout(autoSolveTimer);
-        autoSolveTimer = null;
+        clearAutoSolveTimers();
 
         if (!settings.enabled) {
-            saveTabAutoSolving(false);
+            if (tabAutoSolving) {
+                tabAutoSolving = false;
+                void queryWorkerAutoSolve('stop');
+            }
             setWandsVisible(false, { fromUser: false });
             ensureDisabledHideObserver();
             lastAppliedEnabled = false;
             return;
         }
 
-        stopDisabledHideObserver();
+        if (userHiddenWands) {
+            ensureDisabledHideObserver();
+        } else {
+            stopDisabledHideObserver();
+        }
 
         // P1-10: Do not unhide wands on unrelated setting changes (e.g. theme switch)
         // when the user explicitly hid them with Esc or toggle hotkey.
@@ -265,15 +454,12 @@
         lastAppliedEnabled = true;
 
         if (settings.mode !== 'autoSolve' && tabAutoSolving) {
-            saveTabAutoSolving(false);
+            tabAutoSolving = false;
+            void queryWorkerAutoSolve('stop');
         }
 
         if (settings.mode === 'autoSolve' && tabAutoSolving) {
-            autoSolveTimer = setTimeout(() => {
-                if (settings.enabled && tabAutoSolving && settings.mode === 'autoSolve' && hasAnsweredDataOnPage()) {
-                    clickNextButton();
-                }
-            }, 3500);
+            runTabAutoSolveStep(0);
         }
     }
 
@@ -298,6 +484,7 @@
 
         if (message.type === 'MOODUSH_SHOW_STICK') {
             if (settings.enabled) {
+                stopDisabledHideObserver();
                 setWandsVisible(true, { fromUser: true });
             }
             if (typeof sendResponse === 'function') {
@@ -329,17 +516,19 @@
                 if (typeof sendResponse === 'function') sendResponse({ ok: false });
                 return;
             }
-            saveTabAutoSolving(true);
-            applyQueuedAnswers();
+            tabAutoSolving = true;
+            appliedQueueOnThisPage = false;
+            void queryWorkerAutoSolve('start');
             applySettings();
             if (typeof sendResponse === 'function') sendResponse({ ok: true, autoSolving: true });
             return;
         }
 
         if (message.type === 'STOP_AUTO_SOLVE') {
-            saveTabAutoSolving(false);
-            clearTimeout(autoSolveTimer);
-            autoSolveTimer = null;
+            tabAutoSolving = false;
+            appliedQueueOnThisPage = false;
+            clearAutoSolveTimers();
+            void queryWorkerAutoSolve('stop');
             if (typeof sendResponse === 'function') sendResponse({ ok: true, autoSolving: false });
         }
     });
@@ -365,13 +554,16 @@
         if (event.repeat || event.isComposing) {
             return;
         }
-        if (event.composedPath().some(node => node?.matches?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])'))) return;
 
-        // P1-10: Escape is strictly idempotent hide — never re-opens, never cancels native modals/dialogs.
+        // P1-10: Escape ALWAYS hides Moodle buttons — even when focus is inside an input or native <dialog>,
+        // strictly WITHOUT preventDefault() or stopPropagation() so native dialogs still close normally.
         if (event.key === 'Escape' || event.code === 'Escape') {
             setWandsVisible(false, { fromUser: true });
+            ensureDisabledHideObserver();
             return;
         }
+
+        if (event.composedPath().some(node => node?.matches?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])'))) return;
 
         if (window.ParamExtSettings) {
             if (window.ParamExtSettings.hotkeyMatches(event, settings.insertHotkey)) {
@@ -382,6 +574,8 @@
             if (window.ParamExtSettings.hotkeyMatches(event, settings.wandHotkey)) {
                 event.preventDefault();
                 toggleWands();
+                if (userHiddenWands) ensureDisabledHideObserver();
+                else stopDisabledHideObserver();
             }
             return;
         }
@@ -395,11 +589,16 @@
         if (event.code === settings.wandHotkey || event.key === settings.wandHotkey) {
             event.preventDefault();
             toggleWands();
+            if (userHiddenWands) ensureDisabledHideObserver();
+            else stopDisabledHideObserver();
         }
     });
 
     await loadSettings();
-    tabAutoSolving = settings.enabled && settings.mode === 'autoSolve' && loadTabAutoSolving();
+    const workerState = settings.enabled && settings.mode === 'autoSolve'
+        ? await queryWorkerAutoSolve('get')
+        : null;
+    tabAutoSolving = Boolean(workerState && workerState.ok === true && workerState.active === true);
 
     if (settings.enabled && window.ParamExtTelemetry) {
         window.ParamExtTelemetry.push('system_state', {

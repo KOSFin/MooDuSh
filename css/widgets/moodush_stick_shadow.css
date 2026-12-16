@@ -823,6 +823,20 @@ a:focus-visible {
     background: var(--ms-accent-soft);
 }
 
+.ms-ans-row--incorrect {
+    cursor: default;
+}
+
+.ms-ans-row--incorrect:hover,
+.ms-ans-row--incorrect:focus-visible {
+    background: transparent;
+}
+
+.ms-ans-row--incorrect:hover .ms-answer__text,
+.ms-ans-row--incorrect:focus-visible .ms-answer__text {
+    color: var(--ms-text-secondary);
+}
+
 .ms-ans-row:disabled {
     opacity: 0.65;
     cursor: default;

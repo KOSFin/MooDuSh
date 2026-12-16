@@ -1,8 +1,22 @@
 (function () {
-    // Refresh serialization only; submission remains under LMS control.
-    window.addEventListener('message', event => {
-        if (event.source !== window || event.origin !== location.origin || event.data?.type !== 'PARAMEXT_CAPA_REFRESH') return;
-        const wrapper = [...document.querySelectorAll('.problems-wrapper[data-url]')].find(node => node.getAttribute('data-moodush-capa-id') === event.data.marker);
+    let probeEnabled = false;
+
+    // P1-6: Control signal from isolated openedu_content.js — MAIN probe starts DISABLED
+    // so disabled OpenEdu never clones, parses, or posts course payloads.
+    window.addEventListener('message', (event) => {
+        if (event.source !== window) return;
+        const data = event.data;
+        if (!data || typeof data !== 'object') return;
+
+        if (event.origin !== location.origin) return;
+        if (data.type === 'PARAMEXT_OPENEDU_PROBE_CONTROL') {
+            probeEnabled = Boolean(data.enabled);
+            return;
+        }
+
+        // Refresh serialization only; submission remains under LMS control.
+        if (data.type !== 'PARAMEXT_CAPA_REFRESH') return;
+        const wrapper = [...document.querySelectorAll('.problems-wrapper[data-url]')].find(node => node.getAttribute('data-moodush-capa-id') === data.marker);
         const $ = window.jQuery || window.$;
         if (!wrapper || !$ || typeof window.Problem !== 'function') return;
         try {
@@ -12,15 +26,16 @@
             runtime.refreshAnswers();
         } catch (_) { /* Unsupported CAPA versions retain native input/change. */ }
     });
+
     const EVENT_TYPE = 'PARAMEXT_OPENEDU_COURSE_PAYLOAD';
     const TARGET_RE = /\/api\/(?:courses\/v2\/blocks\/|courseware\/course\/|courseware\/sequence\/)/;
 
     function shouldCapture(url) {
-        return TARGET_RE.test(String(url || ''));
+        return probeEnabled && TARGET_RE.test(String(url || ''));
     }
 
     function postPayload(url, payload) {
-        if (!payload || typeof payload !== 'object') {
+        if (!probeEnabled || !payload || typeof payload !== 'object') {
             return;
         }
         window.postMessage({
@@ -40,10 +55,16 @@
         window.fetch = function paramExtOpeneduFetch(input, init) {
             const requestUrl = typeof input === 'string' ? input : String(input?.url || '');
             return nativeFetch(input, init).then((response) => {
+                if (!probeEnabled) {
+                    return response;
+                }
                 const finalUrl = responseUrl(response, requestUrl);
                 if (shouldCapture(finalUrl)) {
                     try {
-                        response.clone().json().then((payload) => postPayload(finalUrl, payload)).catch(() => {});
+                        response.clone().json().then((payload) => {
+                            if (!probeEnabled) return;
+                            postPayload(finalUrl, payload);
+                        }).catch(() => {});
                     } catch (_) {}
                 }
                 return response;
@@ -64,12 +85,16 @@
 
         NativeXHR.prototype.send = function paramExtOpeneduXhrSend() {
             this.addEventListener('load', function () {
+                if (!probeEnabled) {
+                    return;
+                }
                 const finalUrl = String(this.responseURL || this.__PARAMEXT_OPENEDU_URL || '');
                 if (!shouldCapture(finalUrl)) {
                     return;
                 }
                 try {
                     const payload = JSON.parse(String(this.responseText || ''));
+                    if (!probeEnabled) return;
                     postPayload(finalUrl, payload);
                 } catch (_) {}
             });

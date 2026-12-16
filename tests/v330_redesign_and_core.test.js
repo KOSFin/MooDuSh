@@ -117,7 +117,7 @@ async function mountPopup(initialSettings, options = {}) {
         if (typeof options.onFetch === 'function') {
             return options.onFetch(String(url), init);
         }
-        return { ok: true, status: 200, json: async () => ({ stats: {} }) };
+        return { ok: true, status: 200, redirected: false, json: async () => ({ ok: true, stats: {} }) };
     };
     for (const rel of ['js/build_config.js', 'js/core/settings_facade.js', 'js/platform_settings.js', 'js/telemetry.js', 'js/openedu_rules_client.js', 'js/ui/moodush_update_notice.js', 'js/popup_new.js']) {
         w.eval(fs.readFileSync(path.join(REPO, rel), 'utf8'));
@@ -396,12 +396,12 @@ test('P1-3: token replacement verifies against auth-protected /v2/users/me/stats
                             err.name = 'AbortError';
                             reject(err);
                         });
-                        resolveSlowAuth = () => resolve({ ok: true, status: 200, json: async () => ({ stats: {} }) });
+                        resolveSlowAuth = () => resolve({ ok: true, status: 200, redirected: false, json: async () => ({ ok: true, stats: {} }) });
                     });
                 }
                 const auth = init.headers?.Authorization || '';
                 if (auth === 'Bearer VALID-NEW') {
-                    return { ok: true, status: 200, json: async () => ({ stats: {} }) };
+                    return { ok: true, status: 200, redirected: false, json: async () => ({ ok: true, stats: {} }) };
                 }
                 return { ok: false, status: 401, json: async () => ({ detail: 'Unauthorized' }) };
             }
@@ -844,11 +844,12 @@ test('P1-9 & P2-12(#6-#8): keyboard 1-9/arrows scoped strictly to Stick panel, e
         assert.deepEqual(appliedIds, [], 'digit 1 outside panel must never steal input');
 
         // Focus INSIDE panel -> ArrowDown moves across ONLY non-incorrect rows (v1 -> f1, skipping i1!)
-        const rows = sr.querySelectorAll('.ms-ans-row');
+        const rows = sr.querySelectorAll('button.ms-ans-row');
+        assert.equal(rows.length, 2, 'only non-incorrect rows render as buttons');
         rows[0].focus();
         assert.equal(sr.activeElement, rows[0]);
         rows[0].dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, composed: true }));
-        assert.equal(sr.activeElement, rows[2], 'ArrowDown must skip incorrect row i1 and move directly to f1');
+        assert.equal(sr.activeElement, rows[1], 'ArrowDown must skip non-interactive incorrect row i1 and move directly to f1');
 
         // Digit 2 inside panel clicks 2nd non-incorrect row (f1), NEVER incorrect row (i1)!
         sr.activeElement.dispatchEvent(new window.KeyboardEvent('keydown', { key: '2', bubbles: true, composed: true }));
@@ -962,7 +963,9 @@ test('P1-11: rapid toggleOpenedu + toggleMoodle preserves both clicks (false/fal
         const updates = sentMessages.filter((m) => m.target === 'tab' && m.message?.type === 'SETTINGS_UPDATED');
         assert.ok(updates.length >= 1);
         for (const msg of updates) {
-            assert.equal(msg.message.settings.backend.openedu.apiToken, '', 'SETTINGS_UPDATED must NEVER broadcast openedu apiToken');
+            assert.equal(Object.hasOwn(msg.message.settings.backend.openedu, 'apiToken'), false, 'P2-11: SETTINGS_UPDATED must literally omit openedu.apiToken property');
+            assert.equal(Object.hasOwn(msg.message.settings.backend.moodle, 'apiToken'), false, 'P2-11: SETTINGS_UPDATED must literally omit moodle.apiToken property');
+            assert.equal(msg.message.settings.backend.openedu.hasToken, true);
             assert.equal(JSON.stringify(msg.message).includes('SUPER-SECRET-SHOULD-NOT-BROADCAST'), false);
         }
     } finally {
@@ -1134,4 +1137,714 @@ test('P2-14: real parseQuestions() golden questionKey, questionFingerprint, and 
     const previewHtml = fs.readFileSync(path.join(REPO, 'docs/stick-ui-preview.html'), 'utf8');
     assert.equal(MoodushStickUI.DEFAULT_SHADOW_CSS.trim(), stickCss.trim(), 'DEFAULT_SHADOW_CSS matches shadow CSS byte-for-byte');
     assert.ok(previewHtml.includes(stickJs.trimEnd()), 'docs/stick-ui-preview.html embeds full moodush_stick_ui.js byte-for-byte');
+});
+
+
+// =============================================================================
+// Astra Round-2 Review Reproducer Regression Tests (all 12 edge-case items)
+// =============================================================================
+
+test('Round-2 P0-1: invalid stored URL in raw V2, flat backend, and legacy NEVER attaches old token to default origin', async () => {
+    for (const badUrl of ['http://campus.invalid/api', 'https://campus.invalid/api?my=1']) {
+        // 1. Raw V2 per-platform
+        const rawV2 = {
+            onboarding: { privacyAccepted: true, completed: true, moodleOnly: false },
+            backend: { openedu: { apiBaseUrl: badUrl, apiToken: 'CAMPUS' } }
+        };
+        const normV2 = SettingsFacade.normalizeSettings(rawV2);
+        assert.equal(normV2.backend.openedu.apiBaseUrl, SettingsFacade.getDefaultOpeneduApiBaseUrl());
+        assert.equal(normV2.backend.openedu.apiToken, '', `raw V2 with ${badUrl} must clear apiToken`);
+        assert.equal(normV2.backend.openedu.rejectedApiBaseUrl, badUrl);
+
+        // 2. Flat backend shape
+        const normFlat = SettingsFacade.normalizeSettings({
+            backend: { apiBaseUrl: badUrl, apiToken: 'CAMPUS' }
+        });
+        assert.equal(normFlat.backend.openedu.apiToken, '', `flat backend with ${badUrl} must clear openedu token`);
+        assert.equal(normFlat.backend.moodle.apiToken, '', `flat backend with ${badUrl} must clear moodle token`);
+
+        // 3. Legacy paramExtSettings migration
+        const legMock = createMockStorage({
+            [SettingsFacade.LEGACY_KEY]: {
+                privacyPolicyAcceptedByUser: true,
+                backend: { apiBaseUrl: badUrl, apiToken: 'CAMPUS' }
+            }
+        });
+        const migrated = await SettingsFacade.getSettings(legMock.local);
+        assert.equal(migrated.backend.openedu.apiToken, '', `legacy with ${badUrl} must clear openedu token`);
+        assert.equal(migrated.backend.moodle.apiToken, '', `legacy with ${badUrl} must clear moodle token`);
+
+        // 4. Opening popup Dev screen & clicking "Проверить" on raw V2 sends ZERO Authorization: Bearer CAMPUS!
+        const rawMock = createMockStorage({ [SettingsFacade.STORAGE_KEY]: rawV2 });
+        const p = await mountPopup(rawV2, { mock: rawMock });
+        try {
+            p.w.document.getElementById('openSettingsBtn').click();
+            p.w.document.getElementById('openDevBtn').click();
+            p.fetchLog.length = 0;
+            p.w.document.getElementById('backendPingBtn').click();
+            await new Promise((r) => setTimeout(r, 40));
+            const leaked = p.fetchLog.filter((r) => JSON.stringify(r.headers).includes('CAMPUS'));
+            assert.equal(leaked.length, 0, `CAMPUS token must NEVER be sent to default origin for ${badUrl}`);
+        } finally {
+            p.dom.window.close();
+        }
+    }
+});
+
+test('Round-2 P0-2a: storage.onChanged synchronously cancels 250ms assist & 650ms autoSolve timers BEFORE slow getSettings resolves (including off->on)', async () => {
+    for (const mode of ['assist', 'autoSolve']) {
+        const html = `
+            <div class="problem" data-problem-id="p_capa">
+                <p>Выберите верные пункты</p>
+                <fieldset class="choicegroup">
+                    <label><input type="checkbox" name="c1" value="a"> Alpha</label>
+                    <label><input type="checkbox" name="c1" value="b"> Beta</label>
+                </fieldset>
+                <button type="button" class="submit btn-brand">Отправить</button>
+            </div>`;
+        const dom = new JSDOM('<!doctype html><html><body>' + html + '</body></html>', {
+            url: 'https://courses.openedu.ru/xblock/block-v1:urfu+T+2026+type@vertical+block@v1',
+            runScripts: 'outside-only'
+        });
+        const w = dom.window;
+        let submitClicks = 0;
+        let storageListener = null;
+        let getSettingsDelayMs = 120;
+        let currentStoredEnabled = true;
+        try {
+            w.TextEncoder = TextEncoder;
+            w.AbortController = globalThis.AbortController;
+            w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+            w.HTMLElement.prototype.getBoundingClientRect = () => ({ width: 800, height: 30, top: 0, left: 0 });
+            w.document.querySelector('button.submit').addEventListener('click', () => { submitClicks += 1; });
+            w.chrome = {
+                runtime: { getManifest: () => ({ version: '3.2.4' }), onMessage: { addListener() {} }, sendMessage: async () => ({ ok: true, status: 200, json: {} }) },
+                storage: {
+                    local: { get: (_k, cb) => { cb?.({}); return Promise.resolve({}); }, set: (_o, cb) => { cb?.(); return Promise.resolve(); } },
+                    onChanged: { addListener: (fn) => { storageListener = fn; } }
+                }
+            };
+            for (const rel of ['js/core/settings_facade.js', 'js/platform_settings.js', 'js/openedu_rules_client.js', 'js/openedu_shared.js', 'js/openedu_course_api.js', 'js/openedu_parser.js', 'js/openedu_unknown_capture.js']) {
+                w.eval(fs.readFileSync(path.join(REPO, rel), 'utf8'));
+            }
+            const origGetSettings = w.ParamExtSettings.getSettings;
+            w.ParamExtSettings.getSettings = () => new Promise((resolve) => {
+                setTimeout(() => resolve(w.ParamExtSettings.normalizeSettings({
+                    platforms: { openedu: { enabled: currentStoredEnabled }, moodle: { enabled: true } },
+                    backend: { openedu: { apiBaseUrl: 'https://api.example.test', apiToken: 'tok-1' } },
+                    openedu: { mode, autoCheckAnswers: true }
+                })), getSettingsDelayMs);
+            });
+            const contentCode = fs.readFileSync(path.join(REPO, 'js/openedu_content.js'), 'utf8').replace(
+                '    boot();',
+                `settings = window.ParamExtSettings.normalizeSettings({
+                    platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
+                    backend: { openedu: { apiBaseUrl: 'https://api.example.test', apiToken: 'tok-1' } },
+                    openedu: { mode: ${JSON.stringify(mode)}, autoCheckAnswers: true }
+                });
+                installStorageSync();
+                window.__p02a = { parseQuestions, runOpeneduAutoActions };`
+            );
+            w.eval(contentCode);
+
+            const qs = w.__p02a.parseQuestions();
+            const stats = {
+                [qs[0].questionKey]: {
+                    matchSource: 'exact',
+                    verifiedAnswers: [
+                        { answerKey: qs[0].options[0].answerKey, answerText: 'Alpha', count: 10 },
+                        { answerKey: qs[0].options[1].answerKey, answerText: 'Beta', count: 9 }
+                    ]
+                }
+            };
+            w.__p02a.runOpeneduAutoActions(qs, stats);
+
+            // Fire storage.onChanged with enabled=false 50ms before timer (while getSettings takes 120ms!),
+            // followed immediately by enabled=true before the first getSettings finishes!
+            const triggerAt = mode === 'assist' ? 200 : 600;
+            await new Promise((r) => setTimeout(r, triggerAt));
+            currentStoredEnabled = false;
+            storageListener({
+                [SettingsFacade.STORAGE_KEY]: {
+                    newValue: { platforms: { openedu: { enabled: false }, moodle: { enabled: true } } }
+                }
+            }, 'local');
+            currentStoredEnabled = true;
+            storageListener({
+                [SettingsFacade.STORAGE_KEY]: {
+                    newValue: { platforms: { openedu: { enabled: true }, moodle: { enabled: true } } }
+                }
+            }, 'local');
+
+            await new Promise((r) => setTimeout(r, 250));
+            assert.equal(submitClicks, 0, `${mode}: 0 submit/check clicks when disabled via storage.onChanged before slow getSettings`);
+            void origGetSettings;
+        } finally {
+            dom.window.close();
+        }
+    }
+});
+
+test('Round-2 P0-2b: scheduleContinueAfterManualAnswer timers are cancelled by deactivateOpeneduRuntime (0 .next-btn clicks)', async () => {
+    const html = `
+        <div class="problem" data-problem-id="p_last">
+            <p>Последний ручной вопрос</p>
+            <input type="text" id="ans_last" value="student answer">
+        </div>
+        <button type="button" class="next-btn">Далее</button>`;
+    const dom = new JSDOM('<!doctype html><html><body>' + html + '</body></html>', {
+        url: 'https://courses.openedu.ru/courses/course-v1:T+1+2026/xblock/block-v1:T+1+2026+type@vertical+block@v9',
+        runScripts: 'outside-only'
+    });
+    const w = dom.window;
+    let nextClicks = 0;
+    try {
+        w.TextEncoder = TextEncoder;
+        w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+        w.HTMLElement.prototype.getBoundingClientRect = () => ({ width: 800, height: 30, top: 0, left: 0 });
+        w.document.querySelector('.next-btn').addEventListener('click', () => { nextClicks += 1; });
+        w.chrome = {
+            runtime: { getManifest: () => ({ version: '3.2.4' }), onMessage: { addListener() {} }, sendMessage: async () => ({ ok: true, status: 200, json: {} }) },
+            storage: { local: { get: (_k, cb) => { cb?.({}); return Promise.resolve({}); }, set: (_o, cb) => { cb?.(); return Promise.resolve(); } }, onChanged: { addListener() {} } }
+        };
+        for (const rel of ['js/core/settings_facade.js', 'js/platform_settings.js', 'js/openedu_rules_client.js', 'js/openedu_shared.js', 'js/openedu_course_api.js', 'js/openedu_parser.js', 'js/openedu_unknown_capture.js']) {
+            w.eval(fs.readFileSync(path.join(REPO, rel), 'utf8'));
+        }
+        const contentCode = fs.readFileSync(path.join(REPO, 'js/openedu_content.js'), 'utf8').replace(
+            '    boot();',
+            `settings = window.ParamExtSettings.normalizeSettings({
+                platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
+                backend: { openedu: { apiBaseUrl: 'https://api.example.test', apiToken: 'tok-1' } },
+                openedu: { mode: 'autoSolve', autoAdvanceEnabled: true, autoAdvanceDelayMs: 500, missingAnswerAction: 'alert' }
+            });
+            window.__p02b = {
+                parseQuestions,
+                setPending: (q) => { pendingManualAnswerQuestion = q; },
+                scheduleContinueAfterManualAnswer,
+                deactivate: () => { settings.platforms.openedu.enabled = false; deactivateOpeneduRuntime(); }
+            };`
+        );
+        w.eval(contentCode);
+
+        const qs = w.__p02b.parseQuestions();
+        w.__p02b.setPending(qs[0]);
+        w.__p02b.scheduleContinueAfterManualAnswer('input');
+        w.__p02b.deactivate();
+
+        await new Promise((r) => setTimeout(r, 1150));
+        assert.equal(nextClicks, 0, '.next-btn MUST NOT be clicked after deactivateOpeneduRuntime');
+    } finally {
+        dom.window.close();
+    }
+});
+
+test('Round-2 P0-2c: postWithRetry never retries stale POST onto new server/token after off->deactivate->on + resetConnectionState', async () => {
+    const dom = new JSDOM('<!doctype html><body></body>', {
+        url: 'https://courses.openedu.ru/xblock/block-v1:urfu+T+2026+type@vertical+block@v3',
+        runScripts: 'outside-only'
+    });
+    const w = dom.window;
+    const sentHttp = [];
+    let releaseFirst;
+    try {
+        w.TextEncoder = TextEncoder;
+        w.AbortController = globalThis.AbortController;
+        w.chrome = {
+            runtime: {
+                getManifest: () => ({ version: '3.2.4' }),
+                onMessage: { addListener() {} },
+                sendMessage: (msg, cb) => {
+                    if (msg?.type === 'PARAMEXT_HTTP') {
+                        sentHttp.push(msg.request);
+                        if (sentHttp.length === 1) {
+                            releaseFirst = () => cb({ ok: true, status: 200, json: {} });
+                            return;
+                        }
+                        cb({ ok: true, status: 200, json: {} });
+                    }
+                },
+                lastError: null
+            },
+            storage: { local: { get: (_k, cb) => { cb?.({}); return Promise.resolve({}); }, set: (_o, cb) => { cb?.(); return Promise.resolve(); } }, onChanged: { addListener() {} } }
+        };
+        for (const rel of ['js/core/settings_facade.js', 'js/platform_settings.js', 'js/openedu_rules_client.js', 'js/openedu_shared.js', 'js/openedu_course_api.js', 'js/openedu_parser.js', 'js/openedu_unknown_capture.js']) {
+            w.eval(fs.readFileSync(path.join(REPO, rel), 'utf8'));
+        }
+        const contentCode = fs.readFileSync(path.join(REPO, 'js/openedu_content.js'), 'utf8').replace(
+            '    boot();',
+            `settings = window.ParamExtSettings.normalizeSettings({
+                platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
+                backend: { openedu: { apiBaseUrl: 'https://old.invalid/api', apiToken: 'OLD-TOK' } }
+            });
+            window.__p02c = {
+                postWithRetry,
+                switchServer: () => {
+                    settings.platforms.openedu.enabled = false;
+                    deactivateOpeneduRuntime();
+                    settings.backend.openedu.apiBaseUrl = 'https://new.invalid/api';
+                    settings.backend.openedu.apiToken = 'NEW-TOK';
+                    resetConnectionState('switch');
+                    settings.platforms.openedu.enabled = true;
+                }
+            };`
+        );
+        w.eval(contentCode);
+
+        const pendingPromise = w.__p02c.postWithRetry('/v2/openedu/attempts', { test: 'prior' }, 1);
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(sentHttp.length, 1);
+
+        w.__p02c.switchServer();
+        releaseFirst();
+        const res = await pendingPromise;
+        await new Promise((r) => setTimeout(r, 50));
+
+        assert.equal(res.ok, false);
+        assert.equal(res.error, 'aborted_stale_connection');
+        assert.equal(sentHttp.length, 1, 'ZERO retry POSTs may be sent to new.invalid after connection/generation change');
+    } finally {
+        dom.window.close();
+    }
+});
+
+test('Round-2 P1-3: verifyOpeneduAuth rejects HTML 200, redirected 200, 204, and non-contract JSON 200 without overwriting OLD token', async () => {
+    const mock = createMockStorage({
+        [SettingsFacade.STORAGE_KEY]: SettingsFacade.normalizeSettings({
+            onboarding: { privacyAccepted: true, completed: true, moodleOnly: false },
+            backend: { openedu: { apiToken: 'OLD-WORKING-TOKEN' } }
+        })
+    });
+    const badResponses = [
+        { ok: true, status: 200, redirected: true, json: async () => { throw new SyntaxError('Unexpected token <'); } },
+        { ok: true, status: 200, redirected: false, json: async () => { throw new SyntaxError('HTML login page'); } },
+        { ok: true, status: 204, redirected: false, json: async () => null },
+        { ok: true, status: 200, redirected: false, json: async () => ({ hello: 'world' }) }
+    ];
+    let idx = 0;
+    const p = await mountPopup({}, {
+        mock,
+        onFetch: async (url) => {
+            if (url.endsWith('/v2/users/me/stats')) {
+                return badResponses[idx++] || badResponses[badResponses.length - 1];
+            }
+            return { ok: true, status: 200, redirected: false, json: async () => ({}) };
+        }
+    });
+    try {
+        p.w.document.getElementById('openSettingsBtn').click();
+        p.w.document.getElementById('changeTokenBtn').click();
+
+        for (let i = 0; i < badResponses.length; i += 1) {
+            p.w.document.getElementById('backendApiToken').value = 'INVALID-' + i;
+            p.w.document.getElementById('setupContinueBtn').click();
+            await new Promise((r) => setTimeout(r, 30));
+            assert.equal(mock.store[SettingsFacade.STORAGE_KEY].backend.openedu.apiToken, 'OLD-WORKING-TOKEN', `case ${i} must keep OLD token`);
+            assert.equal(p.w.document.getElementById('setupError').classList.contains('hidden'), false);
+        }
+    } finally {
+        p.dom.window.close();
+    }
+});
+
+test('Round-2 P1-4: disabled Moodle hides dynamically inserted .icon.magic inside already-registered closed shadow root', async () => {
+    const mock = createMockStorage({
+        [SettingsFacade.STORAGE_KEY]: SettingsFacade.normalizeSettings({
+            platforms: { openedu: { enabled: true }, moodle: { enabled: false } },
+            moodle: { mode: 'wand' }
+        })
+    });
+    const dom = new JSDOM('<!doctype html><body><div id="existing-host"></div></body>', {
+        runScripts: 'outside-only',
+        url: 'https://moodle.example.edu/mod/quiz/attempt.php?attempt=77'
+    });
+    const w = dom.window;
+    try {
+        w.chrome = {
+            runtime: { onMessage: { addListener: () => {} }, lastError: null },
+            storage: { local: mock.local, onChanged: mock.onChanged }
+        };
+        w.eval(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'));
+        w.eval(fs.readFileSync(path.join(REPO, 'js/platform_settings.js'), 'utf8'));
+        w.eval(fs.readFileSync(path.join(REPO, 'js/content_logic.js'), 'utf8'));
+        await new Promise((r) => setTimeout(r, 30));
+
+        // Create closed shadow root on EXISTING div (no document childList mutation!) and register it
+        const closedRoot = w.document.getElementById('existing-host').attachShadow({ mode: 'closed' });
+        w.ParamExtMoodleShadowRoots.add(closedRoot);
+
+        // Dynamically append button.icon.magic INSIDE the closed shadow root
+        const btn = w.document.createElement('button');
+        btn.className = 'icon magic';
+        closedRoot.appendChild(btn);
+
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(btn.style.display, 'none', 'dynamic .icon.magic inside closed shadow root must be hidden when Moodle disabled');
+    } finally {
+        dom.window.close();
+    }
+});
+
+test('Round-2 P1-5: background_worker isolates Moodle Start by (tabId, attemptId) so window.open child never starts, while page 2 of owner tab applies queue and advances', async () => {
+    // Load real background_worker.js message handler in minimal worker context
+    const vm = require('node:vm');
+    let workerMsgListener = null;
+    let tabRemovedListener = null;
+    const workerCtx = vm.createContext({
+        console,
+        setTimeout,
+        clearTimeout,
+        addEventListener: () => {},
+        AbortController: globalThis.AbortController,
+        fetch: async () => ({ ok: true, status: 200, text: async () => '{}', headers: { get: () => '' } }),
+        importScripts: (...files) => {
+            for (const f of files) {
+                if (f === 'background.js' || f === 'reminders_background.js') continue;
+                vm.runInContext(fs.readFileSync(path.join(REPO, 'js', f), 'utf8'), workerCtx);
+            }
+        },
+        chrome: {
+            runtime: {
+                getURL: (p) => p,
+                onInstalled: { addListener() {} },
+                onStartup: { addListener() {} },
+                onMessage: { addListener: (fn) => { workerMsgListener = fn; } },
+                lastError: null
+            },
+            storage: { local: createMockStorage().local },
+            tabs: {
+                create: () => {},
+                query: (_q, cb) => cb([]),
+                update: () => {},
+                onRemoved: { addListener: (fn) => { tabRemovedListener = fn; } }
+            }
+        }
+    });
+    workerCtx.self = workerCtx;
+    workerCtx.globalThis = workerCtx;
+    vm.runInContext(fs.readFileSync(path.join(REPO, 'js/background_worker.js'), 'utf8'), workerCtx);
+    assert.ok(workerMsgListener, 'background_worker registered onMessage listener');
+
+    const mock = createMockStorage({
+        [SettingsFacade.STORAGE_KEY]: SettingsFacade.normalizeSettings({
+            platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
+            moodle: { mode: 'autoSolve', nextButtonText: 'Следующая страница' }
+        })
+    });
+
+    async function bootMoodlePage(tabId, url, initialValue, autoInsertFn) {
+        const dom = new JSDOM(`<!doctype html><body><div class="que"><input type="text" value="${initialValue}"></div><input type="submit" value="Следующая страница"></body>`, {
+            runScripts: 'outside-only',
+            url
+        });
+        const w = dom.window;
+        let clicked = false;
+        let msgListener = null;
+        let applyCalls = 0;
+        w.document.querySelector('input[type="submit"]').addEventListener('click', () => { clicked = true; });
+        if (autoInsertFn) {
+            w.ParamExtMoodleAutoInsert = {
+                apply: () => {
+                    applyCalls += 1;
+                    return autoInsertFn(w.document.querySelector('input[type="text"]'));
+                }
+            };
+        }
+        w.chrome = {
+            runtime: {
+                onMessage: { addListener: (fn) => { msgListener = fn; } },
+                sendMessage: (msg, cb) => {
+                    workerMsgListener(msg, { tab: { id: tabId } }, (resp) => cb && cb(resp));
+                },
+                lastError: null
+            },
+            storage: { local: mock.local, onChanged: mock.onChanged }
+        };
+        w.eval(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'));
+        w.eval(fs.readFileSync(path.join(REPO, 'js/platform_settings.js'), 'utf8'));
+        w.eval(fs.readFileSync(path.join(REPO, 'js/content_logic.js'), 'utf8'));
+        await new Promise((r) => setTimeout(r, 30));
+        return { dom, w, msgListener, isClicked: () => clicked, getApplyCalls: () => applyCalls };
+    }
+
+    // 1. Tab 10 starts autoSolve on attempt=42
+    const tabA1 = await bootMoodlePage(10, 'https://moodle.example.edu/mod/quiz/attempt.php?attempt=42', 'filled');
+    tabA1.msgListener({ type: 'START_AUTO_SOLVE' }, {}, () => {});
+
+    // 2. window.open child Tab 11 opens exact same URL/attempt with filled field -> MUST NOT inherit active autoSolve!
+    const tabChild = await bootMoodlePage(11, 'https://moodle.example.edu/mod/quiz/attempt.php?attempt=42', 'filled');
+    let pingChild = null;
+    tabChild.msgListener({ type: 'MOODUSH_PING_TAB' }, {}, (r) => { pingChild = r; });
+    assert.equal(pingChild.autoSolving, false, 'window.open child tab (tabId=11) must NOT inherit Start from tab 10');
+
+    // 3. Tab 10 navigates to &page=2 with EMPTY field and queued answer -> applies queue once and marks active!
+    tabA1.dom.window.close();
+    const tabA2 = await bootMoodlePage(10, 'https://moodle.example.edu/mod/quiz/attempt.php?attempt=42&page=2', '', (input) => {
+        input.value = 'queued-answer';
+        return 1;
+    });
+    let pingA2 = null;
+    tabA2.msgListener({ type: 'MOODUSH_PING_TAB' }, {}, (r) => { pingA2 = r; });
+    assert.equal(pingA2.autoSolving, true, 'owner tab page 2 keeps active autoSolve');
+    assert.equal(tabA2.getApplyCalls(), 1, 'owner tab page 2 applies ParamExtMoodleAutoInsert queue once');
+    assert.equal(tabA2.w.document.querySelector('input[type="text"]').value, 'queued-answer');
+
+    // Clean up timers & test tab removal clears worker entry
+    tabA2.msgListener({ type: 'STOP_AUTO_SOLVE' }, {}, () => {});
+    tabRemovedListener?.(10);
+    tabA2.dom.window.close();
+    tabChild.dom.window.close();
+});
+
+test('Round-2 P1-6: MAIN world openedu_network_probe starts disabled and publishes ZERO payloads until enabled via control signal', async () => {
+    const dom = new JSDOM('<!doctype html><body></body>', {
+        runScripts: 'outside-only',
+        url: 'https://courses.openedu.ru/course/demo'
+    });
+    const w = dom.window;
+    const posted = [];
+    let clonedCount = 0;
+    try {
+        w.fetch = async (url) => ({
+            url: String(url),
+            clone: () => {
+                clonedCount += 1;
+                return { json: async () => ({ blocks: { b1: { type: 'problem' } } }) };
+            }
+        });
+        w.addEventListener('message', (ev) => {
+            if (ev.data?.type === 'PARAMEXT_OPENEDU_COURSE_PAYLOAD') {
+                posted.push(ev.data);
+            }
+        });
+        w.eval(fs.readFileSync(path.join(REPO, 'js/openedu_network_probe.js'), 'utf8'));
+
+        // Starts disabled -> ordinary page fetch MUST NOT clone or post payload!
+        await w.fetch('https://courses.openedu.ru/api/courseware/course/demo');
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(clonedCount, 0, 'disabled probe must not clone response');
+        assert.equal(posted.length, 0, 'disabled probe must post 0 course payloads');
+
+        // Enable probe -> fetch captures and posts payload (dispatch MessageEvent with source===window matching browser semantics)
+        w.dispatchEvent(new w.MessageEvent('message', {
+            data: { type: 'PARAMEXT_OPENEDU_PROBE_CONTROL', enabled: true },
+            source: w,
+            origin: w.location.origin
+        }));
+        await new Promise((r) => setTimeout(r, 20));
+        await w.fetch('https://courses.openedu.ru/api/courseware/course/demo');
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(clonedCount, 1);
+        assert.equal(posted.length, 1);
+
+        // Disable probe again -> stops capturing immediately
+        w.dispatchEvent(new w.MessageEvent('message', {
+            data: { type: 'PARAMEXT_OPENEDU_PROBE_CONTROL', enabled: false },
+            source: w,
+            origin: w.location.origin
+        }));
+        await new Promise((r) => setTimeout(r, 20));
+        await w.fetch('https://courses.openedu.ru/api/courseware/course/demo');
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(clonedCount, 1);
+        assert.equal(posted.length, 1);
+    } finally {
+        dom.window.close();
+    }
+});
+
+test('Round-2 P1-7: historical V2 profile migrated through v3.2.4 (without tokenInheritedFromLegacy) clears shared legacy secret on disconnect', async () => {
+    // Exact shape produced by 8d3ed00:js/platform_settings.js:274-295 during legacy -> v3.2.4 migration
+    const v324MigratedV2 = {
+        activePlatform: 'openedu',
+        onboarding: { privacyAccepted: true, allowTechnicalDataCollection: true, completed: true, moodleOnly: false },
+        backend: {
+            openedu: { apiBaseUrl: 'https://shared.example/api', apiToken: 'SHARED-324', requestTimeoutMs: 4000 },
+            moodle: { apiBaseUrl: 'https://shared.example/api', apiToken: 'SHARED-324', requestTimeoutMs: 4000 }
+        },
+        moodle: { mode: 'autoInsert', wandHotkey: 'F2', insertHotkey: 'Alt+KeyA', autoInsertOnLoad: true, nextButtonText: 'Далее', autoSolving: false }
+    };
+    const mock = createMockStorage({
+        [SettingsFacade.STORAGE_KEY]: v324MigratedV2,
+        [SettingsFacade.LEGACY_KEY]: { mode: 'autoInsert', backend: { apiBaseUrl: 'https://shared.example/api', apiToken: 'SHARED-324' } }
+    });
+
+    const disc = await SettingsFacade.disconnect({ storage: mock.local });
+    assert.equal(disc.ok, true);
+    assert.equal(mock.store[SettingsFacade.STORAGE_KEY].backend.openedu.apiToken, '');
+    assert.equal(mock.store[SettingsFacade.STORAGE_KEY].backend.moodle.apiToken, '', 'v3.2.4 duplicated legacy secret cleared from backend.moodle');
+    assert.equal(mock.store[SettingsFacade.LEGACY_KEY].backend.apiToken, '', 'v3.2.4 duplicated legacy secret cleared from paramExtSettings.backend');
+    assert.equal(mock.store[SettingsFacade.STORAGE_KEY].moodle.mode, 'autoInsert', 'Moodle mode preserved');
+});
+
+test('Round-2 P1-9: incorrect answer row is non-interactive (<div role=note>), unfocusable, and cannot be activated by click/Enter/Space', () => {
+    const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://courses.openedu.ru/course/test' });
+    dom.window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    const applied = [];
+    const ui = MoodushStickUI.createMoodushStickUI({
+        document: dom.window.document,
+        initialOpen: true,
+        onApplyAnswer: ({ answer }) => { applied.push(answer.id); return true; }
+    });
+    try {
+        ui.setQuestions([{
+            id: 'q1', number: 1, prompt: 'Вопрос',
+            answers: [
+                { id: 'v1', text: 'Верный A', source: 'verified', count: 5 },
+                { id: 'i1', text: 'Неверный B', source: 'incorrect', count: 3 }
+            ]
+        }]);
+        const sr = ui.getShadowRoot();
+        const incEl = sr.querySelector('[data-source="incorrect"] [data-testid="incorrect-answer-row"]');
+        assert.ok(incEl);
+        assert.equal(incEl.tagName, 'DIV');
+        assert.equal(incEl.getAttribute('role'), 'note');
+        assert.equal(incEl.getAttribute('aria-label').includes('Вставить ответ'), false);
+        assert.equal(sr.querySelector('[data-source="incorrect"] [data-testid="apply-answer-btn"]'), null);
+        const visibleIncBtns = Array.from(sr.querySelectorAll('[data-source="incorrect"] button')).filter((b) => b.style.display !== 'none');
+        assert.equal(visibleIncBtns.length, 0);
+
+        incEl.click();
+        incEl.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        incEl.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+        assert.deepEqual(applied, [], 'incorrect row must never trigger onApplyAnswer');
+    } finally {
+        ui.destroy();
+        dom.window.close();
+    }
+});
+
+test('Round-2 P1-10: Moodle Esc hides even when focus is inside <dialog><input type=search> without preventDefault, and OpenEdu iframe return opens panel in collapsedMode=hidden', async () => {
+    // 1. Moodle Esc inside native <dialog><input type="search">
+    const mock = createMockStorage({
+        [SettingsFacade.STORAGE_KEY]: SettingsFacade.normalizeSettings({
+            platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
+            moodle: { mode: 'wand', wandHotkey: 'Alt+KeyS' }
+        })
+    });
+    const mDom = new JSDOM('<!doctype html><body><div id="h"></div><dialog open><input type="search" id="dlg-search"></dialog></body>', {
+        runScripts: 'outside-only',
+        url: 'https://moodle.example.edu/mod/quiz/attempt.php?attempt=8'
+    });
+    const mw = mDom.window;
+    try {
+        const root = mw.document.getElementById('h').attachShadow({ mode: 'closed' });
+        root.innerHTML = '<button class="icon magic"></button>';
+        mw.ParamExtMoodleShadowRoots = new Set([root]);
+        mw.chrome = {
+            runtime: { onMessage: { addListener: () => {} }, lastError: null },
+            storage: { local: mock.local, onChanged: mock.onChanged }
+        };
+        mw.eval(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'));
+        mw.eval(fs.readFileSync(path.join(REPO, 'js/platform_settings.js'), 'utf8'));
+        mw.eval(fs.readFileSync(path.join(REPO, 'js/content_logic.js'), 'utf8'));
+        await new Promise((r) => setTimeout(r, 30));
+
+        const searchEl = mw.document.getElementById('dlg-search');
+        searchEl.focus();
+        const escEv = new mw.KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true });
+        searchEl.dispatchEvent(escEv);
+        assert.equal(root.querySelector('.icon.magic').style.display, 'none', 'Esc hides Moodle button even from focused search input inside dialog');
+        assert.equal(escEv.defaultPrevented, false, 'Esc MUST NOT call preventDefault so native <dialog> closes');
+    } finally {
+        mDom.window.close();
+    }
+
+    // 2. OpenEdu top frame in collapsedMode=hidden receiving child PARAMEXT_OPENEDU_WANDS_VISIBILITY true -> false
+    const oDom = new JSDOM('<!doctype html><body></body>', {
+        runScripts: 'outside-only',
+        url: 'https://courses.openedu.ru/courses/course-v1:T+1+2026/course/'
+    });
+    const ow = oDom.window;
+    try {
+        ow.TextEncoder = TextEncoder;
+        ow.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+        ow.chrome = {
+            runtime: { getManifest: () => ({ version: '3.2.4' }), onMessage: { addListener() {} }, sendMessage: async () => ({}) },
+            storage: { local: { get: (_k, cb) => { cb?.({}); return Promise.resolve({}); }, set: (_o, cb) => { cb?.(); return Promise.resolve(); } }, onChanged: { addListener() {} } }
+        };
+        for (const rel of ['js/core/settings_facade.js', 'js/platform_settings.js', 'js/openedu_rules_client.js', 'js/openedu_shared.js', 'js/openedu_course_api.js', 'js/openedu_parser.js', 'js/openedu_unknown_capture.js', 'js/ui/moodush_stick_ui.js']) {
+            ow.eval(fs.readFileSync(path.join(REPO, rel), 'utf8'));
+        }
+        const contentCode = fs.readFileSync(path.join(REPO, 'js/openedu_content.js'), 'utf8').replace(
+            '    boot();',
+            `settings = window.ParamExtSettings.normalizeSettings({
+                platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
+                openedu: { mode: 'stick', collapsedMode: 'hidden' }
+            });
+            window.__o10 = { ensureShadowStickUI };`
+        );
+        ow.eval(contentCode);
+
+        const ui = ow.__o10.ensureShadowStickUI();
+        ui.openPanel();
+        ow.dispatchEvent(new ow.MessageEvent('message', { data: { type: 'PARAMEXT_OPENEDU_WANDS_VISIBILITY', hidden: true } }));
+        assert.equal(ui.isHidden(), true);
+        assert.equal(ui.getState().isOpen, false);
+
+        ow.dispatchEvent(new ow.MessageEvent('message', { data: { type: 'PARAMEXT_OPENEDU_WANDS_VISIBILITY', hidden: false } }));
+        assert.equal(ui.isHidden(), false);
+        assert.equal(ui.getState().isOpen, true, 'child visibility restore in collapsedMode=hidden MUST explicitly open top panel');
+    } finally {
+        ow.MoodushStickUI?.getRegistry().getInstances().forEach((u) => u.destroy());
+        oDom.window.close();
+    }
+});
+
+test('Round-2 P1-11 + P2-11: two independent facade instances serialize disconnect vs theme update, concurrent disconnect aborts in-flight replaceCredential, and toPublicSettings deletes apiToken', async () => {
+    const vm = require('node:vm');
+    const facadeCode = fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8');
+    const sharedMock = createMockStorage({
+        [SettingsFacade.STORAGE_KEY]: SettingsFacade.normalizeSettings({
+            onboarding: { privacyAccepted: true, completed: true, moodleOnly: false },
+            backend: { openedu: { apiToken: 'OLD-SECRET' } },
+            ui: { theme: 'light' }
+        })
+    }, { asyncDelayMs: 12 });
+
+    function createIsolatedFacade() {
+        const ctx = vm.createContext({
+            console, setTimeout, clearTimeout, URL, AbortController: globalThis.AbortController,
+            chrome: { storage: { local: sharedMock.local, onChanged: sharedMock.onChanged }, runtime: { lastError: null } }
+        });
+        ctx.globalThis = ctx;
+        vm.runInContext(facadeCode, ctx);
+        return ctx.MoodushSettingsFacade;
+    }
+
+    const facadeA = createIsolatedFacade();
+    const facadeB = createIsolatedFacade();
+
+    // 1. Parallel disconnect in Window A + theme update in Window B -> theme=dark AND apiToken='' (no token resurrection!)
+    const [discRes, themeRes] = await Promise.all([
+        facadeA.disconnect({}),
+        facadeB.updateSettings((d) => { d.ui.theme = 'dark'; return d; })
+    ]);
+    assert.equal(discRes.ok, true);
+    assert.equal(themeRes.ui.theme, 'dark');
+    assert.equal(sharedMock.store[SettingsFacade.STORAGE_KEY].ui.theme, 'dark');
+    assert.equal(sharedMock.store[SettingsFacade.STORAGE_KEY].backend.openedu.apiToken, '', 'parallel theme update must NEVER resurrect disconnected token');
+
+    // 2. Delayed verifyFn in Window B while Window A runs disconnect -> Window B aborts on connectionRevision mismatch!
+    await facadeA.updateSettings((d) => { d.backend.openedu.apiToken = 'PRE-VERIFY'; return d; });
+    let releaseVerify;
+    const replacePromise = facadeB.replaceCredential({
+        token: 'ZOMBIE-NEW',
+        verifyFn: () => new Promise((resolve) => { releaseVerify = () => resolve({ ok: true, status: 200 }); })
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    await facadeA.disconnect({});
+    releaseVerify();
+    const repRes = await replacePromise;
+    assert.equal(repRes.ok, false);
+    assert.equal(repRes.code, 'connection_revision_changed', 'concurrent disconnect must invalidate in-flight replaceCredential');
+    assert.equal(sharedMock.store[SettingsFacade.STORAGE_KEY].backend.openedu.apiToken, '', 'ZOMBIE-NEW must never be written after concurrent disconnect');
+
+    // 3. P2-11: toPublicSettings literally deletes apiToken properties
+    const pub = SettingsFacade.toPublicSettings({
+        backend: { openedu: { apiToken: 'SECRET-1' }, moodle: { apiToken: 'SECRET-2' } }
+    });
+    assert.equal(Object.hasOwn(pub.backend.openedu, 'apiToken'), false);
+    assert.equal(Object.hasOwn(pub.backend.moodle, 'apiToken'), false);
+    assert.equal(pub.backend.openedu.hasToken, true);
+    assert.equal(pub.backend.moodle.hasToken, true);
 });

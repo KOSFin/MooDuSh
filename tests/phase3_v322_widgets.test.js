@@ -1391,7 +1391,7 @@ test('P1 #1: Cross-frame requestApplyAnswers / onApplyAll uses request/response 
     }
 });
 
-test('P1 #2: Overlapping incorrectAnswers and fallbackAnswers never trigger Применить подбор (1) or auto-apply Wrong, while keeping manual Выбрать всё равно', async () => {
+test('P1 #2: Overlapping incorrectAnswers and fallbackAnswers never trigger Применить подбор (1) or auto-apply Wrong, and render incorrect row as non-interactive note', async () => {
     const html = `
         <div class="problems-wrapper" data-problem-id="p_overlap_incorrect">
             <div class="problem">
@@ -1435,13 +1435,16 @@ test('P1 #2: Overlapping incorrectAnswers and fallbackAnswers never trigger Пр
         await new Promise((r) => setTimeout(r, 20));
         assert.equal(h.w.document.getElementById('ov_r0').checked, false);
 
-        // Deliberate manual click on the muted incorrect row still works
-        const manualDangerBtn = sr.querySelector(`[data-question-id="${q.questionKey}"] [data-source="incorrect"] [data-testid="apply-answer-btn"]`);
-        assert.ok(manualDangerBtn, 'manual incorrect row must remain clickable');
-        assert.ok(manualDangerBtn.textContent.includes('неверный'));
-        manualDangerBtn.click();
+        // P1-9: known-incorrect row is a non-interactive informational <div role="note"> (no apply button)
+        assert.equal(sr.querySelector(`[data-question-id="${q.questionKey}"] [data-source="incorrect"] [data-testid="apply-answer-btn"]`), null);
+        const incorrectNote = sr.querySelector(`[data-question-id="${q.questionKey}"] [data-source="incorrect"] [data-testid="incorrect-answer-row"]`);
+        assert.ok(incorrectNote, 'incorrect row must render as non-interactive note');
+        assert.equal(incorrectNote.tagName, 'DIV');
+        assert.equal(incorrectNote.getAttribute('role'), 'note');
+        assert.ok(incorrectNote.textContent.includes('неверный'));
+        incorrectNote.click();
         await new Promise((r) => setTimeout(r, 20));
-        assert.equal(h.w.document.getElementById('ov_r0').checked, true);
+        assert.equal(h.w.document.getElementById('ov_r0').checked, false, 'clicking incorrect note must never check Wrong');
     } finally {
         h.w.MoodushStickUI?.getRegistry().getInstances().forEach((inst) => inst.destroy());
         h.dom.window.close();

@@ -748,9 +748,18 @@ document.addEventListener('DOMContentLoaded', async () => {
             const response = await fetch(validated.normalized + '/v2/status', {
                 method: 'GET',
                 cache: 'no-store',
+                redirect: 'error',
                 signal
             });
-            if (response.ok) {
+            if (response.redirected) {
+                return {
+                    ok: false,
+                    status: response.status,
+                    code: 'redirect_blocked',
+                    error: 'Сервер перенаправил запрос — проверьте адрес'
+                };
+            }
+            if (response.ok && response.status !== 204) {
                 return { ok: true, status: response.status, origin: validated.origin, normalized: validated.normalized };
             }
             return {
@@ -769,7 +778,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     /**
      * P1-3: Protected token authorization check using /v2/users/me/stats (enforces require_api_token).
-     * Never accepts a public /status 200 as proof of a valid token.
+     * Rejects redirects, 204, HTML, non-JSON, and arbitrary 200 payloads — requires { ok: true, stats: <object> }.
      */
     async function verifyOpeneduAuth({ token, apiBaseUrl, signal }) {
         const cleanToken = String(token || '').trim();
@@ -785,8 +794,17 @@ document.addEventListener('DOMContentLoaded', async () => {
                 method: 'GET',
                 headers: { Authorization: 'Bearer ' + cleanToken },
                 cache: 'no-store',
+                redirect: 'error',
                 signal
             });
+            if (response.redirected) {
+                return {
+                    ok: false,
+                    status: response.status,
+                    code: 'redirect_blocked',
+                    error: 'Запрос авторизации был перенаправлен — проверьте адрес сервера'
+                };
+            }
             if (response.status === 401 || response.status === 403) {
                 return {
                     ok: false,
@@ -795,15 +813,34 @@ document.addEventListener('DOMContentLoaded', async () => {
                     error: 'Токен не подошёл — получите новый в @paramext_bot'
                 };
             }
-            if (response.ok) {
-                return { ok: true, status: response.status };
+            if (!response.ok || response.status === 204) {
+                return {
+                    ok: false,
+                    status: response.status,
+                    code: 'verify_failed',
+                    error: 'Не удалось подтвердить авторизацию (HTTP ' + response.status + ')'
+                };
             }
-            return {
-                ok: false,
-                status: response.status,
-                code: 'verify_failed',
-                error: 'Не удалось подтвердить авторизацию (HTTP ' + response.status + ')'
-            };
+            let data;
+            try {
+                data = await response.json();
+            } catch (_) {
+                return {
+                    ok: false,
+                    status: response.status,
+                    code: 'invalid_response',
+                    error: 'Сервер вернул не JSON — проверьте адрес и токен'
+                };
+            }
+            if (!data || data.ok !== true || !data.stats || typeof data.stats !== 'object' || Array.isArray(data.stats)) {
+                return {
+                    ok: false,
+                    status: response.status,
+                    code: 'invalid_contract',
+                    error: 'Сервер не подтвердил авторизацию токена'
+                };
+            }
+            return { ok: true, status: response.status };
         } catch (err) {
             if (err && err.name === 'AbortError') {
                 return { ok: false, status: 0, code: 'aborted', error: 'Проверка отменена' };

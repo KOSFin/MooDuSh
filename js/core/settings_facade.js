@@ -24,7 +24,9 @@
         requestTimeoutMs: 4000
     };
 
-    const mutationQueues = new WeakMap();
+    // Shared cross-realm symbol key so multiple independent facade instances sharing
+    // one storage object serialize writes in strict FIFO order (P1-11).
+    const SHARED_QUEUE_SYMBOL = Symbol.for('moodush.settings.mutationQueue');
     let defaultMutationQueue = Promise.resolve();
 
     function getBuildConfig() {
@@ -169,8 +171,36 @@
         };
     }
 
+    /**
+     * P0-1: Migrate URL and credential strictly as a pair.
+     * If a stored non-empty apiBaseUrl fails validation, fall back to defaultUrl and
+     * NEVER carry the old origin's apiToken onto the default server.
+     */
+    function sanitizeBackendPair(rawUrl, rawToken, defaultUrl) {
+        const trimmedUrl = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+        const trimmedToken = typeof rawToken === 'string' ? rawToken.trim() : '';
+        const validated = validateBackendUrl(trimmedUrl, defaultUrl);
+        if (trimmedUrl.length > 0 && !validated.ok) {
+            return {
+                apiBaseUrl: defaultUrl,
+                apiToken: '',
+                rejectedApiBaseUrl: trimmedUrl,
+                urlRejected: true
+            };
+        }
+        return {
+            apiBaseUrl: validated.normalized || defaultUrl,
+            apiToken: trimmedToken,
+            rejectedApiBaseUrl: '',
+            urlRejected: false
+        };
+    }
+
     function createDefaultSettings() {
         return {
+            meta: {
+                connectionRevision: 0
+            },
             platforms: {
                 openedu: { enabled: true },
                 moodle: { enabled: true }
@@ -178,10 +208,12 @@
             backend: {
                 moodle: Object.assign(deepClone(DEFAULT_BACKEND_CONFIG), {
                     apiBaseUrl: getDefaultMoodleApiBaseUrl(),
-                    tokenInheritedFromLegacy: false
+                    tokenInheritedFromLegacy: false,
+                    rejectedApiBaseUrl: ''
                 }),
                 openedu: Object.assign(deepClone(DEFAULT_BACKEND_CONFIG), {
-                    apiBaseUrl: getDefaultOpeneduApiBaseUrl()
+                    apiBaseUrl: getDefaultOpeneduApiBaseUrl(),
+                    rejectedApiBaseUrl: ''
                 })
             },
             onboarding: {
@@ -326,6 +358,10 @@
         const next = createDefaultSettings();
         const source = raw && typeof raw === 'object' ? raw : {};
 
+        if (source.meta && typeof source.meta === 'object') {
+            next.meta.connectionRevision = Math.max(0, Math.floor(toNumberOrFallback(source.meta.connectionRevision, 0)));
+        }
+
         // Explicitly drop legacy activePlatform — never interpret it as disabling the other LMS.
         if (source.platforms && typeof source.platforms === 'object') {
             ['openedu', 'moodle'].forEach((platform) => {
@@ -336,12 +372,15 @@
             });
         }
 
+        const defaultOpeneduUrl = getDefaultOpeneduApiBaseUrl();
+        const defaultMoodleUrl = getDefaultMoodleApiBaseUrl();
+
         if (source.backend && typeof source.backend === 'object') {
             const backend = source.backend;
             const hasPlatformBackend = backend.moodle || backend.openedu;
             const defaultUrls = {
-                moodle: getDefaultMoodleApiBaseUrl(),
-                openedu: getDefaultOpeneduApiBaseUrl()
+                moodle: defaultMoodleUrl,
+                openedu: defaultOpeneduUrl
             };
 
             if (hasPlatformBackend) {
@@ -350,37 +389,48 @@
                     if (!current || typeof current !== 'object') {
                         return;
                     }
-                    const validated = validateBackendUrl(current.apiBaseUrl, defaultUrls[platform]);
-                    if (validated.ok && validated.normalized) {
-                        next.backend[platform].apiBaseUrl = validated.normalized;
-                    }
-                    if (typeof current.apiToken === 'string') {
-                        next.backend[platform].apiToken = current.apiToken.trim();
-                    }
+                    const pair = sanitizeBackendPair(current.apiBaseUrl, current.apiToken, defaultUrls[platform]);
+                    next.backend[platform].apiBaseUrl = pair.apiBaseUrl;
+                    next.backend[platform].apiToken = pair.apiToken;
+                    next.backend[platform].rejectedApiBaseUrl = pair.urlRejected
+                        ? pair.rejectedApiBaseUrl
+                        : (typeof current.rejectedApiBaseUrl === 'string' && !pair.apiToken ? current.rejectedApiBaseUrl.trim() : '');
                     next.backend[platform].requestTimeoutMs = Math.max(
                         1000,
                         toNumberOrFallback(current.requestTimeoutMs, next.backend[platform].requestTimeoutMs)
                     );
                 });
-                next.backend.moodle.tokenInheritedFromLegacy = Boolean(
-                    backend.moodle?.tokenInheritedFromLegacy
-                    && next.backend.moodle.apiToken
-                );
+
+                const hasExplicitInheritedFlag = backend.moodle && typeof backend.moodle === 'object'
+                    && Object.prototype.hasOwnProperty.call(backend.moodle, 'tokenInheritedFromLegacy');
+                if (hasExplicitInheritedFlag) {
+                    next.backend.moodle.tokenInheritedFromLegacy = Boolean(
+                        backend.moodle.tokenInheritedFromLegacy
+                        && next.backend.moodle.apiToken
+                    );
+                } else {
+                    // P1-7: Historical V2 migrated through v3.2.4 (no tokenInheritedFromLegacy flag)
+                    // copied a single legacy secret into both backend.openedu and backend.moodle.
+                    const openTok = next.backend.openedu.apiToken;
+                    const moodleTok = next.backend.moodle.apiToken;
+                    const sameOrigin = isSameBackendOrigin(next.backend.openedu.apiBaseUrl, next.backend.moodle.apiBaseUrl);
+                    const bothDefault = next.backend.openedu.apiBaseUrl === defaultOpeneduUrl
+                        && next.backend.moodle.apiBaseUrl === defaultMoodleUrl;
+                    next.backend.moodle.tokenInheritedFromLegacy = Boolean(
+                        openTok && moodleTok && openTok === moodleTok && (sameOrigin || bothDefault)
+                    );
+                }
             } else {
-                const validatedOpenedu = validateBackendUrl(backend.apiBaseUrl, defaultUrls.openedu);
-                const validatedMoodle = validateBackendUrl(backend.apiBaseUrl, defaultUrls.moodle);
-                if (validatedOpenedu.ok && validatedOpenedu.normalized) {
-                    next.backend.openedu.apiBaseUrl = validatedOpenedu.normalized;
-                }
-                if (validatedMoodle.ok && validatedMoodle.normalized) {
-                    next.backend.moodle.apiBaseUrl = validatedMoodle.normalized;
-                }
-                if (typeof backend.apiToken === 'string') {
-                    const token = backend.apiToken.trim();
-                    next.backend.openedu.apiToken = token;
-                    next.backend.moodle.apiToken = token;
-                    next.backend.moodle.tokenInheritedFromLegacy = Boolean(token);
-                }
+                const openPair = sanitizeBackendPair(backend.apiBaseUrl, backend.apiToken, defaultUrls.openedu);
+                const moodlePair = sanitizeBackendPair(backend.apiBaseUrl, backend.apiToken, defaultUrls.moodle);
+                next.backend.openedu.apiBaseUrl = openPair.apiBaseUrl;
+                next.backend.openedu.apiToken = openPair.apiToken;
+                next.backend.openedu.rejectedApiBaseUrl = openPair.rejectedApiBaseUrl;
+                next.backend.moodle.apiBaseUrl = moodlePair.apiBaseUrl;
+                next.backend.moodle.apiToken = moodlePair.apiToken;
+                next.backend.moodle.rejectedApiBaseUrl = moodlePair.rejectedApiBaseUrl;
+                next.backend.moodle.tokenInheritedFromLegacy = Boolean(moodlePair.apiToken);
+
                 const timeoutMs = Math.max(
                     1000,
                     toNumberOrFallback(backend.requestTimeoutMs, next.backend.openedu.requestTimeoutMs)
@@ -448,7 +498,6 @@
             if (typeof openedu.autoAccuracyPolicy === 'string') {
                 applyAutoAccuracyPolicy(next.openedu, openedu.autoAccuracyPolicy);
             }
-            // Enforce invariant: fallback auto-use requires similar auto-use (RFC §1.5).
             if (!next.openedu.autoUseSimilarAnswers) {
                 next.openedu.autoUseFallbackAnswers = false;
             }
@@ -484,8 +533,6 @@
             next.diagnostics.openeduDebugOverlay = Boolean(source.diagnostics.openeduDebugOverlay);
         }
 
-        const defaultOpeneduUrl = getDefaultOpeneduApiBaseUrl();
-        const defaultMoodleUrl = getDefaultMoodleApiBaseUrl();
         const openeduTokenMissing = !next.backend.openedu.apiToken;
         const onboardingIncomplete = !next.onboarding.completed;
         if (
@@ -501,12 +548,6 @@
         return next;
     }
 
-    /**
-     * Legacy SyncShare bundle projection (paramExtSettings).
-     * P1-4: when platforms.moodle.enabled is false, neutralize auto-actions in the legacy projection
-     * while preserving real user preferences in paramExtPlatformSettingsV2.
-     * P1-5: autoSolving is never persisted as true.
-     */
     function toLegacySettings(raw) {
         const normalized = normalizeSettings(raw);
         const moodleEnabled = normalized.platforms.moodle.enabled !== false;
@@ -530,14 +571,14 @@
     }
 
     /**
-     * P1-11: Public settings snapshot for tab broadcasts — strips secret tokens.
+     * P1-11 & P2-11: Public settings snapshot for tab broadcasts — literally deletes apiToken properties.
      */
     function toPublicSettings(raw) {
         const normalized = normalizeSettings(raw);
         const openeduHasToken = Boolean(normalized.backend.openedu.apiToken);
         const moodleHasToken = Boolean(normalized.backend.moodle.apiToken);
-        normalized.backend.openedu.apiToken = '';
-        normalized.backend.moodle.apiToken = '';
+        delete normalized.backend.openedu.apiToken;
+        delete normalized.backend.moodle.apiToken;
         normalized.backend.openedu.hasToken = openeduHasToken;
         normalized.backend.moodle.hasToken = moodleHasToken;
         return normalized;
@@ -651,13 +692,64 @@
         });
     }
 
+    function isRunningInServiceWorker() {
+        return typeof window === 'undefined' && typeof self !== 'undefined' && typeof importScripts === 'function';
+    }
+
+    function tryWorkerMutate(payload) {
+        if (isRunningInServiceWorker()) {
+            return Promise.resolve(null);
+        }
+        if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') {
+            return Promise.resolve(null);
+        }
+        return new Promise((resolve) => {
+            try {
+                let settled = false;
+                const done = (resp) => {
+                    if (settled) return;
+                    settled = true;
+                    if (chrome.runtime?.lastError) {
+                        resolve(null);
+                        return;
+                    }
+                    if (resp && resp.handledByWorker === true) {
+                        resolve(resp);
+                    } else {
+                        resolve(null);
+                    }
+                };
+                const maybePromise = chrome.runtime.sendMessage(
+                    Object.assign({ type: 'MOODUSH_SETTINGS_MUTATE' }, payload),
+                    done
+                );
+                if (maybePromise && typeof maybePromise.then === 'function') {
+                    maybePromise.then(done, () => done(null));
+                }
+            } catch (_) {
+                resolve(null);
+            }
+        });
+    }
+
+    /**
+     * Cross-realm FIFO write queue stored on the storage object itself via Symbol.for,
+     * guaranteeing two independent facade instances sharing one storage serialize mutations.
+     */
     function enqueueMutation(overrideStorage, taskFn) {
         const store = getChromeStorage(overrideStorage);
-        const prev = store ? (mutationQueues.get(store) || Promise.resolve()) : defaultMutationQueue;
+        let prev = defaultMutationQueue;
+        if (store && (typeof store === 'object' || typeof store === 'function')) {
+            prev = store[SHARED_QUEUE_SYMBOL] || Promise.resolve();
+        }
         const run = prev.catch(() => {}).then(taskFn);
         const tail = run.catch(() => {});
-        if (store) {
-            mutationQueues.set(store, tail);
+        if (store && (typeof store === 'object' || typeof store === 'function')) {
+            try {
+                store[SHARED_QUEUE_SYMBOL] = tail;
+            } catch (_) {
+                defaultMutationQueue = tail;
+            }
         } else {
             defaultMutationQueue = tail;
         }
@@ -677,7 +769,7 @@
                 migrated.moodle.mode = legacy.mode;
             }
             if (typeof legacy.wandKey === 'string' && legacy.wandKey.trim().length > 0) {
-                migrated.moodle.wandHotkey = legacy.wandKey.trim();
+                migrated.moodle.wandHotkey = normalizeToggleHotkey(legacy.wandKey.trim(), migrated.moodle.wandHotkey);
             }
             if (typeof legacy.insertKey === 'string' && legacy.insertKey.trim().length > 0) {
                 migrated.moodle.insertHotkey = legacy.insertKey.trim();
@@ -693,23 +785,18 @@
             }
             migrated.onboarding.privacyAccepted = Boolean(legacy.privacyPolicyAcceptedByUser);
             migrated.onboarding.allowTechnicalDataCollection = legacy.allowTechnicalDataCollection !== false;
-            migrated.onboarding.completed = Boolean(legacy.privacyPolicyAcceptedByUser && legacy.backend?.apiToken);
             migrated.onboarding.moodleOnly = false;
             if (legacy.backend && typeof legacy.backend === 'object') {
-                const validatedOpenedu = validateBackendUrl(legacy.backend.apiBaseUrl, getDefaultOpeneduApiBaseUrl());
-                const validatedMoodle = validateBackendUrl(legacy.backend.apiBaseUrl, getDefaultMoodleApiBaseUrl());
-                if (validatedOpenedu.ok && validatedOpenedu.normalized) {
-                    migrated.backend.openedu.apiBaseUrl = validatedOpenedu.normalized;
-                }
-                if (validatedMoodle.ok && validatedMoodle.normalized) {
-                    migrated.backend.moodle.apiBaseUrl = validatedMoodle.normalized;
-                }
-                if (typeof legacy.backend.apiToken === 'string') {
-                    const token = legacy.backend.apiToken.trim();
-                    migrated.backend.openedu.apiToken = token;
-                    migrated.backend.moodle.apiToken = token;
-                    migrated.backend.moodle.tokenInheritedFromLegacy = Boolean(token);
-                }
+                const openPair = sanitizeBackendPair(legacy.backend.apiBaseUrl, legacy.backend.apiToken, getDefaultOpeneduApiBaseUrl());
+                const moodlePair = sanitizeBackendPair(legacy.backend.apiBaseUrl, legacy.backend.apiToken, getDefaultMoodleApiBaseUrl());
+                migrated.backend.openedu.apiBaseUrl = openPair.apiBaseUrl;
+                migrated.backend.openedu.apiToken = openPair.apiToken;
+                migrated.backend.openedu.rejectedApiBaseUrl = openPair.rejectedApiBaseUrl;
+                migrated.backend.moodle.apiBaseUrl = moodlePair.apiBaseUrl;
+                migrated.backend.moodle.apiToken = moodlePair.apiToken;
+                migrated.backend.moodle.rejectedApiBaseUrl = moodlePair.rejectedApiBaseUrl;
+                migrated.backend.moodle.tokenInheritedFromLegacy = Boolean(moodlePair.apiToken);
+
                 const timeoutMs = Math.max(
                     1000,
                     toNumberOrFallback(legacy.backend.requestTimeoutMs, migrated.backend.openedu.requestTimeoutMs)
@@ -717,7 +804,7 @@
                 migrated.backend.moodle.requestTimeoutMs = timeoutMs;
                 migrated.backend.openedu.requestTimeoutMs = timeoutMs;
             }
-            // P1-5: never resume old autoSolving flag on migration.
+            migrated.onboarding.completed = Boolean(migrated.onboarding.privacyAccepted && migrated.backend.openedu.apiToken);
             migrated.moodle.autoSolving = false;
 
             await storageSet({
@@ -786,6 +873,36 @@
         });
     }
 
+    function applyObjectPatch(target, patch) {
+        if (!patch || typeof patch !== 'object') return target;
+        Object.keys(patch).forEach((key) => {
+            const val = patch[key];
+            if (val && typeof val === 'object' && !Array.isArray(val) && target[key] && typeof target[key] === 'object' && !Array.isArray(target[key])) {
+                applyObjectPatch(target[key], val);
+            } else {
+                target[key] = deepClone(val);
+            }
+        });
+        return target;
+    }
+
+    /**
+     * P1-11: Declarative patch mutation routed through single worker writer when available,
+     * falling back cleanly to the shared cross-realm storage queue.
+     */
+    async function patchSettingsObject(patch, overrideStorage) {
+        if (!overrideStorage) {
+            const workerRes = await tryWorkerMutate({ op: 'patch', patch });
+            if (workerRes) {
+                if (!workerRes.ok) {
+                    throw new Error(workerRes.error || 'worker_patch_failed');
+                }
+                return normalizeSettings(workerRes.settings);
+            }
+        }
+        return updateSettings((draft) => applyObjectPatch(draft, patch), overrideStorage);
+    }
+
     /**
      * P1-11: Serialized patch mutation against the latest stored revision.
      */
@@ -812,6 +929,14 @@
      */
     async function clearBackendApiBaseUrl(platform, overrideStorage) {
         const selected = platform === 'moodle' ? 'moodle' : 'openedu';
+        if (!overrideStorage) {
+            const workerRes = await tryWorkerMutate({ op: 'clearBackendApiBaseUrl', platform: selected });
+            if (workerRes) {
+                if (!workerRes.ok) throw new Error(workerRes.error || 'clear_url_failed');
+                return normalizeSettings(workerRes.settings);
+            }
+        }
+
         const defaultUrl = selected === 'moodle'
             ? getDefaultMoodleApiBaseUrl()
             : getDefaultOpeneduApiBaseUrl();
@@ -821,8 +946,10 @@
             const prevUrl = draft.backend?.[selected]?.apiBaseUrl || defaultUrl;
             const originChanged = !isSameBackendOrigin(prevUrl, defaultUrl);
             draft.backend[selected].apiBaseUrl = defaultUrl;
+            draft.backend[selected].rejectedApiBaseUrl = '';
             if (originChanged) {
                 draft.backend[selected].apiToken = '';
+                draft.meta.connectionRevision = (draft.meta.connectionRevision || 0) + 1;
                 if (selected === 'openedu') {
                     draft.onboarding.moodleOnly = true;
                     if (draft.backend.moodle?.tokenInheritedFromLegacy) {
@@ -872,7 +999,9 @@
             isCustomBackend: Boolean(currentUrl && defaultUrl && currentUrl !== defaultUrl),
             apiBaseUrl: currentUrl,
             origin: getUrlOrigin(currentUrl),
+            rejectedApiBaseUrl: openeduBackend.rejectedApiBaseUrl || '',
             backendVersion: normalized.openedu.backendVersion || 'v2',
+            connectionRevision: normalized.meta.connectionRevision || 0,
             moodleOnly: Boolean(normalized.onboarding.moodleOnly && !connected)
         };
     }
@@ -940,11 +1069,11 @@
     }
 
     /**
-     * P1-3 & P0-1: Validate and atomically replace OpenEdu credential.
-     * - Requires opts.verifyFn (never blindly writes an unverified token).
+     * P1-3, P0-1 & P1-11: Validate and atomically replace OpenEdu credential.
+     * - Requires opts.verifyFn.
      * - Strictly validates target URL.
-     * - Respects timeoutMs & external AbortSignal.
-     * - Applies write as a serialized patch against fresh storage and reports storage errors honestly.
+     * - Captures connectionRevision BEFORE verification and aborts write if another context
+     *   modified/disconnected the connection while verification was in flight!
      */
     async function replaceCredential(options) {
         const opts = options && typeof options === 'object' ? options : {};
@@ -967,9 +1096,13 @@
             };
         }
 
+        // Always read fresh connectionRevision from storage so concurrent disconnect invalidates us!
+        const latestAtStart = await getSettings(opts.storage);
+        const startRevision = latestAtStart.meta.connectionRevision || 0;
         const current = opts.currentSettings
             ? normalizeSettings(opts.currentSettings)
-            : await getSettings(opts.storage);
+            : latestAtStart;
+
         const defaultUrl = getDefaultOpeneduApiBaseUrl();
         const rawTargetUrl = Object.prototype.hasOwnProperty.call(opts, 'apiBaseUrl')
             ? opts.apiBaseUrl
@@ -1045,15 +1178,65 @@
             };
         }
 
+        if (!opts.storage) {
+            const workerRes = await tryWorkerMutate({
+                op: 'commitCredential',
+                token,
+                apiBaseUrl: validatedUrl.normalized,
+                backendVersion: targetVersion,
+                expectedConnectionRevision: startRevision
+            });
+            if (workerRes) {
+                if (!workerRes.ok) {
+                    return {
+                        ok: false,
+                        code: workerRes.code || 'storage_error',
+                        status: 0,
+                        error: workerRes.error || 'Не удалось сохранить токен'
+                    };
+                }
+                const saved = normalizeSettings(workerRes.settings);
+                return {
+                    ok: true,
+                    settings: saved,
+                    connection: getConnectionStatus(saved)
+                };
+            }
+        }
+
         try {
-            const saved = await updateSettings((draft) => {
+            let revisionConflict = false;
+            const saved = await enqueueMutation(opts.storage, async () => {
+                const { settings: fresh } = await readLatestSettingsRaw(opts.storage);
+                if ((fresh.meta.connectionRevision || 0) !== startRevision) {
+                    revisionConflict = true;
+                    return fresh;
+                }
+                const draft = deepClone(fresh);
                 draft.backend.openedu.apiToken = token;
                 draft.backend.openedu.apiBaseUrl = validatedUrl.normalized;
+                draft.backend.openedu.rejectedApiBaseUrl = '';
                 draft.openedu.backendVersion = targetVersion;
                 draft.onboarding.moodleOnly = false;
                 draft.onboarding.completed = Boolean(draft.onboarding.privacyAccepted);
-                return draft;
-            }, opts.storage);
+                draft.meta.connectionRevision = startRevision + 1;
+                const normalized = normalizeSettings(draft);
+                await storageSet({
+                    [STORAGE_KEY]: normalized,
+                    [LEGACY_KEY]: toLegacySettings(normalized)
+                }, opts.storage);
+                return normalized;
+            });
+
+            if (revisionConflict) {
+                return {
+                    ok: false,
+                    code: 'connection_revision_changed',
+                    status: 0,
+                    error: 'Состояние подключения изменилось во время проверки'
+                };
+            }
+
             return {
                 ok: true,
                 settings: saved,
@@ -1087,6 +1270,7 @@
         }
 
         const current = await getSettings(opts.storage);
+        const startRevision = current.meta.connectionRevision || 0;
         const currentUrl = normalizeUrl(current.backend.openedu.apiBaseUrl) || defaultUrl;
         const originChanged = !isSameBackendOrigin(currentUrl, validated.normalized);
         const targetVersion = (opts.backendVersion === 'v1' || opts.backendVersion === 'v2')
@@ -1152,8 +1336,10 @@
                 const saved = await updateSettings((draft) => {
                     draft.backend.openedu.apiBaseUrl = validated.normalized;
                     draft.backend.openedu.apiToken = '';
+                    draft.backend.openedu.rejectedApiBaseUrl = '';
                     draft.openedu.backendVersion = targetVersion;
                     draft.onboarding.moodleOnly = true;
+                    draft.meta.connectionRevision = Math.max(startRevision, draft.meta.connectionRevision || 0) + 1;
                     if (draft.backend.moodle?.tokenInheritedFromLegacy) {
                         draft.backend.moodle.apiToken = '';
                         draft.backend.moodle.tokenInheritedFromLegacy = false;
@@ -1193,6 +1379,7 @@
         try {
             const saved = await updateSettings((draft) => {
                 draft.backend.openedu.apiBaseUrl = validated.normalized;
+                draft.backend.openedu.rejectedApiBaseUrl = '';
                 draft.openedu.backendVersion = targetVersion;
                 return draft;
             }, opts.storage);
@@ -1214,18 +1401,41 @@
     }
 
     /**
-     * P1-7: Disconnect local OpenEdu token and clear private OpenEdu cache while preserving
-     * independent Moodle settings, consents, theme, and other user preferences.
-     * Clears inherited shared legacy token copy in backend.moodle without touching independent Moodle tokens.
-     * Surfaces storage write/remove errors honestly.
+     * P1-7 & P1-11: Disconnect local OpenEdu token, increment connectionRevision (invalidating
+     * any in-flight replaceCredential in other windows!), clear private cache and inherited legacy
+     * Moodle token copy (including v3.2.4 historical V2 profiles), preserving independent Moodle tokens.
      */
     async function disconnect(options) {
         const opts = options && typeof options === 'object' ? options : {};
+        if (!opts.storage) {
+            const workerRes = await tryWorkerMutate({
+                op: 'disconnect',
+                privateCacheKeys: Array.isArray(opts.privateCacheKeys) ? opts.privateCacheKeys : []
+            });
+            if (workerRes) {
+                if (!workerRes.ok) {
+                    return {
+                        ok: false,
+                        code: workerRes.code || 'storage_error',
+                        error: workerRes.error || 'Не удалось полностью очистить данные'
+                    };
+                }
+                const saved = normalizeSettings(workerRes.settings);
+                return {
+                    ok: true,
+                    settings: saved,
+                    connection: getConnectionStatus(saved)
+                };
+            }
+        }
+
         try {
             const saved = await updateSettings((draft) => {
                 draft.backend.openedu.apiToken = '';
+                draft.backend.openedu.rejectedApiBaseUrl = '';
                 draft.onboarding.moodleOnly = true;
                 draft.onboarding.completed = Boolean(draft.onboarding.privacyAccepted);
+                draft.meta.connectionRevision = (draft.meta.connectionRevision || 0) + 1;
                 if (draft.backend.moodle?.tokenInheritedFromLegacy) {
                     draft.backend.moodle.apiToken = '';
                     draft.backend.moodle.tokenInheritedFromLegacy = false;
@@ -1348,6 +1558,7 @@
         getDefaultOpeneduApiBaseUrl,
         getDefaultMoodleApiBaseUrl,
         validateBackendUrl,
+        sanitizeBackendPair,
         getUrlOrigin,
         isSameBackendOrigin,
         normalizeSettings,
@@ -1356,6 +1567,7 @@
         getSettings,
         saveSettings,
         updateSettings,
+        patchSettingsObject,
         clearBackendApiBaseUrl,
         changeBackendOrigin,
         isPlatformEnabled,

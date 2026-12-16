@@ -79,9 +79,20 @@
         return { ok: true, normalized, origin: parsed.origin, isDefault: normalized === defaultUrl, error: '' };
     }
 
+    function sanitizeBackendPair(rawUrl, rawToken, defaultUrl) {
+        const trimmedUrl = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+        const trimmedToken = typeof rawToken === 'string' ? rawToken.trim() : '';
+        const validated = validateBackendUrl(trimmedUrl, defaultUrl);
+        if (trimmedUrl.length > 0 && !validated.ok) {
+            return { apiBaseUrl: defaultUrl, apiToken: '', rejectedApiBaseUrl: trimmedUrl, urlRejected: true };
+        }
+        return { apiBaseUrl: validated.normalized || defaultUrl, apiToken: trimmedToken, rejectedApiBaseUrl: '', urlRejected: false };
+    }
+
     function createDefaultSettings() {
         const buildConfig = getBuildConfig();
         return {
+            meta: { connectionRevision: 0 },
             platforms: {
                 openedu: { enabled: true },
                 moodle: { enabled: true }
@@ -89,10 +100,12 @@
             backend: {
                 moodle: Object.assign(deepClone(DEFAULT_BACKEND_CONFIG), {
                     apiBaseUrl: normalizeUrl(buildConfig.moodleApiBaseUrl) || DEFAULT_BACKEND_CONFIG.apiBaseUrl,
-                    tokenInheritedFromLegacy: false
+                    tokenInheritedFromLegacy: false,
+                    rejectedApiBaseUrl: ''
                 }),
                 openedu: Object.assign(deepClone(DEFAULT_BACKEND_CONFIG), {
-                    apiBaseUrl: normalizeUrl(buildConfig.openeduApiBaseUrl) || DEFAULT_BACKEND_CONFIG.apiBaseUrl
+                    apiBaseUrl: normalizeUrl(buildConfig.openeduApiBaseUrl) || DEFAULT_BACKEND_CONFIG.apiBaseUrl,
+                    rejectedApiBaseUrl: ''
                 })
             },
             onboarding: {
@@ -167,30 +180,45 @@
             });
         }
 
+        if (source.meta && typeof source.meta === 'object') {
+            next.meta.connectionRevision = Math.max(0, Math.floor(toNumberOrFallback(source.meta.connectionRevision, 0)));
+        }
+
         if (source.backend && typeof source.backend === 'object') {
             const backend = source.backend;
             const hasPlatformBackend = backend.moodle || backend.openedu;
+            const defaultOpeneduUrl = next.backend.openedu.apiBaseUrl;
+            const defaultMoodleUrl = next.backend.moodle.apiBaseUrl;
             if (hasPlatformBackend) {
                 ['moodle', 'openedu'].forEach((platform) => {
                     const current = backend[platform];
                     if (!current || typeof current !== 'object') return;
-                    const validated = validateBackendUrl(current.apiBaseUrl, next.backend[platform].apiBaseUrl);
-                    if (validated.ok && validated.normalized) next.backend[platform].apiBaseUrl = validated.normalized;
-                    if (typeof current.apiToken === 'string') next.backend[platform].apiToken = current.apiToken.trim();
+                    const pair = sanitizeBackendPair(current.apiBaseUrl, current.apiToken, next.backend[platform].apiBaseUrl);
+                    next.backend[platform].apiBaseUrl = pair.apiBaseUrl;
+                    next.backend[platform].apiToken = pair.apiToken;
+                    next.backend[platform].rejectedApiBaseUrl = pair.rejectedApiBaseUrl;
                     next.backend[platform].requestTimeoutMs = Math.max(1000, toNumberOrFallback(current.requestTimeoutMs, next.backend[platform].requestTimeoutMs));
                 });
-                next.backend.moodle.tokenInheritedFromLegacy = Boolean(backend.moodle?.tokenInheritedFromLegacy && next.backend.moodle.apiToken);
-            } else {
-                const vOpen = validateBackendUrl(backend.apiBaseUrl, next.backend.openedu.apiBaseUrl);
-                const vMoodle = validateBackendUrl(backend.apiBaseUrl, next.backend.moodle.apiBaseUrl);
-                if (vOpen.ok && vOpen.normalized) next.backend.openedu.apiBaseUrl = vOpen.normalized;
-                if (vMoodle.ok && vMoodle.normalized) next.backend.moodle.apiBaseUrl = vMoodle.normalized;
-                if (typeof backend.apiToken === 'string') {
-                    const token = backend.apiToken.trim();
-                    next.backend.moodle.apiToken = token;
-                    next.backend.openedu.apiToken = token;
-                    next.backend.moodle.tokenInheritedFromLegacy = Boolean(token);
+                const hasExplicit = backend.moodle && Object.prototype.hasOwnProperty.call(backend.moodle, 'tokenInheritedFromLegacy');
+                if (hasExplicit) {
+                    next.backend.moodle.tokenInheritedFromLegacy = Boolean(backend.moodle.tokenInheritedFromLegacy && next.backend.moodle.apiToken);
+                } else {
+                    const openTok = next.backend.openedu.apiToken;
+                    const moodleTok = next.backend.moodle.apiToken;
+                    const sameOrigin = isSameBackendOrigin(next.backend.openedu.apiBaseUrl, next.backend.moodle.apiBaseUrl);
+                    const bothDefault = next.backend.openedu.apiBaseUrl === defaultOpeneduUrl && next.backend.moodle.apiBaseUrl === defaultMoodleUrl;
+                    next.backend.moodle.tokenInheritedFromLegacy = Boolean(openTok && moodleTok && openTok === moodleTok && (sameOrigin || bothDefault));
                 }
+            } else {
+                const openPair = sanitizeBackendPair(backend.apiBaseUrl, backend.apiToken, defaultOpeneduUrl);
+                const moodlePair = sanitizeBackendPair(backend.apiBaseUrl, backend.apiToken, defaultMoodleUrl);
+                next.backend.openedu.apiBaseUrl = openPair.apiBaseUrl;
+                next.backend.openedu.apiToken = openPair.apiToken;
+                next.backend.openedu.rejectedApiBaseUrl = openPair.rejectedApiBaseUrl;
+                next.backend.moodle.apiBaseUrl = moodlePair.apiBaseUrl;
+                next.backend.moodle.apiToken = moodlePair.apiToken;
+                next.backend.moodle.rejectedApiBaseUrl = moodlePair.rejectedApiBaseUrl;
+                next.backend.moodle.tokenInheritedFromLegacy = Boolean(moodlePair.apiToken);
                 const timeoutMs = Math.max(1000, toNumberOrFallback(backend.requestTimeoutMs, next.backend.openedu.requestTimeoutMs));
                 next.backend.moodle.requestTimeoutMs = timeoutMs;
                 next.backend.openedu.requestTimeoutMs = timeoutMs;
@@ -278,8 +306,8 @@
         const normalized = normalizeSettings(raw);
         normalized.backend.openedu.hasToken = Boolean(normalized.backend.openedu.apiToken);
         normalized.backend.moodle.hasToken = Boolean(normalized.backend.moodle.apiToken);
-        normalized.backend.openedu.apiToken = '';
-        normalized.backend.moodle.apiToken = '';
+        delete normalized.backend.openedu.apiToken;
+        delete normalized.backend.moodle.apiToken;
         return normalized;
     }
 

@@ -801,7 +801,7 @@ test('Per-question group button renders Все верные (N) on multi-answer 
     }
 });
 
-test('MoodushStickUI excludes fallback and incorrect answers from Apply All while keeping deliberate manual click on incorrect row', () => {
+test('MoodushStickUI excludes fallback and incorrect answers from Apply All and renders incorrect row as non-interactive note', () => {
     const { document } = createDomEnv();
     const applyAllCalls = [];
     const applyAnswerCalls = [];
@@ -841,10 +841,16 @@ test('MoodushStickUI excludes fallback and incorrect answers from Apply All whil
         applyAllBtn.click();
         assert.equal(applyAllCalls.length, 0);
 
-        const dangerRow = sr.querySelector('[data-question-id="q-inc-overlap"] [data-source="incorrect"] [data-testid="apply-answer-btn"]');
+        const dangerRow = sr.querySelector('[data-question-id="q-inc-overlap"] [data-source="incorrect"] [data-testid="incorrect-answer-row"]');
+        assert.ok(dangerRow, 'incorrect row renders as non-interactive informational note');
+        assert.equal(dangerRow.tagName, 'DIV');
+        assert.equal(dangerRow.getAttribute('role'), 'note');
         assert.ok(dangerRow.textContent.includes('неверный'));
+        assert.equal(sr.querySelector('[data-question-id="q-inc-overlap"] [data-source="incorrect"] [data-testid="apply-answer-btn"]'), null, 'incorrect row must not render apply-answer-btn');
+        const visibleIncorrectButtons = Array.from(sr.querySelectorAll('[data-question-id="q-inc-overlap"] [data-source="incorrect"] button')).filter((b) => b.style.display !== 'none');
+        assert.equal(visibleIncorrectButtons.length, 0, 'incorrect row must have zero visible focusable buttons');
         dangerRow.click();
-        assert.equal(applyAnswerCalls.length, 1);
+        assert.equal(applyAnswerCalls.length, 0, 'incorrect row click must never apply wrong answer');
     } finally {
         ui.destroy();
     }

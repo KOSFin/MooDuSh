@@ -524,7 +524,20 @@
 
         if (event.data.type === 'PARAMEXT_OPENEDU_WANDS_VISIBILITY') {
             if (!isOpeneduPlatformEnabled()) return;
-            setWandsHidden(Boolean(event.data.hidden), false);
+            const nextHidden = Boolean(event.data.hidden);
+            if (isTopFrame) {
+                if (nextHidden) {
+                    setWandsHidden(true, true, event.source);
+                } else {
+                    showStickPanel({
+                        forceOpen: settings?.openedu?.collapsedMode === 'hidden',
+                        propagate: true,
+                        excludeSource: event.source
+                    });
+                }
+            } else {
+                setWandsHidden(nextHidden, false);
+            }
             return;
         }
 
@@ -1602,6 +1615,17 @@
     }
 
     async function postWithRetry(path, body, retries) {
+        const hasRuntimeGuards = typeof isRuntimeCurrent === 'function'
+            && typeof runtimeGeneration === 'number'
+            && typeof connectionEpoch === 'number';
+        const startGen = hasRuntimeGuards ? runtimeGeneration : 0;
+        const startConn = hasRuntimeGuards ? connectionEpoch : 0;
+        const stillValid = () => (!hasRuntimeGuards || isRuntimeCurrent(startGen, startConn));
+
+        if (!stillValid()) {
+            return { ok: false, status: 0, error: 'aborted_stale_connection', data: null };
+        }
+
         const token = getAuthHeaders(false).Authorization || '';
         if (!token || token === rejectedAuthToken) return { ok: false, status: 401, error: 'Требуется обновить API токен' };
         if (rejectedAuthToken && token !== rejectedAuthToken) { rejectedAuthToken = null; clearSyncBlock(); }
@@ -1631,7 +1655,14 @@
                 await delay(delayMs);
             }
 
+            if (!stillValid()) {
+                return { ok: false, status: 0, error: 'aborted_stale_connection', data: null };
+            }
+
             last = await requestJson('POST', path, body, true);
+            if (!stillValid() || last.error === 'aborted_stale_connection' || last.error === 'openedu_disabled') {
+                return { ok: false, status: 0, error: 'aborted_stale_connection', data: null };
+            }
             if (last.ok) {
                 rateLimitCount = 0;
                 return last;
@@ -1688,20 +1719,22 @@
         doc.documentElement.classList.toggle('moodush-openedu-hide-wands', !visible);
     }
 
-    function broadcastWandsVisibilityToTabFrames(hidden) {
+    function broadcastWandsVisibilityToTabFrames(hidden, excludeSource) {
         const msg = { type: 'PARAMEXT_OPENEDU_WANDS_VISIBILITY', hidden: Boolean(hidden) };
         if (isTopFrame) {
             try {
                 document.querySelectorAll('iframe').forEach((frame) => {
+                    if (excludeSource && frame.contentWindow === excludeSource) return;
                     try { frame.contentWindow?.postMessage(msg, '*'); } catch (_) {}
                 });
             } catch (_) {}
         } else {
+            if (excludeSource && window.top === excludeSource) return;
             try { window.top?.postMessage(msg, '*'); } catch (_) {}
         }
     }
 
-    function setWandsHidden(hidden, propagateToFrames) {
+    function setWandsHidden(hidden, propagateToFrames, excludeSource) {
         wandsHidden = Boolean(hidden);
         if (window.MoodushStickUI) {
             const ui = ensureShadowStickUI();
@@ -1727,7 +1760,21 @@
         }
 
         if (propagateToFrames) {
-            broadcastWandsVisibilityToTabFrames(wandsHidden);
+            broadcastWandsVisibilityToTabFrames(wandsHidden, excludeSource);
+        }
+    }
+
+    function showStickPanel(options) {
+        if (!isOpeneduPlatformEnabled()) return;
+        const opts = options && typeof options === 'object' ? options : {};
+        setWandsHidden(false, opts.propagate !== false, opts.excludeSource);
+        if (isTopFrame) {
+            if (opts.forceOpen || settings?.openedu?.collapsedMode === 'hidden') {
+                ensureShadowStickUI()?.openPanel?.();
+                void syncShadowUpdateNotice();
+            } else {
+                ensureShadowStickUI()?.closePanel?.({ restoreFocus: false });
+            }
         }
     }
 
@@ -6351,16 +6398,31 @@
     }
 
     async function postQuestionBatches(path, payload, retries) {
+        const hasRuntimeGuards = typeof isRuntimeCurrent === 'function'
+            && typeof runtimeGeneration === 'number'
+            && typeof connectionEpoch === 'number';
+        const startGen = hasRuntimeGuards ? runtimeGeneration : 0;
+        const startConn = hasRuntimeGuards ? connectionEpoch : 0;
         const { chunks, isolated } = openeduShared.preflightQuestions(payload.questions);
         if (isolated.length) globalThis.ParamExtOpeneduUnknownCapture?.capture(document.querySelector('.problems-wrapper'), 'isolated_oversized', settings?.backend?.openedu);
         const data = { statsByQuestion: {} };
         let failure = null;
         for (const questions of chunks) {
+            if (hasRuntimeGuards && !isRuntimeCurrent(startGen, startConn)) {
+                failure = { ok: false, status: 0, error: 'aborted_stale_connection', data: null };
+                break;
+            }
             const batch = { ...payload, questions };
             if (payload.questionKeys) batch.questionKeys = questions.map(q => q.questionKey);
             const result = await postWithRetry(path, batch, retries);
-            if (!result.ok) failure = result;
-            else Object.assign(data.statsByQuestion, result.data?.statsByQuestion || {});
+            if (!result.ok) {
+                failure = result;
+                if (result.error === 'aborted_stale_connection' || result.error === 'openedu_disabled') {
+                    break;
+                }
+            } else {
+                Object.assign(data.statsByQuestion, result.data?.statsByQuestion || {});
+            }
         }
         for (const item of isolated) data.statsByQuestion[item.questionKey] = { error: item.error, status: 'isolated' };
         return { ...(failure || { ok: chunks.length > 0, status: 200 }), data, isolated };
@@ -9307,7 +9369,7 @@
     }
 
     function scheduleContinueAfterManualAnswer(reason) {
-        if (manualAnswerContinuationInFlight || !pendingManualAnswerQuestion || getMissingAnswerAction() !== 'alert') {
+        if (!isOpeneduPlatformEnabled() || manualAnswerContinuationInFlight || !pendingManualAnswerQuestion || getMissingAnswerAction() !== 'alert') {
             return;
         }
 
@@ -9317,16 +9379,28 @@
 
         if (pendingManualAnswerTimer) {
             clearTimeout(pendingManualAnswerTimer);
+            trackedTimers.delete(pendingManualAnswerTimer);
+            pendingManualAnswerTimer = 0;
         }
 
-        pendingManualAnswerTimer = setTimeout(() => {
+        const gen = runtimeGeneration;
+        const conn = connectionEpoch;
+        pendingManualAnswerTimer = scheduleTrackedTimeout(() => {
             pendingManualAnswerTimer = 0;
+            if (!isRuntimeCurrent(gen, conn) || !pendingManualAnswerQuestion) {
+                manualAnswerContinuationInFlight = false;
+                return;
+            }
             manualAnswerContinuationInFlight = true;
             const question = pendingManualAnswerQuestion;
             pendingManualAnswerQuestion = null;
 
             const delayMs = Math.min(900, Math.max(350, Number(settings?.openedu?.autoAdvanceDelayMs || 700)));
-            setTimeout(() => {
+            scheduleTrackedTimeout(() => {
+                if (!isRuntimeCurrent(gen, conn)) {
+                    manualAnswerContinuationInFlight = false;
+                    return;
+                }
                 const refreshedQuestions = parseQuestions()
                     .filter((item) => item?.ownerDocument === document);
                 if (refreshedQuestions.length > 0) {
@@ -9339,11 +9413,15 @@
                 );
                 if (nextManualQuestion) {
                     manualAnswerContinuationInFlight = false;
+                    if (!isRuntimeCurrent(gen, conn)) return;
                     alertManualQuestion(nextManualQuestion, 'manual-answer-next', 1);
                     return;
                 }
 
                 manualAnswerContinuationInFlight = false;
+                if (!isRuntimeCurrent(gen, conn)) {
+                    return;
+                }
                 if (isOpeneduAutoSolveMode() && isAutoAdvanceEnabled() && !requestNextSequencePage()) {
                     scheduleCycle(true, 'manual-answer-complete', { allowNetwork: true });
                 } else if (!isOpeneduAutoSolveMode()) {
@@ -10368,8 +10446,13 @@
                 const pref = themeState?.preference;
                 if (!pref || !settings || settings.ui?.theme === pref) return;
                 settings.ui = Object.assign({}, settings.ui || {}, { theme: pref });
-                if (typeof window.ParamExtSettings?.saveSettings === 'function') {
-                    void window.ParamExtSettings.saveSettings(settings).catch(() => {});
+                if (typeof window.ParamExtSettings?.patchSettingsObject === 'function') {
+                    void window.ParamExtSettings.patchSettingsObject({ ui: { theme: pref } }).catch(() => {});
+                } else if (typeof window.ParamExtSettings?.updateSettings === 'function') {
+                    void window.ParamExtSettings.updateSettings((d) => {
+                        d.ui.theme = pref;
+                        return d;
+                    }).catch(() => {});
                 }
             },
             onDismissUpdate: (version) => {
@@ -12625,11 +12708,32 @@
     let openeduBootstrapped = false;
     let autoAdvanceIntervalId = null;
 
+    function syncMainWorldProbe(enabled) {
+        try {
+            const targetOrigin = (typeof location !== 'undefined' && location.origin && location.origin !== 'null') ? location.origin : '*';
+            window.postMessage({
+                type: 'PARAMEXT_OPENEDU_PROBE_CONTROL',
+                enabled: Boolean(enabled)
+            }, targetOrigin);
+        } catch (_) {}
+    }
+
+    function resetManualAnswerContinuationState() {
+        pendingManualAnswerQuestion = null;
+        manualAnswerContinuationInFlight = false;
+        if (pendingManualAnswerTimer) {
+            clearTimeout(pendingManualAnswerTimer);
+            trackedTimers.delete(pendingManualAnswerTimer);
+            pendingManualAnswerTimer = 0;
+        }
+    }
+
     function resetConnectionState(reason) {
         connectionEpoch += 1;
         runtimeGeneration += 1;
         autoActionsRunId += 1;
         activeTabPostSubmitRefreshGeneration += 1;
+        resetManualAnswerContinuationState();
         clearAllTrackedTimers();
         abortAllInFlightRequests();
         window.ParamExtOpeneduUnknownCapture?.resetConnection?.();
@@ -12652,8 +12756,10 @@
         autoActionsRunId += 1;
         activeTabPostSubmitRefreshGeneration += 1;
         cyclesStopped = true;
+        resetManualAnswerContinuationState();
         clearAllTrackedTimers();
         abortAllInFlightRequests();
+        syncMainWorldProbe(false);
         if (scheduledCycleTimer) {
             clearTimeout(scheduledCycleTimer);
             scheduledCycleTimer = null;
@@ -12677,6 +12783,7 @@
 
     function activateOpeneduRuntime() {
         registerTelemetryGate();
+        syncMainWorldProbe(true);
         void window.ParamExtOpeneduRules?.start(settings?.backend?.openedu?.apiBaseUrl || window.ParamExtBuildConfig.openeduApiBaseUrl);
         window.ParamExtOpeneduReminders?.start?.();
 
@@ -12749,9 +12856,7 @@
             if (message.type === 'MOODUSH_SHOW_STICK' && isTopFrame) {
                 const enabled = isOpeneduPlatformEnabled();
                 if (enabled) {
-                    setWandsHidden(false, true);
-                    ensureShadowStickUI()?.openPanel?.();
-                    void syncShadowUpdateNotice();
+                    showStickPanel({ forceOpen: true, propagate: true });
                 }
                 if (typeof sendResponse === 'function') {
                     sendResponse({ ok: enabled });
@@ -12788,21 +12893,18 @@
             if (window.ParamExtSettings.hotkeyMatches(event, toggleHotkey)) {
                 event.preventDefault();
                 if (wandsHidden) {
-                    setWandsHidden(false, true);
-                    if (isTopFrame) {
-                        if (settings?.openedu?.collapsedMode === 'hidden') {
-                            ensureShadowStickUI()?.openPanel?.();
-                            void syncShadowUpdateNotice();
-                        } else {
-                            ensureShadowStickUI()?.closePanel?.();
-                        }
-                    }
+                    showStickPanel({
+                        forceOpen: settings?.openedu?.collapsedMode === 'hidden',
+                        propagate: true
+                    });
                 } else {
                     setWandsHidden(true, true);
                 }
             }
         });
     }
+
+    let storageSyncSeq = 0;
 
     function installStorageSync() {
         window.ParamExtOpeneduRules?.onChange(() => {
@@ -12824,22 +12926,47 @@
                 }
             }
 
-            const hasSettingsChange = Object.prototype.hasOwnProperty.call(changes, window.ParamExtSettings.STORAGE_KEY);
+            const storageKey = window.ParamExtSettings.STORAGE_KEY;
+            const hasSettingsChange = Object.prototype.hasOwnProperty.call(changes, storageKey);
             if (!hasSettingsChange) {
                 return;
             }
 
+            // P0-2a: Synchronously invalidate runtime/connection BEFORE any await!
+            const seq = ++storageSyncSeq;
             const previousSettings = settings;
             const wasEnabled = previousSettings?.platforms?.openedu?.enabled !== false;
-            settings = await window.ParamExtSettings.getSettings();
-            const nowEnabled = isOpeneduPlatformEnabled();
+            const rawNew = changes[storageKey]?.newValue;
+            const syncDisabled = Boolean(rawNew && rawNew.platforms?.openedu?.enabled === false);
+            const syncBackendChanged = Boolean(rawNew && (
+                String(previousSettings?.backend?.openedu?.apiBaseUrl || '') !== String(rawNew?.backend?.openedu?.apiBaseUrl || '')
+                || String(previousSettings?.backend?.openedu?.apiToken || '') !== String(rawNew?.backend?.openedu?.apiToken || '')
+                || String(previousSettings?.openedu?.backendVersion || 'v2') !== String(rawNew?.openedu?.backendVersion || 'v2')
+            ));
 
-            // P1-7: Always reset connection queues/caches on URL/token/version change EVEN when disabled!
-            const backendChanged =
-                String(previousSettings?.backend?.openedu?.apiBaseUrl || '') !== String(settings?.backend?.openedu?.apiBaseUrl || '')
+            if (syncBackendChanged) {
+                resetConnectionState('backend_settings_changed_sync');
+            }
+            if (syncDisabled) {
+                if (settings?.platforms?.openedu) {
+                    settings.platforms.openedu.enabled = false;
+                }
+                deactivateOpeneduRuntime();
+            }
+
+            const loaded = await window.ParamExtSettings.getSettings();
+            if (seq !== storageSyncSeq) {
+                // Superseded by a newer storage change; never reactivate from stale load.
+                return;
+            }
+
+            settings = loaded;
+            const nowEnabled = isOpeneduPlatformEnabled();
+            const backendChanged = syncBackendChanged
+                || String(previousSettings?.backend?.openedu?.apiBaseUrl || '') !== String(settings?.backend?.openedu?.apiBaseUrl || '')
                 || String(previousSettings?.backend?.openedu?.apiToken || '') !== String(settings?.backend?.openedu?.apiToken || '')
                 || String(previousSettings?.openedu?.backendVersion || 'v2') !== String(settings?.openedu?.backendVersion || 'v2');
-            if (backendChanged) {
+            if (backendChanged && !syncBackendChanged) {
                 resetConnectionState('backend_settings_changed');
             }
 
