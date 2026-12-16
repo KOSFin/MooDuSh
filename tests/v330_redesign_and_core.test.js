@@ -2929,7 +2929,7 @@ test('Round-5 #1: oldest settings-only migration preserves allowTechnicalDataCol
     }
 });
 
-test('Round-5 #2: silent late manual assignment (input1.value = MANUAL_X at 300ms without input/change events) is protected and suppresses spurious input(A)', async () => {
+test('Round-5 #2 + Round-6 P1-5: silent late manual assignment (input1.value = MANUAL_X at 300ms) locks protected instance during callback so ZERO input/change reach window/document capture before or after content script, while t2 gets input(B)+change(B) and descriptors restore', async () => {
     const initial = SettingsFacade.normalizeSettings({
         platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
         moodle: { mode: 'autoSolve', nextButtonText: 'Следующая страница' }
@@ -2937,17 +2937,31 @@ test('Round-5 #2: silent late manual assignment (input1.value = MANUAL_X at 300m
     const mock = createMockStorage({ [SettingsFacade.STORAGE_KEY]: initial });
     const dom = new JSDOM(`<!doctype html><body><div class="que">
         <input id="t1" type="text" value=""><input id="t2" type="text" value="">
+        <select id="s1"><option value="">--</option><option value="k1" selected>Keep1</option><option value="k2">Other2</option></select>
     </div><input type="submit" value="Следующая страница"></body>`, {
         runScripts: 'outside-only',
         url: 'https://moodle.example.edu/mod/quiz/attempt.php?attempt=94&page=2'
     });
     const w = dom.window;
     let nextClicks = 0;
+    const preWinCap = [];
+    const preDocCap = [];
+    const postWinCap = [];
     const pageEventLog = [];
+    const t1 = w.document.getElementById('t1');
+    const t2 = w.document.getElementById('t2');
+    const s1 = w.document.getElementById('s1');
+
+    // Register window capture AND document capture BEFORE loading content_logic.js!
+    for (const type of ['input', 'change']) {
+        w.addEventListener(type, (e) => preWinCap.push(`${e.target.id}:${type}(${e.target.value})`), true);
+        w.document.addEventListener(type, (e) => preDocCap.push(`${e.target.id}:${type}(${e.target.value})`), true);
+    }
     w.document.querySelector('input[type="submit"]').addEventListener('click', () => { nextClicks += 1; });
-    w.document.getElementById('t1').addEventListener('input', (e) => pageEventLog.push(`t1:input(${e.target.value})`));
-    w.document.getElementById('t1').addEventListener('change', (e) => pageEventLog.push(`t1:change(${e.target.value})`));
-    w.document.getElementById('t2').addEventListener('input', (e) => pageEventLog.push(`t2:input(${e.target.value})`));
+    t1.addEventListener('input', (e) => pageEventLog.push(`t1:input(${e.target.value})`));
+    t1.addEventListener('change', (e) => pageEventLog.push(`t1:change(${e.target.value})`));
+    t2.addEventListener('input', (e) => pageEventLog.push(`t2:input(${e.target.value})`));
+    t2.addEventListener('change', (e) => pageEventLog.push(`t2:change(${e.target.value})`));
 
     const api = { items: [], apply() { this.items.forEach((fn) => fn()); return this.items.length; } };
     w.ParamExtMoodleAutoInsert = api;
@@ -2967,37 +2981,53 @@ test('Round-5 #2: silent late manual assignment (input1.value = MANUAL_X at 300m
     };
 
     try {
-        // 1. Load content_logic.js while BOTH fields are empty!
+        // 1. Load content_logic.js while BOTH text fields are empty (select s1 starts at Keep1)
         w.eval(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'));
         w.eval(fs.readFileSync(path.join(REPO, 'js/platform_settings.js'), 'utf8'));
         w.eval(fs.readFileSync(path.join(REPO, 'js/content_logic.js'), 'utf8'));
 
-        // 2. After 300ms, assign MANUAL_X directly WITHOUT input/change events, then push A (0ms) and B (+380ms)
+        // Also register window capture AFTER loading content_logic.js (exact Astra reproducer!)
+        for (const type of ['input', 'change']) {
+            w.addEventListener(type, (e) => postWinCap.push(`${e.target.id}:${type}(${e.target.value})`), true);
+        }
+
+        // 2. After 300ms, assign MANUAL_X directly WITHOUT input/change events, then push A (+select overwrite) at 0ms and B at +380ms
         await new Promise((r) => setTimeout(r, 300));
-        w.document.getElementById('t1').value = 'MANUAL_X';
+        t1.value = 'MANUAL_X';
         api.items.push(() => {
-            const el = w.document.getElementById('t1');
-            el.value = 'A';
-            el.dispatchEvent(new w.Event('input', { bubbles: true }));
-            el.dispatchEvent(new w.Event('change', { bubbles: true }));
+            t1.value = 'A';
+            t1.dispatchEvent(new w.Event('input', { bubbles: true }));
+            t1.dispatchEvent(new w.Event('change', { bubbles: true }));
+            s1.options[2].selected = true;
+            s1.selectedIndex = 2;
+            s1.dispatchEvent(new w.Event('change', { bubbles: true }));
         });
 
         await new Promise((r) => setTimeout(r, 380));
-        assert.equal(w.document.getElementById('t1').value, 'MANUAL_X', 'silent late MANUAL_X must survive item A');
+        assert.equal(t1.value, 'MANUAL_X', 'silent late MANUAL_X must survive item A');
+        assert.equal(s1.selectedIndex, 1, 'protected select must retain index 1');
+        assert.equal(Object.prototype.hasOwnProperty.call(t1, 'value'), false, 'temporary own value descriptor must be cleaned up in finally');
+        assert.equal(Object.prototype.hasOwnProperty.call(t1, 'dispatchEvent'), false, 'temporary own dispatchEvent descriptor must be cleaned up in finally');
+        assert.equal(Object.prototype.hasOwnProperty.call(s1.options[2], 'selected'), false, 'temporary own option.selected descriptor must be cleaned up in finally');
+
         api.items.push(() => {
-            const el = w.document.getElementById('t2');
-            el.value = 'B';
-            el.dispatchEvent(new w.Event('input', { bubbles: true }));
+            t2.value = 'B';
+            t2.dispatchEvent(new w.Event('input', { bubbles: true }));
+            t2.dispatchEvent(new w.Event('change', { bubbles: true }));
         });
 
         await new Promise((r) => setTimeout(r, 4050));
         assert.deepEqual(
-            [w.document.getElementById('t1').value, w.document.getElementById('t2').value],
+            [t1.value, t2.value],
             ['MANUAL_X', 'B'],
             'final values must be ["MANUAL_X", "B"]'
         );
-        assert.equal(pageEventLog.some((e) => e.includes('t1:input(A)') || e.includes('t1:change(A)')), false, 'spurious input(A)/change(A) on protected t1 must be suppressed before page listeners');
-        assert.ok(pageEventLog.includes('t2:input(B)'), 'unprotected t2 still dispatches input(B) normally');
+        // Strictly ZERO events on protected t1 or s1 across EVERY listener phase (pre/post window capture, early doc capture, target)!
+        for (const [label, log] of [['preWinCap', preWinCap], ['preDocCap', preDocCap], ['postWinCap', postWinCap], ['target', pageEventLog]]) {
+            assert.equal(log.some((e) => e.startsWith('t1:') || e.startsWith('s1:')), false, `${label} must see ZERO events on protected t1/s1, got: ${JSON.stringify(log)}`);
+            assert.ok(log.includes('t2:input(B)'), `${label} must receive t2:input(B)`);
+            assert.ok(log.includes('t2:change(B)'), `${label} must receive t2:change(B)`);
+        }
         assert.equal(nextClicks, 1, 'exactly 1 transition');
     } finally {
         dom.window.close();

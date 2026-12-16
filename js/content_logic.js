@@ -657,9 +657,99 @@
     }
 
     /**
+     * P1-5: Temporarily lock protected manual control instances (NEVER global prototypes!)
+     * during synchronous invocation of an opaque legacy queue callback so neither value
+     * mutations nor synthetic input/change events can ever reach window/document capture
+     * listeners on protected controls. Original own descriptors are guaranteed to be
+     * restored by the returned cleanup function inside `finally`.
+     */
+    function lockProtectedControlsForSyncCall() {
+        const cleanups = [];
+        const defineOwnGuarded = (target, prop, descriptor) => {
+            if (!target) return;
+            const hadOwn = Object.prototype.hasOwnProperty.call(target, prop);
+            const prevDesc = hadOwn ? Object.getOwnPropertyDescriptor(target, prop) : null;
+            try {
+                Object.defineProperty(target, prop, Object.assign({ configurable: true }, descriptor));
+                cleanups.push(() => {
+                    try {
+                        if (hadOwn && prevDesc) {
+                            Object.defineProperty(target, prop, prevDesc);
+                        } else {
+                            delete target[prop];
+                        }
+                    } catch (_) {}
+                });
+            } catch (_) {}
+        };
+
+        for (const [el, entry] of protectedControls.entries()) {
+            if (!el || !el.isConnected) continue;
+            defineOwnGuarded(el, 'dispatchEvent', { value: () => false, writable: true });
+            defineOwnGuarded(el, 'click', { value: () => {}, writable: true });
+            if (entry.kind === 'checkbox') {
+                const lockedChecked = Boolean(entry.checked);
+                defineOwnGuarded(el, 'checked', {
+                    get: () => lockedChecked,
+                    set: () => {}
+                });
+            } else if (entry.kind === 'select') {
+                const lockedIdx = entry.selectedIndex;
+                const lockedVal = entry.value;
+                defineOwnGuarded(el, 'selectedIndex', {
+                    get: () => lockedIdx,
+                    set: () => {}
+                });
+                defineOwnGuarded(el, 'value', {
+                    get: () => lockedVal,
+                    set: () => {}
+                });
+                if (el.options && el.options.length) {
+                    Array.from(el.options).forEach((opt) => {
+                        const lockedSelected = Boolean(opt.selected);
+                        defineOwnGuarded(opt, 'selected', {
+                            get: () => lockedSelected,
+                            set: () => {}
+                        });
+                    });
+                }
+            } else {
+                const lockedVal = entry.value;
+                defineOwnGuarded(el, 'value', {
+                    get: () => lockedVal,
+                    set: () => {}
+                });
+            }
+        }
+
+        for (const [q, byGroup] of protectedRadioGroups.entries()) {
+            if (!q || !q.isConnected) continue;
+            for (const [, stateMap] of byGroup.entries()) {
+                for (const [radio, checked] of stateMap.entries()) {
+                    if (!radio || !radio.isConnected) continue;
+                    const lockedChecked = Boolean(checked);
+                    defineOwnGuarded(radio, 'dispatchEvent', { value: () => false, writable: true });
+                    defineOwnGuarded(radio, 'click', { value: () => {}, writable: true });
+                    defineOwnGuarded(radio, 'checked', {
+                        get: () => lockedChecked,
+                        set: () => {}
+                    });
+                }
+            }
+        }
+
+        return () => {
+            for (let i = cleanups.length - 1; i >= 0; i -= 1) {
+                cleanups[i]();
+            }
+        };
+    }
+
+    /**
      * P1-5: Apply only newly-arrived items from window.ParamExtMoodleAutoInsert.items,
-     * syncing external/silent manual changes immediately before EACH item, suppressing
-     * spurious events on protected controls, and never treating auto-filled controls as manual.
+     * syncing external/silent manual changes immediately before EACH item, locking
+     * protected control instances for the synchronous callback duration, and never
+     * treating auto-filled controls as manual.
      */
     function applyPendingQueuedAnswersForAutoSolve() {
         if (!settings.enabled) {
@@ -680,6 +770,7 @@
                 syncExternalControlChanges();
                 appliedQueueItems.add(item);
                 const beforeStates = captureUnprotectedControlStates();
+                const unlockProtected = lockProtectedControlsForSyncCall();
                 isApplyingQueueItem = true;
                 try {
                     item();
@@ -687,6 +778,7 @@
                 } catch (error) {
                     console.error(error);
                 } finally {
+                    unlockProtected();
                     isApplyingQueueItem = false;
                 }
                 restoreProtectedControls();
@@ -698,11 +790,13 @@
         if (typeof api.apply === 'function' && !appliedFallbackWithoutItems) {
             syncExternalControlChanges();
             const beforeStates = captureUnprotectedControlStates();
+            const unlockProtected = lockProtectedControlsForSyncCall();
             isApplyingQueueItem = true;
             let count = 0;
             try {
                 count = applyQueuedAnswers();
             } finally {
+                unlockProtected();
                 isApplyingQueueItem = false;
             }
             restoreProtectedControls();
