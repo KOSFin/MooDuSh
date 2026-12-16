@@ -76,7 +76,7 @@ function mountOpenEduHarness(html, options = {}) {
     };
     w.chrome = {
         runtime: {
-            getManifest: () => ({ version: '3.3.0' }),
+            getManifest: () => ({ version: '3.3.1' }),
             onMessage: { addListener() {} },
             sendMessage: async () => ({ ok: true, status: 200, json: {} })
         },
@@ -171,7 +171,7 @@ async function mountPopupHarness(initialSettings, options = {}) {
     w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
     w.chrome = {
         runtime: {
-            getManifest: () => ({ version: '3.3.0' }),
+            getManifest: () => ({ version: '3.3.1' }),
             sendMessage: (_msg, cb) => cb?.({ ok: true }),
             onMessage: { addListener() {} },
             lastError: null
