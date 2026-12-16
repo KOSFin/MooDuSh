@@ -1,5 +1,47 @@
 (function (root) {
     const seen = new Set(), queues = new Map(), cooldown = new Map(), inFlight = new Set(), attempts = new WeakMap();
+    const entryEpochs = new WeakMap(), scheduledTimers = new Map();
+    let connectionEpoch = 0;
+
+    function clearScheduledTimer(endpoint) {
+        const timerId = scheduledTimers.get(endpoint);
+        if (timerId !== undefined) {
+            try { root.clearTimeout?.(timerId); } catch (_) { clearTimeout(timerId); }
+            scheduledTimers.delete(endpoint);
+        }
+    }
+
+    function scheduleFlush(endpoint, config, delayMs, epoch) {
+        clearScheduledTimer(endpoint);
+        const timerId = (root.setTimeout || setTimeout)(() => {
+            scheduledTimers.delete(endpoint);
+            if (epoch !== connectionEpoch) return;
+            void flush(endpoint, config);
+        }, delayMs);
+        scheduledTimers.set(endpoint, timerId);
+    }
+
+    function resetConnection() {
+        connectionEpoch += 1;
+        for (const endpoint of Array.from(scheduledTimers.keys())) {
+            clearScheduledTimer(endpoint);
+        }
+        queues.clear();
+        cooldown.clear();
+        inFlight.clear();
+        seen.clear();
+    }
+
+    function isCaptureAllowed() {
+        if (typeof root.ParamExtOpeneduTelemetryAllowed === 'function') {
+            try {
+                return Boolean(root.ParamExtOpeneduTelemetryAllowed());
+            } catch (_) {
+                return false;
+            }
+        }
+        return true;
+    }
     const scrub = value => String(value || '').replace(/[\w.+-]+@[\w.-]+\.[a-z]+/gi, '[email]').replace(/\+?\d[\d ()-]{8,}\d/g, '[number]').replace(/[a-f0-9]{16,}|\d{6,}/gi, '[id]').replace(/(?:token|csrf|session|bearer)[^\s]*/gi, '[secret]').slice(0, 120);
     const OPENEDU_ALLOWED_HOST_RE = /^(?:(?:[a-z0-9-]+\.)*openedu\.ru|(?:[a-z0-9-]+\.)+edx\.org)$/i;
     const SAFE_LOCATOR_PART_RE = /^[a-z0-9][a-z0-9._-]{0,39}$/i;
@@ -128,19 +170,24 @@
         return { ...payload, structureHash: (hash >>> 0).toString(16) };
     }
     async function flush(endpoint, config) {
-        if (inFlight.has(endpoint)) return;
+        if (inFlight.has(endpoint) || !isCaptureAllowed()) return;
+        const epoch = connectionEpoch;
         const entries = queues.get(endpoint);
         const flag = endpoint === 'unknown-tasks' ? 'unknownCaptureEnabled' : 'applyTelemetryEnabled';
         if (root.ParamExtOpeneduRules?.get().flags[flag] === false || !entries?.length || Date.now() < (cooldown.get(endpoint) || 0)) return;
-        const batch = entries.filter(entry => (attempts.get(entry) || 0) < 2);
+        const batch = entries.filter(entry => (entryEpochs.get(entry) ?? epoch) === epoch && (attempts.get(entry) || 0) < 2);
         if (!batch.length) return;
         inFlight.add(endpoint);
         let acknowledged = false;
+        let responseStatus = 0;
         try {
             const response = await root.ParamExtOpeneduRules.request({ url: config.apiBaseUrl.replace(/\/$/, '') + '/v2/openedu/' + endpoint, method: 'POST', headers: { 'Content-Type': 'application/json', ...(config.apiToken ? { Authorization: 'Bearer ' + config.apiToken } : {}) }, body: JSON.stringify({ [endpoint === 'unknown-tasks' ? 'items' : 'events']: batch }) });
-            acknowledged = response.status >= 200 && response.status < 300 || response.status >= 400 && response.status < 500 && response.status !== 429;
-            if ([401, 429].includes(response.status)) cooldown.set(endpoint, Date.now() + (response.status === 401 ? 300000 : 60000));
+            if (epoch !== connectionEpoch) return;
+            responseStatus = Number(response?.status || 0);
+            acknowledged = responseStatus >= 200 && responseStatus < 300 || responseStatus >= 400 && responseStatus < 500 && responseStatus !== 429;
+            if ([401, 429].includes(responseStatus)) cooldown.set(endpoint, Date.now() + (responseStatus === 401 ? 300000 : 60000));
         } catch (_) {} finally { inFlight.delete(endpoint); }
+        if (epoch !== connectionEpoch) return;
         if (acknowledged) for (const entry of batch) if (entry.structureHash) {
             seen.add(entry.structureHash);
             try { root.sessionStorage?.setItem('moodush-unknown-' + entry.structureHash, '1'); } catch (_) {}
@@ -153,14 +200,17 @@
             return true;
         });
         queues.set(endpoint, remaining);
-        if (!acknowledged && batch.some(entry => attempts.get(entry) < 2)) setTimeout(() => void flush(endpoint, config), 300000);
+        if (!acknowledged && batch.some(entry => attempts.get(entry) < 2)) scheduleFlush(endpoint, config, 300000, epoch);
     }
 
     function enqueue(endpoint, entry, config) {
+        if (!isCaptureAllowed()) return;
         const flag = endpoint === 'unknown-tasks' ? 'unknownCaptureEnabled' : 'applyTelemetryEnabled';
         if (!config?.apiBaseUrl || root.ParamExtOpeneduRules?.get().flags[flag] === false || Date.now() < (cooldown.get(endpoint) || 0)) return;
+        const epoch = connectionEpoch;
+        if (entry && typeof entry === 'object') entryEpochs.set(entry, epoch);
         if (!queues.has(endpoint)) queues.set(endpoint, []);
-        if (!queues.get(endpoint).length) setTimeout(() => void flush(endpoint, config), 1000);
+        if (!queues.get(endpoint).length) scheduleFlush(endpoint, config, 1000, epoch);
         if (queues.get(endpoint).length < 20) queues.get(endpoint).push(entry);
     }
     function capture(el, reason, config) {
@@ -361,5 +411,5 @@
             }
         }
     }
-    root.ParamExtOpeneduUnknownCapture = { buildSanitizedDomSnapshot, capture, inspectParsed, enqueue, flush };
+    root.ParamExtOpeneduUnknownCapture = { buildSanitizedDomSnapshot, capture, inspectParsed, enqueue, flush, resetConnection, getConnectionEpoch: () => connectionEpoch };
 })(globalThis);

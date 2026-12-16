@@ -333,10 +333,18 @@ test('Apply All Verified button and Popover "Показать все N вари�
     });
 
     try {
+        // When q-1 already has an existing user answer, Apply All skips it to avoid overwriting manual input
         ui.setQuestions(sampleQuestions());
         const sr = ui.getShadowRoot();
-
         const applyAllBtn = sr.querySelector('[data-testid="apply-all-btn"]');
+        assert.equal(applyAllBtn.disabled, true);
+        assert.ok(applyAllBtn.textContent.includes('(0)'));
+
+        // When q-1 is unanswered, Apply All enables with (1) and applies q-1
+        const freshQuestions = sampleQuestions();
+        freshQuestions[0].hasExistingValue = false;
+        ui.setQuestions(freshQuestions);
+
         assert.equal(applyAllBtn.disabled, false);
         assert.ok(applyAllBtn.textContent.includes('(1)'));
         applyAllBtn.click();

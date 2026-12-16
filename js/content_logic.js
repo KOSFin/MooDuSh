@@ -3,27 +3,77 @@
         window.ParamExtTelemetry.installGlobalHandlers('moodle-content');
     }
 
+    const TAB_AUTOSOLVE_KEY = 'moodush_moodle_autosolve_attempt';
     let autoSolveTimer = null;
+    let disabledHideObserver = null;
+    let tabAutoSolving = false;
+    let userHiddenWands = false;
+    let lastAppliedEnabled = null;
     let settings = {
         enabled: true,
         mode: 'wand',
-        wandHotkey: 'Escape',
+        wandHotkey: 'Alt+KeyS',
         insertHotkey: 'Alt+KeyA',
         autoInsertOnLoad: true,
         nextButtonText: 'Следующая страница',
-        autoSolving: false
+        hideWidgetByDefault: false
     };
+
+    function getMoodleAttemptKey() {
+        try {
+            const params = new URLSearchParams(location.search || '');
+            const attempt = params.get('attempt') || params.get('cmid') || '';
+            return location.origin + location.pathname + (attempt ? ('#' + attempt) : '');
+        } catch (_) {
+            return String(location.pathname || 'moodle');
+        }
+    }
+
+    function loadTabAutoSolving() {
+        try {
+            const raw = sessionStorage.getItem(TAB_AUTOSOLVE_KEY);
+            if (!raw) return false;
+            const parsed = JSON.parse(raw);
+            return Boolean(parsed && parsed.active === true && parsed.attemptKey === getMoodleAttemptKey());
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function saveTabAutoSolving(active) {
+        tabAutoSolving = Boolean(active);
+        try {
+            if (tabAutoSolving) {
+                sessionStorage.setItem(TAB_AUTOSOLVE_KEY, JSON.stringify({
+                    active: true,
+                    attemptKey: getMoodleAttemptKey()
+                }));
+            } else {
+                sessionStorage.removeItem(TAB_AUTOSOLVE_KEY);
+            }
+        } catch (_) {
+            // Ignore sessionStorage restrictions.
+        }
+    }
+
+    function normalizeToggleHotkey(raw, fallback) {
+        const val = typeof raw === 'string' ? raw.trim() : '';
+        if (!val || val.toLowerCase() === 'escape' || val.toLowerCase() === 'esc') {
+            return fallback;
+        }
+        return val;
+    }
 
     function extractMoodleSettings(merged) {
         if (merged && merged.moodle) {
             return {
                 enabled: merged.platforms?.moodle?.enabled !== false,
                 mode: merged.moodle.mode || settings.mode,
-                wandHotkey: merged.moodle.wandHotkey || settings.wandHotkey,
+                wandHotkey: normalizeToggleHotkey(merged.moodle.wandHotkey, settings.wandHotkey),
                 insertHotkey: merged.moodle.insertHotkey || settings.insertHotkey,
                 autoInsertOnLoad: merged.moodle.autoInsertOnLoad !== false,
                 nextButtonText: merged.moodle.nextButtonText || settings.nextButtonText,
-                autoSolving: Boolean(merged.moodle.autoSolving)
+                hideWidgetByDefault: Boolean(merged.moodle.hideWidgetByDefault)
             };
         }
         return settings;
@@ -42,11 +92,11 @@
                 settings = {
                     enabled: data.paramExtSettings.moodleEnabled !== false,
                     mode: data.paramExtSettings.mode || settings.mode,
-                    wandHotkey: data.paramExtSettings.wandKey || settings.wandHotkey,
+                    wandHotkey: normalizeToggleHotkey(data.paramExtSettings.wandKey, settings.wandHotkey),
                     insertHotkey: data.paramExtSettings.insertKey || settings.insertHotkey,
                     autoInsertOnLoad: data.paramExtSettings.autoInsertOnLoad !== false,
                     nextButtonText: data.paramExtSettings.nextBtnText || settings.nextButtonText,
-                    autoSolving: Boolean(data.paramExtSettings.autoSolving)
+                    hideWidgetByDefault: Boolean(data.paramExtSettings.hideWidgetByDefault)
                 };
             }
         } catch (_) {
@@ -56,6 +106,7 @@
 
     function getAllShadowRoots(node) {
         const rootNode = node || document.body;
+        if (!rootNode) return [];
         const shadowRoots = [];
         const walker = document.createTreeWalker(rootNode, NodeFilter.SHOW_ELEMENT);
         while (walker.nextNode()) {
@@ -71,29 +122,65 @@
 
     function getMagicButtons() {
         const buttons = [];
+        const seen = new Set();
         const registered = window.ParamExtMoodleShadowRoots || new Set();
-        for (const root of registered) if (!root.host.isConnected) registered.delete(root);
+        for (const root of registered) if (!root.host || !root.host.isConnected) registered.delete(root);
         const roots = [...getAllShadowRoots(), ...registered];
         roots.forEach((root) => {
-            const button = root.querySelector('.icon.magic');
-            if (button) {
+            const found = root.querySelectorAll ? root.querySelectorAll('.icon.magic') : [];
+            found.forEach((button) => {
+                if (button && !seen.has(button)) {
+                    seen.add(button);
+                    buttons.push(button);
+                }
+            });
+        });
+        document.querySelectorAll('.icon.magic').forEach((button) => {
+            if (button && !seen.has(button)) {
+                seen.add(button);
                 buttons.push(button);
             }
         });
         return buttons;
     }
 
-    function setWandsVisible(visible) {
-        window.MoodushStickUI?.getRegistry().setAllHidden(!visible);
+    function setWandsVisible(visible, options) {
+        const show = Boolean(visible);
+        if (options && options.fromUser) {
+            userHiddenWands = !show;
+        }
+        window.MoodushStickUI?.getRegistry?.().setAllHidden(!show);
         getMagicButtons().forEach((button) => {
-            button.style.display = visible ? '' : 'none';
+            button.style.display = show ? '' : 'none';
         });
     }
 
     function toggleWands() {
         const buttons = getMagicButtons();
-        const hasHidden = buttons.some((button) => button.style.display === 'none');
-        setWandsVisible(hasHidden);
+        const hasHidden = userHiddenWands || buttons.some((button) => button.style.display === 'none');
+        setWandsVisible(hasHidden, { fromUser: true });
+    }
+
+    function ensureDisabledHideObserver() {
+        if (disabledHideObserver || typeof MutationObserver !== 'function' || !document.documentElement) {
+            return;
+        }
+        disabledHideObserver = new MutationObserver(() => {
+            if (!settings.enabled) {
+                setWandsVisible(false, { fromUser: false });
+            }
+        });
+        disabledHideObserver.observe(document.documentElement, {
+            childList: true,
+            subtree: true
+        });
+    }
+
+    function stopDisabledHideObserver() {
+        if (disabledHideObserver) {
+            try { disabledHideObserver.disconnect(); } catch (_) {}
+            disabledHideObserver = null;
+        }
     }
 
     function clickNextButton() {
@@ -121,6 +208,9 @@
     }
 
     function applyQueuedAnswers() {
+        if (!settings.enabled) {
+            return 0;
+        }
         const api = window.ParamExtMoodleAutoInsert;
         if (!api || typeof api.apply !== 'function') {
             return 0;
@@ -153,17 +243,34 @@
         autoSolveTimer = null;
 
         if (!settings.enabled) {
-            setWandsVisible(false);
+            saveTabAutoSolving(false);
+            setWandsVisible(false, { fromUser: false });
+            ensureDisabledHideObserver();
+            lastAppliedEnabled = false;
             return;
         }
 
-        if (settings.mode === 'wand') {
-            setWandsVisible(true);
+        stopDisabledHideObserver();
+
+        // P1-10: Do not unhide wands on unrelated setting changes (e.g. theme switch)
+        // when the user explicitly hid them with Esc or toggle hotkey.
+        if (lastAppliedEnabled === null) {
+            userHiddenWands = Boolean(settings.hideWidgetByDefault);
+            setWandsVisible(!userHiddenWands, { fromUser: false });
+        } else if (lastAppliedEnabled === false) {
+            if (!userHiddenWands) {
+                setWandsVisible(true, { fromUser: false });
+            }
+        }
+        lastAppliedEnabled = true;
+
+        if (settings.mode !== 'autoSolve' && tabAutoSolving) {
+            saveTabAutoSolving(false);
         }
 
-        if (settings.mode === 'autoSolve' && settings.autoSolving) {
+        if (settings.mode === 'autoSolve' && tabAutoSolving) {
             autoSolveTimer = setTimeout(() => {
-                if (settings.enabled && settings.autoSolving && settings.mode === 'autoSolve' && hasAnsweredDataOnPage()) {
+                if (settings.enabled && tabAutoSolving && settings.mode === 'autoSolve' && hasAnsweredDataOnPage()) {
                     clickNextButton();
                 }
             }, 3500);
@@ -177,14 +284,21 @@
 
         if (message.type === 'MOODUSH_PING_TAB') {
             if (typeof sendResponse === 'function') {
-                sendResponse({ platform: 'moodle', host: location.host, enabled: settings.enabled });
+                sendResponse({
+                    platform: 'moodle',
+                    host: location.host,
+                    enabled: settings.enabled,
+                    canShow: settings.enabled,
+                    hidden: Boolean(userHiddenWands),
+                    autoSolving: Boolean(tabAutoSolving && settings.enabled && settings.mode === 'autoSolve')
+                });
             }
             return;
         }
 
         if (message.type === 'MOODUSH_SHOW_STICK') {
             if (settings.enabled) {
-                setWandsVisible(true);
+                setWandsVisible(true, { fromUser: true });
             }
             if (typeof sendResponse === 'function') {
                 sendResponse({ ok: settings.enabled });
@@ -199,30 +313,34 @@
                 settings = {
                     enabled: message.settings.moodleEnabled !== false,
                     mode: message.settings.mode || settings.mode,
-                    wandHotkey: message.settings.wandKey || settings.wandHotkey,
+                    wandHotkey: normalizeToggleHotkey(message.settings.wandKey, settings.wandHotkey),
                     insertHotkey: message.settings.insertKey || settings.insertHotkey,
                     autoInsertOnLoad: message.settings.autoInsertOnLoad !== false,
                     nextButtonText: message.settings.nextBtnText || settings.nextButtonText,
-                    autoSolving: Boolean(message.settings.autoSolving)
+                    hideWidgetByDefault: Boolean(message.settings.hideWidgetByDefault)
                 };
             }
             applySettings();
+            return;
         }
 
         if (message.type === 'START_AUTO_SOLVE') {
-            if (!settings.enabled) {
+            if (!settings.enabled || settings.mode !== 'autoSolve') {
+                if (typeof sendResponse === 'function') sendResponse({ ok: false });
                 return;
             }
-            settings.autoSolving = true;
-            if (settings.mode === 'autoSolve') {
-                window.location.reload();
-            }
+            saveTabAutoSolving(true);
+            applyQueuedAnswers();
+            applySettings();
+            if (typeof sendResponse === 'function') sendResponse({ ok: true, autoSolving: true });
+            return;
         }
 
         if (message.type === 'STOP_AUTO_SOLVE') {
-            settings.autoSolving = false;
+            saveTabAutoSolving(false);
             clearTimeout(autoSolveTimer);
             autoSolveTimer = null;
+            if (typeof sendResponse === 'function') sendResponse({ ok: true, autoSolving: false });
         }
     });
 
@@ -244,7 +362,17 @@
         if (!settings.enabled) {
             return;
         }
+        if (event.repeat || event.isComposing) {
+            return;
+        }
         if (event.composedPath().some(node => node?.matches?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])'))) return;
+
+        // P1-10: Escape is strictly idempotent hide — never re-opens, never cancels native modals/dialogs.
+        if (event.key === 'Escape' || event.code === 'Escape') {
+            setWandsVisible(false, { fromUser: true });
+            return;
+        }
+
         if (window.ParamExtSettings) {
             if (window.ParamExtSettings.hotkeyMatches(event, settings.insertHotkey)) {
                 event.preventDefault();
@@ -252,6 +380,7 @@
                 return;
             }
             if (window.ParamExtSettings.hotkeyMatches(event, settings.wandHotkey)) {
+                event.preventDefault();
                 toggleWands();
             }
             return;
@@ -264,17 +393,19 @@
         }
 
         if (event.code === settings.wandHotkey || event.key === settings.wandHotkey) {
+            event.preventDefault();
             toggleWands();
         }
     });
 
     await loadSettings();
+    tabAutoSolving = settings.enabled && settings.mode === 'autoSolve' && loadTabAutoSolving();
 
     if (settings.enabled && window.ParamExtTelemetry) {
         window.ParamExtTelemetry.push('system_state', {
             platform: 'moodle',
             mode: settings.mode,
-            autoSolving: settings.autoSolving,
+            autoSolving: tabAutoSolving,
             autoInsertOnLoad: settings.autoInsertOnLoad,
             host: location.host
         }, 'moodle-content');

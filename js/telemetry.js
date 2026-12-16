@@ -3,11 +3,13 @@
     const RECOVERY_FLAG_KEY = '__moodush_context_recovery_ts';
     const AUTH_BLOCK_MS = 120000;
     const ERROR_BLOCK_MS = 15000;
-    const installedHandlerScopes = new Set();
     const queue = [];
+    let handlersInstalled = false;
+    let activeHandlerScope = 'bootstrap';
     let flushInFlight = false;
     let blockedUntil = 0;
     let rejectedToken = null;
+    let cachedSettings = null;
 
     function safeGetExtensionVersion() {
         try {
@@ -43,9 +45,6 @@
 
     function recoverInvalidContext(scope, source) {
         try {
-            // Inside an iframe, skip reload — the top-level frame handles its own recovery.
-            // Reloading only the iframe while the outer React page stays alive causes
-            // state inconsistency and a potential double-reload cascade.
             if (window !== window.top) {
                 return;
             }
@@ -76,10 +75,12 @@
 
     async function getSettingsSafe() {
         try {
-            if (!global.ParamExtSettings) {
+            if (!global.ParamExtSettings || typeof global.ParamExtSettings.getSettings !== 'function') {
                 return null;
             }
-            return await global.ParamExtSettings.getSettings();
+            const loaded = await global.ParamExtSettings.getSettings();
+            cachedSettings = loaded || null;
+            return cachedSettings;
         } catch (_) {
             return null;
         }
@@ -103,6 +104,58 @@
         }
 
         return headers;
+    }
+
+    function getPlatformFromScope(scope) {
+        if (typeof scope === 'string') {
+            const lower = scope.toLowerCase();
+            if (lower.includes('moodle')) {
+                return 'moodle';
+            }
+            if (lower.includes('openedu')) {
+                return 'openedu';
+            }
+        }
+        return 'unknown';
+    }
+
+    function isTelemetryAllowed(settings, platform) {
+        if (!settings || typeof settings !== 'object') {
+            return true;
+        }
+        if (settings.onboarding && settings.onboarding.allowTechnicalDataCollection === false) {
+            return false;
+        }
+        const platforms = settings.platforms;
+        if (platforms && typeof platforms === 'object') {
+            if (platform === 'openedu') {
+                return platforms.openedu?.enabled !== false;
+            }
+            if (platform === 'moodle') {
+                return platforms.moodle?.enabled !== false;
+            }
+            // For 'unknown' (e.g. bootstrap before platform scope is attached), allow only if
+            // at least one platform is enabled.
+            const openeduOn = platforms.openedu?.enabled !== false;
+            const moodleOn = platforms.moodle?.enabled !== false;
+            return openeduOn || moodleOn;
+        }
+        return true;
+    }
+
+    function pickBackendConfig(settings, platform) {
+        const backendPlatform = platform === 'moodle' ? 'moodle' : 'openedu';
+
+        if (global.ParamExtSettings && typeof global.ParamExtSettings.getBackendByPlatform === 'function') {
+            return global.ParamExtSettings.getBackendByPlatform(settings, backendPlatform);
+        }
+
+        const backend = settings?.backend || {};
+        if (backend.moodle || backend.openedu) {
+            return backendPlatform === 'moodle' ? (backend.moodle || {}) : (backend.openedu || {});
+        }
+
+        return backend;
     }
 
     function getClientMeta(scope) {
@@ -166,36 +219,17 @@
         });
     }
 
-    function getPlatformFromScope(scope) {
-        if (typeof scope === 'string') {
-            const lower = scope.toLowerCase();
-            if (lower.includes('moodle')) {
-                return 'moodle';
-            }
-            if (lower.includes('openedu')) {
-                return 'openedu';
+    function pruneDisallowedFromQueue(settings) {
+        for (let i = queue.length - 1; i >= 0; i -= 1) {
+            const entry = queue[i];
+            const platform = entry?.client?.platform || getPlatformFromScope(entry?.system?.scope);
+            if (!isTelemetryAllowed(settings, platform)) {
+                queue.splice(i, 1);
             }
         }
-        return 'unknown';
     }
 
-    function pickBackendConfig(settings, scope) {
-        const platform = getPlatformFromScope(scope);
-        const backendPlatform = platform === 'moodle' ? 'moodle' : 'openedu';
-
-        if (global.ParamExtSettings && typeof global.ParamExtSettings.getBackendByPlatform === 'function') {
-            return global.ParamExtSettings.getBackendByPlatform(settings, backendPlatform);
-        }
-
-        const backend = settings?.backend || {};
-        if (backend.moodle || backend.openedu) {
-            return backendPlatform === 'moodle' ? (backend.moodle || {}) : (backend.openedu || {});
-        }
-
-        return backend;
-    }
-
-    async function flushQueue(scope) {
+    async function flushQueue() {
         if (queue.length === 0) {
             return;
         }
@@ -212,16 +246,14 @@
 
         try {
             const settings = await getSettingsSafe();
-            const backendConfig = pickBackendConfig(settings, scope);
-            const baseUrl = normalizeBaseUrl(backendConfig?.apiBaseUrl);
-            if (!baseUrl) {
+            if (!settings) {
                 return;
             }
 
-            const token = backendConfig?.apiToken || '';
-            if (!token || token === rejectedToken) return;
-            if (rejectedToken !== null) { rejectedToken = null; blockedUntil = 0; }
-            const timeoutMs = Number(backendConfig?.requestTimeoutMs || 4000);
+            pruneDisallowedFromQueue(settings);
+            if (queue.length === 0) {
+                return;
+            }
 
             while (queue.length > 0) {
                 const packet = queue[0];
@@ -229,6 +261,34 @@
                     queue.shift();
                     continue;
                 }
+
+                const packetPlatform = packet?.client?.platform || getPlatformFromScope(packet?.system?.scope);
+                if (!isTelemetryAllowed(settings, packetPlatform)) {
+                    queue.shift();
+                    continue;
+                }
+
+                const backendConfig = pickBackendConfig(settings, packetPlatform);
+                const baseUrl = normalizeBaseUrl(backendConfig?.apiBaseUrl);
+                if (!baseUrl) {
+                    queue.shift();
+                    continue;
+                }
+
+                const token = backendConfig?.apiToken || '';
+                if (!token) {
+                    queue.shift();
+                    continue;
+                }
+                if (token === rejectedToken) {
+                    queue.shift();
+                    continue;
+                }
+                if (rejectedToken !== null) {
+                    rejectedToken = null;
+                    blockedUntil = 0;
+                }
+                const timeoutMs = Number(backendConfig?.requestTimeoutMs || 4000);
 
                 const controller = new AbortController();
                 const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -298,12 +358,18 @@
     }
 
     function push(kind, payload, scope) {
+        const effectiveScope = scope || activeHandlerScope || 'global';
+        const platform = getPlatformFromScope(effectiveScope);
+        if (cachedSettings && !isTelemetryAllowed(cachedSettings, platform)) {
+            return false;
+        }
+
         const kindText = String(kind || '').toLowerCase();
         const packet = {
             kind,
             payload,
-            system: buildSystemInfo(scope),
-            client: getClientMeta(scope),
+            system: buildSystemInfo(effectiveScope),
+            client: getClientMeta(effectiveScope),
             severity: kindText.includes('warning')
                 ? 'warning'
                 : ((kindText.includes('error') || kindText.includes('rejection') || kindText.includes('exception'))
@@ -316,23 +382,32 @@
             queue.splice(0, queue.length - MAX_QUEUE_SIZE);
         }
 
-        flushQueue(scope);
+        flushQueue();
+        return true;
+    }
+
+    function resetConnection() {
+        queue.length = 0;
+        rejectedToken = null;
+        blockedUntil = 0;
     }
 
     function installGlobalHandlers(scope) {
         const finalScope = scope || 'global';
-        if (installedHandlerScopes.has(finalScope)) {
+        activeHandlerScope = finalScope;
+        if (handlersInstalled) {
             return;
         }
-        installedHandlerScopes.add(finalScope);
+        handlersInstalled = true;
 
         window.addEventListener('error', (event) => {
+            const currentScope = activeHandlerScope;
             const errMessage = getEventMessage(event && event.error) || getEventMessage(event && event.message);
             if (isExtensionContextInvalidated(errMessage)) {
                 if (typeof event.preventDefault === 'function') {
                     event.preventDefault();
                 }
-                recoverInvalidContext(finalScope, 'error');
+                recoverInvalidContext(currentScope, 'error');
                 return;
             }
 
@@ -342,24 +417,48 @@
                 line: event.lineno,
                 column: event.colno,
                 stack: event.error && event.error.stack ? String(event.error.stack) : ''
-            }, finalScope);
+            }, currentScope);
         });
 
         window.addEventListener('unhandledrejection', (event) => {
+            const currentScope = activeHandlerScope;
             const reason = event.reason;
             if (isExtensionContextInvalidated(reason)) {
                 if (typeof event.preventDefault === 'function') {
                     event.preventDefault();
                 }
-                recoverInvalidContext(finalScope, 'unhandledrejection');
+                recoverInvalidContext(currentScope, 'unhandledrejection');
                 return;
             }
 
             push('unhandledrejection', {
                 message: typeof reason === 'string' ? reason : (reason && reason.message ? String(reason.message) : 'unknown rejection'),
                 stack: reason && reason.stack ? String(reason.stack) : ''
-            }, finalScope);
+            }, currentScope);
         });
+    }
+
+    try {
+        if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged && typeof chrome.storage.onChanged.addListener === 'function') {
+            chrome.storage.onChanged.addListener((changes, areaName) => {
+                if (areaName !== 'local') {
+                    return;
+                }
+                const key = global.ParamExtSettings?.STORAGE_KEY || 'paramExtPlatformSettingsV2';
+                if (!changes || !Object.prototype.hasOwnProperty.call(changes, key)) {
+                    return;
+                }
+                const nextRaw = changes[key]?.newValue;
+                cachedSettings = (global.ParamExtSettings && typeof global.ParamExtSettings.normalizeSettings === 'function')
+                    ? global.ParamExtSettings.normalizeSettings(nextRaw)
+                    : (nextRaw || null);
+                if (cachedSettings) {
+                    pruneDisallowedFromQueue(cachedSettings);
+                }
+            });
+        }
+    } catch (_) {
+        // Ignore storage listener errors in minimal test contexts.
     }
 
     if (typeof window !== 'undefined') {
@@ -368,6 +467,8 @@
 
     global.ParamExtTelemetry = {
         push,
-        installGlobalHandlers
+        installGlobalHandlers,
+        resetConnection,
+        isTelemetryAllowed
     };
 })(globalThis);

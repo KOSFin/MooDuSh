@@ -38,6 +38,10 @@
     --ms-accent-contrast: #ffffff;
     --ms-accent-soft: #e0f3ef;
 
+    --ms-primary-btn-bg: #17232a;
+    --ms-primary-btn-hover: #00675e;
+    --ms-primary-btn-text: #ffffff;
+
     --ms-warn: #8b4b04;
     --ms-warn-soft: #fef5e7;
 
@@ -69,9 +73,13 @@
     --ms-accent: #80e2d0;
     --ms-accent-hover: #f2f6f8;
     --ms-accent-contrast: #181d22;
-    --ms-accent-soft: #193e3b;
+    --ms-accent-soft: #1d3534;
 
-    --ms-warn: #ffc27a;
+    --ms-primary-btn-bg: #c2cece;
+    --ms-primary-btn-hover: #f2f6f8;
+    --ms-primary-btn-text: #181d22;
+
+    --ms-warn: #d8a96c;
     --ms-warn-soft: #332717;
 
     --ms-danger: #f89a9a;
@@ -402,8 +410,8 @@ a:focus-visible {
     padding: 0 10px;
     border: 0;
     border-radius: var(--ms-radius-sm);
-    background: var(--ms-accent);
-    color: var(--ms-accent-contrast);
+    background: var(--ms-primary-btn-bg);
+    color: var(--ms-primary-btn-text);
     font-size: 12.5px;
     font-weight: 600;
     white-space: nowrap;
@@ -412,7 +420,7 @@ a:focus-visible {
 }
 
 .ms-apply-all-btn:hover:not(:disabled) {
-    background: var(--ms-accent-hover);
+    background: var(--ms-primary-btn-hover);
 }
 
 .ms-apply-all-btn:disabled {
@@ -665,6 +673,8 @@ a:focus-visible {
     overflow-y: auto;
     overscroll-behavior: contain;
     background: var(--ms-bg);
+    scrollbar-width: thin;
+    scrollbar-color: var(--ms-border) transparent;
 }
 
 .ms-cards {
@@ -676,8 +686,9 @@ a:focus-visible {
 .ms-card {
     display: grid;
     grid-template-columns: 20px minmax(0, 1fr);
+    align-items: first baseline;
     gap: 0 6px;
-    padding: 8px 14px 7px;
+    padding: 6px 14px 5px;
     border-top: 1px solid var(--ms-border);
     background: var(--ms-bg);
 }
@@ -692,7 +703,8 @@ a:focus-visible {
 
 .ms-card__num {
     font-size: 12px;
-    line-height: 19px;
+    line-height: 1.38;
+    font-variant-numeric: tabular-nums;
     color: var(--ms-text-secondary);
     font-weight: 500;
     user-select: none;
@@ -707,7 +719,7 @@ a:focus-visible {
 
 .ms-card__head {
     display: flex;
-    align-items: baseline;
+    align-items: first baseline;
     justify-content: space-between;
     gap: 8px;
 }
@@ -715,7 +727,7 @@ a:focus-visible {
 .ms-card__prompt {
     font-size: 13px;
     font-weight: 500;
-    line-height: 1.35;
+    line-height: 1.38;
     color: var(--ms-text);
     overflow-wrap: anywhere;
     min-width: 0;
@@ -789,10 +801,11 @@ a:focus-visible {
 
 .ms-ans-row {
     appearance: none;
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 8px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: first baseline;
+    column-gap: 8px;
+    row-gap: 2px;
     width: calc(100% + 12px);
     min-height: 27px;
     margin: 0 -6px;
@@ -816,14 +829,21 @@ a:focus-visible {
 }
 
 .ms-answer__text {
+    grid-column: 1;
+    grid-row: 1;
     min-width: 0;
-    flex: 1;
     font-size: 13.5px;
-    line-height: 1.35;
+    line-height: 1.36;
     font-weight: 500;
-    color: var(--ms-accent);
+    color: var(--ms-text);
     overflow-wrap: anywhere;
     white-space: pre-wrap;
+    transition: color 0.12s ease;
+}
+
+.ms-ans-row:hover:not(:disabled) .ms-answer__text,
+.ms-ans-row:focus-visible .ms-answer__text {
+    color: var(--ms-accent);
 }
 
 .ms-answer__text[data-clamped="true"] {
@@ -849,20 +869,67 @@ a:focus-visible {
     font-weight: 400;
 }
 
-.ms-ans-meta {
+.ms-ans-right {
+    grid-column: 2;
+    grid-row: 1;
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    justify-content: flex-end;
+    gap: 5px;
     flex-shrink: 0;
-    font-size: 11.5px;
-    line-height: 1.35;
-    padding-top: 1px;
-    color: var(--ms-accent);
     white-space: nowrap;
 }
 
-.ms-ans-row[data-applied="true"] .ms-ans-meta {
+.ms-ans-count {
+    min-width: 2.5ch;
+    text-align: right;
+    font-size: 11.5px;
+    line-height: 1.36;
+    font-variant-numeric: tabular-nums;
     color: var(--ms-text-secondary);
+    font-weight: 500;
+}
+
+.ms-ans-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    color: var(--ms-text-secondary);
+    opacity: 0.72;
+    transition: color 0.12s ease, opacity 0.12s ease;
+}
+
+.ms-ans-row:hover:not(:disabled) .ms-ans-icon,
+.ms-ans-row:focus-visible .ms-ans-icon {
+    color: var(--ms-accent);
+    opacity: 1;
+}
+
+.ms-ans-row[data-applied="true"] .ms-ans-icon {
+    color: var(--ms-accent);
+    opacity: 1;
+}
+
+.ms-ans-meta {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    display: none;
+    align-items: center;
+    gap: 4px;
+    font-size: 11.5px;
+    line-height: 1.3;
+    color: var(--ms-text-secondary);
+    overflow-wrap: anywhere;
+}
+
+.ms-ans-meta[data-visible="true"] {
+    display: inline-flex;
+}
+
+.ms-ans-row[data-applied="true"] .ms-ans-meta {
+    color: var(--ms-accent);
     font-weight: 500;
 }
 

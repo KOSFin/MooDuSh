@@ -1267,7 +1267,7 @@ test('Stick UI Apply All awaits async VideoErrorsApp, reports honest applied/fai
         assert.equal(h.w.document.getElementById('ux_c1').checked, true);
         assert.equal(h.w.document.getElementById('ux_c2').checked, false, 'set-all clears wrong checkbox');
 
-        // 3. Now render with VALID VideoErrorsApp JSON -> Apply All reports ✓ Применено 3 из 3
+        // 3. Now render with VALID VideoErrorsApp JSON -> only the 1 remaining unanswered question (qVideo) is applied
         const statsAllValid = Object.assign({}, statsWithBadVideo, {
             [qVideo.questionKey]: {
                 matchSource: 'exact',
@@ -1278,7 +1278,7 @@ test('Stick UI Apply All awaits async VideoErrorsApp, reports honest applied/fai
         applyAllBtn.click();
         await new Promise((r) => setTimeout(r, 80));
 
-        assert.equal(statusEl.textContent, '✓ Вставлено 3 из 3');
+        assert.equal(statusEl.textContent, '✓ Вставлено 1 из 1');
         assert.equal(statusEl.getAttribute('data-status'), 'ok');
         assert.equal(h.w.document.getElementById('input_f1464295_2_1').value, validVideoJson);
     } finally {

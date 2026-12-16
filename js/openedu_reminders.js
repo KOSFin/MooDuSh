@@ -3,7 +3,11 @@
     if (!HOST_RE.test(location.hostname)) return;
     const findUnsupportedTasks = window.ParamExtOpeneduShared.findUnsupportedTasks;
 
-    let timer;
+    let timer = null;
+    let intervalId = null;
+    let observer = null;
+    let active = false;
+    let explicitlyStopped = false;
     let lastSignature = '';
     let savedSignature = '';
     let savedFrame = null;
@@ -24,23 +28,14 @@
     }
 
     function hasSavedUnsupportedTask() {
+        if (!active) return false;
         if (savedSignature && savedSignature === taskSignature()) return true;
         return Boolean(savedFrame && savedFrame.page === pageSignature()
             && [...document.querySelectorAll('iframe[src]')].some(frame => frame.src === savedFrame.url));
     }
 
-    window.ParamExtOpeneduReminders = { findUnsupportedTasks, hasSavedUnsupportedTask };
-    // Remove any notice left by an older content-script version.
-    document.getElementById('moodush-openedu-reminder')?.remove();
-    if (window === window.top) chrome.runtime.onMessage.addListener(message => {
-        if (message?.type !== 'MOODUSH_OPENEDU_REMINDER_STATUS' || !message.result?.ok
-            || message.pageUrl !== location.href) return;
-        if (![...document.querySelectorAll('iframe[src]')].some(frame => frame.src === message.frameUrl)) return;
-        savedFrame = { page: pageSignature(), url: message.frameUrl };
-    });
-
     async function scan() {
-        if (inFlight) return;
+        if (!active || inFlight) return;
         const signature = taskSignature();
         if (!signature) { lastSignature = ''; savedSignature = ''; return; }
         if (signature === lastSignature && Date.now() < retryAt) return;
@@ -48,20 +43,82 @@
         inFlight = true;
         try {
             const result = await chrome.runtime.sendMessage({ type: 'MOODUSH_OPENEDU_REMINDER', vertical });
-            if (signature !== taskSignature()) return;
+            if (!active || signature !== taskSignature()) return;
             lastSignature = signature;
             savedSignature = result?.ok ? signature : '';
             retryAt = result?.ok ? Infinity : Date.now() + 30000;
         } catch (_) {
+            if (!active) return;
             retryAt = Date.now() + 30000;
             lastSignature = signature;
         } finally { inFlight = false; }
     }
-    function schedule() { clearTimeout(timer); timer = setTimeout(scan, 600); }
-    if (document.documentElement) new MutationObserver(schedule).observe(document.documentElement, {
-        childList: true, subtree: true, attributes: true,
-        attributeFilter: ['data-content', 'data-usage-id', 'class', 'src']
-    });
-    setInterval(scan, 5000);
-    schedule();
+
+    function schedule() {
+        if (!active) return;
+        clearTimeout(timer);
+        timer = setTimeout(scan, 600);
+    }
+
+    function start() {
+        explicitlyStopped = false;
+        if (active) return;
+        active = true;
+        if (document.documentElement && !observer) {
+            observer = new MutationObserver(schedule);
+            observer.observe(document.documentElement, {
+                childList: true, subtree: true, attributes: true,
+                attributeFilter: ['data-content', 'data-usage-id', 'class', 'src']
+            });
+        }
+        if (!intervalId) {
+            intervalId = setInterval(scan, 5000);
+        }
+        schedule();
+    }
+
+    function stop() {
+        explicitlyStopped = true;
+        active = false;
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (intervalId) { clearInterval(intervalId); intervalId = null; }
+        if (observer) { try { observer.disconnect(); } catch (_) {} observer = null; }
+        lastSignature = '';
+        savedSignature = '';
+        savedFrame = null;
+        retryAt = 0;
+    }
+
+    window.ParamExtOpeneduReminders = {
+        findUnsupportedTasks,
+        hasSavedUnsupportedTask,
+        start,
+        stop,
+        isActive: () => active
+    };
+    // Remove any notice left by an older content-script version.
+    document.getElementById('moodush-openedu-reminder')?.remove();
+    if (window === window.top && typeof chrome !== 'undefined' && chrome.runtime?.onMessage?.addListener) {
+        chrome.runtime.onMessage.addListener(message => {
+            if (!active) return;
+            if (message?.type !== 'MOODUSH_OPENEDU_REMINDER_STATUS' || !message.result?.ok
+                || message.pageUrl !== location.href) return;
+            if (![...document.querySelectorAll('iframe[src]')].some(frame => frame.src === message.frameUrl)) return;
+            savedFrame = { page: pageSignature(), url: message.frameUrl };
+        });
+    }
+
+    if (window.ParamExtSettings && typeof window.ParamExtSettings.getSettings === 'function') {
+        window.ParamExtSettings.getSettings().then((loaded) => {
+            if (explicitlyStopped) return;
+            const enabled = typeof window.ParamExtSettings.isPlatformEnabled === 'function'
+                ? window.ParamExtSettings.isPlatformEnabled(loaded, 'openedu')
+                : (loaded?.platforms?.openedu?.enabled !== false);
+            if (enabled) {
+                start();
+            }
+        }).catch(() => {});
+    } else {
+        start();
+    }
 })();

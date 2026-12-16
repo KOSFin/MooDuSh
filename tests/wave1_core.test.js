@@ -69,6 +69,7 @@ test('closed shadow buttons are found and toggled',async()=>{
 test('Moodle requires all controls and STOP cancels navigation timer',async()=>{
  const h=await moodleHarness();assert.equal(h.w.testApi.hasAnsweredDataOnPage(),false);
  h.w.document.querySelectorAll('input')[1].value='two';assert.equal(h.w.testApi.hasAnsweredDataOnPage(),true);
+ h.listener({type:'START_AUTO_SOLVE'});
  h.listener({type:'STOP_AUTO_SOLVE'});assert.equal(h.cancelled,true);h.w.close();
 });
 test('Moodle ignores hotkeys in editable fields',async()=>{

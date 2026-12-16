@@ -56,7 +56,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         openeduCollapsedMode: $('openeduCollapsedMode'),
         openeduAssistOptions: $('openeduAssistOptions'),
         openeduAutoAccuracy: $('openeduAutoAccuracy'),
+        openeduAutoCheckRow: $('openeduAutoCheckRow'),
         openeduAutoCheckAnswers: $('openeduAutoCheckAnswers'),
+        openeduAutoSubmitHint: $('openeduAutoSubmitHint'),
         openeduMissingAnswerAction: $('openeduMissingAnswerAction'),
         openeduAutoOptions: $('openeduAutoOptions'),
         openeduAutoAdvancePolicy: $('openeduAutoAdvancePolicy'),
@@ -99,8 +101,17 @@ document.addEventListener('DOMContentLoaded', async () => {
         devBackBtn: $('devBackBtn'),
         openeduBackendVersion: $('openeduBackendVersion'),
         backendApiBaseUrl: $('backendApiBaseUrl'),
+        backendUrlError: $('backendUrlError'),
         backendPingBtn: $('backendPingBtn'),
+        backendUrlApplyBtn: $('backendUrlApplyBtn'),
         backendPingStatus: $('backendPingStatus'),
+        originChangeBox: $('originChangeBox'),
+        originChangeDesc: $('originChangeDesc'),
+        originChangeToken: $('originChangeToken'),
+        originChangeError: $('originChangeError'),
+        originChangeCancelBtn: $('originChangeCancelBtn'),
+        originChangeDisconnectBtn: $('originChangeDisconnectBtn'),
+        originChangeConfirmBtn: $('originChangeConfirmBtn'),
         openeduDebugOverlay: $('openeduDebugOverlay'),
         devVersion: $('devVersion'),
         rulesVersion: $('rulesVersion'),
@@ -130,13 +141,17 @@ document.addEventListener('DOMContentLoaded', async () => {
     let setupReturnScreen = null;
     let setupIntent = 'connect'; // 'connect' | 'replace'
     let selectedPlatform = settings.ui?.lastTab === 'moodle' ? 'moodle' : 'openedu';
-    let detectedTab = { platform: 'none', host: '', tabId: null };
-    let saveTimer = 0;
+    let detectedTab = { platform: 'none', host: '', tabId: null, confirmed: false, canShow: false, autoSolving: false };
+    let activeTabMoodleAutoSolving = false;
     let saveStatusClearTimer = 0;
     let startupEventsReported = false;
     let activeUpdateVersion = '';
     let dismissedUpdateVersion = '';
-    let saveChain = Promise.resolve();
+    let backendUrlDraftDirty = false;
+    let pendingOriginChange = null;
+    let activeSetupAbortController = null;
+    let activeOriginAbortController = null;
+    let activePingAbortController = null;
 
     function normalizeUrl(value) {
         return String(value || '').trim().replace(/\/+$/, '');
@@ -148,10 +163,52 @@ document.addEventListener('DOMContentLoaded', async () => {
             : '';
     }
 
+    function formatHotkeyDisplay(raw) {
+        const text = String(raw || '').trim();
+        if (!text) return '';
+        return text
+            .split('+')
+            .map((part) => {
+                if (/^Key([A-Z])$/.test(part)) return part.slice(3);
+                if (/^Digit([0-9])$/.test(part)) return part.slice(5);
+                return part;
+            })
+            .join('+');
+    }
+
+    function setHotkeyInputValue(input, rawCode) {
+        if (!input) return;
+        const code = String(rawCode || '').trim();
+        input.dataset.rawHotkey = code;
+        input.value = formatHotkeyDisplay(code);
+    }
+
     function defaultOpeneduUrl() {
         return typeof facade.getDefaultOpeneduApiBaseUrl === 'function'
             ? facade.getDefaultOpeneduApiBaseUrl()
             : (normalizeUrl(buildConfig.openeduApiBaseUrl) || facade.DEFAULT_SETTINGS.backend.openedu.apiBaseUrl);
+    }
+
+    function validateUrlDraft(rawValue) {
+        if (typeof facade.validateBackendUrl === 'function') {
+            return facade.validateBackendUrl(rawValue, defaultOpeneduUrl());
+        }
+        const trimmed = normalizeUrl(rawValue);
+        if (!trimmed) {
+            const def = defaultOpeneduUrl();
+            return { ok: true, normalized: def, origin: new URL(def).origin, isDefault: true, error: '' };
+        }
+        try {
+            const parsed = new URL(trimmed);
+            const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+            if ((parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocal)) || parsed.username || parsed.password || parsed.search || parsed.hash) {
+                return { ok: false, normalized: '', origin: '', isDefault: false, error: 'Некорректный адрес сервера' };
+            }
+            const norm = (parsed.origin + (parsed.pathname || '')).replace(/\/+$/, '');
+            return { ok: true, normalized: norm, origin: parsed.origin, isDefault: norm === defaultOpeneduUrl(), error: '' };
+        } catch (_) {
+            return { ok: false, normalized: '', origin: '', isDefault: false, error: 'Укажите полный адрес вида https://example.com/api' };
+        }
     }
 
     function getConnectionStatus() {
@@ -160,14 +217,27 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         const token = settings.backend?.openedu?.apiToken || '';
         const url = normalizeUrl(settings.backend?.openedu?.apiBaseUrl) || defaultOpeneduUrl();
+        let origin = '';
+        try { origin = new URL(url).origin; } catch (_) {}
         return {
             platform: 'openedu',
             connected: Boolean(token),
             isCustomBackend: Boolean(url && url !== defaultOpeneduUrl()),
             apiBaseUrl: url,
+            origin,
             backendVersion: settings.openedu?.backendVersion || 'v2',
             moodleOnly: Boolean(settings.onboarding?.moodleOnly && !token)
         };
+    }
+
+    function getPublicSettingsForTab(sourceSettings) {
+        if (typeof facade.toPublicSettings === 'function') {
+            return facade.toPublicSettings(sourceSettings);
+        }
+        const copy = facade.normalizeSettings(sourceSettings);
+        copy.backend.openedu.apiToken = '';
+        copy.backend.moodle.apiToken = '';
+        return copy;
     }
 
     function resolveThemeMode(pref) {
@@ -182,6 +252,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     function applyTheme(pref) {
+        if (!document || !document.documentElement) return;
         const normalized = (pref === 'light' || pref === 'dark') ? pref : 'auto';
         const resolved = resolveThemeMode(normalized);
         document.documentElement.setAttribute('data-theme', normalized);
@@ -204,14 +275,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         // Ignore matchMedia listener failures in non-browser environments.
     }
 
-    function activeOpeneduBaseUrl() {
-        const typed = normalizeUrl(refs.backendApiBaseUrl?.value);
-        return typed || normalizeUrl(settings?.backend?.openedu?.apiBaseUrl) || defaultOpeneduUrl();
-    }
-
-    function endpointPrefix(version) {
-        const v = version || refs.openeduBackendVersion?.value || settings.openedu?.backendVersion || 'v2';
-        return v === 'v1' ? '/v1' : '/v2';
+    function savedOpeneduBaseUrl() {
+        return normalizeUrl(settings?.backend?.openedu?.apiBaseUrl) || defaultOpeneduUrl();
     }
 
     function formatRulesVersion(version) {
@@ -234,7 +299,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     async function refreshRulesFromServer(force = false) {
-        const baseUrl = activeOpeneduBaseUrl();
+        const baseUrl = savedOpeneduBaseUrl();
         if (!baseUrl || !window.ParamExtOpeneduRules) {
             await updateRulesStatus();
             return;
@@ -267,19 +332,50 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     }
 
-    function sendToActiveTab(message) {
-        if (!chrome.tabs || typeof chrome.tabs.query !== 'function') return;
-        chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-            const tabId = tabs && tabs[0] ? tabs[0].id : null;
-            if (!tabId) return;
-            chrome.tabs.sendMessage(tabId, message, () => {
-                void chrome.runtime.lastError;
-            });
+    function sendToTab(tabId, message) {
+        return new Promise((resolve) => {
+            if (!chrome.tabs || typeof chrome.tabs.sendMessage !== 'function') {
+                resolve(null);
+                return;
+            }
+            const sendWithId = (id) => {
+                if (id === null || id === undefined) {
+                    resolve(null);
+                    return;
+                }
+                try {
+                    chrome.tabs.sendMessage(id, message, (resp) => {
+                        if (chrome.runtime?.lastError) {
+                            resolve(null);
+                            return;
+                        }
+                        resolve(resp || null);
+                    });
+                } catch (_) {
+                    resolve(null);
+                }
+            };
+            if (typeof tabId === 'number') {
+                sendWithId(tabId);
+                return;
+            }
+            if (typeof chrome.tabs.query !== 'function') {
+                resolve(null);
+                return;
+            }
+            try {
+                chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+                    const id = Array.isArray(tabs) && tabs[0] ? tabs[0].id : null;
+                    sendWithId(id);
+                });
+            } catch (_) {
+                resolve(null);
+            }
         });
     }
 
     async function detectActiveTab() {
-        const result = { platform: 'none', host: '', tabId: null };
+        const result = { platform: 'none', host: '', tabId: null, confirmed: false, canShow: false, autoSolving: false };
         if (!chrome.tabs || typeof chrome.tabs.query !== 'function') {
             return result;
         }
@@ -295,29 +391,20 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (!tab) return result;
         result.tabId = typeof tab.id === 'number' ? tab.id : null;
 
-        // First try live confirmation from content script
-        if (result.tabId !== null && typeof chrome.tabs.sendMessage === 'function') {
-            const ping = await new Promise((resolve) => {
-                try {
-                    chrome.tabs.sendMessage(result.tabId, { type: 'MOODUSH_PING_TAB' }, (resp) => {
-                        if (chrome.runtime.lastError) {
-                            resolve(null);
-                            return;
-                        }
-                        resolve(resp || null);
-                    });
-                } catch (_) {
-                    resolve(null);
-                }
-            });
+        // First try live confirmation from injected content script
+        if (result.tabId !== null) {
+            const ping = await sendToTab(result.tabId, { type: 'MOODUSH_PING_TAB' });
             if (ping && (ping.platform === 'openedu' || ping.platform === 'moodle')) {
                 result.platform = ping.platform;
                 result.host = String(ping.host || '');
+                result.confirmed = true;
+                result.canShow = ping.canShow !== undefined ? Boolean(ping.canShow) : Boolean(ping.enabled !== false);
+                result.autoSolving = Boolean(ping.autoSolving);
                 return result;
             }
         }
 
-        // Fallback to URL inspection if available
+        // Fallback to URL inspection ONLY for display label — confirmed/canShow stay false!
         const urlStr = String(tab.url || '');
         if (urlStr) {
             try {
@@ -339,13 +426,15 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     function renderCurrentSiteBanner() {
         if (detectedTab.platform === 'openedu') {
+            const enabled = settings.platforms?.openedu?.enabled !== false;
             refs.currentSiteCaption.textContent = 'Сейчас открыт OpenEdu';
             refs.currentSiteTitle.textContent = detectedTab.host || 'openedu.ru';
-            refs.showStickBtn.classList.toggle('hidden', settings.platforms?.openedu?.enabled === false);
+            refs.showStickBtn.classList.toggle('hidden', !(detectedTab.confirmed && detectedTab.canShow && enabled));
         } else if (detectedTab.platform === 'moodle') {
+            const enabled = settings.platforms?.moodle?.enabled !== false;
             refs.currentSiteCaption.textContent = 'Сейчас открыт Moodle';
             refs.currentSiteTitle.textContent = detectedTab.host || 'Moodle';
-            refs.showStickBtn.classList.toggle('hidden', settings.platforms?.moodle?.enabled === false);
+            refs.showStickBtn.classList.toggle('hidden', !(detectedTab.confirmed && detectedTab.canShow && enabled));
         } else {
             refs.currentSiteCaption.textContent = 'Текущая вкладка';
             refs.currentSiteTitle.textContent = 'На этой странице расширение не работает';
@@ -355,11 +444,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     function renderPlatformList() {
         const rows = Array.from(refs.platformList.querySelectorAll('.platform-row'));
-        // Auto-show search only when > 3 platforms exist
         const showSearch = rows.length > 3;
         refs.platformSearchWrap.classList.toggle('hidden', !showSearch);
 
-        // Sort current tab's platform first
         if (detectedTab.platform === 'moodle' || detectedTab.platform === 'openedu') {
             const firstRow = refs.platformList.querySelector(`.platform-row[data-platform="${detectedTab.platform}"]`);
             if (firstRow && refs.platformList.firstElementChild !== firstRow) {
@@ -403,7 +490,40 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     }
 
+    function cancelInFlightAuthChecks() {
+        if (activeSetupAbortController) {
+            try { activeSetupAbortController.abort(); } catch (_) {}
+            activeSetupAbortController = null;
+        }
+        if (activeOriginAbortController) {
+            try { activeOriginAbortController.abort(); } catch (_) {}
+            activeOriginAbortController = null;
+        }
+        if (refs.setupContinueBtn) refs.setupContinueBtn.disabled = false;
+        if (refs.originChangeConfirmBtn) refs.originChangeConfirmBtn.disabled = false;
+        if (refs.originChangeDisconnectBtn) refs.originChangeDisconnectBtn.disabled = false;
+    }
+
+    function hideOriginChangeBox(restoreDraft = false) {
+        pendingOriginChange = null;
+        refs.originChangeBox?.classList.add('hidden');
+        if (refs.originChangeToken) refs.originChangeToken.value = '';
+        setOriginChangeError('');
+        if (restoreDraft && refs.backendApiBaseUrl) {
+            const conn = getConnectionStatus();
+            refs.backendApiBaseUrl.value = conn.isCustomBackend ? conn.apiBaseUrl : '';
+            backendUrlDraftDirty = false;
+            setBackendUrlError('');
+        }
+    }
+
     function showScreen(screenName) {
+        if (currentScreen === 'setup' && screenName !== 'setup') {
+            cancelInFlightAuthChecks();
+        }
+        if (currentScreen === 'dev' && screenName !== 'dev') {
+            hideOriginChangeBox(true);
+        }
         currentScreen = screenName;
         const isMainHeaderVisible = screenName === 'app' || screenName === 'privacy' || (screenName === 'setup' && !setupReturnScreen);
         refs.mainBrandBar.classList.toggle('hidden', !isMainHeaderVisible);
@@ -437,6 +557,18 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.setupError.classList.toggle('hidden', !message);
     }
 
+    function setBackendUrlError(message) {
+        if (!refs.backendUrlError) return;
+        refs.backendUrlError.textContent = String(message || '');
+        refs.backendUrlError.classList.toggle('hidden', !message);
+    }
+
+    function setOriginChangeError(message) {
+        if (!refs.originChangeError) return;
+        refs.originChangeError.textContent = String(message || '');
+        refs.originChangeError.classList.toggle('hidden', !message);
+    }
+
     function routeInitial() {
         const accepted = Boolean(settings.onboarding?.privacyAccepted);
         const conn = getConnectionStatus();
@@ -460,27 +592,38 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.openeduAssistOptions.classList.toggle('hidden', openeduMode === 'stick');
         refs.openeduAutoOptions.classList.toggle('hidden', openeduMode !== 'autoSolve');
 
+        // P2-12 #5: Auto-check applies ONLY in assist mode; autoSolve always submits automatically.
+        refs.openeduAutoCheckRow?.classList.toggle('hidden', openeduMode !== 'assist');
+        refs.openeduAutoSubmitHint?.classList.toggle('hidden', openeduMode !== 'autoSolve');
+
+        // P2-12 #5: Moodle autoInsertOnLoad applies ONLY in autoInsert mode.
         refs.autoSolveControls.classList.toggle('hidden', moodleMode !== 'autoSolve');
         refs.moodleNextBtnRow.classList.toggle('hidden', moodleMode !== 'autoSolve');
-        refs.moodleAutoInsertRow.classList.toggle('hidden', moodleMode === 'wand');
+        refs.moodleAutoInsertRow.classList.toggle('hidden', moodleMode !== 'autoInsert');
         refs.moodleInsertKeyRow.classList.toggle('hidden', moodleMode === 'wand');
 
-        const solving = Boolean(settings.moodle?.autoSolving);
+        const canStartMoodle = detectedTab.platform === 'moodle'
+            && detectedTab.confirmed
+            && settings.platforms?.moodle?.enabled !== false;
+        const solving = Boolean(activeTabMoodleAutoSolving && canStartMoodle);
         refs.btnMoodleAutoToggle.textContent = solving ? 'Стоп' : 'Старт';
         refs.btnMoodleAutoToggle.className = solving ? 'btn btn-sm btn-danger' : 'btn btn-sm btn-primary';
+        refs.btnMoodleAutoToggle.disabled = !canStartMoodle;
     }
 
     function applyStateToUi() {
         applyTheme(settings.ui?.theme || 'auto');
 
         const conn = getConnectionStatus();
-        // Self-host URL input: empty field = standard server (no separate custom checkbox!)
-        refs.backendApiBaseUrl.value = conn.isCustomBackend ? conn.apiBaseUrl : '';
+        // Self-host URL input: keep unsaved user draft intact while editing!
+        if (!backendUrlDraftDirty && refs.backendApiBaseUrl) {
+            refs.backendApiBaseUrl.value = conn.isCustomBackend ? conn.apiBaseUrl : '';
+        }
         refs.openeduBackendVersion.value = settings.openedu.backendVersion || 'v2';
 
         // CRITICAL: Never pre-fill stored token into #backendApiToken!
         refs.openeduMode.value = settings.openedu.mode || 'stick';
-        refs.openeduHotkey.value = settings.openedu.stickHotkey || 'Alt+KeyS';
+        setHotkeyInputValue(refs.openeduHotkey, settings.openedu.stickHotkey || 'Alt+KeyS');
         refs.openeduCollapsedMode.value = settings.openedu.collapsedMode === 'hidden' ? 'hidden' : 'strip';
 
         const accuracyPolicy = typeof facade.getAutoAccuracyPolicy === 'function'
@@ -504,9 +647,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.openeduRefreshPolicy.value = refreshPolicy;
 
         refs.moodleMode.value = settings.moodle.mode || 'wand';
-        refs.wandKey.value = settings.moodle.wandHotkey || 'Escape';
+        setHotkeyInputValue(refs.wandKey, settings.moodle.wandHotkey || 'Alt+KeyS');
         refs.moodleAutoInsertOnLoad.checked = settings.moodle.autoInsertOnLoad !== false;
-        refs.moodleInsertKey.value = settings.moodle.insertHotkey || 'Alt+KeyA';
+        setHotkeyInputValue(refs.moodleInsertKey, settings.moodle.insertHotkey || 'Alt+KeyA');
         refs.nextBtnSelector.value = settings.moodle.nextButtonText || 'Следующая страница';
 
         refs.openeduDebugOverlay.checked = Boolean(settings.diagnostics?.openeduDebugOverlay);
@@ -517,96 +660,34 @@ document.addEventListener('DOMContentLoaded', async () => {
         updateModeVisibility();
     }
 
-    function collectStateFromUi() {
-        const next = JSON.parse(JSON.stringify(settings));
-        next.ui = Object.assign({}, next.ui || {}, {
-            lastTab: selectedPlatform,
-            theme: refs.themeSelect?.value || next.ui?.theme || 'auto'
-        });
-
-        // Empty URL resets to default OpenEdu server cleanly
-        const customUrl = normalizeUrl(refs.backendApiBaseUrl?.value);
-        next.backend.openedu.apiBaseUrl = customUrl || defaultOpeneduUrl();
-        next.openedu.backendVersion = refs.openeduBackendVersion?.value === 'v1' ? 'v1' : 'v2';
-
-        next.openedu.mode = refs.openeduMode.value || next.openedu.mode;
-        next.openedu.stickHotkey = refs.openeduHotkey.value.trim() || next.openedu.stickHotkey;
-        next.openedu.collapsedMode = refs.openeduCollapsedMode.value === 'hidden' ? 'hidden' : 'strip';
-
-        if (typeof facade.applyAutoAccuracyPolicy === 'function') {
-            facade.applyAutoAccuracyPolicy(next.openedu, refs.openeduAutoAccuracy.value);
-        } else {
-            const p = refs.openeduAutoAccuracy.value;
-            next.openedu.autoUseSimilarAnswers = p !== 'verified_only';
-            next.openedu.autoUseFallbackAnswers = p === 'allow_fallback';
+    /**
+     * P1-11: Serialized patch mutation against the latest storage revision.
+     * Broadcasts ONLY public settings (never apiToken) to active tab, and rolls back UI on write failure.
+     */
+    async function patchSettings(mutatorFn, reason) {
+        try {
+            const saved = typeof facade.updateSettings === 'function'
+                ? await facade.updateSettings(mutatorFn)
+                : await (async () => {
+                    const current = await facade.getSettings();
+                    const draft = JSON.parse(JSON.stringify(current));
+                    const next = mutatorFn(draft) || draft;
+                    return facade.saveSettings(next);
+                })();
+            settings = saved;
+            void sendToTab(detectedTab.tabId, {
+                type: 'SETTINGS_UPDATED',
+                settings: getPublicSettingsForTab(saved),
+                reason: reason || 'popup'
+            });
+            applyStateToUi();
+            showSaveStatus('Сохранено', false);
+            return { ok: true, settings: saved };
+        } catch (_) {
+            applyStateToUi();
+            showSaveStatus('Ошибка сохранения', true);
+            return { ok: false, settings };
         }
-        next.openedu.autoCheckAnswers = refs.openeduAutoCheckAnswers.checked;
-        next.openedu.missingAnswerAction = refs.openeduMissingAnswerAction.value || 'stop';
-
-        if (typeof facade.applyAutoAdvancePolicy === 'function') {
-            facade.applyAutoAdvancePolicy(next.openedu, refs.openeduAutoAdvancePolicy.value);
-        } else {
-            const ap = refs.openeduAutoAdvancePolicy.value;
-            next.openedu.autoAdvanceEnabled = ap !== 'off';
-            next.openedu.requiredCompletionOnly = ap !== 'always';
-        }
-        const secVal = Number(refs.openeduAutoAdvanceDelaySec.value);
-        if (Number.isFinite(secVal) && secVal >= 0.5) {
-            next.openedu.autoAdvanceDelayMs = Math.max(500, Math.round(secVal * 1000));
-        }
-
-        next.openedu.showFallbackStats = refs.openeduShowFallbackStats.checked;
-        if (typeof facade.applyRefreshPolicy === 'function') {
-            facade.applyRefreshPolicy(next.openedu, refs.openeduRefreshPolicy.value);
-        } else {
-            const rp = refs.openeduRefreshPolicy.value;
-            next.openedu.activeTabRefreshEnabled = rp === 'after_submit_or_empty';
-            next.openedu.activeTabPostSubmitRefreshEnabled = rp !== 'never';
-        }
-
-        next.moodle.mode = refs.moodleMode.value || next.moodle.mode;
-        next.moodle.wandHotkey = refs.wandKey.value.trim() || next.moodle.wandHotkey;
-        next.moodle.autoInsertOnLoad = refs.moodleAutoInsertOnLoad.checked;
-        next.moodle.insertHotkey = refs.moodleInsertKey.value.trim() || next.moodle.insertHotkey;
-        next.moodle.nextButtonText = refs.nextBtnSelector.value.trim() || next.moodle.nextButtonText;
-
-        next.diagnostics = Object.assign({}, next.diagnostics || {}, {
-            openeduDebugOverlay: refs.openeduDebugOverlay.checked
-        });
-
-        return facade.normalizeSettings(next);
-    }
-
-    function persistSettings(next, reason) {
-        const snapshot = facade.normalizeSettings(next);
-        saveChain = saveChain.catch(() => {}).then(async () => {
-            try {
-                settings = await facade.saveSettings(snapshot);
-                sendToActiveTab({ type: 'SETTINGS_UPDATED', settings, reason: reason || 'popup' });
-                applyStateToUi();
-                showSaveStatus('Сохранено', false);
-            } catch (_) {
-                showSaveStatus('Ошибка сохранения', true);
-            }
-        });
-        return saveChain;
-    }
-
-    function scheduleAutoSave(reason) {
-        if (saveTimer) clearTimeout(saveTimer);
-        saveTimer = setTimeout(() => {
-            saveTimer = 0;
-            const next = collectStateFromUi();
-            void persistSettings(next, reason);
-        }, 180);
-    }
-
-    function flushPendingSave() {
-        if (!saveTimer) return;
-        clearTimeout(saveTimer);
-        saveTimer = 0;
-        const next = collectStateFromUi();
-        void persistSettings(next, 'popup-close');
     }
 
     function telemetryAllowed() {
@@ -621,7 +702,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         } catch (_) {
             return;
         }
-        const baseUrl = normalizeUrl(settings.backend?.openedu?.apiBaseUrl || defaultOpeneduUrl());
+        const baseUrl = savedOpeneduBaseUrl();
         if (!baseUrl) return;
         const conn = getConnectionStatus();
         const payload = {
@@ -655,28 +736,79 @@ document.addEventListener('DOMContentLoaded', async () => {
         void reportExtensionEvent('popup_opened', 'popup-opened-' + today, 'unknown');
     }
 
-    async function verifyOpeneduConnection({ token, apiBaseUrl, backendVersion }) {
-        const baseUrl = normalizeUrl(apiBaseUrl) || defaultOpeneduUrl();
-        if (!baseUrl) {
-            return { ok: false, status: 0, error: 'Не указан адрес сервера' };
+    /**
+     * P0-1: Unauthenticated server availability check — NEVER sends any Bearer / X-API-Token header.
+     */
+    async function checkServerAvailability({ apiBaseUrl, signal }) {
+        const validated = validateUrlDraft(apiBaseUrl);
+        if (!validated.ok) {
+            return { ok: false, status: 0, code: 'invalid_url', error: validated.error };
         }
         try {
-            const response = await fetch(baseUrl + endpointPrefix(backendVersion) + '/status', {
-                headers: token ? { Authorization: 'Bearer ' + token } : {},
-                cache: 'no-store'
+            const response = await fetch(validated.normalized + '/v2/status', {
+                method: 'GET',
+                cache: 'no-store',
+                signal
             });
+            if (response.ok) {
+                return { ok: true, status: response.status, origin: validated.origin, normalized: validated.normalized };
+            }
+            return {
+                ok: false,
+                status: response.status,
+                code: 'server_unreachable',
+                error: 'Сервер недоступен (HTTP ' + response.status + ')'
+            };
+        } catch (err) {
+            if (err && err.name === 'AbortError') {
+                return { ok: false, status: 0, code: 'aborted', error: 'Проверка отменена' };
+            }
+            return { ok: false, status: 0, code: 'network_error', error: 'Сервер временно недоступен' };
+        }
+    }
+
+    /**
+     * P1-3: Protected token authorization check using /v2/users/me/stats (enforces require_api_token).
+     * Never accepts a public /status 200 as proof of a valid token.
+     */
+    async function verifyOpeneduAuth({ token, apiBaseUrl, signal }) {
+        const cleanToken = String(token || '').trim();
+        if (!cleanToken) {
+            return { ok: false, status: 0, code: 'empty_token', error: 'Введите токен из @paramext_bot' };
+        }
+        const validated = validateUrlDraft(apiBaseUrl);
+        if (!validated.ok) {
+            return { ok: false, status: 0, code: 'invalid_url', error: validated.error };
+        }
+        try {
+            const response = await fetch(validated.normalized + '/v2/users/me/stats', {
+                method: 'GET',
+                headers: { Authorization: 'Bearer ' + cleanToken },
+                cache: 'no-store',
+                signal
+            });
+            if (response.status === 401 || response.status === 403) {
+                return {
+                    ok: false,
+                    status: response.status,
+                    code: 'invalid_token',
+                    error: 'Токен не подошёл — получите новый в @paramext_bot'
+                };
+            }
             if (response.ok) {
                 return { ok: true, status: response.status };
             }
             return {
                 ok: false,
                 status: response.status,
-                error: response.status === 401
-                    ? 'Токен не подошёл — получите новый в @paramext_bot'
-                    : 'Сервер временно недоступен'
+                code: 'verify_failed',
+                error: 'Не удалось подтвердить авторизацию (HTTP ' + response.status + ')'
             };
-        } catch (_) {
-            return { ok: false, status: 0, error: 'Сервер временно недоступен' };
+        } catch (err) {
+            if (err && err.name === 'AbortError') {
+                return { ok: false, status: 0, code: 'aborted', error: 'Проверка отменена' };
+            }
+            return { ok: false, status: 0, code: 'network_error', error: 'Сервер временно недоступен' };
         }
     }
 
@@ -688,20 +820,55 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     async function pingBackend() {
-        setBackendPingUi('Проверка…', null);
-        const baseUrl = activeOpeneduBaseUrl();
+        if (activePingAbortController) {
+            try { activePingAbortController.abort(); } catch (_) {}
+        }
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        activePingAbortController = controller;
+
+        setBackendUrlError('');
+        const validated = validateUrlDraft(refs.backendApiBaseUrl?.value || '');
+        if (!validated.ok) {
+            setBackendUrlError(validated.error);
+            setBackendPingUi('Некорректный URL', false);
+            return false;
+        }
+
+        const savedUrl = savedOpeneduBaseUrl();
+        const sameOrigin = typeof facade.isSameBackendOrigin === 'function'
+            ? facade.isSameBackendOrigin(savedUrl, validated.normalized)
+            : (validated.origin === new URL(savedUrl).origin);
         const token = settings.backend?.openedu?.apiToken || '';
-        const res = await verifyOpeneduConnection({
+
+        setBackendPingUi('Проверка…', null);
+
+        // P0-1: NEVER send stored token to a different origin!
+        if (!sameOrigin || !token) {
+            const avail = await checkServerAvailability({
+                apiBaseUrl: validated.normalized,
+                signal: controller ? controller.signal : undefined
+            });
+            if (avail.code === 'aborted') return false;
+            if (avail.ok) {
+                setBackendPingUi(sameOrigin ? 'Сервер доступен (нужен токен)' : 'Доступен · нужен новый токен', true);
+            } else {
+                setBackendPingUi(avail.error || 'Недоступен', false);
+            }
+            return avail.ok;
+        }
+
+        const auth = await verifyOpeneduAuth({
             token,
-            apiBaseUrl: baseUrl,
-            backendVersion: refs.openeduBackendVersion?.value || settings.openedu.backendVersion
+            apiBaseUrl: validated.normalized,
+            signal: controller ? controller.signal : undefined
         });
-        if (res.ok) {
+        if (auth.code === 'aborted') return false;
+        if (auth.ok) {
             setBackendPingUi('Подключено', true);
         } else {
-            setBackendPingUi(res.error || 'Недоступен', false);
+            setBackendPingUi(auth.error || 'Недоступен', false);
         }
-        return res.ok;
+        return auth.ok;
     }
 
     async function refreshStats() {
@@ -757,7 +924,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     async function checkUpdate(force = false) {
-        const baseUrl = settings.backend?.openedu?.apiBaseUrl || defaultOpeneduUrl();
+        const baseUrl = savedOpeneduBaseUrl();
         const currentVersion = manifest.version || '';
         const updateApi = window.MoodushUpdateNotice;
 
@@ -800,21 +967,23 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     }
 
-    function bindHotkey(input) {
+    function bindHotkey(input, onSaveCode, options = {}) {
         if (!input) return;
         input.addEventListener('keydown', (event) => {
             if (event.key === 'Tab') return;
             event.preventDefault();
             if ((event.key === 'Backspace' || event.key === 'Delete') && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) {
-                input.value = '';
-                scheduleAutoSave('hotkey-clear');
                 return;
             }
             const value = facade.serializeHotkey(event);
-            if (value) {
-                input.value = value;
-                scheduleAutoSave('hotkey');
+            if (!value) return;
+            // P1-10: Reserve Escape strictly for idempotent hide — never allow binding it as toggle!
+            if (options.disallowEscape && (value.toLowerCase() === 'escape' || event.key === 'Escape' || event.code === 'Escape')) {
+                showSaveStatus('Esc всегда скрывает палочку', false);
+                return;
             }
+            setHotkeyInputValue(input, value);
+            void onSaveCode(value);
         });
     }
 
@@ -823,14 +992,16 @@ document.addEventListener('DOMContentLoaded', async () => {
     refs.buildStatus.textContent = String(buildConfig.buildChannel || 'local') + ' / ' + String(buildConfig.buildId || 'local-dev').slice(0, 8);
     const configuredBotLink = String(buildConfig.botLink || 'https://t.me/paramext_bot').trim();
     const configuredTelegramChannelLink = String(buildConfig.telegramChannelLink || buildConfig.telegramLink || '').trim();
-    refs.telegramChannelLink.href = configuredTelegramChannelLink || '#';
-    refs.telegramChannelLink.classList.toggle('hidden', !configuredTelegramChannelLink);
+    if (refs.telegramChannelLink) {
+        refs.telegramChannelLink.href = configuredTelegramChannelLink || '#';
+        refs.telegramChannelLink.classList.toggle('hidden', !configuredTelegramChannelLink);
+    }
     refs.botLink.href = configuredBotLink || 'https://t.me/paramext_bot';
     refs.mainLogo?.addEventListener('error', () => {
         refs.mainLogo.src = '../../logo_main.png';
     });
 
-    // Storage listeners
+    // Storage listeners (including V2 sync per P1-11)
     chrome.storage.onChanged?.addListener((changes, area) => {
         if (area !== 'local') return;
         if (changes.openeduRulesCache) void updateRulesStatus();
@@ -842,6 +1013,11 @@ document.addEventListener('DOMContentLoaded', async () => {
                 refs.updateStatus.textContent = 'Доступна v' + activeUpdateVersion + ' (скрыто)';
                 refs.updateStatus.classList.remove('online', 'offline');
             }
+        }
+        const settingsKey = facade.STORAGE_KEY || 'paramExtPlatformSettingsV2';
+        if (changes[settingsKey]) {
+            settings = facade.normalizeSettings(changes[settingsKey].newValue);
+            applyStateToUi();
         }
     });
 
@@ -859,13 +1035,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     refs.themeSelect.addEventListener('change', () => {
         const nextTheme = refs.themeSelect.value;
         applyTheme(nextTheme);
-        const next = collectStateFromUi();
-        next.ui.theme = nextTheme;
-        void persistSettings(next, 'theme');
+        void patchSettings((draft) => {
+            draft.ui.theme = nextTheme;
+            return draft;
+        }, 'theme');
     });
 
     // Setup / Token connect & replace events
     refs.setupBackBtn.addEventListener('click', () => {
+        cancelInFlightAuthChecks();
         const target = setupReturnScreen || 'app';
         setupReturnScreen = null;
         showScreen(target);
@@ -880,6 +1058,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             refs.backendApiToken.focus();
             return;
         }
+        cancelInFlightAuthChecks();
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        activeSetupAbortController = controller;
         refs.setupContinueBtn.disabled = true;
         setSetupError('');
         try {
@@ -887,27 +1068,33 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (typeof facade.replaceCredential === 'function') {
                 outcome = await facade.replaceCredential({
                     token,
-                    apiBaseUrl: settings.backend?.openedu?.apiBaseUrl || defaultOpeneduUrl(),
+                    apiBaseUrl: savedOpeneduBaseUrl(),
                     backendVersion: settings.openedu?.backendVersion || 'v2',
-                    currentSettings: settings,
-                    verifyFn: verifyOpeneduConnection
+                    verifyFn: verifyOpeneduAuth,
+                    signal: controller ? controller.signal : undefined,
+                    timeoutMs: 8000
                 });
             } else {
-                const check = await verifyOpeneduConnection({
+                const check = await verifyOpeneduAuth({
                     token,
-                    apiBaseUrl: settings.backend?.openedu?.apiBaseUrl || defaultOpeneduUrl(),
-                    backendVersion: settings.openedu?.backendVersion || 'v2'
+                    apiBaseUrl: savedOpeneduBaseUrl(),
+                    signal: controller ? controller.signal : undefined
                 });
                 if (!check.ok) {
                     outcome = check;
                 } else {
-                    const next = facade.normalizeSettings(settings);
-                    next.backend.openedu.apiToken = token;
-                    next.onboarding.moodleOnly = false;
-                    next.onboarding.completed = true;
-                    const saved = await facade.saveSettings(next);
-                    outcome = { ok: true, settings: saved };
+                    const res = await patchSettings((draft) => {
+                        draft.backend.openedu.apiToken = token;
+                        draft.onboarding.moodleOnly = false;
+                        draft.onboarding.completed = Boolean(draft.onboarding.privacyAccepted);
+                        return draft;
+                    }, 'connect-token');
+                    outcome = res.ok ? { ok: true, settings: res.settings } : { ok: false, error: 'Не удалось сохранить токен' };
                 }
+            }
+
+            if (activeSetupAbortController !== controller || (controller && controller.signal.aborted)) {
+                return;
             }
 
             if (!outcome.ok) {
@@ -921,28 +1108,40 @@ document.addEventListener('DOMContentLoaded', async () => {
             const target = setupReturnScreen || 'app';
             setupReturnScreen = null;
             selectedPlatform = 'openedu';
+            void sendToTab(detectedTab.tabId, {
+                type: 'SETTINGS_UPDATED',
+                settings: getPublicSettingsForTab(settings),
+                reason: 'replace-credential'
+            });
             applyStateToUi();
             showScreen(target);
             void reportExtensionEvent('openedu_connected', 'openedu-connected-v1', 'openedu');
             void refreshStats();
         } finally {
-            refs.setupContinueBtn.disabled = false;
+            if (activeSetupAbortController === controller) {
+                activeSetupAbortController = null;
+                refs.setupContinueBtn.disabled = false;
+            }
         }
     });
 
     refs.setupMoodleOnlyBtn.addEventListener('click', async () => {
-        const next = facade.normalizeSettings(settings);
-        next.onboarding.moodleOnly = true;
-        next.onboarding.completed = Boolean(next.onboarding.privacyAccepted);
-        next.ui.lastTab = 'moodle';
+        cancelInFlightAuthChecks();
         selectedPlatform = 'moodle';
         setupReturnScreen = null;
-        await persistSettings(next, 'setup-moodle-only');
-        showScreen('app');
-        void reportExtensionEvent('moodle_only_enabled', 'moodle-only-v1', 'moodle');
+        const res = await patchSettings((draft) => {
+            draft.onboarding.moodleOnly = true;
+            draft.onboarding.completed = Boolean(draft.onboarding.privacyAccepted);
+            draft.ui.lastTab = 'moodle';
+            return draft;
+        }, 'setup-moodle-only');
+        if (res.ok) {
+            showScreen('app');
+            void reportExtensionEvent('moodle_only_enabled', 'moodle-only-v1', 'moodle');
+        }
     });
 
-    // Main screen platform selection & independent switches
+    // Main screen platform selection & independent switches (P1-11 serialized patches!)
     refs.platformList.querySelectorAll('[data-select-platform]').forEach((btn) => {
         btn.addEventListener('click', () => {
             const p = btn.getAttribute('data-select-platform');
@@ -950,24 +1149,32 @@ document.addEventListener('DOMContentLoaded', async () => {
             selectedPlatform = p;
             renderPlatformList();
             updateModeVisibility();
-            scheduleAutoSave('select-platform');
+            void patchSettings((draft) => {
+                draft.ui.lastTab = p;
+                return draft;
+            }, 'select-platform');
         });
     });
 
     refs.toggleOpenedu.addEventListener('click', () => {
         const nextEnabled = refs.toggleOpenedu.getAttribute('aria-checked') !== 'true';
-        const next = collectStateFromUi();
-        next.platforms = next.platforms || { openedu: { enabled: true }, moodle: { enabled: true } };
-        next.platforms.openedu = { enabled: nextEnabled };
-        void persistSettings(next, 'toggle-openedu');
+        refs.toggleOpenedu.setAttribute('aria-checked', String(nextEnabled));
+        void patchSettings((draft) => {
+            draft.platforms.openedu.enabled = nextEnabled;
+            return draft;
+        }, 'toggle-openedu');
     });
 
     refs.toggleMoodle.addEventListener('click', () => {
         const nextEnabled = refs.toggleMoodle.getAttribute('aria-checked') !== 'true';
-        const next = collectStateFromUi();
-        next.platforms = next.platforms || { openedu: { enabled: true }, moodle: { enabled: true } };
-        next.platforms.moodle = { enabled: nextEnabled };
-        void persistSettings(next, 'toggle-moodle');
+        refs.toggleMoodle.setAttribute('aria-checked', String(nextEnabled));
+        if (!nextEnabled) {
+            activeTabMoodleAutoSolving = false;
+        }
+        void patchSettings((draft) => {
+            draft.platforms.moodle.enabled = nextEnabled;
+            return draft;
+        }, 'toggle-moodle');
     });
 
     refs.platformSearchInput?.addEventListener('input', () => {
@@ -982,8 +1189,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.platformSearchEmpty.classList.toggle('hidden', anyVisible);
     });
 
-    refs.showStickBtn.addEventListener('click', () => {
-        sendToActiveTab({ type: 'MOODUSH_SHOW_STICK' });
+    refs.showStickBtn.addEventListener('click', async () => {
+        const resp = await sendToTab(detectedTab.tabId, { type: 'MOODUSH_SHOW_STICK' });
+        if (!resp || resp.ok !== true) {
+            showSaveStatus('Не удалось показать на этой вкладке', true);
+        }
     });
 
     // Subscreen navigation
@@ -994,7 +1204,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
     refs.settingsBackBtn.addEventListener('click', () => showScreen('app'));
 
-    refs.openDevBtn.addEventListener('click', () => showScreen('dev'));
+    refs.openDevBtn.addEventListener('click', () => {
+        backendUrlDraftDirty = false;
+        setBackendUrlError('');
+        hideOriginChangeBox(true);
+        showScreen('dev');
+    });
     refs.devBackBtn.addEventListener('click', () => showScreen('settings'));
 
     refs.openStatsBtn.addEventListener('click', () => {
@@ -1026,31 +1241,203 @@ document.addEventListener('DOMContentLoaded', async () => {
     refs.confirmDisconnectBtn.addEventListener('click', async () => {
         refs.disconnectConfirmRow.classList.add('hidden');
         if (typeof facade.disconnect === 'function') {
-            const res = await facade.disconnect({ currentSettings: settings });
-            if (res && res.settings) {
-                settings = res.settings;
+            const res = await facade.disconnect();
+            if (!res || !res.ok) {
+                showSaveStatus(res?.error || 'Не удалось отвязать токен', true);
+                return;
             }
+            settings = res.settings;
         } else {
-            const next = facade.normalizeSettings(settings);
-            next.backend.openedu.apiToken = '';
-            next.onboarding.moodleOnly = true;
-            settings = await facade.saveSettings(next);
+            const res = await patchSettings((draft) => {
+                draft.backend.openedu.apiToken = '';
+                draft.onboarding.moodleOnly = true;
+                return draft;
+            }, 'disconnect');
+            if (!res.ok) return;
         }
-        sendToActiveTab({ type: 'SETTINGS_UPDATED', settings, reason: 'disconnect' });
+        void sendToTab(detectedTab.tabId, {
+            type: 'SETTINGS_UPDATED',
+            settings: getPublicSettingsForTab(settings),
+            reason: 'disconnect'
+        });
         applyStateToUi();
     });
 
-    // Moodle Auto-Solve start/stop single toggle button
+    // P1-5: Per-tab Moodle Auto-Solve start/stop (never writes autoSolving: true into global storage!)
     refs.btnMoodleAutoToggle.addEventListener('click', async () => {
-        const nextSolving = !settings.moodle.autoSolving;
-        const next = collectStateFromUi();
-        next.moodle.autoSolving = nextSolving;
-        await persistSettings(next, nextSolving ? 'moodle-start' : 'moodle-stop');
-        sendToActiveTab({ type: nextSolving ? 'START_AUTO_SOLVE' : 'STOP_AUTO_SOLVE' });
+        if (detectedTab.platform !== 'moodle' || !detectedTab.confirmed || settings.platforms?.moodle?.enabled === false) {
+            return;
+        }
+        const nextSolving = !activeTabMoodleAutoSolving;
+        if (nextSolving && settings.moodle.mode !== 'autoSolve') {
+            const saved = await patchSettings((draft) => {
+                draft.moodle.mode = 'autoSolve';
+                return draft;
+            }, 'moodle-mode');
+            if (!saved.ok) {
+                return;
+            }
+        }
+        const resp = await sendToTab(detectedTab.tabId, {
+            type: nextSolving ? 'START_AUTO_SOLVE' : 'STOP_AUTO_SOLVE'
+        });
+        if (!resp || resp.ok !== true) {
+            showSaveStatus('Не удалось переключить вкладку', true);
+            return;
+        }
+        activeTabMoodleAutoSolving = Boolean(resp.autoSolving);
+        updateModeVisibility();
     });
 
-    // Diagnostics & Self-host controls
+    // Self-host URL draft & explicit origin change flow (P0-1)
+    refs.backendApiBaseUrl?.addEventListener('input', () => {
+        backendUrlDraftDirty = true;
+        setBackendUrlError('');
+        setBackendPingUi('Не проверено', null);
+        hideOriginChangeBox(false);
+    });
+
     refs.backendPingBtn.addEventListener('click', () => void pingBackend());
+
+    refs.backendUrlApplyBtn?.addEventListener('click', async () => {
+        setBackendUrlError('');
+        const validated = validateUrlDraft(refs.backendApiBaseUrl.value);
+        if (!validated.ok) {
+            setBackendUrlError(validated.error);
+            refs.backendApiBaseUrl.focus();
+            return;
+        }
+
+        const currentUrl = savedOpeneduBaseUrl();
+        const sameOrigin = typeof facade.isSameBackendOrigin === 'function'
+            ? facade.isSameBackendOrigin(currentUrl, validated.normalized)
+            : (validated.origin === new URL(currentUrl).origin);
+        const hasToken = Boolean(settings.backend?.openedu?.apiToken);
+
+        if (!sameOrigin && hasToken) {
+            pendingOriginChange = validated;
+            refs.originChangeDesc.textContent = validated.isDefault
+                ? `Возврат к стандартному серверу (${validated.origin}). Старый токен не переносится — укажите токен для этого адреса или перейдите без токена.`
+                : `Смена сервера на ${validated.origin}. Старый токен не переносится — укажите токен для нового сервера или перейдите без токена.`;
+            refs.originChangeToken.value = '';
+            setOriginChangeError('');
+            refs.originChangeBox.classList.remove('hidden');
+            refs.originChangeToken.focus();
+            return;
+        }
+
+        if (typeof facade.changeBackendOrigin === 'function') {
+            const res = await facade.changeBackendOrigin({
+                apiBaseUrl: validated.normalized,
+                backendVersion: refs.openeduBackendVersion.value === 'v1' ? 'v1' : 'v2',
+                allowDisconnectOnOriginChange: true,
+                verifyAvailabilityFn: checkServerAvailability
+            });
+            if (!res.ok) {
+                setBackendUrlError(res.error || 'Не удалось сохранить адрес');
+                return;
+            }
+            settings = res.settings;
+            backendUrlDraftDirty = false;
+            void sendToTab(detectedTab.tabId, {
+                type: 'SETTINGS_UPDATED',
+                settings: getPublicSettingsForTab(settings),
+                reason: 'backend-url'
+            });
+            applyStateToUi();
+            setBackendPingUi('Адрес сохранён', true);
+        }
+    });
+
+    refs.originChangeCancelBtn?.addEventListener('click', () => {
+        cancelInFlightAuthChecks();
+        hideOriginChangeBox(true);
+    });
+
+    refs.originChangeConfirmBtn?.addEventListener('click', async () => {
+        if (!pendingOriginChange) return;
+        const token = refs.originChangeToken.value.trim();
+        if (!token) {
+            setOriginChangeError('Введите токен для ' + pendingOriginChange.origin);
+            refs.originChangeToken.focus();
+            return;
+        }
+        cancelInFlightAuthChecks();
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        activeOriginAbortController = controller;
+        refs.originChangeConfirmBtn.disabled = true;
+        setOriginChangeError('');
+        try {
+            const res = await facade.changeBackendOrigin({
+                apiBaseUrl: pendingOriginChange.normalized,
+                token,
+                backendVersion: refs.openeduBackendVersion.value === 'v1' ? 'v1' : 'v2',
+                verifyAuthFn: verifyOpeneduAuth,
+                signal: controller ? controller.signal : undefined,
+                timeoutMs: 8000
+            });
+            if (activeOriginAbortController !== controller || (controller && controller.signal.aborted)) return;
+            if (!res.ok) {
+                setOriginChangeError(res.error || 'Не удалось проверить токен на новом сервере');
+                return;
+            }
+            settings = res.settings;
+            backendUrlDraftDirty = false;
+            hideOriginChangeBox(false);
+            void sendToTab(detectedTab.tabId, {
+                type: 'SETTINGS_UPDATED',
+                settings: getPublicSettingsForTab(settings),
+                reason: 'origin-change'
+            });
+            applyStateToUi();
+            setBackendPingUi('Подключено', true);
+        } finally {
+            if (activeOriginAbortController === controller) {
+                activeOriginAbortController = null;
+                refs.originChangeConfirmBtn.disabled = false;
+            }
+        }
+    });
+
+    refs.originChangeDisconnectBtn?.addEventListener('click', async () => {
+        if (!pendingOriginChange) return;
+        cancelInFlightAuthChecks();
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        activeOriginAbortController = controller;
+        refs.originChangeDisconnectBtn.disabled = true;
+        setOriginChangeError('');
+        try {
+            const res = await facade.changeBackendOrigin({
+                apiBaseUrl: pendingOriginChange.normalized,
+                backendVersion: refs.openeduBackendVersion.value === 'v1' ? 'v1' : 'v2',
+                allowDisconnectOnOriginChange: true,
+                verifyAvailabilityFn: checkServerAvailability,
+                signal: controller ? controller.signal : undefined,
+                timeoutMs: 8000
+            });
+            if (activeOriginAbortController !== controller || (controller && controller.signal.aborted)) return;
+            if (!res.ok) {
+                setOriginChangeError(res.error || 'Новый сервер недоступен');
+                return;
+            }
+            settings = res.settings;
+            backendUrlDraftDirty = false;
+            hideOriginChangeBox(false);
+            void sendToTab(detectedTab.tabId, {
+                type: 'SETTINGS_UPDATED',
+                settings: getPublicSettingsForTab(settings),
+                reason: 'origin-change-disconnected'
+            });
+            applyStateToUi();
+            setBackendPingUi('Сервер сменён (без токена)', true);
+        } finally {
+            if (activeOriginAbortController === controller) {
+                activeOriginAbortController = null;
+                refs.originChangeDisconnectBtn.disabled = false;
+            }
+        }
+    });
+
     refs.updateCheckBtn.addEventListener('click', () => void checkUpdate(true));
     refs.resetRulesBtn?.addEventListener('click', async () => {
         await window.ParamExtOpeneduRules?.reset();
@@ -1087,45 +1474,107 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     });
 
-    // Auto-save bindings for all settings controls (no Save button!)
-    [
-        refs.openeduMode,
-        refs.openeduCollapsedMode,
-        refs.openeduAutoAccuracy,
-        refs.openeduAutoCheckAnswers,
-        refs.openeduMissingAnswerAction,
-        refs.openeduAutoAdvancePolicy,
-        refs.openeduAutoAdvanceDelaySec,
-        refs.openeduShowFallbackStats,
-        refs.openeduRefreshPolicy,
-        refs.moodleMode,
-        refs.moodleAutoInsertOnLoad,
-        refs.nextBtnSelector,
-        refs.openeduBackendVersion,
-        refs.backendApiBaseUrl,
-        refs.openeduDebugOverlay
-    ].forEach((control) => {
-        if (!control) return;
-        const ev = (control.tagName === 'INPUT' && control.type !== 'checkbox') ? 'input' : 'change';
-        control.addEventListener(ev, () => {
-            updateModeVisibility();
-            scheduleAutoSave(control.id || 'change');
-        });
+    // Per-field serialized patch bindings (P1-11 — ZERO full-snapshot overwrites, ZERO URL draft autosave!)
+    refs.openeduMode?.addEventListener('change', () => {
+        const val = refs.openeduMode.value;
+        updateModeVisibility();
+        void patchSettings((d) => { d.openedu.mode = val; return d; }, 'openedu-mode');
+    });
+    refs.openeduCollapsedMode?.addEventListener('change', () => {
+        const val = refs.openeduCollapsedMode.value === 'hidden' ? 'hidden' : 'strip';
+        void patchSettings((d) => { d.openedu.collapsedMode = val; return d; }, 'openedu-collapsed-mode');
+    });
+    refs.openeduAutoAccuracy?.addEventListener('change', () => {
+        const val = refs.openeduAutoAccuracy.value;
+        void patchSettings((d) => {
+            if (typeof facade.applyAutoAccuracyPolicy === 'function') {
+                facade.applyAutoAccuracyPolicy(d.openedu, val);
+            } else {
+                d.openedu.autoUseSimilarAnswers = val !== 'verified_only';
+                d.openedu.autoUseFallbackAnswers = val === 'allow_fallback';
+            }
+            return d;
+        }, 'openedu-accuracy');
+    });
+    refs.openeduAutoCheckAnswers?.addEventListener('change', () => {
+        const checked = refs.openeduAutoCheckAnswers.checked;
+        void patchSettings((d) => { d.openedu.autoCheckAnswers = checked; return d; }, 'openedu-auto-check');
+    });
+    refs.openeduMissingAnswerAction?.addEventListener('change', () => {
+        const val = refs.openeduMissingAnswerAction.value;
+        void patchSettings((d) => { d.openedu.missingAnswerAction = val; return d; }, 'openedu-missing-action');
+    });
+    refs.openeduAutoAdvancePolicy?.addEventListener('change', () => {
+        const val = refs.openeduAutoAdvancePolicy.value;
+        void patchSettings((d) => {
+            if (typeof facade.applyAutoAdvancePolicy === 'function') {
+                facade.applyAutoAdvancePolicy(d.openedu, val);
+            } else {
+                d.openedu.autoAdvanceEnabled = val !== 'off';
+                d.openedu.requiredCompletionOnly = val !== 'always';
+            }
+            return d;
+        }, 'openedu-advance-policy');
+    });
+    refs.openeduAutoAdvanceDelaySec?.addEventListener('change', () => {
+        const secVal = Number(refs.openeduAutoAdvanceDelaySec.value);
+        if (!Number.isFinite(secVal) || secVal < 0.5) return;
+        const ms = Math.max(500, Math.round(secVal * 1000));
+        void patchSettings((d) => { d.openedu.autoAdvanceDelayMs = ms; return d; }, 'openedu-advance-delay');
+    });
+    refs.openeduShowFallbackStats?.addEventListener('change', () => {
+        const checked = refs.openeduShowFallbackStats.checked;
+        void patchSettings((d) => { d.openedu.showFallbackStats = checked; return d; }, 'openedu-fallback-visibility');
+    });
+    refs.openeduRefreshPolicy?.addEventListener('change', () => {
+        const val = refs.openeduRefreshPolicy.value;
+        void patchSettings((d) => {
+            if (typeof facade.applyRefreshPolicy === 'function') {
+                facade.applyRefreshPolicy(d.openedu, val);
+            } else {
+                d.openedu.activeTabRefreshEnabled = val === 'after_submit_or_empty';
+                d.openedu.activeTabPostSubmitRefreshEnabled = val !== 'never';
+            }
+            return d;
+        }, 'openedu-refresh-policy');
+    });
+    refs.moodleMode?.addEventListener('change', () => {
+        const val = refs.moodleMode.value;
+        if (val !== 'autoSolve') {
+            activeTabMoodleAutoSolving = false;
+        }
+        updateModeVisibility();
+        void patchSettings((d) => { d.moodle.mode = val; return d; }, 'moodle-mode');
+    });
+    refs.moodleAutoInsertOnLoad?.addEventListener('change', () => {
+        const checked = refs.moodleAutoInsertOnLoad.checked;
+        void patchSettings((d) => { d.moodle.autoInsertOnLoad = checked; return d; }, 'moodle-auto-insert');
+    });
+    refs.nextBtnSelector?.addEventListener('change', () => {
+        const val = refs.nextBtnSelector.value.trim();
+        if (!val) return;
+        void patchSettings((d) => { d.moodle.nextButtonText = val; return d; }, 'moodle-next-btn');
+    });
+    refs.openeduBackendVersion?.addEventListener('change', () => {
+        const val = refs.openeduBackendVersion.value === 'v1' ? 'v1' : 'v2';
+        void patchSettings((d) => { d.openedu.backendVersion = val; return d; }, 'openedu-backend-version');
+    });
+    refs.openeduDebugOverlay?.addEventListener('change', () => {
+        const checked = refs.openeduDebugOverlay.checked;
+        void patchSettings((d) => { d.diagnostics.openeduDebugOverlay = checked; return d; }, 'debug-overlay');
     });
 
-    bindHotkey(refs.openeduHotkey);
-    bindHotkey(refs.wandKey);
-    bindHotkey(refs.moodleInsertKey);
-
-    document.addEventListener('visibilitychange', () => {
-        if (document.hidden) flushPendingSave();
-    });
-    window.addEventListener('pagehide', flushPendingSave);
+    bindHotkey(refs.openeduHotkey, (code) => patchSettings((d) => { d.openedu.stickHotkey = code; return d; }, 'openedu-hotkey'), { disallowEscape: true });
+    bindHotkey(refs.wandKey, (code) => patchSettings((d) => { d.moodle.wandHotkey = code; return d; }, 'moodle-wand-hotkey'), { disallowEscape: true });
+    bindHotkey(refs.moodleInsertKey, (code) => patchSettings((d) => { d.moodle.insertHotkey = code; return d; }, 'moodle-insert-hotkey'), { disallowEscape: false });
 
     // Boot
     detectedTab = await detectActiveTab();
+    activeTabMoodleAutoSolving = Boolean(detectedTab.platform === 'moodle' && detectedTab.confirmed && detectedTab.autoSolving);
     if (detectedTab.platform === 'openedu' || detectedTab.platform === 'moodle') {
         selectedPlatform = detectedTab.platform;
+    } else if (settings.onboarding?.moodleOnly && !getConnectionStatus().connected) {
+        selectedPlatform = 'moodle';
     } else if (settings.ui?.lastTab === 'moodle' || settings.ui?.lastTab === 'openedu') {
         selectedPlatform = settings.ui.lastTab;
     }

@@ -12,7 +12,10 @@
     const PRIVATE_OPENEDU_CACHE_KEYS = [
         'paramExtOpeneduStatsCache',
         'moodushOpeneduPrivateCache',
-        'openeduStatsCache'
+        'openeduStatsCache',
+        'paramExtOpeneduCourseDiscoveryCache',
+        'paramExtOpeneduPendingApplyEvents',
+        'paramExtOpeneduUnknownQueue'
     ];
 
     const DEFAULT_BACKEND_CONFIG = {
@@ -20,6 +23,9 @@
         apiToken: '',
         requestTimeoutMs: 4000
     };
+
+    const mutationQueues = new WeakMap();
+    let defaultMutationQueue = Promise.resolve();
 
     function getBuildConfig() {
         return (global && global.ParamExtBuildConfig && typeof global.ParamExtBuildConfig === 'object')
@@ -38,6 +44,23 @@
         return value.trim().replace(/\/+$/, '');
     }
 
+    function getUrlOrigin(rawUrl) {
+        if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+            return '';
+        }
+        try {
+            return new URL(rawUrl.trim()).origin;
+        } catch (_) {
+            return '';
+        }
+    }
+
+    function isSameBackendOrigin(urlA, urlB) {
+        const originA = getUrlOrigin(urlA);
+        const originB = getUrlOrigin(urlB);
+        return Boolean(originA && originB && originA === originB);
+    }
+
     function getDefaultOpeneduApiBaseUrl() {
         const buildConfig = getBuildConfig();
         return normalizeUrl(buildConfig.openeduApiBaseUrl) || DEFAULT_BACKEND_CONFIG.apiBaseUrl;
@@ -48,6 +71,104 @@
         return normalizeUrl(buildConfig.moodleApiBaseUrl) || DEFAULT_BACKEND_CONFIG.apiBaseUrl;
     }
 
+    /**
+     * Strict validation of backend API base URL (P0-1):
+     * - Empty input means the default server.
+     * - Non-empty input must be an absolute URL with https: (or http: strictly on localhost/127.0.0.1/[::1]).
+     * - Userinfo (user:pass@), query (?...) and fragment (#...) are forbidden.
+     */
+    function validateBackendUrl(rawUrl, fallbackUrl) {
+        const defaultUrl = normalizeUrl(fallbackUrl) || getDefaultOpeneduApiBaseUrl();
+        const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+        if (!trimmed) {
+            return {
+                ok: true,
+                normalized: defaultUrl,
+                origin: getUrlOrigin(defaultUrl),
+                isDefault: true,
+                error: ''
+            };
+        }
+
+        if (/[\u0000-\u001F\u007F\s]/.test(trimmed)) {
+            return {
+                ok: false,
+                normalized: '',
+                origin: '',
+                isDefault: false,
+                error: 'Адрес сервера не должен содержать пробелы или управляющие символы'
+            };
+        }
+
+        let parsed;
+        try {
+            parsed = new URL(trimmed);
+        } catch (_) {
+            return {
+                ok: false,
+                normalized: '',
+                origin: '',
+                isDefault: false,
+                error: 'Укажите полный адрес вида https://example.com/api'
+            };
+        }
+
+        const isLocalDevHost = parsed.hostname === 'localhost'
+            || parsed.hostname === '127.0.0.1'
+            || parsed.hostname === '[::1]';
+        const allowedProtocol = parsed.protocol === 'https:'
+            || (parsed.protocol === 'http:' && isLocalDevHost);
+        if (!allowedProtocol) {
+            return {
+                ok: false,
+                normalized: '',
+                origin: '',
+                isDefault: false,
+                error: 'Разрешён только HTTPS (или http://localhost для локальной разработки)'
+            };
+        }
+
+        if (parsed.username || parsed.password) {
+            return {
+                ok: false,
+                normalized: '',
+                origin: '',
+                isDefault: false,
+                error: 'Адрес сервера не должен содержать логин или пароль'
+            };
+        }
+
+        if (parsed.search || parsed.hash) {
+            return {
+                ok: false,
+                normalized: '',
+                origin: '',
+                isDefault: false,
+                error: 'Адрес сервера не должен содержать параметры (?query) или #фрагмент'
+            };
+        }
+
+        if (!parsed.hostname) {
+            return {
+                ok: false,
+                normalized: '',
+                origin: '',
+                isDefault: false,
+                error: 'Укажите корректный домен сервера'
+            };
+        }
+
+        const normalizedPath = (parsed.pathname || '').replace(/\/+$/, '');
+        const normalized = parsed.origin + normalizedPath;
+        return {
+            ok: true,
+            normalized,
+            origin: parsed.origin,
+            isDefault: normalized === defaultUrl,
+            error: ''
+        };
+    }
+
     function createDefaultSettings() {
         return {
             platforms: {
@@ -56,7 +177,8 @@
             },
             backend: {
                 moodle: Object.assign(deepClone(DEFAULT_BACKEND_CONFIG), {
-                    apiBaseUrl: getDefaultMoodleApiBaseUrl()
+                    apiBaseUrl: getDefaultMoodleApiBaseUrl(),
+                    tokenInheritedFromLegacy: false
                 }),
                 openedu: Object.assign(deepClone(DEFAULT_BACKEND_CONFIG), {
                     apiBaseUrl: getDefaultOpeneduApiBaseUrl()
@@ -74,7 +196,7 @@
             },
             moodle: {
                 mode: 'wand',
-                wandHotkey: 'Escape',
+                wandHotkey: 'Alt+KeyS',
                 insertHotkey: 'Alt+KeyA',
                 autoInsertOnLoad: true,
                 nextButtonText: 'Следующая страница',
@@ -116,6 +238,14 @@
         }
         const normalized = value.trim();
         return normalized.length > 0 ? normalized : fallback;
+    }
+
+    function normalizeToggleHotkey(value, fallback) {
+        const normalized = normalizeHotkey(value, fallback);
+        if (normalized.toLowerCase() === 'escape' || normalized.toLowerCase() === 'esc') {
+            return fallback;
+        }
+        return normalized;
     }
 
     function getRefreshPolicy(openedu) {
@@ -209,6 +339,10 @@
         if (source.backend && typeof source.backend === 'object') {
             const backend = source.backend;
             const hasPlatformBackend = backend.moodle || backend.openedu;
+            const defaultUrls = {
+                moodle: getDefaultMoodleApiBaseUrl(),
+                openedu: getDefaultOpeneduApiBaseUrl()
+            };
 
             if (hasPlatformBackend) {
                 ['moodle', 'openedu'].forEach((platform) => {
@@ -216,9 +350,9 @@
                     if (!current || typeof current !== 'object') {
                         return;
                     }
-                    const cleanedUrl = normalizeUrl(current.apiBaseUrl);
-                    if (cleanedUrl.length > 0) {
-                        next.backend[platform].apiBaseUrl = cleanedUrl;
+                    const validated = validateBackendUrl(current.apiBaseUrl, defaultUrls[platform]);
+                    if (validated.ok && validated.normalized) {
+                        next.backend[platform].apiBaseUrl = validated.normalized;
                     }
                     if (typeof current.apiToken === 'string') {
                         next.backend[platform].apiToken = current.apiToken.trim();
@@ -228,16 +362,24 @@
                         toNumberOrFallback(current.requestTimeoutMs, next.backend[platform].requestTimeoutMs)
                     );
                 });
+                next.backend.moodle.tokenInheritedFromLegacy = Boolean(
+                    backend.moodle?.tokenInheritedFromLegacy
+                    && next.backend.moodle.apiToken
+                );
             } else {
-                const cleanedUrl = normalizeUrl(backend.apiBaseUrl);
-                if (cleanedUrl.length > 0) {
-                    next.backend.moodle.apiBaseUrl = cleanedUrl;
-                    next.backend.openedu.apiBaseUrl = cleanedUrl;
+                const validatedOpenedu = validateBackendUrl(backend.apiBaseUrl, defaultUrls.openedu);
+                const validatedMoodle = validateBackendUrl(backend.apiBaseUrl, defaultUrls.moodle);
+                if (validatedOpenedu.ok && validatedOpenedu.normalized) {
+                    next.backend.openedu.apiBaseUrl = validatedOpenedu.normalized;
+                }
+                if (validatedMoodle.ok && validatedMoodle.normalized) {
+                    next.backend.moodle.apiBaseUrl = validatedMoodle.normalized;
                 }
                 if (typeof backend.apiToken === 'string') {
                     const token = backend.apiToken.trim();
-                    next.backend.moodle.apiToken = token;
                     next.backend.openedu.apiToken = token;
+                    next.backend.moodle.apiToken = token;
+                    next.backend.moodle.tokenInheritedFromLegacy = Boolean(token);
                 }
                 const timeoutMs = Math.max(
                     1000,
@@ -253,13 +395,14 @@
             if (moodle.mode === 'wand' || moodle.mode === 'autoInsert' || moodle.mode === 'autoSolve') {
                 next.moodle.mode = moodle.mode;
             }
-            next.moodle.wandHotkey = normalizeHotkey(moodle.wandHotkey, next.moodle.wandHotkey);
+            next.moodle.wandHotkey = normalizeToggleHotkey(moodle.wandHotkey, next.moodle.wandHotkey);
             next.moodle.insertHotkey = normalizeHotkey(moodle.insertHotkey, next.moodle.insertHotkey);
             next.moodle.autoInsertOnLoad = moodle.autoInsertOnLoad !== false;
             if (typeof moodle.nextButtonText === 'string' && moodle.nextButtonText.trim().length > 0) {
                 next.moodle.nextButtonText = moodle.nextButtonText.trim();
             }
-            next.moodle.autoSolving = Boolean(moodle.autoSolving);
+            // P1-5: autoSolving is strictly per-tab runtime state, never persisted as active across tabs/reloads.
+            next.moodle.autoSolving = false;
             next.moodle.hideWidgetByDefault = Boolean(moodle.hideWidgetByDefault);
         }
 
@@ -271,7 +414,7 @@
             if (openedu.backendVersion === 'v1' || openedu.backendVersion === 'v2') {
                 next.openedu.backendVersion = openedu.backendVersion;
             }
-            next.openedu.stickHotkey = normalizeHotkey(openedu.stickHotkey, next.openedu.stickHotkey);
+            next.openedu.stickHotkey = normalizeToggleHotkey(openedu.stickHotkey, next.openedu.stickHotkey);
             if (openedu.collapsedMode === 'strip' || openedu.collapsedMode === 'hidden') {
                 next.openedu.collapsedMode = openedu.collapsedMode;
             }
@@ -354,24 +497,28 @@
         ) {
             next.backend.openedu.apiBaseUrl = defaultOpeneduUrl;
         }
-        if (next.onboarding.moodleOnly && !next.backend.openedu.apiToken && next.ui.lastTab === 'openedu') {
-            next.ui.lastTab = 'moodle';
-        }
 
         return next;
     }
 
+    /**
+     * Legacy SyncShare bundle projection (paramExtSettings).
+     * P1-4: when platforms.moodle.enabled is false, neutralize auto-actions in the legacy projection
+     * while preserving real user preferences in paramExtPlatformSettingsV2.
+     * P1-5: autoSolving is never persisted as true.
+     */
     function toLegacySettings(raw) {
         const normalized = normalizeSettings(raw);
+        const moodleEnabled = normalized.platforms.moodle.enabled !== false;
         return {
-            mode: normalized.moodle.mode,
+            mode: moodleEnabled ? normalized.moodle.mode : 'wand',
             wandKey: normalized.moodle.wandHotkey,
             insertKey: normalized.moodle.insertHotkey,
-            autoInsertOnLoad: normalized.moodle.autoInsertOnLoad,
+            autoInsertOnLoad: moodleEnabled ? normalized.moodle.autoInsertOnLoad : false,
             nextBtnText: normalized.moodle.nextButtonText,
-            autoSolving: normalized.moodle.autoSolving,
-            hideWidgetByDefault: normalized.moodle.hideWidgetByDefault,
-            moodleEnabled: normalized.platforms.moodle.enabled,
+            autoSolving: false,
+            hideWidgetByDefault: moodleEnabled ? normalized.moodle.hideWidgetByDefault : true,
+            moodleEnabled,
             privacyPolicyAcceptedByUser: normalized.onboarding.privacyAccepted,
             allowTechnicalDataCollection: normalized.onboarding.allowTechnicalDataCollection,
             backend: {
@@ -380,6 +527,20 @@
                 requestTimeoutMs: normalized.backend.moodle.requestTimeoutMs
             }
         };
+    }
+
+    /**
+     * P1-11: Public settings snapshot for tab broadcasts — strips secret tokens.
+     */
+    function toPublicSettings(raw) {
+        const normalized = normalizeSettings(raw);
+        const openeduHasToken = Boolean(normalized.backend.openedu.apiToken);
+        const moodleHasToken = Boolean(normalized.backend.moodle.apiToken);
+        normalized.backend.openedu.apiToken = '';
+        normalized.backend.moodle.apiToken = '';
+        normalized.backend.openedu.hasToken = openeduHasToken;
+        normalized.backend.moodle.hasToken = moodleHasToken;
+        return normalized;
     }
 
     function getChromeStorage(overrideStorage) {
@@ -462,23 +623,45 @@
         if (!store || typeof store.remove !== 'function') {
             return Promise.resolve();
         }
-        return new Promise((resolve) => {
+        return new Promise((resolve, reject) => {
             let settled = false;
             const done = () => {
-                if (!settled) {
-                    settled = true;
-                    resolve();
+                if (settled) return;
+                settled = true;
+                const lastError = typeof chrome !== 'undefined' ? chrome.runtime?.lastError : null;
+                if (lastError) {
+                    reject(lastError);
+                    return;
                 }
+                resolve();
             };
             try {
                 const maybePromise = store.remove(keys, done);
                 if (maybePromise && typeof maybePromise.then === 'function') {
-                    maybePromise.then(done, done);
+                    maybePromise.then(done, (err) => {
+                        if (!settled) {
+                            settled = true;
+                            reject(err);
+                        }
+                    });
                 }
-            } catch (_) {
-                done();
+            } catch (err) {
+                reject(err);
             }
         });
+    }
+
+    function enqueueMutation(overrideStorage, taskFn) {
+        const store = getChromeStorage(overrideStorage);
+        const prev = store ? (mutationQueues.get(store) || Promise.resolve()) : defaultMutationQueue;
+        const run = prev.catch(() => {}).then(taskFn);
+        const tail = run.catch(() => {});
+        if (store) {
+            mutationQueues.set(store, tail);
+        } else {
+            defaultMutationQueue = tail;
+        }
+        return run;
     }
 
     async function migrateFromLegacy(overrideStorage) {
@@ -513,15 +696,19 @@
             migrated.onboarding.completed = Boolean(legacy.privacyPolicyAcceptedByUser && legacy.backend?.apiToken);
             migrated.onboarding.moodleOnly = false;
             if (legacy.backend && typeof legacy.backend === 'object') {
-                const cleanedUrl = normalizeUrl(legacy.backend.apiBaseUrl);
-                if (cleanedUrl.length > 0) {
-                    migrated.backend.moodle.apiBaseUrl = cleanedUrl;
-                    migrated.backend.openedu.apiBaseUrl = cleanedUrl;
+                const validatedOpenedu = validateBackendUrl(legacy.backend.apiBaseUrl, getDefaultOpeneduApiBaseUrl());
+                const validatedMoodle = validateBackendUrl(legacy.backend.apiBaseUrl, getDefaultMoodleApiBaseUrl());
+                if (validatedOpenedu.ok && validatedOpenedu.normalized) {
+                    migrated.backend.openedu.apiBaseUrl = validatedOpenedu.normalized;
+                }
+                if (validatedMoodle.ok && validatedMoodle.normalized) {
+                    migrated.backend.moodle.apiBaseUrl = validatedMoodle.normalized;
                 }
                 if (typeof legacy.backend.apiToken === 'string') {
                     const token = legacy.backend.apiToken.trim();
-                    migrated.backend.moodle.apiToken = token;
                     migrated.backend.openedu.apiToken = token;
+                    migrated.backend.moodle.apiToken = token;
+                    migrated.backend.moodle.tokenInheritedFromLegacy = Boolean(token);
                 }
                 const timeoutMs = Math.max(
                     1000,
@@ -530,7 +717,8 @@
                 migrated.backend.moodle.requestTimeoutMs = timeoutMs;
                 migrated.backend.openedu.requestTimeoutMs = timeoutMs;
             }
-            migrated.moodle.autoSolving = Boolean(legacy.autoSolving);
+            // P1-5: never resume old autoSolving flag on migration.
+            migrated.moodle.autoSolving = false;
 
             await storageSet({
                 [STORAGE_KEY]: migrated,
@@ -542,65 +730,118 @@
         }
     }
 
+    async function readLatestSettingsRaw(overrideStorage) {
+        const payload = await storageGet([STORAGE_KEY, LEGACY_KEY], overrideStorage);
+        if (payload[STORAGE_KEY]) {
+            return {
+                settings: normalizeSettings(payload[STORAGE_KEY]),
+                legacyInStore: payload[LEGACY_KEY] || null,
+                hadV2: true
+            };
+        }
+        const migrated = await migrateFromLegacy(overrideStorage);
+        if (migrated) {
+            return {
+                settings: normalizeSettings(migrated),
+                legacyInStore: toLegacySettings(migrated),
+                hadV2: true
+            };
+        }
+        const defaults = createDefaultSettings();
+        return {
+            settings: defaults,
+            legacyInStore: null,
+            hadV2: false
+        };
+    }
+
     async function getSettings(overrideStorage) {
         try {
-            const payload = await storageGet([STORAGE_KEY, LEGACY_KEY], overrideStorage);
-            if (payload[STORAGE_KEY]) {
-                const normalized = normalizeSettings(payload[STORAGE_KEY]);
-                const nextLegacy = toLegacySettings(normalized);
-                if (JSON.stringify(payload[LEGACY_KEY] || null) !== JSON.stringify(nextLegacy)) {
-                    await storageSet({ [LEGACY_KEY]: nextLegacy }, overrideStorage);
-                }
-                return normalized;
+            const { settings, legacyInStore, hadV2 } = await readLatestSettingsRaw(overrideStorage);
+            const nextLegacy = toLegacySettings(settings);
+            if (!hadV2) {
+                await storageSet({
+                    [STORAGE_KEY]: settings,
+                    [LEGACY_KEY]: nextLegacy
+                }, overrideStorage);
+                return deepClone(settings);
             }
-
-            const migrated = await migrateFromLegacy(overrideStorage);
-            if (migrated) {
-                return normalizeSettings(migrated);
+            if (JSON.stringify(legacyInStore) !== JSON.stringify(nextLegacy)) {
+                await storageSet({ [LEGACY_KEY]: nextLegacy }, overrideStorage);
             }
-
-            const defaults = createDefaultSettings();
-            await storageSet({
-                [STORAGE_KEY]: defaults,
-                [LEGACY_KEY]: toLegacySettings(defaults)
-            }, overrideStorage);
-            return deepClone(defaults);
+            return settings;
         } catch (_) {
             return createDefaultSettings();
         }
     }
 
     async function saveSettings(settings, overrideStorage) {
-        const normalized = normalizeSettings(settings);
-        await storageSet({
-            [STORAGE_KEY]: normalized,
-            [LEGACY_KEY]: toLegacySettings(normalized)
-        }, overrideStorage);
-        return normalized;
+        return enqueueMutation(overrideStorage, async () => {
+            const normalized = normalizeSettings(settings);
+            await storageSet({
+                [STORAGE_KEY]: normalized,
+                [LEGACY_KEY]: toLegacySettings(normalized)
+            }, overrideStorage);
+            return normalized;
+        });
     }
 
+    /**
+     * P1-11: Serialized patch mutation against the latest stored revision.
+     */
+    async function updateSettings(mutatorFn, overrideStorage) {
+        if (typeof mutatorFn !== 'function') {
+            return getSettings(overrideStorage);
+        }
+        return enqueueMutation(overrideStorage, async () => {
+            const { settings: current } = await readLatestSettingsRaw(overrideStorage);
+            const draft = deepClone(current);
+            const mutated = mutatorFn(draft);
+            const candidate = (mutated && typeof mutated === 'object') ? mutated : draft;
+            const normalized = normalizeSettings(candidate);
+            await storageSet({
+                [STORAGE_KEY]: normalized,
+                [LEGACY_KEY]: toLegacySettings(normalized)
+            }, overrideStorage);
+            return normalized;
+        });
+    }
+
+    /**
+     * P0-1: Clearing/resetting backend API URL NEVER carries over a token across origins.
+     */
     async function clearBackendApiBaseUrl(platform, overrideStorage) {
         const selected = platform === 'moodle' ? 'moodle' : 'openedu';
-        const payload = await storageGet(STORAGE_KEY, overrideStorage);
-        const raw = payload[STORAGE_KEY] && typeof payload[STORAGE_KEY] === 'object'
-            ? deepClone(payload[STORAGE_KEY])
-            : {};
+        const defaultUrl = selected === 'moodle'
+            ? getDefaultMoodleApiBaseUrl()
+            : getDefaultOpeneduApiBaseUrl();
 
-        if (raw.backend && typeof raw.backend === 'object') {
-            if (raw.backend[selected] && typeof raw.backend[selected] === 'object') {
-                delete raw.backend[selected].apiBaseUrl;
+        let shouldClearPrivateCache = false;
+        const saved = await updateSettings((draft) => {
+            const prevUrl = draft.backend?.[selected]?.apiBaseUrl || defaultUrl;
+            const originChanged = !isSameBackendOrigin(prevUrl, defaultUrl);
+            draft.backend[selected].apiBaseUrl = defaultUrl;
+            if (originChanged) {
+                draft.backend[selected].apiToken = '';
+                if (selected === 'openedu') {
+                    draft.onboarding.moodleOnly = true;
+                    if (draft.backend.moodle?.tokenInheritedFromLegacy) {
+                        draft.backend.moodle.apiToken = '';
+                        draft.backend.moodle.tokenInheritedFromLegacy = false;
+                    }
+                    shouldClearPrivateCache = true;
+                } else {
+                    draft.backend.moodle.tokenInheritedFromLegacy = false;
+                }
             }
-            if (Object.prototype.hasOwnProperty.call(raw.backend, 'apiBaseUrl')) {
-                delete raw.backend.apiBaseUrl;
-            }
+            return draft;
+        }, overrideStorage);
+
+        if (shouldClearPrivateCache) {
+            await storageRemove(PRIVATE_OPENEDU_CACHE_KEYS, overrideStorage);
         }
 
-        const normalized = normalizeSettings(raw);
-        await storageSet({
-            [STORAGE_KEY]: normalized,
-            [LEGACY_KEY]: toLegacySettings(normalized)
-        }, overrideStorage);
-        return normalized;
+        return saved;
     }
 
     function isPlatformEnabled(settings, platform) {
@@ -630,14 +871,80 @@
             connected,
             isCustomBackend: Boolean(currentUrl && defaultUrl && currentUrl !== defaultUrl),
             apiBaseUrl: currentUrl,
+            origin: getUrlOrigin(currentUrl),
             backendVersion: normalized.openedu.backendVersion || 'v2',
             moodleOnly: Boolean(normalized.onboarding.moodleOnly && !connected)
         };
     }
 
+    async function runWithTimeoutAndAbort(taskFn, timeoutMs, externalSignal) {
+        if (externalSignal && externalSignal.aborted) {
+            const err = new Error('Проверка отменена');
+            err.code = 'aborted';
+            throw err;
+        }
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        let timedOut = false;
+        let timer = null;
+        const onExternalAbort = () => {
+            if (controller) {
+                try { controller.abort(); } catch (_) {}
+            }
+        };
+        if (externalSignal && typeof externalSignal.addEventListener === 'function') {
+            externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+        const limitMs = Math.max(500, Number(timeoutMs || 8000));
+        const timeoutPromise = new Promise((_, reject) => {
+            timer = setTimeout(() => {
+                timedOut = true;
+                if (controller) {
+                    try { controller.abort(); } catch (_) {}
+                }
+                const err = new Error('Превышено время ожидания ответа сервера');
+                err.code = 'timeout';
+                reject(err);
+            }, limitMs);
+        });
+        try {
+            const result = await Promise.race([
+                Promise.resolve().then(() => taskFn(controller ? controller.signal : undefined)),
+                timeoutPromise
+            ]);
+            if (externalSignal && externalSignal.aborted) {
+                const err = new Error('Проверка отменена');
+                err.code = 'aborted';
+                throw err;
+            }
+            return result;
+        } catch (err) {
+            if (externalSignal && externalSignal.aborted) {
+                const abortErr = new Error('Проверка отменена');
+                abortErr.code = 'aborted';
+                throw abortErr;
+            }
+            if (timedOut) {
+                const timeoutErr = new Error('Превышено время ожидания ответа сервера');
+                timeoutErr.code = 'timeout';
+                throw timeoutErr;
+            }
+            throw err;
+        } finally {
+            if (timer !== null) {
+                clearTimeout(timer);
+            }
+            if (externalSignal && typeof externalSignal.removeEventListener === 'function') {
+                externalSignal.removeEventListener('abort', onExternalAbort);
+            }
+        }
+    }
+
     /**
-     * Validate and atomically replace OpenEdu credential.
-     * Never writes to storage unless verifyFn (if provided) resolves with { ok: true }.
+     * P1-3 & P0-1: Validate and atomically replace OpenEdu credential.
+     * - Requires opts.verifyFn (never blindly writes an unverified token).
+     * - Strictly validates target URL.
+     * - Respects timeoutMs & external AbortSignal.
+     * - Applies write as a serialized patch against fresh storage and reports storage errors honestly.
      */
     async function replaceCredential(options) {
         const opts = options && typeof options === 'object' ? options : {};
@@ -651,84 +958,298 @@
             };
         }
 
+        if (typeof opts.verifyFn !== 'function') {
+            return {
+                ok: false,
+                code: 'verifier_required',
+                status: 0,
+                error: 'Невозможно сохранить токен без проверки авторизации'
+            };
+        }
+
         const current = opts.currentSettings
             ? normalizeSettings(opts.currentSettings)
             : await getSettings(opts.storage);
         const defaultUrl = getDefaultOpeneduApiBaseUrl();
-        const targetUrl = Object.prototype.hasOwnProperty.call(opts, 'apiBaseUrl')
-            ? (normalizeUrl(opts.apiBaseUrl) || defaultUrl)
-            : (normalizeUrl(current.backend.openedu.apiBaseUrl) || defaultUrl);
+        const rawTargetUrl = Object.prototype.hasOwnProperty.call(opts, 'apiBaseUrl')
+            ? opts.apiBaseUrl
+            : (current.backend.openedu.apiBaseUrl || defaultUrl);
+        const validatedUrl = validateBackendUrl(rawTargetUrl, defaultUrl);
+        if (!validatedUrl.ok) {
+            return {
+                ok: false,
+                code: 'invalid_url',
+                status: 0,
+                error: validatedUrl.error
+            };
+        }
+
         const targetVersion = (opts.backendVersion === 'v1' || opts.backendVersion === 'v2')
             ? opts.backendVersion
             : (current.openedu.backendVersion || 'v2');
 
-        if (typeof opts.verifyFn === 'function') {
-            let verification;
-            try {
-                verification = await opts.verifyFn({
+        let verification;
+        try {
+            verification = await runWithTimeoutAndAbort(
+                (signal) => opts.verifyFn({
                     token,
-                    apiBaseUrl: targetUrl,
-                    backendVersion: targetVersion
+                    apiBaseUrl: validatedUrl.normalized,
+                    backendVersion: targetVersion,
+                    signal
+                }),
+                opts.timeoutMs || 8000,
+                opts.signal
+            );
+        } catch (err) {
+            if (err && err.code === 'aborted') {
+                return {
+                    ok: false,
+                    code: 'aborted',
+                    status: 0,
+                    error: 'Проверка отменена'
+                };
+            }
+            if (err && err.code === 'timeout') {
+                return {
+                    ok: false,
+                    code: 'timeout',
+                    status: 0,
+                    error: err.message
+                };
+            }
+            return {
+                ok: false,
+                code: 'network_error',
+                status: 0,
+                error: (err && err.message) ? String(err.message) : 'Сервер временно недоступен'
+            };
+        }
+
+        if (opts.signal && opts.signal.aborted) {
+            return {
+                ok: false,
+                code: 'aborted',
+                status: 0,
+                error: 'Проверка отменена'
+            };
+        }
+
+        if (!verification || verification.ok !== true) {
+            return {
+                ok: false,
+                code: verification?.code || (verification?.status === 401 ? 'invalid_token' : 'verify_failed'),
+                status: Number(verification?.status || 0),
+                error: verification?.error || (verification?.status === 401
+                    ? 'Токен не подошёл — получите новый в @paramext_bot'
+                    : 'Не удалось проверить подключение к серверу')
+            };
+        }
+
+        try {
+            const saved = await updateSettings((draft) => {
+                draft.backend.openedu.apiToken = token;
+                draft.backend.openedu.apiBaseUrl = validatedUrl.normalized;
+                draft.openedu.backendVersion = targetVersion;
+                draft.onboarding.moodleOnly = false;
+                draft.onboarding.completed = Boolean(draft.onboarding.privacyAccepted);
+                return draft;
+            }, opts.storage);
+            return {
+                ok: true,
+                settings: saved,
+                connection: getConnectionStatus(saved)
+            };
+        } catch (err) {
+            return {
+                ok: false,
+                code: 'storage_error',
+                status: 0,
+                error: (err && err.message) ? `Не удалось сохранить токен: ${err.message}` : 'Не удалось сохранить токен'
+            };
+        }
+    }
+
+    /**
+     * P0-1: Change OpenEdu backend API URL/origin safely without ever sending an existing token
+     * to a different origin.
+     */
+    async function changeBackendOrigin(options) {
+        const opts = options && typeof options === 'object' ? options : {};
+        const defaultUrl = getDefaultOpeneduApiBaseUrl();
+        const validated = validateBackendUrl(opts.apiBaseUrl, defaultUrl);
+        if (!validated.ok) {
+            return {
+                ok: false,
+                code: 'invalid_url',
+                status: 0,
+                error: validated.error
+            };
+        }
+
+        const current = await getSettings(opts.storage);
+        const currentUrl = normalizeUrl(current.backend.openedu.apiBaseUrl) || defaultUrl;
+        const originChanged = !isSameBackendOrigin(currentUrl, validated.normalized);
+        const targetVersion = (opts.backendVersion === 'v1' || opts.backendVersion === 'v2')
+            ? opts.backendVersion
+            : (current.openedu.backendVersion || 'v2');
+        const incomingToken = typeof opts.token === 'string' ? opts.token.trim() : '';
+
+        if (originChanged) {
+            if (incomingToken) {
+                return replaceCredential({
+                    token: incomingToken,
+                    apiBaseUrl: validated.normalized,
+                    backendVersion: targetVersion,
+                    verifyFn: opts.verifyAuthFn || opts.verifyFn,
+                    timeoutMs: opts.timeoutMs,
+                    signal: opts.signal,
+                    storage: opts.storage
                 });
+            }
+
+            if (opts.allowDisconnectOnOriginChange !== true) {
+                return {
+                    ok: false,
+                    code: 'token_required_for_new_origin',
+                    status: 0,
+                    targetOrigin: validated.origin,
+                    targetUrl: validated.normalized,
+                    error: `Для нового сервера ${validated.origin} нужен отдельный токен`
+                };
+            }
+
+            if (typeof opts.verifyAvailabilityFn === 'function') {
+                let availability;
+                try {
+                    availability = await runWithTimeoutAndAbort(
+                        (signal) => opts.verifyAvailabilityFn({
+                            apiBaseUrl: validated.normalized,
+                            backendVersion: targetVersion,
+                            signal
+                        }),
+                        opts.timeoutMs || 8000,
+                        opts.signal
+                    );
+                } catch (err) {
+                    return {
+                        ok: false,
+                        code: err?.code === 'aborted' ? 'aborted' : (err?.code === 'timeout' ? 'timeout' : 'network_error'),
+                        status: 0,
+                        error: err?.message || 'Сервер недоступен'
+                    };
+                }
+                if (!availability || availability.ok !== true) {
+                    return {
+                        ok: false,
+                        code: availability?.code || 'server_unreachable',
+                        status: Number(availability?.status || 0),
+                        error: availability?.error || 'Не удалось связаться с новым сервером'
+                    };
+                }
+            }
+
+            try {
+                const saved = await updateSettings((draft) => {
+                    draft.backend.openedu.apiBaseUrl = validated.normalized;
+                    draft.backend.openedu.apiToken = '';
+                    draft.openedu.backendVersion = targetVersion;
+                    draft.onboarding.moodleOnly = true;
+                    if (draft.backend.moodle?.tokenInheritedFromLegacy) {
+                        draft.backend.moodle.apiToken = '';
+                        draft.backend.moodle.tokenInheritedFromLegacy = false;
+                    }
+                    return draft;
+                }, opts.storage);
+                await storageRemove(PRIVATE_OPENEDU_CACHE_KEYS, opts.storage);
+                return {
+                    ok: true,
+                    originChanged: true,
+                    disconnected: true,
+                    settings: saved,
+                    connection: getConnectionStatus(saved)
+                };
             } catch (err) {
                 return {
                     ok: false,
-                    code: 'network_error',
+                    code: 'storage_error',
                     status: 0,
-                    error: (err && err.message) ? String(err.message) : 'Сервер временно недоступен'
-                };
-            }
-            if (!verification || verification.ok !== true) {
-                return {
-                    ok: false,
-                    code: verification?.code || (verification?.status === 401 ? 'invalid_token' : 'verify_failed'),
-                    status: Number(verification?.status || 0),
-                    error: verification?.error || (verification?.status === 401
-                        ? 'Токен не подошёл — получите новый в @paramext_bot'
-                        : 'Не удалось проверить подключение к серверу')
+                    error: (err && err.message) ? `Не удалось сменить сервер: ${err.message}` : 'Не удалось сменить сервер'
                 };
             }
         }
 
-        const next = deepClone(current);
-        next.backend.openedu.apiToken = token;
-        next.backend.openedu.apiBaseUrl = targetUrl;
-        next.openedu.backendVersion = targetVersion;
-        next.onboarding.moodleOnly = false;
-        next.onboarding.completed = Boolean(next.onboarding.privacyAccepted);
-        const saved = await saveSettings(next, opts.storage);
-        return {
-            ok: true,
-            settings: saved,
-            connection: getConnectionStatus(saved)
-        };
+        if (incomingToken) {
+            return replaceCredential({
+                token: incomingToken,
+                apiBaseUrl: validated.normalized,
+                backendVersion: targetVersion,
+                verifyFn: opts.verifyAuthFn || opts.verifyFn,
+                timeoutMs: opts.timeoutMs,
+                signal: opts.signal,
+                storage: opts.storage
+            });
+        }
+
+        try {
+            const saved = await updateSettings((draft) => {
+                draft.backend.openedu.apiBaseUrl = validated.normalized;
+                draft.openedu.backendVersion = targetVersion;
+                return draft;
+            }, opts.storage);
+            return {
+                ok: true,
+                originChanged: false,
+                disconnected: false,
+                settings: saved,
+                connection: getConnectionStatus(saved)
+            };
+        } catch (err) {
+            return {
+                ok: false,
+                code: 'storage_error',
+                status: 0,
+                error: (err && err.message) ? `Не удалось сохранить адрес сервера: ${err.message}` : 'Не удалось сохранить адрес сервера'
+            };
+        }
     }
 
     /**
-     * Disconnect local OpenEdu token and clear private OpenEdu cache while preserving
-     * Moodle settings, consents, theme, and other user preferences.
+     * P1-7: Disconnect local OpenEdu token and clear private OpenEdu cache while preserving
+     * independent Moodle settings, consents, theme, and other user preferences.
+     * Clears inherited shared legacy token copy in backend.moodle without touching independent Moodle tokens.
+     * Surfaces storage write/remove errors honestly.
      */
     async function disconnect(options) {
         const opts = options && typeof options === 'object' ? options : {};
-        const current = opts.currentSettings
-            ? normalizeSettings(opts.currentSettings)
-            : await getSettings(opts.storage);
-        const next = deepClone(current);
-        next.backend.openedu.apiToken = '';
-        next.onboarding.moodleOnly = true;
-        next.onboarding.completed = Boolean(next.onboarding.privacyAccepted);
+        try {
+            const saved = await updateSettings((draft) => {
+                draft.backend.openedu.apiToken = '';
+                draft.onboarding.moodleOnly = true;
+                draft.onboarding.completed = Boolean(draft.onboarding.privacyAccepted);
+                if (draft.backend.moodle?.tokenInheritedFromLegacy) {
+                    draft.backend.moodle.apiToken = '';
+                    draft.backend.moodle.tokenInheritedFromLegacy = false;
+                }
+                return draft;
+            }, opts.storage);
 
-        const saved = await saveSettings(next, opts.storage);
-        const keysToClear = PRIVATE_OPENEDU_CACHE_KEYS.concat(
-            Array.isArray(opts.privateCacheKeys) ? opts.privateCacheKeys : []
-        );
-        await storageRemove(keysToClear, opts.storage);
+            const keysToClear = PRIVATE_OPENEDU_CACHE_KEYS.concat(
+                Array.isArray(opts.privateCacheKeys) ? opts.privateCacheKeys : []
+            );
+            await storageRemove(keysToClear, opts.storage);
 
-        return {
-            ok: true,
-            settings: saved,
-            connection: getConnectionStatus(saved)
-        };
+            return {
+                ok: true,
+                settings: saved,
+                connection: getConnectionStatus(saved)
+            };
+        } catch (err) {
+            return {
+                ok: false,
+                code: 'storage_error',
+                error: (err && err.message) ? `Не удалось полностью очистить данные: ${err.message}` : 'Не удалось полностью очистить данные'
+            };
+        }
     }
 
     function subscribe(listener, options) {
@@ -826,11 +1347,17 @@
         createDefaultSettings,
         getDefaultOpeneduApiBaseUrl,
         getDefaultMoodleApiBaseUrl,
+        validateBackendUrl,
+        getUrlOrigin,
+        isSameBackendOrigin,
         normalizeSettings,
         toLegacySettings,
+        toPublicSettings,
         getSettings,
         saveSettings,
+        updateSettings,
         clearBackendApiBaseUrl,
+        changeBackendOrigin,
         isPlatformEnabled,
         setPlatformEnabled,
         getRefreshPolicy,

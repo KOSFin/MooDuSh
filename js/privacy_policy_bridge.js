@@ -37,7 +37,7 @@
             },
             moodle: {
                 mode: 'wand',
-                wandHotkey: 'Escape',
+                wandHotkey: 'Alt+KeyS',
                 insertHotkey: 'Alt+KeyA',
                 autoInsertOnLoad: true,
                 nextButtonText: 'Следующая страница',

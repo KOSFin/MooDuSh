@@ -1,6 +1,6 @@
 (function (global) {
     // Compatibility facade: delegates to MoodushSettingsFacade (js/core/settings_facade.js)
-    // when loaded (manifest.json / popup_new.html), with a full standalone fallback for
+    // when loaded (manifest.json / popup_new.html), with a standalone compatible fallback for
     // isolated tests that load js/platform_settings.js directly.
     if (global.MoodushSettingsFacade) {
         global.ParamExtSettings = global.MoodushSettingsFacade;
@@ -43,6 +43,42 @@
         return typeof value === 'string' ? value.trim().replace(/\/+$/, '') : '';
     }
 
+    function getUrlOrigin(rawUrl) {
+        if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+        try { return new URL(rawUrl.trim()).origin; } catch (_) { return ''; }
+    }
+
+    function isSameBackendOrigin(urlA, urlB) {
+        const a = getUrlOrigin(urlA);
+        const b = getUrlOrigin(urlB);
+        return Boolean(a && b && a === b);
+    }
+
+    function validateBackendUrl(rawUrl, fallbackUrl) {
+        const buildConfig = getBuildConfig();
+        const defaultUrl = normalizeUrl(fallbackUrl) || normalizeUrl(buildConfig.openeduApiBaseUrl) || DEFAULT_BACKEND_CONFIG.apiBaseUrl;
+        const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+        if (!trimmed) {
+            return { ok: true, normalized: defaultUrl, origin: getUrlOrigin(defaultUrl), isDefault: true, error: '' };
+        }
+        if (/[\u0000-\u001F\u007F\s]/.test(trimmed)) {
+            return { ok: false, normalized: '', origin: '', isDefault: false, error: 'Недопустимые символы в адресе сервера' };
+        }
+        let parsed;
+        try { parsed = new URL(trimmed); } catch (_) {
+            return { ok: false, normalized: '', origin: '', isDefault: false, error: 'Укажите полный адрес вида https://example.com/api' };
+        }
+        const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]';
+        if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocal)) {
+            return { ok: false, normalized: '', origin: '', isDefault: false, error: 'Разрешён только HTTPS' };
+        }
+        if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+            return { ok: false, normalized: '', origin: '', isDefault: false, error: 'Запрещены userinfo, query и fragment' };
+        }
+        const normalized = (parsed.origin + (parsed.pathname || '')).replace(/\/+$/, '');
+        return { ok: true, normalized, origin: parsed.origin, isDefault: normalized === defaultUrl, error: '' };
+    }
+
     function createDefaultSettings() {
         const buildConfig = getBuildConfig();
         return {
@@ -52,7 +88,8 @@
             },
             backend: {
                 moodle: Object.assign(deepClone(DEFAULT_BACKEND_CONFIG), {
-                    apiBaseUrl: normalizeUrl(buildConfig.moodleApiBaseUrl) || DEFAULT_BACKEND_CONFIG.apiBaseUrl
+                    apiBaseUrl: normalizeUrl(buildConfig.moodleApiBaseUrl) || DEFAULT_BACKEND_CONFIG.apiBaseUrl,
+                    tokenInheritedFromLegacy: false
                 }),
                 openedu: Object.assign(deepClone(DEFAULT_BACKEND_CONFIG), {
                     apiBaseUrl: normalizeUrl(buildConfig.openeduApiBaseUrl) || DEFAULT_BACKEND_CONFIG.apiBaseUrl
@@ -70,7 +107,7 @@
             },
             moodle: {
                 mode: 'wand',
-                wandHotkey: 'Escape',
+                wandHotkey: 'Alt+KeyS',
                 insertHotkey: 'Alt+KeyA',
                 autoInsertOnLoad: true,
                 nextButtonText: 'Следующая страница',
@@ -107,11 +144,14 @@
     }
 
     function normalizeHotkey(value, fallback) {
-        if (typeof value !== 'string') {
-            return fallback;
-        }
+        if (typeof value !== 'string') return fallback;
         const normalized = value.trim();
         return normalized.length > 0 ? normalized : fallback;
+    }
+
+    function normalizeToggleHotkey(value, fallback) {
+        const normalized = normalizeHotkey(value, fallback);
+        return (normalized.toLowerCase() === 'escape' || normalized.toLowerCase() === 'esc') ? fallback : normalized;
     }
 
     function normalizeSettings(raw) {
@@ -134,21 +174,22 @@
                 ['moodle', 'openedu'].forEach((platform) => {
                     const current = backend[platform];
                     if (!current || typeof current !== 'object') return;
-                    const cleanedUrl = normalizeUrl(current.apiBaseUrl);
-                    if (cleanedUrl.length > 0) next.backend[platform].apiBaseUrl = cleanedUrl;
+                    const validated = validateBackendUrl(current.apiBaseUrl, next.backend[platform].apiBaseUrl);
+                    if (validated.ok && validated.normalized) next.backend[platform].apiBaseUrl = validated.normalized;
                     if (typeof current.apiToken === 'string') next.backend[platform].apiToken = current.apiToken.trim();
                     next.backend[platform].requestTimeoutMs = Math.max(1000, toNumberOrFallback(current.requestTimeoutMs, next.backend[platform].requestTimeoutMs));
                 });
+                next.backend.moodle.tokenInheritedFromLegacy = Boolean(backend.moodle?.tokenInheritedFromLegacy && next.backend.moodle.apiToken);
             } else {
-                const cleanedUrl = normalizeUrl(backend.apiBaseUrl);
-                if (cleanedUrl.length > 0) {
-                    next.backend.moodle.apiBaseUrl = cleanedUrl;
-                    next.backend.openedu.apiBaseUrl = cleanedUrl;
-                }
+                const vOpen = validateBackendUrl(backend.apiBaseUrl, next.backend.openedu.apiBaseUrl);
+                const vMoodle = validateBackendUrl(backend.apiBaseUrl, next.backend.moodle.apiBaseUrl);
+                if (vOpen.ok && vOpen.normalized) next.backend.openedu.apiBaseUrl = vOpen.normalized;
+                if (vMoodle.ok && vMoodle.normalized) next.backend.moodle.apiBaseUrl = vMoodle.normalized;
                 if (typeof backend.apiToken === 'string') {
                     const token = backend.apiToken.trim();
                     next.backend.moodle.apiToken = token;
                     next.backend.openedu.apiToken = token;
+                    next.backend.moodle.tokenInheritedFromLegacy = Boolean(token);
                 }
                 const timeoutMs = Math.max(1000, toNumberOrFallback(backend.requestTimeoutMs, next.backend.openedu.requestTimeoutMs));
                 next.backend.moodle.requestTimeoutMs = timeoutMs;
@@ -159,11 +200,11 @@
         if (source.moodle && typeof source.moodle === 'object') {
             const moodle = source.moodle;
             if (moodle.mode === 'wand' || moodle.mode === 'autoInsert' || moodle.mode === 'autoSolve') next.moodle.mode = moodle.mode;
-            next.moodle.wandHotkey = normalizeHotkey(moodle.wandHotkey, next.moodle.wandHotkey);
+            next.moodle.wandHotkey = normalizeToggleHotkey(moodle.wandHotkey, next.moodle.wandHotkey);
             next.moodle.insertHotkey = normalizeHotkey(moodle.insertHotkey, next.moodle.insertHotkey);
             next.moodle.autoInsertOnLoad = moodle.autoInsertOnLoad !== false;
             if (typeof moodle.nextButtonText === 'string' && moodle.nextButtonText.trim().length > 0) next.moodle.nextButtonText = moodle.nextButtonText.trim();
-            next.moodle.autoSolving = Boolean(moodle.autoSolving);
+            next.moodle.autoSolving = false;
             next.moodle.hideWidgetByDefault = Boolean(moodle.hideWidgetByDefault);
         }
 
@@ -171,7 +212,7 @@
             const openedu = source.openedu;
             if (openedu.mode === 'stick' || openedu.mode === 'assist' || openedu.mode === 'autoSolve') next.openedu.mode = openedu.mode;
             if (openedu.backendVersion === 'v1' || openedu.backendVersion === 'v2') next.openedu.backendVersion = openedu.backendVersion;
-            next.openedu.stickHotkey = normalizeHotkey(openedu.stickHotkey, next.openedu.stickHotkey);
+            next.openedu.stickHotkey = normalizeToggleHotkey(openedu.stickHotkey, next.openedu.stickHotkey);
             if (openedu.collapsedMode === 'strip' || openedu.collapsedMode === 'hidden') next.openedu.collapsedMode = openedu.collapsedMode;
             if (Object.prototype.hasOwnProperty.call(openedu, 'autoAdvanceEnabled')) next.openedu.autoAdvanceEnabled = Boolean(openedu.autoAdvanceEnabled);
             if (Object.prototype.hasOwnProperty.call(openedu, 'activeTabRefreshEnabled')) next.openedu.activeTabRefreshEnabled = Boolean(openedu.activeTabRefreshEnabled);
@@ -208,23 +249,21 @@
         if (!next.onboarding.completed && !next.backend.openedu.apiToken && defaultOpeneduUrl && defaultOpeneduUrl !== defaultMoodleUrl && next.backend.openedu.apiBaseUrl === defaultMoodleUrl) {
             next.backend.openedu.apiBaseUrl = defaultOpeneduUrl;
         }
-        if (next.onboarding.moodleOnly && !next.backend.openedu.apiToken && next.ui.lastTab === 'openedu') {
-            next.ui.lastTab = 'moodle';
-        }
         return next;
     }
 
     function toLegacySettings(raw) {
         const normalized = normalizeSettings(raw);
+        const moodleEnabled = normalized.platforms.moodle.enabled !== false;
         return {
-            mode: normalized.moodle.mode,
+            mode: moodleEnabled ? normalized.moodle.mode : 'wand',
             wandKey: normalized.moodle.wandHotkey,
             insertKey: normalized.moodle.insertHotkey,
-            autoInsertOnLoad: normalized.moodle.autoInsertOnLoad,
+            autoInsertOnLoad: moodleEnabled ? normalized.moodle.autoInsertOnLoad : false,
             nextBtnText: normalized.moodle.nextButtonText,
-            autoSolving: normalized.moodle.autoSolving,
-            hideWidgetByDefault: normalized.moodle.hideWidgetByDefault,
-            moodleEnabled: normalized.platforms.moodle.enabled,
+            autoSolving: false,
+            hideWidgetByDefault: moodleEnabled ? normalized.moodle.hideWidgetByDefault : true,
+            moodleEnabled,
             privacyPolicyAcceptedByUser: normalized.onboarding.privacyAccepted,
             allowTechnicalDataCollection: normalized.onboarding.allowTechnicalDataCollection,
             backend: {
@@ -233,6 +272,15 @@
                 requestTimeoutMs: normalized.backend.moodle.requestTimeoutMs
             }
         };
+    }
+
+    function toPublicSettings(raw) {
+        const normalized = normalizeSettings(raw);
+        normalized.backend.openedu.hasToken = Boolean(normalized.backend.openedu.apiToken);
+        normalized.backend.moodle.hasToken = Boolean(normalized.backend.moodle.apiToken);
+        normalized.backend.openedu.apiToken = '';
+        normalized.backend.moodle.apiToken = '';
+        return normalized;
     }
 
     function storageGet(key) {
@@ -280,17 +328,32 @@
         return normalized;
     }
 
+    async function updateSettings(mutatorFn) {
+        const current = await getSettings();
+        const draft = deepClone(current);
+        const mutated = typeof mutatorFn === 'function' ? mutatorFn(draft) : draft;
+        return saveSettings(mutated && typeof mutated === 'object' ? mutated : draft);
+    }
+
     async function clearBackendApiBaseUrl(platform) {
         const selected = platform === 'moodle' ? 'moodle' : 'openedu';
-        const payload = await storageGet(STORAGE_KEY);
-        const raw = payload[STORAGE_KEY] && typeof payload[STORAGE_KEY] === 'object' ? deepClone(payload[STORAGE_KEY]) : {};
-        if (raw.backend && typeof raw.backend === 'object') {
-            if (raw.backend[selected] && typeof raw.backend[selected] === 'object') delete raw.backend[selected].apiBaseUrl;
-            if (Object.prototype.hasOwnProperty.call(raw.backend, 'apiBaseUrl')) delete raw.backend.apiBaseUrl;
-        }
-        const normalized = normalizeSettings(raw);
-        await storageSet({ [STORAGE_KEY]: normalized, [LEGACY_KEY]: toLegacySettings(normalized) });
-        return normalized;
+        return updateSettings((draft) => {
+            const defaultUrl = DEFAULT_SETTINGS.backend[selected].apiBaseUrl;
+            const prevUrl = draft.backend[selected].apiBaseUrl || defaultUrl;
+            const originChanged = !isSameBackendOrigin(prevUrl, defaultUrl);
+            draft.backend[selected].apiBaseUrl = defaultUrl;
+            if (originChanged) {
+                draft.backend[selected].apiToken = '';
+                if (selected === 'openedu') {
+                    draft.onboarding.moodleOnly = true;
+                    if (draft.backend.moodle?.tokenInheritedFromLegacy) {
+                        draft.backend.moodle.apiToken = '';
+                        draft.backend.moodle.tokenInheritedFromLegacy = false;
+                    }
+                }
+            }
+            return draft;
+        });
     }
 
     function serializeHotkey(event) {
@@ -340,10 +403,15 @@
         STORAGE_KEY,
         LEGACY_KEY,
         DEFAULT_SETTINGS,
+        validateBackendUrl,
+        getUrlOrigin,
+        isSameBackendOrigin,
         normalizeSettings,
         toLegacySettings,
+        toPublicSettings,
         getSettings,
         saveSettings,
+        updateSettings,
         clearBackendApiBaseUrl,
         isPlatformEnabled,
         serializeHotkey,

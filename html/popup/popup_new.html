@@ -15,9 +15,6 @@
                 <h1 class="brand-title" translate="no">MooDuSh</h1>
             </div>
             <div class="brand-right">
-                <a href="#" id="telegramChannelLink" class="icon-link hidden" target="_blank" rel="noopener noreferrer" title="Telegram-канал MooDuSh" aria-label="Telegram-канал MooDuSh">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 5 2 12.5l7 2.5 2.5 6.5 3.5-4 4.5 3.5L21 5Z"/><path d="m9 15 12-10"/></svg>
-                </a>
                 <label class="theme-picker">
                     <span class="sr-only">Тема оформления</span>
                     <select id="themeSelect" aria-label="Тема оформления">
@@ -63,7 +60,7 @@
                 <p id="setupError" class="field-error hidden" role="alert"></p>
                 <p id="setupMoodleHint" class="hint">Для Moodle токен не нужен.</p>
                 <div class="setup-actions">
-                    <button type="button" id="setupMoodleOnlyBtn" class="btn btn-ghost">Мне нужен только Moodle (без токена)</button>
+                    <button type="button" id="setupMoodleOnlyBtn" class="btn btn-ghost">Только Moodle</button>
                     <button type="button" id="setupContinueBtn" class="btn btn-primary">Подключить</button>
                 </div>
             </div>
@@ -123,12 +120,11 @@
                 </div>
 
                 <div id="openeduStickOptions">
-                    <div class="setting-row">
-                        <span>Скрыть палочку</span>
-                        <kbd class="kbd">Esc</kbd>
-                    </div>
-                    <div class="setting-row">
-                        <label for="openeduHotkey">Показать / скрыть</label>
+                    <div class="setting-row setting-row--hotkey">
+                        <div class="setting-label-stack">
+                            <label for="openeduHotkey">Показать или скрыть</label>
+                            <span class="setting-subhint">Esc всегда скрывает</span>
+                        </div>
                         <input type="text" id="openeduHotkey" class="hotkey-input" readonly aria-label="Горячая клавиша OpenEdu">
                     </div>
                     <div class="setting-row">
@@ -149,9 +145,10 @@
                             <option value="allow_fallback">Разрешить популярные без проверки</option>
                         </select>
                     </div>
-                    <div class="setting-row">
+                    <div class="setting-row" id="openeduAutoCheckRow">
                         <label class="check-label"><input type="checkbox" id="openeduAutoCheckAnswers"><span>Нажимать «Проверить»</span></label>
                     </div>
+                    <p id="openeduAutoSubmitHint" class="hint hidden">В авто-прохождении ответы отправляются автоматически.</p>
                     <div class="setting-row">
                         <label for="openeduMissingAnswerAction">Если ответа нет</label>
                         <select id="openeduMissingAnswerAction" class="inline-select">
@@ -189,17 +186,20 @@
                     </select>
                 </div>
                 <div id="autoSolveControls" class="setting-row hidden">
-                    <span>Авто-прохождение</span>
+                    <span>Авто-прохождение в этой вкладке</span>
                     <button id="btnMoodleAutoToggle" class="btn btn-sm btn-primary" type="button">Старт</button>
                 </div>
-                <div class="setting-row">
-                    <label for="wandKey">Клавиша палочки</label>
+                <div class="setting-row setting-row--hotkey">
+                    <div class="setting-label-stack">
+                        <label for="wandKey">Показать или скрыть</label>
+                        <span class="setting-subhint">Esc всегда скрывает</span>
+                    </div>
                     <input type="text" id="wandKey" class="hotkey-input" readonly aria-label="Клавиша палочки Moodle">
                 </div>
-                <div class="setting-row" id="moodleAutoInsertRow">
+                <div class="setting-row hidden" id="moodleAutoInsertRow">
                     <label class="check-label"><input type="checkbox" id="moodleAutoInsertOnLoad"><span>Вставлять ответы при открытии</span></label>
                 </div>
-                <div class="setting-row" id="moodleInsertKeyRow">
+                <div class="setting-row hidden" id="moodleInsertKeyRow">
                     <label for="moodleInsertKey">Клавиша вставки</label>
                     <input type="text" id="moodleInsertKey" class="hotkey-input" readonly aria-label="Клавиша вставки Moodle">
                 </div>
@@ -210,10 +210,15 @@
             </section>
 
             <footer class="tools-bar">
-                <button type="button" id="openStatsBtn" class="tool-btn">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19V9m7 10V4m7 15v-6"/></svg>
-                    <span>Статистика</span>
-                </button>
+                <div class="tools-left">
+                    <button type="button" id="openStatsBtn" class="tool-btn">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19V9m7 10V4m7 15v-6"/></svg>
+                        <span>Статистика</span>
+                    </button>
+                    <a href="#" id="telegramChannelLink" class="icon-link hidden" target="_blank" rel="noopener noreferrer" title="Telegram-канал MooDuSh" aria-label="Telegram-канал MooDuSh">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 5 2 12.5l7 2.5 2.5 6.5 3.5-4 4.5 3.5L21 5Z"/><path d="m9 15 12-10"/></svg>
+                    </a>
+                </div>
                 <button type="button" id="openSettingsBtn" class="tool-btn">
                     <span>Настройки</span>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
@@ -311,10 +316,30 @@
                     <input type="url" id="backendApiBaseUrl" autocomplete="off" spellcheck="false" placeholder="https://api.example.com">
                 </label>
                 <p class="hint">Оставьте поле пустым, чтобы использовать стандартный сервер.</p>
-                <div class="setting-row">
-                    <button type="button" id="backendPingBtn" class="text-btn">Проверить подключение</button>
+                <p id="backendUrlError" class="field-error hidden" role="alert"></p>
+                <div class="setting-row backend-actions-row">
+                    <div class="inline-pair">
+                        <button type="button" id="backendPingBtn" class="text-btn">Проверить</button>
+                        <button type="button" id="backendUrlApplyBtn" class="btn btn-sm btn-outline">Сохранить адрес</button>
+                    </div>
                     <span id="backendPingStatus" class="status-text">Не проверено</span>
                 </div>
+
+                <!-- Origin change confirmation: never carries stored token to a different origin -->
+                <div id="originChangeBox" class="confirm-strip hidden" role="region" aria-label="Смена адреса сервера">
+                    <p id="originChangeDesc"></p>
+                    <label class="field-stack" for="originChangeToken">
+                        <span class="field-label">Токен для нового сервера</span>
+                        <input type="password" id="originChangeToken" autocomplete="off" spellcheck="false" placeholder="Введите токен для нового адреса…">
+                    </label>
+                    <p id="originChangeError" class="field-error hidden" role="alert"></p>
+                    <div class="confirm-actions">
+                        <button type="button" id="originChangeCancelBtn" class="btn btn-sm btn-outline">Отмена</button>
+                        <button type="button" id="originChangeDisconnectBtn" class="btn btn-sm btn-ghost">Без токена</button>
+                        <button type="button" id="originChangeConfirmBtn" class="btn btn-sm btn-primary">Подключить</button>
+                    </div>
+                </div>
+
                 <div class="setting-row">
                     <label class="check-label"><input type="checkbox" id="openeduDebugOverlay"><span>Подсветить найденные вопросы</span></label>
                 </div>

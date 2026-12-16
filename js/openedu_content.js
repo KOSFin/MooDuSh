@@ -120,9 +120,53 @@
     })();
 
     let settings = null;
+    let runtimeGeneration = 0;
+    let connectionEpoch = 0;
+    const trackedTimers = new Set();
+    const activeFetchControllers = new Set();
     let stickRoot = null;
     let stickBody = null;
     let wandToggle = null;
+
+    function isRuntimeCurrent(gen, conn) {
+        return isOpeneduPlatformEnabled() && gen === runtimeGeneration && conn === connectionEpoch;
+    }
+
+    function scheduleTrackedTimeout(fn, delayMs) {
+        const gen = runtimeGeneration;
+        const conn = connectionEpoch;
+        const timerId = setTimeout(() => {
+            trackedTimers.delete(timerId);
+            if (!isRuntimeCurrent(gen, conn)) {
+                return;
+            }
+            fn();
+        }, delayMs);
+        trackedTimers.add(timerId);
+        return timerId;
+    }
+
+    function clearAllTrackedTimers() {
+        trackedTimers.forEach((timerId) => {
+            try { clearTimeout(timerId); } catch (_) {}
+        });
+        trackedTimers.clear();
+    }
+
+    function abortAllInFlightRequests() {
+        activeFetchControllers.forEach((controller) => {
+            try { controller.abort(); } catch (_) {}
+        });
+        activeFetchControllers.clear();
+    }
+
+    function registerTelemetryGate() {
+        window.ParamExtOpeneduTelemetryAllowed = () => (
+            isOpeneduPlatformEnabled()
+            && settings?.onboarding?.allowTechnicalDataCollection !== false
+            && hasOpeneduApiToken()
+        );
+    }
     let statusDot = null;
     let statusText = null;
     let lastAutoAdvanceAt = 0;
@@ -478,6 +522,29 @@
             return;
         }
 
+        if (event.data.type === 'PARAMEXT_OPENEDU_WANDS_VISIBILITY') {
+            if (!isOpeneduPlatformEnabled()) return;
+            setWandsHidden(Boolean(event.data.hidden), false);
+            return;
+        }
+
+        if (!isOpeneduPlatformEnabled()) {
+            if (event.data.type === 'PARAMEXT_APPLY_ANSWERS' || event.data.type === 'PARAMEXT_APPLY_ANSWER') {
+                const requestId = String(event.data.requestId || '').trim();
+                if (requestId && event.source && typeof event.source.postMessage === 'function') {
+                    try {
+                        event.source.postMessage({
+                            type: 'paramext-openedu-apply-result',
+                            requestId,
+                            frameId: frameSyncId,
+                            ok: false
+                        }, '*');
+                    } catch (_) {}
+                }
+            }
+            return;
+        }
+
         if (event.data.type === 'PARAMEXT_OPENEDU_COURSE_PAYLOAD') {
             ingestCapturedOpeneduCoursePayload(event.data.url, event.data.payload);
             return;
@@ -522,8 +589,8 @@
             cyclesStopped = false;
             consecutiveCycleFailures = 0;
             if (!settings) {
-                setTimeout(() => {
-                    if (settings) {
+                scheduleTrackedTimeout(() => {
+                    if (settings && isOpeneduPlatformEnabled()) {
                         scheduleCycle(true, String(event.data.source || 'top-force-sync'), { allowNetwork: true });
                     }
                 }, 500);
@@ -591,13 +658,23 @@
             }
 
             if (question) {
+                if (event.data.skipIfAnswered === true && questionHasAnyUserAnswer(question)) {
+                    replyToApplySource(false);
+                    return;
+                }
                 question.applyMode = event.data.applyMode === 'auto' ? 'auto' : 'manual';
                 question.matchSource = event.data.matchSource || 'local';
+                const applyGen = runtimeGeneration;
+                const applyConn = connectionEpoch;
                 (async () => {
                     let ok = false;
                     try {
+                        if (!isRuntimeCurrent(applyGen, applyConn)) {
+                            replyToApplySource(false);
+                            return;
+                        }
                         const res = await Promise.resolve(applyAnswersToQuestion(question, answers, mode));
-                        ok = res === true;
+                        ok = res === true && isRuntimeCurrent(applyGen, applyConn);
                     } catch (_) {
                         ok = false;
                     }
@@ -1269,6 +1346,16 @@
     }
 
     async function requestJson(method, path, body, logErrors) {
+        if (!isOpeneduPlatformEnabled()) {
+            return {
+                ok: false,
+                status: 0,
+                error: 'openedu_disabled',
+                data: null
+            };
+        }
+        const reqGen = runtimeGeneration;
+        const reqConn = connectionEpoch;
         const baseUrl = normalizeApiBaseUrl();
         if (!baseUrl) {
             debugSync('http_skip_no_api_base_url', { method, path });
@@ -1303,6 +1390,14 @@
 
         let bgStatus0Hint = '';
         const bgResponse = await requestViaBackground(request);
+        if (!isRuntimeCurrent(reqGen, reqConn)) {
+            return {
+                ok: false,
+                status: 0,
+                error: 'aborted_stale_connection',
+                data: null
+            };
+        }
         if (bgResponse) {
             if (!bgResponse.ok) {
                 const bgError = String(errorMessageFromPayload(bgResponse.json) || bgResponse.error || bgResponse.text || ('http_' + String(bgResponse.status || 0))).trim();
@@ -1374,6 +1469,7 @@
         }
 
         const controller = new AbortController();
+        activeFetchControllers.add(controller);
         const timer = setTimeout(() => controller.abort(), timeoutMs);
 
         try {
@@ -1383,6 +1479,14 @@
                 body: body !== null ? JSON.stringify(body) : undefined,
                 signal: controller.signal
             });
+            if (!isRuntimeCurrent(reqGen, reqConn)) {
+                return {
+                    ok: false,
+                    status: 0,
+                    error: 'aborted_stale_connection',
+                    data: null
+                };
+            }
 
             let text = '';
             try {
@@ -1492,6 +1596,7 @@
 
             return result;
         } finally {
+            activeFetchControllers.delete(controller);
             clearTimeout(timer);
         }
     }
@@ -1583,17 +1688,26 @@
         doc.documentElement.classList.toggle('moodush-openedu-hide-wands', !visible);
     }
 
-    async function persistWandsVisibility(value) {
-        try {
-            await chrome.storage.local.set({ [WAND_VISIBILITY_KEY]: Boolean(value) });
-        } catch (_) {
-            // Ignore persistence errors.
+    function broadcastWandsVisibilityToTabFrames(hidden) {
+        const msg = { type: 'PARAMEXT_OPENEDU_WANDS_VISIBILITY', hidden: Boolean(hidden) };
+        if (isTopFrame) {
+            try {
+                document.querySelectorAll('iframe').forEach((frame) => {
+                    try { frame.contentWindow?.postMessage(msg, '*'); } catch (_) {}
+                });
+            } catch (_) {}
+        } else {
+            try { window.top?.postMessage(msg, '*'); } catch (_) {}
         }
     }
 
-    function setWandsHidden(hidden, persist) {
+    function setWandsHidden(hidden, propagateToFrames) {
         wandsHidden = Boolean(hidden);
-        if (window.MoodushStickUI) ensureShadowStickUI().setHidden(wandsHidden);
+        if (window.MoodushStickUI) {
+            const ui = ensureShadowStickUI();
+            if (wandsHidden) ui.closePanel?.({ restoreFocus: false });
+            ui.setHidden(wandsHidden);
+        }
         const visible = !wandsHidden;
 
         const docs = getSearchDocuments();
@@ -1612,18 +1726,14 @@
             }
         }
 
-        if (persist) {
-            persistWandsVisibility(wandsHidden);
+        if (propagateToFrames) {
+            broadcastWandsVisibilityToTabFrames(wandsHidden);
         }
     }
 
     async function loadWandsHiddenState() {
-        try {
-            const payload = await chrome.storage.local.get(WAND_VISIBILITY_KEY);
-            return Boolean(payload && payload[WAND_VISIBILITY_KEY]);
-        } catch (_) {
-            return false;
-        }
+        // P1-10: Visibility is strictly per-tab so hiding in one tab never bleeds into other tabs.
+        return false;
     }
 
     function isOpeneduPlatformEnabled() {
@@ -1702,8 +1812,8 @@
 
     function scheduleBootstrapSyncs() {
         BOOTSTRAP_SYNC_DELAYS_MS.forEach((delayMs) => {
-            setTimeout(() => {
-                if (cyclesStopped) {
+            scheduleTrackedTimeout(() => {
+                if (cyclesStopped || !isOpeneduPlatformEnabled()) {
                     return;
                 }
 
@@ -1716,7 +1826,10 @@
 
     function schedulePostSubmitSyncs() {
         POST_SUBMIT_SYNC_DELAYS_MS.forEach((delayMs) => {
-            setTimeout(() => {
+            scheduleTrackedTimeout(() => {
+                if (cyclesStopped || !isOpeneduPlatformEnabled()) {
+                    return;
+                }
                 scheduleCycle(true, 'submit-delay', { allowNetwork: true });
             }, delayMs);
         });
@@ -5382,6 +5495,7 @@
         const fallbackAnswers = normalizeAnswerStatsList(stats?.fallbackAnswers);
         const hasAnswers = verifiedAnswers.length > 0 || incorrectAnswers.length > 0 || fallbackAnswers.length > 0;
         const matchKind = String(stats?.matchSource || stats?.matchedBy || (stats?.similarMatch ? 'similar' : 'exact'));
+        const matchedScore = Math.max(0, Number(stats?.matchedScore || 0));
 
         return {
             verifiedAnswers,
@@ -5389,6 +5503,7 @@
             fallbackAnswers,
             hasAnswers,
             matchKind,
+            matchedScore,
             isSimilar: matchKind === 'similar' || matchKind === 'course_fallback',
             isContentMatch: matchKind === 'content'
         };
@@ -6682,13 +6797,12 @@
         });
     }
 
-    function requestApplyAnswers(question, answers, mode, applyMode = 'manual', matchSource) {
+    function requestApplyAnswers(question, answers, mode, applyMode = 'manual', matchSource, extraOptions) {
         if (!question) return false;
+        if (!isOpeneduPlatformEnabled()) return false;
         question.applyMode = applyMode;
         question.matchSource = matchSource || (typeof shadowStats !== 'undefined' ? shadowStats[question.questionKey]?.matchSource : null) || question.matchSource || 'local';
-        if (!question) {
-            return false;
-        }
+        const skipIfAnswered = Boolean(extraOptions?.skipIfAnswered);
 
         if (question.fromVirtualContent) {
             return isTopFrame
@@ -6703,6 +6817,7 @@
                     answers: Array.isArray(answers) ? answers : [],
                     applyMode: question.applyMode, matchSource: question.matchSource,
                     mode: typeof mode === 'string' ? mode : 'add',
+                    skipIfAnswered,
                     frameId: question.frameId || ''
                 })
                 : false;
@@ -6719,9 +6834,14 @@
                 },
                 answers: Array.isArray(answers) ? answers : [],
                 applyMode: question.applyMode, matchSource: question.matchSource,
-                    mode: typeof mode === 'string' ? mode : 'add',
+                mode: typeof mode === 'string' ? mode : 'add',
+                skipIfAnswered,
                 frameId: question.frameId || ''
             });
+        }
+
+        if (skipIfAnswered && questionHasAnyUserAnswer(question)) {
+            return false;
         }
 
         return applyAnswersToQuestion(question, answers, mode);
@@ -9615,7 +9735,7 @@
     }
 
     function maybeAutoSubmitSolvedQuestions(questions, statsByQuestion) {
-        if (!isOpeneduAutoSolveMode()) {
+        if (!isOpeneduPlatformEnabled() || !isOpeneduAutoSolveMode()) {
             return 0;
         }
 
@@ -9634,6 +9754,9 @@
         const now = Date.now();
         let submittedCount = 0;
         grouped.forEach((groupQuestions, problemKey) => {
+            if (!isOpeneduPlatformEnabled() || !isOpeneduAutoSolveMode()) {
+                return;
+            }
             if (groupQuestions.every((question) => question.correct)) {
                 return;
             }
@@ -9678,6 +9801,9 @@
                 return;
             }
 
+            if (!isOpeneduPlatformEnabled() || !isOpeneduAutoSolveMode()) {
+                return;
+            }
             lastAutoSubmitByProblem.set(problemKey, now);
             lastSubmitActionAt = now;
             submitButton.click();
@@ -9693,7 +9819,7 @@
     }
 
     function maybeAutoCheckInsertedAnswers(questions, statsByQuestion) {
-        if (!isOpeneduAutoCheckMode()) {
+        if (!isOpeneduPlatformEnabled() || !isOpeneduAutoCheckMode()) {
             return 0;
         }
 
@@ -9863,6 +9989,9 @@
     let autoActionsRunId = 0;
 
     function runOpeneduAutoActions(questions, statsByQuestion) {
+        if (!isOpeneduPlatformEnabled()) {
+            return;
+        }
         const localQuestions = (Array.isArray(questions) ? questions : [])
             .filter((question) => question?.ownerDocument === document);
         if (localQuestions.length === 0) {
@@ -9870,16 +9999,18 @@
         }
 
         const runId = ++autoActionsRunId;
+        const runGen = runtimeGeneration;
+        const runConn = connectionEpoch;
         const finishAutoActions = (autoApply) => {
-            if (runId !== autoActionsRunId) {
+            if (!isRuntimeCurrent(runGen, runConn) || runId !== autoActionsRunId) {
                 return;
             }
             const summary = autoApply && typeof autoApply === 'object'
                 ? autoApply
                 : { appliedCount: 0, readyCount: 0, knownCount: 0 };
             if (summary.appliedCount > 0 && !isOpeneduAutoSolveMode()) {
-                setTimeout(() => {
-                    if (runId !== autoActionsRunId) {
+                scheduleTrackedTimeout(() => {
+                    if (!isRuntimeCurrent(runGen, runConn) || runId !== autoActionsRunId) {
                         return;
                     }
                     quickRerender();
@@ -9903,8 +10034,8 @@
             }
 
             const submitDelay = summary.appliedCount > 0 ? 650 : 0;
-            setTimeout(() => {
-                if (runId !== autoActionsRunId) {
+            scheduleTrackedTimeout(() => {
+                if (!isRuntimeCurrent(runGen, runConn) || runId !== autoActionsRunId) {
                     return;
                 }
                 const refreshedQuestions = parseQuestions();
@@ -10038,13 +10169,22 @@
         const verifiedRaw = Array.isArray(presentation?.verifiedAnswers) ? presentation.verifiedAnswers : [];
         const fallbackRaw = Array.isArray(presentation?.fallbackAnswers) ? presentation.fallbackAnswers : [];
         const incorrectRaw = Array.isArray(presentation?.incorrectAnswers) ? presentation.incorrectAnswers : [];
+        // P1-8: Always exclude answers conflicting with incorrectAnswers from both verified and fallback.
         return {
-            verified: presentation?.isSimilar
-                ? filterOutKnownIncorrectAnswers(verifiedRaw, incorrectRaw)
-                : verifiedRaw,
+            verified: filterOutKnownIncorrectAnswers(verifiedRaw, incorrectRaw),
             fallback: filterOutKnownIncorrectAnswers(fallbackRaw, incorrectRaw),
             incorrect: incorrectRaw
         };
+    }
+
+    function hasLiveQuestionUserAnswer(question) {
+        if (!question) {
+            return false;
+        }
+        if (questionHasAnyUserAnswer(question)) {
+            return true;
+        }
+        return Boolean(question.fromIframe && question.options?.some((o) => o.selected));
     }
 
     function getShadowQuestionApplyCandidates(question, presentation, mode) {
@@ -10054,7 +10194,7 @@
         const isSuggestedMode = mode === 'suggested';
         const buckets = getShadowQuestionSafeBuckets(presentation);
         if (!isSuggestedMode) {
-            if (presentation.isSimilar || !buckets.verified.length) {
+            if (presentation.isSimilar || !buckets.verified.length || hasLiveQuestionUserAnswer(question)) {
                 return [];
             }
             return question.allowsMultipleAnswers ? buckets.verified : [buckets.verified[0]];
@@ -10064,6 +10204,73 @@
             return [];
         }
         return question.allowsMultipleAnswers ? pool : [pool[0]];
+    }
+
+    const undoSnapshots = new Map();
+    let undoCounter = 0;
+
+    function captureQuestionDomSnapshot(question) {
+        const block = locateQuestionBlock(question);
+        if (!(block instanceof HTMLElement)) {
+            return null;
+        }
+        const checks = Array.from(block.querySelectorAll('input[type="radio"], input[type="checkbox"]')).map((el) => ({
+            el,
+            checked: Boolean(el.checked)
+        }));
+        const texts = Array.from(block.querySelectorAll('input[type="text"], input[type="number"], textarea')).map((el) => ({
+            el,
+            value: String(el.value || '')
+        }));
+        const selects = Array.from(block.querySelectorAll('select')).map((el) => ({
+            el,
+            value: String(el.value || ''),
+            selectedIndex: el.selectedIndex
+        }));
+        if (!checks.length && !texts.length && !selects.length) {
+            return null;
+        }
+        const hadExisting = checks.some((c) => c.checked)
+            || texts.some((t) => t.value.trim().length > 0)
+            || selects.some((s) => selectHasMeaningfulAnswer(s.el));
+        return { block, checks, texts, selects, hadExisting };
+    }
+
+    function restoreQuestionDomSnapshot(snapshot) {
+        if (!snapshot || !snapshot.block || !snapshot.block.isConnected) {
+            return false;
+        }
+        let restored = false;
+        snapshot.checks.forEach(({ el, checked }) => {
+            if (el && el.isConnected && el.checked !== checked) {
+                el.checked = checked;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                restored = true;
+            }
+        });
+        snapshot.texts.forEach(({ el, value }) => {
+            if (el && el.isConnected && el.value !== value) {
+                setNativeInputValue(el, value);
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                restored = true;
+            }
+        });
+        snapshot.selects.forEach(({ el, value, selectedIndex }) => {
+            if (el && el.isConnected) {
+                el.value = value;
+                if (typeof selectedIndex === 'number') {
+                    el.selectedIndex = selectedIndex;
+                }
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                restored = true;
+            }
+        });
+        if (restored) {
+            notifyQuestionAnswerChanged(snapshot.block, null);
+        }
+        return true;
     }
 
     let updateNoticeCheckedAt = 0;
@@ -10177,9 +10384,20 @@
                 }
             },
             inlineOnly: !isTopFrame,
-            onApplyAnswer: ({questionId, answer, mode}) => {
+            onApplyAnswer: ({questionId, answer, mode, willReplaceExisting}) => {
+                if (!isOpeneduPlatformEnabled()) return {ok:false, appliedCount:0, totalCount:1};
                 const question = shadowQuestions.find(q => q.questionKey === questionId);
                 if (!question) return {ok:false, appliedCount:0, totalCount:1};
+                const preSnapshot = captureQuestionDomSnapshot(question);
+                let undoToken = '';
+                if (preSnapshot && (willReplaceExisting || preSnapshot.hadExisting)) {
+                    undoToken = 'undo_' + String(++undoCounter);
+                    undoSnapshots.set(undoToken, preSnapshot);
+                    if (undoSnapshots.size > 20) {
+                        const oldestKey = undoSnapshots.keys().next().value;
+                        undoSnapshots.delete(oldestKey);
+                    }
+                }
                 delete question.applyResult;
                 const ok = requestApplyAnswers(question, [answer.original || answer], mode === 'add' ? 'add' : 'set-all');
                 if (ok && typeof ok.then === 'function') {
@@ -10187,7 +10405,9 @@
                         (resolvedOk) => ({
                             ok: resolvedOk === true,
                             appliedCount: question.applyResult?.applied ?? (resolvedOk === true ? 1 : 0),
-                            totalCount: question.applyResult?.total ?? 1
+                            totalCount: question.applyResult?.total ?? 1,
+                            replacedExisting: Boolean(resolvedOk === true && preSnapshot?.hadExisting),
+                            undoToken: resolvedOk === true ? undoToken : ''
                         }),
                         () => ({
                             ok: false,
@@ -10197,16 +10417,33 @@
                     );
                 }
                 const appliedOk = ok === true;
-                return {ok: appliedOk, appliedCount: question.applyResult?.applied ?? (appliedOk ? 1 : 0), totalCount: question.applyResult?.total ?? 1};
+                return {
+                    ok: appliedOk,
+                    appliedCount: question.applyResult?.applied ?? (appliedOk ? 1 : 0),
+                    totalCount: question.applyResult?.total ?? 1,
+                    replacedExisting: Boolean(appliedOk && preSnapshot?.hadExisting),
+                    undoToken: appliedOk ? undoToken : ''
+                };
+            },
+            onUndo: ({ undoToken } = {}) => {
+                if (!undoToken || !undoSnapshots.has(undoToken)) {
+                    return false;
+                }
+                const snapshot = undoSnapshots.get(undoToken);
+                undoSnapshots.delete(undoToken);
+                const restored = restoreQuestionDomSnapshot(snapshot);
+                if (restored) {
+                    quickRerender();
+                }
+                return restored;
             },
             onApplyQuestion: async ({questionId, answers, mode, sourceMode}) => {
+                if (!isOpeneduPlatformEnabled()) return {ok:false, appliedCount:0, totalCount:1};
                 const question = shadowQuestions.find(q => q.questionKey === questionId);
                 let list = Array.isArray(answers) ? answers.map(a => a?.original || a).filter(Boolean) : [];
                 if (question) {
                     const presentation = getQuestionPresentationState(shadowStats[question.questionKey] || createEmptyStatsEntry());
-                    if (sourceMode === 'suggested' || presentation.isSimilar) {
-                        list = filterOutKnownIncorrectAnswers(list, presentation.incorrectAnswers);
-                    }
+                    list = filterOutKnownIncorrectAnswers(list, presentation.incorrectAnswers);
                 }
                 if (!question || !list.length) return {ok:false, appliedCount:0, totalCount:Math.max(1, list.length)};
                 const payload = question.allowsMultipleAnswers ? list : [list[0]];
@@ -10228,6 +10465,9 @@
                 }
             },
             onApplyAll: async ({mode = 'verified'} = {}) => {
+                if (!isOpeneduPlatformEnabled()) {
+                    return { ok: false, appliedCount: 0, totalCount: 0, failedCount: 0, results: [] };
+                }
                 const uiQuestions = shadowStickUI?.getQuestions?.() || [];
                 const targets = [];
                 for (const q of shadowQuestions) {
@@ -10248,12 +10488,24 @@
                 let appliedCount = 0;
                 let failedCount = 0;
                 const results = [];
+                const applyGen = runtimeGeneration;
+                const applyConn = connectionEpoch;
                 for (const item of targets) {
+                    if (!isRuntimeCurrent(applyGen, applyConn)) {
+                        break;
+                    }
+                    if (mode !== 'suggested' && hasLiveQuestionUserAnswer(item.question)) {
+                        continue;
+                    }
                     delete item.question.applyResult;
                     let ok = false;
                     try {
-                        const res = await Promise.resolve(requestApplyAnswers(item.question, item.answers, 'set-all'));
-                        ok = res === true;
+                        const res = await Promise.resolve(
+                            requestApplyAnswers(item.question, item.answers, 'set-all', 'manual', undefined, {
+                                skipIfAnswered: mode !== 'suggested'
+                            })
+                        );
+                        ok = res === true && isRuntimeCurrent(applyGen, applyConn);
                     } catch (_) {
                         ok = false;
                     }
@@ -10305,16 +10557,39 @@
         const models = shadowQuestions.map((q, index) => {
             const presentation = getQuestionPresentationState(shadowStats[q.questionKey] || createEmptyStatsEntry());
             const buckets = getShadowQuestionSafeBuckets(presentation);
-            const sources = showFallback ? ['verified', 'fallback', 'incorrect'] : ['verified', 'incorrect'];
-            return {id:q.questionKey, number:index+1, prompt:q.prompt || q.questionText || q.questionKey,
+            const sources = ['verified', 'fallback', 'incorrect'];
+            const similarity = presentation.isSimilar && presentation.matchedScore > 0
+                ? presentation.matchedScore
+                : null;
+            return {
+                id: q.questionKey,
+                number: index + 1,
+                prompt: q.prompt || q.questionText || q.questionKey,
                 questionType: q.questionType || q.type || '',
                 allowsMultipleAnswers: Boolean(q.allowsMultipleAnswers),
-                hasExistingValue: Boolean(q.options?.some(o => o.selected)),
+                hasExistingValue: hasLiveQuestionUserAnswer(q),
                 matchKind: presentation.matchKind,
+                isSimilar: Boolean(presentation.isSimilar),
+                similarity,
                 validationError: shadowStats[q.questionKey]?.error || null,
-                answers:sources.flatMap(source => buckets[source].map((a, n) => ({
-                    id:source+':'+(a.answerKey || n), answerKey:a.answerKey || '', text:a.answerText, source: presentation.isSimilar && source !== "incorrect" ? "similar" : source, matchKind:presentation.matchKind, original:a, count:a.count
-                })))};
+                answers: sources.flatMap((bucketName) => buckets[bucketName].map((a, n) => {
+                    const effectiveSource = (presentation.isSimilar && bucketName === 'verified')
+                        ? 'similar'
+                        : bucketName;
+                    return {
+                        id: bucketName + ':' + (a.answerKey || n),
+                        answerKey: a.answerKey || '',
+                        text: a.answerText,
+                        source: effectiveSource,
+                        trust: bucketName,
+                        isSimilar: Boolean(presentation.isSimilar),
+                        similarity: presentation.isSimilar && bucketName !== 'incorrect' ? similarity : null,
+                        matchKind: presentation.matchKind,
+                        original: a,
+                        count: Number.isFinite(Number(a.count)) ? Number(a.count) : 0
+                    };
+                }))
+            };
         });
         ui.setQuestions(models);
         void syncShadowUpdateNotice();
@@ -11434,9 +11709,14 @@
 
         lastCycleAt = now;
         cycleInFlight = true;
+        const cycleGen = runtimeGeneration;
+        const cycleConn = connectionEpoch;
         try {
             if (allowNetwork) {
                 await refreshCourseDiscovery(false);
+                if (!isRuntimeCurrent(cycleGen, cycleConn)) {
+                    return;
+                }
             }
             ensureShadowStickUI()?.setState("parsing");
             const questions = parseQuestions();
@@ -11522,6 +11802,9 @@
 
             if (!isTopFrame) {
                 await requestTopContext();
+                if (!isRuntimeCurrent(cycleGen, cycleConn)) {
+                    return;
+                }
             }
 
             if (!hasOpeneduApiToken()) {
@@ -11554,6 +11837,9 @@
                         await refreshCourseDiscovery(true);
                     } else {
                         await requestTopContext(true);
+                    }
+                    if (!isRuntimeCurrent(cycleGen, cycleConn)) {
+                        return;
                     }
                     hierarchyReadiness = getCourseHierarchyReadiness(questions);
                 }
@@ -11588,7 +11874,7 @@
                         syncIframeStateToTop(mergedStatsByQuestion, questions, onlineState);
                     }
 
-                    setTimeout(() => {
+                    scheduleTrackedTimeout(() => {
                         scheduleCycle(true, 'course-hierarchy-wait', { allowNetwork: true });
                     }, 1200);
                     return;
@@ -11697,6 +11983,9 @@
 
                 if (attemptFingerprint !== lastAttemptPayloadHash && !pushCooldownActive) {
                     pushResult = await pushAttemptSnapshot(questions);
+                    if (!isRuntimeCurrent(cycleGen, cycleConn)) {
+                        return;
+                    }
                     if (pushResult.ok) {
                         lastAttemptPayloadHash = attemptFingerprint;
                         if (!pushResult.skippedEmpty) {
@@ -11729,6 +12018,9 @@
 
                 if (shouldQuery) {
                     statsResult = await pullStatistics(questions);
+                    if (!isRuntimeCurrent(cycleGen, cycleConn)) {
+                        return;
+                    }
                     if (statsResult.ok) {
                         lastStatsQuerySignature = questionSignature;
                         lastStatsQueryAt = Date.now();
@@ -11788,6 +12080,9 @@
                     : 0
             });
 
+            if (!isRuntimeCurrent(cycleGen, cycleConn)) {
+                return;
+            }
             shadowResult = statsResult;
             if (statsResult.ok && allowNetwork) shadowCachedAt = new Date();
             renderInlineWands(mergedStatsByQuestion, questions);
@@ -11899,7 +12194,7 @@
     }
 
     function refreshActiveSequenceTabForEmptySection(source) {
-        if (!isTopFrame || !settings?.openedu?.activeTabRefreshEnabled) {
+        if (!isOpeneduPlatformEnabled() || !isTopFrame || !settings?.openedu?.activeTabRefreshEnabled) {
             return false;
         }
 
@@ -11914,7 +12209,7 @@
 
         if (isSequenceTabComplete(activeTab)) {
             if (isAutoAdvanceEnabled()) {
-                setTimeout(() => maybeClickNextOnSequencePage(), 250);
+                scheduleTrackedTimeout(() => maybeClickNextOnSequencePage(), 250);
             }
             return false;
         }
@@ -11932,14 +12227,14 @@
         markSequenceNavigation(source || 'empty-section-refresh', activeTabKey);
         requestSequenceFrameSync(source || 'empty-section-refresh', now);
 
-        setTimeout(() => {
+        scheduleTrackedTimeout(() => {
             const refreshedTab = findActiveSequenceTab();
             if (isSequenceTabComplete(refreshedTab) && isAutoAdvanceEnabled()) {
                 maybeClickNextOnSequencePage();
             }
         }, 1400);
 
-        setTimeout(() => {
+        scheduleTrackedTimeout(() => {
             scheduleCycle(false, 'empty-section-refresh', { allowNetwork: false });
         }, 1800);
 
@@ -11952,7 +12247,7 @@
     }
 
     function scheduleActiveTabPostSubmitRefresh(source) {
-        if (!isTopFrame || !isActiveTabPostSubmitRefreshEnabled()) {
+        if (!isOpeneduPlatformEnabled() || !isTopFrame || !isActiveTabPostSubmitRefreshEnabled()) {
             return;
         }
 
@@ -11967,7 +12262,7 @@
         });
 
         ACTIVE_TAB_POST_SUBMIT_REFRESH_DELAYS_MS.forEach((delayMs, index) => {
-            setTimeout(() => {
+            scheduleTrackedTimeout(() => {
                 if (generation !== activeTabPostSubmitRefreshGeneration || !isActiveTabPostSubmitRefreshEnabled()) {
                     return;
                 }
@@ -11988,7 +12283,7 @@
                         attempt: index + 1
                     });
                     if (isAutoAdvanceEnabled()) {
-                        setTimeout(() => maybeClickNextOnSequencePage(), 300);
+                        scheduleTrackedTimeout(() => maybeClickNextOnSequencePage(), 300);
                     }
                     return;
                 }
@@ -12003,7 +12298,7 @@
                     title: activeTab.getAttribute('title') || ''
                 });
 
-                setTimeout(() => {
+                scheduleTrackedTimeout(() => {
                     if (generation !== activeTabPostSubmitRefreshGeneration) {
                         return;
                     }
@@ -12022,7 +12317,7 @@
                 }, 1600);
 
                 if (index === ACTIVE_TAB_POST_SUBMIT_REFRESH_DELAYS_MS.length - 1) {
-                    setTimeout(() => {
+                    scheduleTrackedTimeout(() => {
                         if (generation !== activeTabPostSubmitRefreshGeneration) {
                             return;
                         }
@@ -12330,8 +12625,35 @@
     let openeduBootstrapped = false;
     let autoAdvanceIntervalId = null;
 
+    function resetConnectionState(reason) {
+        connectionEpoch += 1;
+        runtimeGeneration += 1;
+        autoActionsRunId += 1;
+        activeTabPostSubmitRefreshGeneration += 1;
+        clearAllTrackedTimers();
+        abortAllInFlightRequests();
+        window.ParamExtOpeneduUnknownCapture?.resetConnection?.();
+        window.ParamExtTelemetry?.resetConnection?.();
+        topFrameIframeSnapshots.clear();
+        topFrameIframeQuestions = [];
+        topFrameIframeStats = {};
+        iframeQuestionsCache = [];
+        shadowQuestions = [];
+        shadowStats = {};
+        shadowResult = null;
+        shadowCachedAt = null;
+        undoSnapshots.clear();
+        resetUpdateNoticeCache();
+        resetRemoteStatsState(reason || 'connection_changed');
+    }
+
     function deactivateOpeneduRuntime() {
+        runtimeGeneration += 1;
+        autoActionsRunId += 1;
+        activeTabPostSubmitRefreshGeneration += 1;
         cyclesStopped = true;
+        clearAllTrackedTimers();
+        abortAllInFlightRequests();
         if (scheduledCycleTimer) {
             clearTimeout(scheduledCycleTimer);
             scheduledCycleTimer = null;
@@ -12340,6 +12662,9 @@
             clearInterval(autoAdvanceIntervalId);
             autoAdvanceIntervalId = null;
         }
+        window.ParamExtOpeneduRules?.stop?.();
+        window.ParamExtOpeneduReminders?.stop?.();
+        window.ParamExtOpeneduUnknownCapture?.resetConnection?.();
         resetUpdateNoticeCache();
         if (window.ParamExtOpeneduDebugOverlay) {
             window.ParamExtOpeneduDebugOverlay.render([], false);
@@ -12351,7 +12676,9 @@
     }
 
     function activateOpeneduRuntime() {
+        registerTelemetryGate();
         void window.ParamExtOpeneduRules?.start(settings?.backend?.openedu?.apiBaseUrl || window.ParamExtBuildConfig.openeduApiBaseUrl);
+        window.ParamExtOpeneduReminders?.start?.();
 
         if (!openeduBootstrapped) {
             openeduBootstrapped = true;
@@ -12413,19 +12740,21 @@
                         platform: 'openedu',
                         host: location.host,
                         enabled: isOpeneduPlatformEnabled(),
+                        canShow: isOpeneduPlatformEnabled(),
                         hidden: Boolean(wandsHidden)
                     });
                 }
                 return;
             }
             if (message.type === 'MOODUSH_SHOW_STICK' && isTopFrame) {
-                if (isOpeneduPlatformEnabled()) {
+                const enabled = isOpeneduPlatformEnabled();
+                if (enabled) {
                     setWandsHidden(false, true);
                     ensureShadowStickUI()?.openPanel?.();
                     void syncShadowUpdateNotice();
                 }
                 if (typeof sendResponse === 'function') {
-                    sendResponse({ ok: isOpeneduPlatformEnabled() });
+                    sendResponse({ ok: enabled });
                 }
             }
         });
@@ -12436,15 +12765,40 @@
             if (!isOpeneduPlatformEnabled()) {
                 return;
             }
+            if (event.repeat || event.isComposing) {
+                return;
+            }
             if (event.composedPath().some(node => node?.matches?.("input, textarea, select, [contenteditable]:not([contenteditable=false])"))) {
                 return;
             }
 
-            if (window.ParamExtSettings.hotkeyMatches(event, settings.openedu.stickHotkey)) {
+            // P1-10: Escape is strictly idempotent hide — never re-opens, never calls preventDefault on page modals.
+            if (event.key === 'Escape' || event.code === 'Escape') {
+                if (!wandsHidden) {
+                    setWandsHidden(true, true);
+                }
+                return;
+            }
+
+            const toggleHotkey = settings?.openedu?.stickHotkey || 'Alt+KeyS';
+            if (toggleHotkey.toLowerCase() === 'escape' || toggleHotkey.toLowerCase() === 'esc') {
+                return;
+            }
+
+            if (window.ParamExtSettings.hotkeyMatches(event, toggleHotkey)) {
                 event.preventDefault();
-                setWandsHidden(!wandsHidden, true);
-                if (!wandsHidden && isTopFrame) {
-                    toggleStick(false);
+                if (wandsHidden) {
+                    setWandsHidden(false, true);
+                    if (isTopFrame) {
+                        if (settings?.openedu?.collapsedMode === 'hidden') {
+                            ensureShadowStickUI()?.openPanel?.();
+                            void syncShadowUpdateNotice();
+                        } else {
+                            ensureShadowStickUI()?.closePanel?.();
+                        }
+                    }
+                } else {
+                    setWandsHidden(true, true);
                 }
             }
         });
@@ -12471,59 +12825,55 @@
             }
 
             const hasSettingsChange = Object.prototype.hasOwnProperty.call(changes, window.ParamExtSettings.STORAGE_KEY);
-            const hasWandVisibilityChange = Object.prototype.hasOwnProperty.call(changes, WAND_VISIBILITY_KEY);
-            if (!hasSettingsChange && !hasWandVisibilityChange) {
+            if (!hasSettingsChange) {
                 return;
             }
 
-            if (hasSettingsChange) {
-                const previousSettings = settings;
-                const wasEnabled = previousSettings?.platforms?.openedu?.enabled !== false;
-                settings = await window.ParamExtSettings.getSettings();
-                const nowEnabled = isOpeneduPlatformEnabled();
+            const previousSettings = settings;
+            const wasEnabled = previousSettings?.platforms?.openedu?.enabled !== false;
+            settings = await window.ParamExtSettings.getSettings();
+            const nowEnabled = isOpeneduPlatformEnabled();
 
-                if (!nowEnabled) {
-                    deactivateOpeneduRuntime();
-                    return;
-                }
-
-                syncShadowStickPreferences();
-                if (!wasEnabled || !openeduBootstrapped) {
-                    activateOpeneduRuntime();
-                    return;
-                }
-
-                void window.ParamExtOpeneduRules?.start(settings?.backend?.openedu?.apiBaseUrl || window.ParamExtBuildConfig.openeduApiBaseUrl);
-                const backendChanged =
-                    String(previousSettings?.backend?.openedu?.apiBaseUrl || '') !== String(settings?.backend?.openedu?.apiBaseUrl || '')
-                    || String(previousSettings?.backend?.openedu?.apiToken || '') !== String(settings?.backend?.openedu?.apiToken || '')
-                    || String(previousSettings?.openedu?.backendVersion || 'v2') !== String(settings?.openedu?.backendVersion || 'v2');
-                if (backendChanged) {
-                    resetUpdateNoticeCache();
-                    resetRemoteStatsState('backend_settings_changed');
-                    void syncShadowUpdateNotice();
-                }
-                clearSyncBlock();
-                consecutiveCycleFailures = 0;
-                cyclesStopped = false;
-                runStickCycle(true, { source: 'settings', allowNetwork: true });
+            // P1-7: Always reset connection queues/caches on URL/token/version change EVEN when disabled!
+            const backendChanged =
+                String(previousSettings?.backend?.openedu?.apiBaseUrl || '') !== String(settings?.backend?.openedu?.apiBaseUrl || '')
+                || String(previousSettings?.backend?.openedu?.apiToken || '') !== String(settings?.backend?.openedu?.apiToken || '')
+                || String(previousSettings?.openedu?.backendVersion || 'v2') !== String(settings?.openedu?.backendVersion || 'v2');
+            if (backendChanged) {
+                resetConnectionState('backend_settings_changed');
             }
 
-            if (hasWandVisibilityChange && isOpeneduPlatformEnabled()) {
-                const hidden = Boolean(changes[WAND_VISIBILITY_KEY]?.newValue);
-                setWandsHidden(hidden, false);
+            if (!nowEnabled) {
+                deactivateOpeneduRuntime();
+                return;
             }
+
+            syncShadowStickPreferences();
+            if (!wasEnabled || !openeduBootstrapped) {
+                activateOpeneduRuntime();
+                return;
+            }
+
+            void window.ParamExtOpeneduRules?.start(settings?.backend?.openedu?.apiBaseUrl || window.ParamExtBuildConfig.openeduApiBaseUrl);
+            if (backendChanged) {
+                void syncShadowUpdateNotice();
+            }
+            clearSyncBlock();
+            consecutiveCycleFailures = 0;
+            cyclesStopped = false;
+            runStickCycle(true, { source: 'settings', allowNetwork: true });
         });
     }
 
     async function boot() {
         settings = await window.ParamExtSettings.getSettings();
+        registerTelemetryGate();
         wandsHidden = await loadWandsHiddenState();
         installStorageSync();
         installRuntimeMessageBridge();
 
         if (!isOpeneduPlatformEnabled()) {
-            cyclesStopped = true;
+            deactivateOpeneduRuntime();
             return;
         }
 
