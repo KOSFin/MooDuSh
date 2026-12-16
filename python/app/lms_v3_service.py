@@ -1,0 +1,391 @@
+"""LMS v3 identity, observation replacement, and bounded solution lookup."""
+import hashlib
+import hmac
+import json
+from dataclasses import dataclass
+
+import asyncpg
+
+from . import lms_v3_db as sql
+from .config import settings
+from .lms_v3_schemas import Attempt, Batch, Question, QueryItem
+
+PARAMETRIC = {'calculated', 'calculatedsimple', 'calculatedmulti', 'stack'}
+GROUPS = {'multichoiceset', 'oumultiresponse', 'match', 'randomsamatch', 'gapselect',
+          'ddwtos', 'ddimageortext', 'ddmarker', 'multianswer', 'ordering', 'kprime', 'matrix'}
+CHOICES = {'multichoice', 'multichoiceset', 'oumultiresponse', 'truefalse', 'calculatedmulti'}
+MANUAL = {'description', 'essay', 'coderunner'}
+SUPPORTED = CHOICES | GROUPS | PARAMETRIC | {'shortanswer', 'numerical'}
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def actor_hash(user_id):
+    # A shared master credential is a single participant, regardless of caller IP.
+    secret = settings.admin_secret_key
+    if not secret or secret == 'change-me-admin-secret':
+        secret = settings.admin_token
+    return hmac.new(secret.encode(), f'lms:v3:{user_id}'.encode(), 'sha256').hexdigest()
+
+
+def identity(q: Question, profile: str):
+    options = sorted(q.options)
+    body = dict(profile=profile, segments=q.segments, slots=q.slots, options=options, multi=q.multi)
+    slot_schema = {'multi': True, 'slots': q.slots} if q.multi else q.slots
+    fingerprint = digest([profile, q.qtype, q.segments, slot_schema, options, q.variant])
+    return body, fingerprint, 'mq2_' + digest([fingerprint, q.bankId])
+
+
+def invalid_question(q, fingerprint, key):
+    if q.qtype in MANUAL:
+        return 'manual'
+    if q.qtype not in SUPPORTED:
+        return 'unsupported'
+    if q.qtype in PARAMETRIC and not q.variant:
+        return 'missing_variant'
+    if q.fingerprint != fingerprint or q.questionKey != key:
+        return 'identity_mismatch'
+    if len(set(q.slots)) != len(q.slots) or len(set(q.options)) != len(q.options):
+        return 'ambiguous_controls'
+    if q.multi and q.qtype not in {'multichoice', 'calculatedmulti', 'multichoiceset', 'oumultiresponse'}:
+        return 'invalid_multi'
+    if q.qtype in CHOICES and not q.options:
+        return 'missing_options'
+    return ''
+
+
+def compatible(row, q, body):
+    return (row['qtype'] == q.qtype and row['variant'] == q.variant
+            and json.loads(row['body']) == body)
+
+
+def whole_group(q):
+    return q.qtype in GROUPS or (q.qtype in {'multichoice', 'calculatedmulti'} and q.multi)
+
+
+def response_for(q, value):
+    if value is None:
+        return None
+    if q.qtype in CHOICES:
+        if whole_group(q):
+            if not isinstance(value, list) or len(set(value)) != len(value) or not set(value) <= set(q.options):
+                raise ValueError('invalid_combination')
+            return sorted(value)
+        if not isinstance(value, str) or value not in q.options:
+            raise ValueError('invalid_choice')
+    elif q.qtype == 'ordering':
+        if not isinstance(value, list) or sorted(value) != sorted(q.options):
+            raise ValueError('invalid_order')
+    elif q.slots or whole_group(q):
+        if not isinstance(value, dict) or set(value) != set(q.slots):
+            raise ValueError('incomplete_slots')
+        for part in value.values():
+            values = part if isinstance(part, list) else [part]
+            if not values or (q.options and not set(values) <= set(q.options)):
+                raise ValueError('invalid_slot')
+    elif not isinstance(value, str):
+        raise ValueError('invalid_scalar')
+    return value
+
+
+def contributions(item):
+    q = item.question
+    selected = response_for(q, item.selected)
+    votes = {}
+
+    def vote(response):
+        key = digest([q.qtype, q.variant, response])
+        return votes.setdefault(key, dict(response=canonical(response), verified=0, incorrect=0,
+                                          selected=0, conflicts=0))
+
+    if selected is not None:
+        vote(selected)['selected'] = 1
+    partial = False
+    conflict = False
+    for evidence in item.evidence:
+        # A local mark cannot certify or condemn an entire combination.
+        if evidence.scope not in ('question', 'group') or evidence.kind == 'feedback':
+            continue
+        target = response_for(q, evidence.response) if evidence.response is not None else selected
+        if target is None or evidence.verdict == 'unknown':
+            continue
+        if evidence.kind == 'rightanswer':
+            if evidence.response is None or evidence.verdict != 'correct':
+                raise ValueError('invalid_reference')
+        elif target != selected:
+            raise ValueError('unbound_evidence')
+        if evidence.kind == 'grade' and evidence.grade is None:
+            continue
+        v = vote(target)
+        verdict = evidence.verdict
+        if evidence.grade is not None and (evidence.grade == 1) != (verdict == 'correct'):
+            verdict = 'conflict'
+        if verdict == 'correct':
+            v['verified'] = 1
+        elif verdict == 'incorrect':
+            v['incorrect'] = 1
+            # Preserve real negative group evidence even when repairing legacy incorrect.
+            v['conflicts'] = int(whole_group(q)) or v['conflicts']
+        elif verdict == 'partial':
+            partial = True
+        else:
+            conflict = True
+            v['conflicts'] = 1
+
+    verified = [v for v in votes.values() if v['verified']]
+    for v in verified:
+        if len(verified) > 1 or v['incorrect'] or v['conflicts'] or (partial and v['selected']):
+            conflict = True
+            v['conflicts'], v['verified'] = 1, 0
+    if conflict:
+        verdict = 'conflict'
+    elif verified:
+        verdict = 'correct'
+    elif any(v['incorrect'] for v in votes.values()):
+        verdict = 'incorrect'
+    else:
+        verdict = 'partial' if partial else 'unknown'
+    return selected, votes, verdict
+
+
+@dataclass
+class Observation:
+    item: Attempt
+    scope: tuple
+    actor: str
+    fingerprint: str
+    body: dict
+    body_json: str
+    prompt_hash: str
+    votes: dict
+    state_json: str
+    verdict: str
+    evidence_json: str
+
+
+def prepare(item, scope, profile, actor):
+    q = item.question
+    body, fp, key = identity(q, profile)
+    reason = invalid_question(q, fp, key)
+    if reason:
+        raise ValueError(reason)
+    selected, votes, verdict = contributions(item)
+    fingerprint = digest([scope, actor, item.attemptRef, item.slot, item.stage,
+                          digest([key, selected]), item.revision])
+    if not fingerprint:
+        raise ValueError('empty_fingerprint')
+    return Observation(item, scope, actor, fingerprint, body, canonical(body), digest(q.segments),
+                       votes, canonical(votes), verdict, canonical(item.model_dump(
+                           include={'revision', 'slot', 'selected', 'evidence'})))
+
+
+class Reject(Exception):
+    """Roll back even a newly allocated question before returning a per-item status."""
+
+    def __init__(self, status, reason):
+        self.status, self.reason = status, reason
+
+
+def deltas(qid, previous, current, group):
+    rows = []
+    for key in sorted(previous.keys() | current.keys()):
+        old, new = previous.get(key, {}), current.get(key, {})
+        changes = [new.get(k, 0) - old.get(k, 0) for k in ('verified', 'incorrect', 'selected', 'conflicts')]
+        if any(changes) or (group and new.get('verified')):
+            rows.append((qid, key, (new or old)['response'], *changes, group))
+    return rows
+
+
+async def write_observation(conn, obs):
+    item, actor = obs.item, obs.actor
+    q = item.question
+    if not obs.fingerprint:
+        raise Reject('quarantined', 'empty_fingerprint')
+    if await conn.fetchval("SELECT 1 FROM lms_attempts WHERE fingerprint = $1 AND fingerprint != ''",
+                           obs.fingerprint):
+        raise Reject('duplicate', 'fingerprint')
+    async with conn.transaction():
+        await conn.execute("SET LOCAL lock_timeout='300ms'; SET LOCAL statement_timeout='2s'")
+        if not await conn.fetchval(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('lms_attempt:' || $1, 0))", obs.fingerprint
+        ):
+            raise Reject('busy', 'attempt_lock')
+        params = (*obs.scope, q.questionKey)
+        row = await conn.fetchrow(sql.EXACT, *params)
+        if not row:
+            qid = await conn.fetchval(sql.INSERT_QUESTION, *params, q.qtype, q.variant,
+                                      q.fingerprint, obs.prompt_hash, obs.body_json)
+            if qid is None:
+                row = await conn.fetchrow(sql.EXACT, *params)
+                if not row:
+                    raise Reject('busy', 'question_changed')
+        if row:
+            if row['fingerprint'] != q.fingerprint or not compatible(row, q, obs.body):
+                raise Reject('quarantined', 'question_collision')
+            qid = row['id']
+        if not await conn.fetchval(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('lms_pstate:' || $1 || ':' || $2, 0))",
+            str(qid), actor
+        ):
+            raise Reject('busy', 'participant_lock')
+        if not await conn.fetchval(sql.INSERT_ATTEMPT, qid, actor, item.attemptRef, obs.fingerprint,
+                                   item.stage, obs.verdict, obs.evidence_json):
+            raise Reject('duplicate', 'fingerprint')
+        previous = await conn.fetchrow(
+            'SELECT revision, contribution FROM lms_participant_state WHERE qid=$1 AND actor_hash=$2',
+            qid, actor)
+        if previous and item.revision <= previous['revision']:
+            raise Reject('quarantined', 'stale_revision')
+        if await conn.fetchval(sql.UPDATE_STATE, qid, actor, item.revision, obs.state_json) is None:
+            raise Reject('quarantined', 'stale_revision')
+        rows = deltas(qid, json.loads(previous['contribution']) if previous else {},
+                      obs.votes, whole_group(q))
+        if rows:
+            await conn.executemany(sql.UPDATE_ANSWERS, rows)
+        if not previous:
+            await conn.execute("""UPDATE lms_questions SET completed_count=completed_count+1,
+                                updated_at=now() WHERE id=$1""", qid)
+
+
+async def ingest_lms_v3_attempts(db, batch: Batch[Attempt], user_id):
+    actor = actor_hash(user_id)
+    results = [None] * len(batch.items)
+    pending = {}
+    repeats = {}
+    for i, item in enumerate(batch.items):
+        try:
+            obs = prepare(item, batch.scope.params(), batch.client.profileVersion, actor)
+        except ValueError as exc:
+            results[i] = dict(ref=item.ref, status='quarantined', reason=str(exc))
+            continue
+        if obs.fingerprint in pending:
+            repeats[i] = pending[obs.fingerprint][0]
+        else:
+            pending[obs.fingerprint] = (i, obs)
+    ordered = sorted(pending.values(), key=lambda p: (
+        p[1].scope, p[1].item.question.questionKey, p[1].item.revision, sorted(p[1].votes)))
+    if not ordered:
+        return results
+    async with db.pool.acquire(timeout=2) as conn:
+        for i, obs in ordered:
+            try:
+                await write_observation(conn, obs)
+                status, reason = 'accepted', ''
+            except Reject as exc:
+                status, reason = exc.status, exc.reason
+            except (asyncpg.LockNotAvailableError, asyncpg.QueryCanceledError, asyncpg.DeadlockDetectedError,
+                    asyncpg.SerializationError, TimeoutError):
+                status, reason = 'busy', 'retry'
+            results[i] = dict(ref=obs.item.ref, status=status, reason=reason)
+        await db._touch_user_client_meta(conn, user_id, batch.client.model_dump())
+    for i, original in repeats.items():
+        result = results[original]
+        if result['status'] == 'accepted':
+            result = dict(status='duplicate', reason='batch')
+        results[i] = dict(result, ref=batch.items[i].ref)
+    return results
+
+
+async def lookup(conn, scope, profile, q):
+    result = dict(ref=q.ref, status='miss', matchSource='miss', answers=[], autoAllowed=False)
+    body, fp, key = identity(q, profile)
+    if invalid_question(q, fp, key):
+        return result, False
+    row = await conn.fetchrow(sql.EXACT, *scope, key)
+    source = 'exact'
+    if row:
+        if row['fingerprint'] != fp or not compatible(row, q, body):
+            return result, False
+    else:
+        candidates = await conn.fetch(sql.CANDIDATES, *scope, fp, digest(q.segments))
+        matches = {}
+        for candidate in candidates:
+            if compatible(candidate, q, body):
+                if candidate['source'] == 'fingerprint' or candidate['id'] not in matches:
+                    matches[candidate['id']] = candidate
+        strong = [m for m in matches.values() if m['source'] == 'fingerprint' and m['fingerprint'] == fp]
+        if not strong:
+            if matches:
+                result['matchSource'] = 'prompt_only'
+            return result, False
+        if len(strong) != 1:
+            return dict(result, status='ambiguous', matchSource='fingerprint'), False
+        row, source = strong[0], 'fingerprint'
+    answers = await conn.fetch("""
+        SELECT answer_key, response, verified, incorrect, conflicts FROM lms_answers
+        WHERE qid=$1 AND verified > 0 ORDER BY verified DESC, answer_key LIMIT 51
+    """, row['id'])
+    if not answers:
+        return result, False
+    result.update(matchSource=source, matchedQuestionKey=row['question_key'])
+    if len(answers) > 50:
+        return dict(result, status='ambiguous'), False
+    for a in answers:
+        response = json.loads(a['response'])
+        try:
+            if response is None or response_for(q, response) != response:
+                return dict(result, status='ambiguous', answers=[]), False
+        except ValueError:
+            return dict(result, status='ambiguous', answers=[]), False
+        result['answers'].append(dict(answerKey=a['answer_key'], response=response,
+                                      verified=a['verified'], incorrect=a['incorrect'],
+                                      conflicts=a['conflicts']))
+    only = answers[0]
+    clean = len(answers) == 1 and not only['incorrect'] and not only['conflicts']
+    result.update(status='hit' if clean else 'ambiguous', autoAllowed=clean and only['verified'] >= 2)
+    return result, clean
+
+
+async def query_lms_v3_solutions(db, batch: Batch[QueryItem], user_id):
+    actor, scope = actor_hash(user_id), batch.scope.params()
+    results, exposures = [], []
+    async with db.pool.acquire(timeout=2) as conn:
+        for q in batch.items:
+            result, verified = await lookup(conn, scope, batch.client.profileVersion, q)
+            results.append(result)
+            exposures.append((*scope, q.eventId, q.questionKey, q.qtype, actor, q.qtype not in MANUAL,
+                              verified, result['matchSource'], q.mode, batch.client.parserVersion))
+        await conn.executemany(sql.EXPOSURE, sorted(exposures, key=lambda row: row[4]))
+        await db._touch_user_client_meta(conn, user_id, batch.client.model_dump())
+    return results
+
+
+async def record_unknown(db, batch):
+    results = []
+    async with db.pool.acquire(timeout=2) as conn:
+        for item in batch.items:
+            if item.qtype in MANUAL:
+                results.append(dict(ref=item.ref, status='ignored'))
+                continue
+            row = await conn.fetchrow(sql.UNKNOWN, item.eventId, *batch.scope.params(), item.qtype,
+                                      item.reason, item.structureHash, item.fieldSchema.model_dump_json())
+            if row:
+                status = 'ignored' if row['status'] == 'ignored' else 'aggregated'
+                results.append(dict(ref=item.ref, status=status, ticketId=row['id']))
+            else:
+                results.append(dict(ref=item.ref, status='duplicate'))
+    return results
+
+
+async def record_apply(db, batch, user_id):
+    actor = actor_hash(user_id)
+    results = [None] * len(batch.items)
+    ordered = sorted(enumerate(batch.items), key=lambda pair: pair[1].eventId)
+    rows = [(i, item, canonical(dict(reason=item.reason, durationMs=item.durationMs))) for i, item in ordered]
+    # A missing scoped question rejects the whole batch. Never persist a prefix on 422.
+    async with db.pool.acquire(timeout=2) as conn, conn.transaction():
+        await conn.execute("SET LOCAL lock_timeout='300ms'; SET LOCAL statement_timeout='2s'")
+        for i, item, meta in rows:
+            saved = await conn.fetchval(sql.APPLY, *batch.scope.params(), item.questionKey, item.eventId,
+                                        actor, item.matchSource, item.mode, item.result, item.applied,
+                                        item.total, meta)
+            if saved is None:
+                raise ValueError('Unknown question in this scope')
+            results[i] = dict(ref=item.ref, status='accepted' if saved else 'duplicate')
+    return results

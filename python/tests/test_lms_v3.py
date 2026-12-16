@@ -1,0 +1,426 @@
+"""Item 120. Set LMS_TEST_DSN to also exercise a temporary schema on PostgreSQL 16."""
+import asyncio
+import json
+import os
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from uuid import uuid4
+
+import asyncpg
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+from app import admin, lms_v3_db as sql, lms_v3_service as svc
+from app.config import settings
+from app.database import Database, database
+from app.lms_v3_schemas import (
+    ApplyEvent, Attempt, Batch, QueryItem, Rules, UnknownTask, canonical_host,
+)
+from app.main import create_app
+from conftest import FakeConnection, FakePool
+
+SCOPE = dict(platform='moodle', siteHost='A.EDU.:443', courseKey='/learn|course:42', testKey='cm:731')
+CLIENT = dict(extensionVersion='3.4.0', parserVersion='2', profileVersion='moodle-v2')
+RULES = dict(schema=1, revision=7, platform='generic', siteHost='a.edu', profile='html-choice-v1',
+             pathPrefix='/quiz/', selectors={'root': 'form.quiz', 'prompt': 'div.question > .prompt'},
+             features={'apply': False, 'collect': True}, ttlSeconds=3600)
+
+
+def question(qtype='multichoice', variant='', options=None, slots=None, bank=None, multi=False):
+    options = ['B', 'A'] if options is None else options
+    schema = {'multi': True, 'slots': slots or []} if multi else slots or []
+    fp = svc.digest(['moodle-v2', qtype, ['x + 2'], schema, sorted(options), variant])
+    return dict(qtype=qtype, segments=['x + 2'], slots=slots or [], options=options, variant=variant,
+                fingerprint=fp, questionKey='mq2_' + svc.digest([fp, bank]), bankId=bank, multi=multi)
+
+
+def query(**kwargs):
+    return dict(question(**kwargs), ref='query', eventId=str(uuid4()))
+
+
+def attempt(revision=1, selected='A', verdict='correct', **kwargs):
+    return dict(ref=f'a{revision}', attemptRef='opaque', stage='review', slot='slot1',
+                question=question(**kwargs), selected=selected, revision=revision,
+                evidence=[dict(scope='question', kind='state', verdict=verdict)])
+
+
+def payload(*items, host=None):
+    return dict(scope=dict(SCOPE, siteHost=host or SCOPE['siteHost']), client=CLIENT, items=list(items))
+
+
+def unknown():
+    return dict(ref='x', eventId=str(uuid4()), qtype='plugin', reason='parse_failed',
+                structureHash='a'*64, fieldSchema={'radio': 2})
+
+
+def apply():
+    return dict(ref='x', eventId=str(uuid4()), questionKey=question()['questionKey'],
+                mode='stick', matchSource='exact', applied=2, total=2, result='full')
+
+
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.setattr(settings, 'api_bearer_token', 'test')
+    monkeypatch.setattr(settings, 'lms_v3_enabled', True)
+    monkeypatch.setattr(database, 'pool', FakePool(FakeConnection()))
+    return TestClient(create_app(), headers={'Authorization': 'Bearer test'})
+
+
+@pytest.mark.parametrize('bad', ['x y', 'https://a.edu', 'a.edu/', 'a.edu:65536', 'a..edu', 'x@y', 'x#y'])
+def test_scope(bad):
+    assert canonical_host('BÜCHER.DE.:443') == 'xn--bcher-kva.de'
+    assert canonical_host('EXAMPLE.com.:8443') == 'example.com:8443'
+    with pytest.raises(ValueError):
+        canonical_host(bad)
+
+
+def test_batch_validation_and_auth(client, monkeypatch):
+    url = '/api/v3/lms/query'
+    for data in (payload(*[query()]*51), payload(dict(query(), extra=1)),
+                 dict(payload(query()), extra=1), payload(dict(query(), fingerprint=''))):
+        assert client.post(url, json=data).status_code == 422
+    assert client.post(url, content=iter([b' '*262144, b'x'])).status_code == 413
+    assert client.post(url, headers={'authorization': ''}, json=payload(query())).status_code == 401
+    monkeypatch.setattr(settings, 'lms_v3_rate_limit_per_minute', 1)
+    limited = client.post(url, json=payload(query()))
+    assert limited.status_code == 429 and limited.headers['Retry-After']
+    monkeypatch.setattr(settings, 'lms_v3_enabled', False)
+    assert client.post(url, json=payload(query())).status_code == 503
+    assert client.get('/v3/lms/rules').status_code == 503
+    assert client.post('/api/v2/openedu/attempts', json={}).status_code == 422
+
+
+def test_site_limit_and_alias(client, monkeypatch):
+    monkeypatch.setattr(settings, 'lms_v3_rate_limit_per_minute', 1)
+    response = client.post('/v3/lms/query', json=payload(query(), dict(query(), ref='second')))
+    assert response.status_code == 200 and response.json()['requestId']
+    assert [r['ref'] for r in response.json()['results']] == ['query', 'second']
+    from app import security
+    security._rate_buckets.pop('lms:master:testclient')
+    response = client.post('/api/v3/lms/query', json=payload(query(), host='a.edu'))
+    assert response.status_code == 429 and response.headers['Retry-After']
+
+
+@pytest.mark.parametrize('change', [
+    {'fieldSchema': {'text': '<div>'}}, {'fieldSchema': {'email': 'a@b.edu'}},
+    {'fieldSchema': {'radio': 500000}}, {'reason': '<html>'}, {'raw': 'secret'},
+])
+def test_unknown_privacy(client, change):
+    assert client.post('/api/v3/lms/unknown-tasks', json=payload(dict(unknown(), **change))).status_code == 422
+
+
+@pytest.mark.parametrize('counts', [(1, 2), (0, 0), (3, 2), (-1, 1)])
+def test_full_invariant(client, counts):
+    event = dict(apply(), applied=counts[0], total=counts[1])
+    assert client.post('/api/v3/lms/apply-events', json=payload(event)).status_code == 422
+
+
+@pytest.mark.parametrize('selector', ['*', '[hidden]', 'a[href]', ':has(input)', '.password',
+                                      '.token', 'https://x', 'javascript:alert(1)', 'div,body',
+                                      'input', '.a + .b', '.a ~ .b', '.'+'a'*128])
+def test_selector_allowlist(selector):
+    with pytest.raises(ValidationError):
+        Rules(**dict(RULES, selectors={'root': 'form.quiz', 'prompt': selector}))
+    with pytest.raises(ValidationError):
+        Rules(**dict(RULES, selectors={'root': 'form.quiz', **{f's{i}': '.x' for i in range(16)}}))
+
+
+def test_rules_cache_and_admin(client, monkeypatch):
+    row = dict(rules=json.dumps(RULES), revision=7, signature='', expires_at=datetime(2030, 1, 1, tzinfo=timezone.utc))
+    database.pool.conn._handler = lambda op, stmt, args: row if 'FROM lms_rules' in stmt else None
+    monkeypatch.setattr(settings, 'lms_v3_signing_secret', 'test')
+    url = '/api/v3/lms/rules?platform=generic&siteHost=A.edu&profileVersion=html-choice-v1'
+    response = client.get(url)
+    assert response.status_code == 200 and len(response.json()['signature']) == 64
+    headers = {'If-None-Match': response.headers['ETag']}
+    assert client.get(url, headers=headers).status_code == 304
+    assert client.get(url+'x').status_code == 404
+    assert client.get(url+'&unknown=x').status_code == 422
+    row['rules'] = json.dumps(dict(RULES, selectors={'root': '*'}))
+    assert client.get(url, headers=headers).status_code == 404
+    row.clear()
+    assert client.get(url).status_code == 404
+    assert client.get('/admin/api/v3/metrics', follow_redirects=False).status_code == 303
+    monkeypatch.setattr(admin, 'load_admin_session', lambda request: {'admin': True})
+    assert client.get('/admin/api/v3/metrics').json() == {'windowDays': 7, 'results': []}
+    assert database.pool.conn.fetched[-1][0] == sql.METRICS
+
+
+def test_bounded_branches_and_dedup():
+    fp, prompt = sql.CANDIDATES.split('UNION ALL')
+    for branch, field in ((fp, 'fingerprint'), (prompt, 'prompt_hash')):
+        assert sql.SCOPE in branch and f"{field} != ''" in branch
+        assert 'ORDER BY completed_count DESC, updated_at DESC, id DESC LIMIT 250)' in branch
+        assert 'lms_answers' not in branch
+    for stmt in (sql.UNKNOWN, sql.APPLY, sql.EXPOSURE):
+        assert 'ON CONFLICT (event_id) DO NOTHING' in stmt
+    assert "ON CONFLICT (fingerprint) WHERE fingerprint != '' DO NOTHING RETURNING id" in sql.INSERT_ATTEMPT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('lock', ['lms_attempt:', 'lms_pstate:'])
+async def test_busy_rolls_back_before_attempt(lock):
+    events = []
+
+    class Conn(FakeConnection):
+        @asynccontextmanager
+        async def transaction(self):
+            events.append('begin')
+            try:
+                yield
+            except svc.Reject:
+                events.append('rollback')
+                raise
+
+    def handle(op, stmt, args):
+        if 'SELECT 1 FROM lms_attempts' in stmt:
+            assert not events and "fingerprint != ''" in stmt
+            events.append('precheck')
+            return False
+        if 'pg_try_advisory_xact_lock' in stmt:
+            return lock not in stmt
+        assert stmt != sql.INSERT_ATTEMPT
+
+    db = Database()
+    db.pool = FakePool(Conn(handle))
+    results = await svc.ingest_lms_v3_attempts(db, Batch[Attempt](**payload(attempt(), attempt())), None)
+    assert [r['status'] for r in results] == ['busy', 'busy']
+    assert events == ['precheck', 'begin', 'rollback']
+    obs = svc.prepare(Attempt(**attempt()), (), 'moodle-v2', 'actor')
+    obs.fingerprint = ''
+    with pytest.raises(svc.Reject, match='empty_fingerprint'):
+        await svc.write_observation(db.pool.conn, obs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('qtype', sorted(svc.PARAMETRIC))
+async def test_variant_and_scope(qtype):
+    q = QueryItem(**query(qtype=qtype, variant='a'*64))
+    body, fp, key = svc.identity(q, 'moodle-v2')
+    row = dict(id=1, question_key=key, body=json.dumps(body), fingerprint=fp, variant=q.variant, qtype=qtype)
+    answer = dict(answer_key='a', response='"A"', verified=1, incorrect=0, conflicts=0)
+
+    def handle(op, stmt, args):
+        if 'lms_questions' in stmt:
+            assert sql.SCOPE in stmt
+            if args[1] == 'a.edu':
+                return row if stmt == sql.EXACT else [row]
+        else:
+            return [answer]
+
+    async def lookup(host='a.edu'):
+        return (await svc.lookup(FakeConnection(handle), ('moodle', host, 'course:42', 'cm:731'),
+                                 'moodle-v2', q))[0]
+
+    assert (await lookup('b.edu'))['status'] == 'miss'
+    assert not (await lookup())['autoAllowed']
+    answer['verified'] = 2
+    assert (await lookup())['autoAllowed']
+    for field in ('incorrect', 'conflicts'):
+        answer[field] = 1
+        assert not (await lookup())['autoAllowed']
+        answer[field] = 0
+    row['variant'] = 'b'*64
+    assert (await lookup())['status'] == 'miss'
+    row['variant'] = q.variant
+    for field in ('options', 'slots', 'segments'):
+        row['body'] = json.dumps(dict(body, **{field: ['other']}))
+        assert not (await lookup())['answers']
+
+
+def test_whole_group_delta_and_conflict():
+    item = Attempt(**attempt(selected=['B', 'A'], multi=True))
+    _, votes, verdict = svc.contributions(item)
+    assert verdict == 'correct' and len(votes) == 1
+    assert svc.deltas(1, votes, votes, True)[0][2:] == ('["A","B"]', 0, 0, 0, 0, True)
+    item.evidence[0].verdict = 'incorrect'
+    _, negative, _ = svc.contributions(item)
+    assert len(negative) == 1 and next(iter(negative.values()))['incorrect'] == 1
+    item.evidence[0].scope = 'option'
+    assert next(iter(svc.contributions(item)[1].values()))['incorrect'] == 0
+    item.evidence[0].scope = 'question'
+    item.evidence.append(item.evidence[0].model_copy(update={'verdict': 'correct'}))
+    assert svc.contributions(item)[2] == 'conflict'
+
+
+@asynccontextmanager
+async def pg_database():
+    schema = 'test_lms_' + uuid4().hex
+    db = Database()
+    async with asyncpg.create_pool(os.environ['LMS_TEST_DSN'], min_size=1, max_size=6,
+                                   server_settings={'search_path': schema}) as pool:
+        db.pool = pool
+        await pool.execute(f'CREATE SCHEMA {schema}')
+        try:
+            async with pool.acquire() as conn:
+                await db._execute_schema_step(conn, sql.LMS_SCHEMA)
+                await db._execute_schema_step(conn, sql.LMS_SCHEMA)
+                await conn.execute("""CREATE TABLE users (
+                    id bigint, latest_extension_version text, latest_build_id text,
+                    latest_parser_version text, latest_client_platform text,
+                    latest_client_id text, latest_client_seen_at timestamptz)""")
+            yield db
+        finally:
+            await pool.execute(f'DROP SCHEMA {schema} CASCADE')
+
+
+pg = pytest.mark.skipif(not os.getenv('LMS_TEST_DSN'), reason='requires LMS_TEST_DSN')
+
+
+@pg
+@pytest.mark.asyncio
+async def test_pg_votes_scope_telemetry_metrics_and_cleanup():
+    async with pg_database() as db:
+        pool = db.pool
+
+        async def submit(*items, actor=1):
+            results = await svc.ingest_lms_v3_attempts(db, Batch[Attempt](**payload(*items)), actor)
+            return [r['status'] for r in results]
+
+        async def lookup(item, host='a.edu'):
+            return (await svc.query_lms_v3_solutions(db, Batch[QueryItem](**payload(item, host=host)), 1))[0]
+
+        item = query()
+        assert (await lookup(item))['status'] == 'miss'
+        assert await submit(attempt(), attempt()) == ['accepted', 'duplicate']
+        assert await submit(attempt()) == ['duplicate']
+        assert (await lookup(item))['status'] == 'hit'
+        assert (await lookup(query(), 'b.edu'))['status'] == 'miss'
+        assert await submit(attempt(3, 'B')) == ['accepted']
+        assert await submit(attempt(2, 'A')) == ['quarantined']
+        assert await pool.fetchval('SELECT count(*) FROM lms_attempts') == 2
+        assert await pool.fetchval('SELECT revision FROM lms_participant_state') == 3
+        assert (await lookup(query()))['answers'][0]['response'] == 'B'
+        assert await submit(attempt(1, 'B'), actor=2) == ['accepted']
+        matched = await lookup(query(bank='other'))
+        assert matched['matchSource'] == 'fingerprint' and matched['autoAllowed']
+        assert await submit(attempt(1, 'B', 'incorrect'), actor=3) == ['accepted']
+        assert not (await lookup(query()))['autoAllowed']
+        await pool.execute("UPDATE lms_questions SET fingerprint='old'")
+        diagnostic = await lookup(query(bank='other'))
+        assert diagnostic['matchSource'] == 'prompt_only' and not diagnostic['answers']
+        task = unknown()
+        tasks = Batch[UnknownTask](**payload(task, task, dict(task, eventId=str(uuid4()))))
+        assert [r['status'] for r in await svc.record_unknown(db, tasks)] == ['aggregated', 'duplicate', 'aggregated']
+        assert await pool.fetchval('SELECT hits FROM lms_unknown_tasks') == 2
+        event = apply()
+        events = Batch[ApplyEvent](**payload(event, event))
+        assert [r['status'] for r in await svc.record_apply(db, events, 1)] == ['accepted', 'duplicate']
+        with pytest.raises(ValueError):
+            await svc.record_apply(db, Batch[ApplyEvent](**payload(apply(), host='b.edu')), 1)
+        with pytest.raises(ValueError):
+            mixed = [dict(apply(), eventId=f'00000000-0000-0000-0000-00000000000{i}') for i in [1, 2]]
+            mixed[1]['questionKey'] = 'missing'
+            await svc.record_apply(db, Batch[ApplyEvent](**payload(*mixed)), 1)
+        rows = await pool.fetch(sql.METRICS)
+        assert len(rows) == 3
+        a, unknown_row, b = rows
+        assert a['verified_answers'] == a['wau'] == a['applies'] == a['full_rate'] == 1
+        assert a['exposures'] == 5 and a['verified_hits'] == 2 and a['coverage'] == 0.4
+        assert unknown_row['unknown_tasks'] == 1
+        assert b['questions'] == 0 and b['exposures'] == 1 and b['coverage'] == 0
+        for table in ('lms_query_exposures', 'lms_apply_events', 'lms_event_dedup'):
+            await pool.execute(f"UPDATE {table} SET created_at=now()-interval '31 days'")
+            async with pool.acquire() as conn:
+                await sql.cleanup_lms_events(conn)
+            assert not await pool.fetchval(f'SELECT count(*) FROM {table}')
+
+
+@pg
+@pytest.mark.asyncio
+async def test_pg_locks_group_and_concurrency():
+    async with pg_database() as db:
+        pool = db.pool
+
+        async def submit(revision, actor=1, verdict='correct'):
+            item = attempt(revision, ['B', 'A'], verdict, multi=True)
+            result = await svc.ingest_lms_v3_attempts(db, Batch[Attempt](**payload(item)), actor)
+            return result[0]['status']
+
+        batch = Batch[Attempt](**payload(attempt(selected=['B', 'A'], multi=True)))
+        obs = svc.prepare(batch.items[0], batch.scope.params(), CLIENT['profileVersion'], svc.actor_hash(1))
+        async with pool.acquire() as conn:
+            tx = conn.transaction()
+            await tx.start()
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+                               'lms_attempt:' + obs.fingerprint)
+            assert await submit(1) == 'busy'
+            await tx.rollback()
+            assert await submit(1) == 'accepted'
+            qid = await conn.fetchval('SELECT id FROM lms_questions')
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+                                   f'lms_pstate:{qid}:{obs.actor}')
+                assert await submit(2) == 'busy'
+            await conn.execute('UPDATE lms_answers SET incorrect=8')
+            assert await submit(2) == 'accepted'
+            assert await conn.fetchval('SELECT incorrect FROM lms_answers') == 0
+            async with conn.transaction():
+                await conn.execute('SELECT * FROM lms_answers FOR UPDATE')
+                assert await submit(3) == 'busy'
+            assert await submit(3) == 'accepted'
+        results = await asyncio.gather(*(submit(4) for _ in range(5)))
+        assert results.count('accepted') == 1 and set(results) <= {'accepted', 'duplicate', 'busy'}
+        assert await asyncio.gather(*(submit(1, i) for i in range(2, 6))) == ['accepted']*4
+        assert await submit(1, 6, 'incorrect') == 'accepted'
+        row = await pool.fetchrow('SELECT * FROM lms_answers')
+        assert row['verified'] == 5 and row['incorrect'] == 0 and row['conflicts'] == 1
+        assert await pool.fetchval('SELECT count(*) FROM lms_answers') == 1
+        assert await submit(2, 6) == 'accepted'
+        assert await pool.fetchval('SELECT conflicts FROM lms_answers') == 0
+
+
+def test_revision_replaces_vote_and_preserves_input_order(client):
+    state = {}
+    changes = []
+
+    def handle(op, stmt, args):
+        if 'SELECT 1 FROM lms_attempts' in stmt:
+            return False
+        if 'SELECT revision, contribution' in stmt:
+            return state.copy() or None
+        if stmt == sql.UPDATE_STATE:
+            state.update(revision=args[2], contribution=args[3])
+            return args[2]
+        if stmt == sql.UPDATE_ANSWERS:
+            changes.append(args)
+
+    database.pool.conn._handler = handle
+    url = '/v3/lms/attempts'
+    first = dict(attempt(), stage='attempt', evidence=[])
+    second = attempt(2, 'B')
+    response = client.post(url, json=payload(second, first, second))
+    assert [(r['ref'], r['status']) for r in response.json()['results']] == [
+        ('a2', 'accepted'), ('a1', 'accepted'), ('a2', 'duplicate')]
+    assert state['revision'] == 2 and len(changes) == 3
+    assert {row[2]: row[3:7] for row in changes[1:]} == {'"A"': (0, 0, -1, 0), '"B"': (1, 0, 1, 0)}
+    assert changes[1][1] < changes[2][1]
+    stale = client.post(url, json=payload(attempt(1)))
+    assert stale.json()['results'][0]['reason'] == 'stale_revision'
+    assert len(changes) == 3
+
+
+def test_recompute_identity_and_verdict(client):
+    forged = attempt()
+    forged['question']['questionKey'] = 'forged'
+    missing = attempt(qtype='calculated')
+    result = client.post('/api/v3/lms/attempts', json=payload(forged, missing)).json()['results']
+    assert [r['reason'] for r in result] == ['identity_mismatch', 'missing_variant']
+    item = Attempt(**attempt())
+    item.evidence[0].grade = 0.5
+    assert svc.contributions(item)[2] == 'conflict'
+    item.evidence[0].kind = 'feedback'
+    assert svc.contributions(item)[2] == 'unknown'
+    assert question(multi=True)['fingerprint'] != question()['fingerprint']
+
+
+@pytest.mark.asyncio
+async def test_retention_and_event_primary_keys():
+    db = Database()
+    db.pool = FakePool(FakeConnection())
+    await db.cleanup_old_records()
+    for table in ('lms_query_exposures', 'lms_apply_events', 'lms_event_dedup'):
+        stmt, = [s for s, _ in db.pool.conn.executed if 'DELETE FROM ' + table in s]
+        assert 'WHERE event_id IN' in stmt and 'SELECT event_id' in stmt
+        assert 'LIMIT 5000 FOR UPDATE SKIP LOCKED' in stmt

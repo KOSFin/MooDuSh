@@ -224,21 +224,23 @@ async def require_api_token(
     authorization: Optional[str] = Header(default=None),
     x_api_token: Optional[str] = Header(default=None),
 ) -> Optional[int]:
-    token = _extract_token(authorization, x_api_token)
-    limit = max(10, int(settings.v2_rate_limit_per_minute or 120))
+    v3 = getattr(request.state, 'lms_v3', False)
+    prefix = 'lms:' if v3 else ''
+    token = _extract_token(authorization, None if v3 else x_api_token)
+    limit = settings.lms_v3_rate_limit_per_minute if v3 else max(10, int(settings.v2_rate_limit_per_minute or 120))
     client_ip = get_client_ip(request)
 
     # Master token from env — constant-time comparison, grants access without a user record.
     master = settings.api_bearer_token or settings.api_token
     if master and token and hmac.compare_digest(token, master):
-        _enforce_bucket(f'master:{client_ip}', limit)
+        _enforce_bucket(f'{prefix}master:{client_ip}', limit)
         request.state.auth_token_type = 'master'
         request.state.user_id = None
         return None
 
     # Per-user token from DB — rate-limited per user_id independently from shared NAT/proxy IP.
     if token and _db:
-        if _is_bucket_limited(f'unauth:{client_ip}', limit):
+        if _is_bucket_limited(f'{prefix}unauth:{client_ip}', limit):
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail='Слишком много запросов',
@@ -246,7 +248,7 @@ async def require_api_token(
         user = await _db.get_user_by_token(token)
         if user:
             user_id = int(user['id'])
-            _enforce_bucket(f'user:{user_id}', limit)
+            _enforce_bucket(f'{prefix}user:{user_id}', limit)
             await _db.touch_user_activity(user_id)
             request.state.auth_token_type = 'user'
             request.state.user_id = user_id
@@ -254,13 +256,13 @@ async def require_api_token(
 
     # Development keeps local work easy, production must never expose the API
     # only because a master token was forgotten.
-    if not master and settings.app_env != 'production':
+    if not v3 and not master and settings.app_env != 'production':
         _enforce_bucket(f'ip:{client_ip}', limit)
         request.state.auth_token_type = 'anonymous-dev'
         request.state.user_id = None
         return None
 
-    _enforce_bucket(f'unauth:{client_ip}', limit)
+    _enforce_bucket(f'{prefix}unauth:{client_ip}', limit)
     if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='API токен не предоставлен')
     raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Неверный API токен')

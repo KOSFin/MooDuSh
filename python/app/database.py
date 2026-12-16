@@ -14,6 +14,7 @@ from typing import Any
 import asyncpg
 
 from .config import settings
+from .lms_v3_db import LMS_SCHEMA, cleanup_lms_events
 from .runtime_rules import (
     DEFAULT_GENERIC_INSTRUCTION_PATTERNS,
     DEFAULT_UI_NOISE_PHRASES,
@@ -1313,6 +1314,8 @@ class Database:
                     self._safe_json(get_default_runtime_rules()),
                 )
 
+                await self._execute_schema_step(conn, LMS_SCHEMA)
+
                 for stmt in [
                     "ALTER TABLE openedu_v2_questions ADD COLUMN IF NOT EXISTS extension_version TEXT NOT NULL DEFAULT ''",
                     "ALTER TABLE openedu_v2_questions ADD COLUMN IF NOT EXISTS build_id TEXT NOT NULL DEFAULT ''",
@@ -1742,6 +1745,8 @@ class Database:
                     counts[name] = count
                 except asyncpg.LockNotAvailableError:
                     logger.warning('Retention cleanup lock timeout: %s', name)
+            # Keep the existing retention counters and lock boundaries intact.
+            await cleanup_lms_events(conn)
         return counts
 
     async def run_repair_worker(self) -> None:

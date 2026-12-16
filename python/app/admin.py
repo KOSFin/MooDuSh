@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from .config import settings
 from .database import database
+from .lms_v3_db import METRICS as LMS_METRICS
 from .runtime_rules import (
     compute_rules_etag,
     get_default_runtime_rules,
@@ -849,3 +850,11 @@ async def admin_data(request: Request):
 async def admin_metrics(request: Request):
     require_admin_session(request)
     return await database.get_admin_metrics()
+
+
+@admin_router.get('/admin/api/v3/metrics')
+async def lms_v3_metrics(request: Request):
+    _require_admin_or_login(request)
+    async with database.pool.acquire(timeout=2) as conn:
+        rows = await conn.fetch(LMS_METRICS)
+    return {'windowDays': 7, 'results': [dict(row) for row in rows]}
