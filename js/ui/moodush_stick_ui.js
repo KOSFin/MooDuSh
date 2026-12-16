@@ -1330,7 +1330,8 @@ a:focus-visible {
         margin: 8px auto 2px;
         flex-shrink: 0;
     }
-}`;
+}
+`;
 
     const STATES = Object.freeze({
         INITIALIZING: 'initializing',

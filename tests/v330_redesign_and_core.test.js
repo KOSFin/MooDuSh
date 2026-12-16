@@ -1151,12 +1151,26 @@ test('P2-14: real parseQuestions() golden questionKey, questionFingerprint, and 
         }
     }
 
-    // Full exact byte-for-byte CSS + JS parity in moodush_stick_ui.js and docs/stick-ui-preview.html
-    const stickCss = fs.readFileSync(path.join(REPO, 'css/widgets/moodush_stick_shadow.css'), 'utf8');
-    const stickJs = fs.readFileSync(path.join(REPO, 'js/ui/moodush_stick_ui.js'), 'utf8');
+    // Full exact byte-for-byte CSS + JS parity (strict Buffer.equals without trim) in moodush_stick_ui.js and docs/stick-ui-preview.html
+    const stickCssBuf = fs.readFileSync(path.join(REPO, 'css/widgets/moodush_stick_shadow.css'));
+    const stickJsBuf = fs.readFileSync(path.join(REPO, 'js/ui/moodush_stick_ui.js'));
     const previewHtml = fs.readFileSync(path.join(REPO, 'docs/stick-ui-preview.html'), 'utf8');
-    assert.equal(MoodushStickUI.DEFAULT_SHADOW_CSS.trim(), stickCss.trim(), 'DEFAULT_SHADOW_CSS matches shadow CSS byte-for-byte');
-    assert.ok(previewHtml.includes(stickJs.trimEnd()), 'docs/stick-ui-preview.html embeds full moodush_stick_ui.js byte-for-byte');
+    const embeddedCssBuf = Buffer.from(MoodushStickUI.DEFAULT_SHADOW_CSS, 'utf8');
+    assert.equal(
+        stickCssBuf.equals(embeddedCssBuf),
+        true,
+        `DEFAULT_SHADOW_CSS (${embeddedCssBuf.length}B) must match shadow CSS (${stickCssBuf.length}B) byte-for-byte without trim`
+    );
+    const bundleStartTag = '<script data-moodush-bundle="inline">';
+    const bundleStartIdx = previewHtml.indexOf(bundleStartTag);
+    const bundleEndIdx = previewHtml.indexOf('</script>', bundleStartIdx);
+    assert.ok(bundleStartIdx >= 0 && bundleEndIdx > bundleStartIdx, 'inline bundle script tag exists in docs/stick-ui-preview.html');
+    const embeddedJsBuf = Buffer.from(previewHtml.slice(bundleStartIdx + bundleStartTag.length, bundleEndIdx), 'utf8');
+    assert.equal(
+        stickJsBuf.equals(embeddedJsBuf),
+        true,
+        `docs/stick-ui-preview.html inline JS (${embeddedJsBuf.length}B) must match js/ui/moodush_stick_ui.js (${stickJsBuf.length}B) byte-for-byte without trim`
+    );
 });
 
 
@@ -3264,5 +3278,92 @@ test('Item 122: unified mandatory auth "Войти в MooDuSh", moodleOnly upgra
         ui.destroy();
     } finally {
         stickDom.window.close();
+    }
+});
+
+test('Item 122 delta P1: external storage.onChanged disconnect during token replace aborts check, hides Back, and blocks returning to settings/app without token', async () => {
+    const initialSettings = SettingsFacade.normalizeSettings({
+        onboarding: { privacyAccepted: true, completed: true, moodleOnly: false },
+        backend: { openedu: { apiToken: 'EXISTING-TOKEN' } },
+        platforms: { openedu: { enabled: true }, moodle: { enabled: true } }
+    });
+    const mock = createMockStorage({
+        [SettingsFacade.STORAGE_KEY]: initialSettings
+    });
+
+    let slowAborted = false;
+    let resolveSlowFetch = null;
+    const p = await mountPopup({}, {
+        mock,
+        onFetch: async (url, init) => {
+            if (url.endsWith('/v2/users/me/stats')) {
+                return new Promise((resolve, reject) => {
+                    init?.signal?.addEventListener('abort', () => {
+                        slowAborted = true;
+                        const err = new Error('aborted');
+                        err.name = 'AbortError';
+                        reject(err);
+                    });
+                    resolveSlowFetch = () => resolve({
+                        ok: true,
+                        status: 200,
+                        redirected: false,
+                        json: async () => ({ ok: true, stats: {} })
+                    });
+                });
+            }
+            return { ok: true, status: 200, redirected: false, json: async () => ({}) };
+        }
+    });
+
+    try {
+        const { w } = p;
+        // 1. Open Settings -> "Изменить" (replace mode with visible Back sub-header)
+        w.document.getElementById('openSettingsBtn').click();
+        assert.equal(w.document.getElementById('settingsScreen').classList.contains('hidden'), false);
+        w.document.getElementById('changeTokenBtn').click();
+        assert.equal(w.document.getElementById('setupScreen').classList.contains('hidden'), false);
+        assert.equal(w.document.getElementById('setupSubHeader').classList.contains('hidden'), false, 'Back sub-header visible in replace mode');
+
+        // 2. Start an in-flight token replacement check
+        w.document.getElementById('backendApiToken').value = 'NEW-IN-FLIGHT-TOKEN';
+        w.document.getElementById('setupContinueBtn').click();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(w.document.getElementById('setupContinueBtn').disabled, true);
+
+        // 3. External context disconnects token via chrome.storage.local (fires storage.onChanged) while privacyAccepted=true
+        const disconnected = SettingsFacade.normalizeSettings({
+            ...initialSettings,
+            backend: { openedu: { apiToken: '' } }
+        });
+        await mock.local.set({ [SettingsFacade.STORAGE_KEY]: disconnected });
+        await new Promise((r) => setTimeout(r, 20));
+
+        // 4. Verify in-flight check was aborted, Back button hidden, and screen switched to mandatory "Войти в MooDuSh"
+        assert.equal(slowAborted, true, 'in-flight token replace verify aborted on external disconnect');
+        assert.equal(w.document.getElementById('setupScreen').classList.contains('hidden'), false);
+        assert.equal(w.document.getElementById('setupSubHeader').classList.contains('hidden'), true, 'Back sub-header hidden after external disconnect');
+        assert.equal(w.document.getElementById('mainBrandBar').classList.contains('hidden'), false, 'main brand header restored for mandatory login');
+        assert.equal(w.document.getElementById('setupOnboardingTitle').classList.contains('hidden'), false);
+        assert.equal(w.document.getElementById('setupOnboardingTitle').textContent.trim(), 'Войти в MooDuSh');
+        assert.equal(w.document.getElementById('setupContinueBtn').textContent.trim(), 'Войти');
+        assert.equal(w.document.getElementById('setupContinueBtn').disabled, false);
+
+        // 5. Even programmatic clicks on setupBackBtn and settingsBackBtn CANNOT open settingsScreen or appScreen without token!
+        w.document.getElementById('setupBackBtn').click();
+        assert.equal(w.document.getElementById('setupScreen').classList.contains('hidden'), false, 'setupBackBtn cannot leave mandatory login');
+        assert.equal(w.document.getElementById('settingsScreen').classList.contains('hidden'), true);
+        assert.equal(w.document.getElementById('appScreen').classList.contains('hidden'), true);
+
+        w.document.getElementById('settingsBackBtn').click();
+        assert.equal(w.document.getElementById('setupScreen').classList.contains('hidden'), false, 'settingsBackBtn cannot open appScreen without token');
+        assert.equal(w.document.getElementById('appScreen').classList.contains('hidden'), true);
+
+        // 6. Late resolution of aborted fetch never resurrects token
+        resolveSlowFetch?.();
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(mock.store[SettingsFacade.STORAGE_KEY].backend.openedu.apiToken, '');
+    } finally {
+        p.dom.window.close();
     }
 });

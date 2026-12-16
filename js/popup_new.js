@@ -1052,10 +1052,13 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (changes[settingsKey]) {
             settings = facade.normalizeSettings(changes[settingsKey].newValue);
             applyStateToUi();
-            if (!getConnectionStatus().connected && settings.onboarding?.privacyAccepted && currentScreen !== 'setup' && currentScreen !== 'dev') {
-                setupReturnScreen = null;
-                setupIntent = 'connect';
-                showScreen('setup');
+            if (!getConnectionStatus().connected && settings.onboarding?.privacyAccepted && currentScreen !== 'dev') {
+                if (currentScreen !== 'setup' || setupReturnScreen || setupIntent !== 'connect') {
+                    cancelInFlightAuthChecks();
+                    setupReturnScreen = null;
+                    setupIntent = 'connect';
+                    showScreen('setup');
+                }
             }
         }
     });
@@ -1080,6 +1083,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Setup / Token connect & replace events
     refs.setupBackBtn.addEventListener('click', () => {
         cancelInFlightAuthChecks();
+        if (!getConnectionStatus().connected) {
+            setupReturnScreen = null;
+            setupIntent = 'connect';
+            showScreen('setup');
+            return;
+        }
         const target = setupReturnScreen || 'app';
         setupReturnScreen = null;
         showScreen(target);
@@ -1213,7 +1222,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         renderConnectionStrip();
         showScreen('settings');
     });
-    refs.settingsBackBtn.addEventListener('click', () => showScreen('app'));
+    refs.settingsBackBtn.addEventListener('click', () => {
+        if (!getConnectionStatus().connected) {
+            setupReturnScreen = null;
+            setupIntent = 'connect';
+            showScreen('setup');
+            return;
+        }
+        showScreen('app');
+    });
 
     refs.openDevBtn.addEventListener('click', () => {
         backendUrlDraftDirty = false;
@@ -1235,7 +1252,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         showScreen('stats');
         void refreshStats();
     });
-    refs.statsBackBtn.addEventListener('click', () => showScreen('app'));
+    refs.statsBackBtn.addEventListener('click', () => {
+        if (!getConnectionStatus().connected) {
+            setupReturnScreen = null;
+            setupIntent = 'connect';
+            showScreen('setup');
+            return;
+        }
+        showScreen('app');
+    });
     refs.statsRefreshBtn.addEventListener('click', () => void refreshStats());
 
     // Connection management in Settings
