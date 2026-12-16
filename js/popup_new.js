@@ -27,13 +27,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         setupBackBtn: $('setupBackBtn'),
         setupTitle: $('setupTitle'),
         setupOnboardingTitle: $('setupOnboardingTitle'),
+        setupSubtitle: $('setupSubtitle'),
         setupDescription: $('setupDescription'),
         botLink: $('botLink'),
         backendApiToken: $('backendApiToken'),
         setupError: $('setupError'),
-        setupMoodleHint: $('setupMoodleHint'),
         setupContinueBtn: $('setupContinueBtn'),
-        setupMoodleOnlyBtn: $('setupMoodleOnlyBtn'),
 
         appScreen: $('appScreen'),
         currentSiteCaption: $('currentSiteCaption'),
@@ -44,8 +43,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         platformSearchInput: $('platformSearchInput'),
         platformList: $('platformList'),
         platformSearchEmpty: $('platformSearchEmpty'),
-        openeduTokenBadge: $('openeduTokenBadge'),
-        moodleTokenBadge: $('moodleTokenBadge'),
         toggleOpenedu: $('toggleOpenedu'),
         toggleMoodle: $('toggleMoodle'),
 
@@ -454,12 +451,6 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
         }
 
-        const conn = getConnectionStatus();
-        refs.openeduTokenBadge.textContent = conn.connected ? 'Токен подключён' : 'Нужен токен';
-        refs.openeduTokenBadge.setAttribute('data-state', conn.connected ? 'ok' : 'warn');
-        refs.moodleTokenBadge.textContent = 'Без токена';
-        refs.moodleTokenBadge.setAttribute('data-state', 'muted');
-
         const openeduEnabled = settings.platforms?.openedu?.enabled !== false;
         const moodleEnabled = settings.platforms?.moodle?.enabled !== false;
         refs.toggleOpenedu.setAttribute('aria-checked', String(openeduEnabled));
@@ -481,8 +472,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         const conn = getConnectionStatus();
         refs.connectionStatusText.setAttribute('data-connected', String(conn.connected));
         refs.connectionStatusLabel.textContent = conn.connected
-            ? (conn.isCustomBackend ? 'Токен OpenEdu подключён (свой сервер)' : 'Токен OpenEdu подключён')
-            : 'Токен OpenEdu не подключён';
+            ? (conn.isCustomBackend ? 'Аккаунт подключён (свой сервер)' : 'Аккаунт подключён')
+            : 'Аккаунт не подключён';
         refs.connectionActionsConnected.classList.toggle('hidden', !conn.connected);
         refs.connectionActionsDisconnected.classList.toggle('hidden', conn.connected);
         if (!conn.connected) {
@@ -539,12 +530,11 @@ document.addEventListener('DOMContentLoaded', async () => {
             const isSubView = Boolean(setupReturnScreen);
             refs.setupSubHeader.classList.toggle('hidden', !isSubView);
             refs.setupOnboardingTitle.classList.toggle('hidden', isSubView);
-            const titleText = setupIntent === 'replace' ? 'Изменить токен OpenEdu' : 'Подключить OpenEdu';
+            const titleText = setupIntent === 'replace' ? 'Изменить токен' : 'Войти в MooDuSh';
             refs.setupTitle.textContent = titleText;
             refs.setupOnboardingTitle.textContent = titleText;
-            refs.setupContinueBtn.textContent = setupIntent === 'replace' ? 'Сохранить токен' : 'Подключить';
-            refs.setupMoodleOnlyBtn.classList.toggle('hidden', isSubView);
-            refs.setupMoodleHint.classList.toggle('hidden', isSubView);
+            refs.setupContinueBtn.textContent = setupIntent === 'replace' ? 'Сохранить токен' : 'Войти';
+            refs.setupSubtitle?.classList.toggle('hidden', isSubView);
             // CRITICAL security invariant: NEVER populate stored raw token into DOM input!
             refs.backendApiToken.value = '';
             setSetupError('');
@@ -572,10 +562,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     function routeInitial() {
         const accepted = Boolean(settings.onboarding?.privacyAccepted);
         const conn = getConnectionStatus();
-        const moodleOnly = Boolean(settings.onboarding?.moodleOnly);
         if (!accepted) {
             showScreen('privacy');
-        } else if (!conn.connected && !moodleOnly) {
+        } else if (!conn.connected) {
             setupReturnScreen = null;
             setupIntent = 'connect';
             showScreen('setup');
@@ -1063,6 +1052,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (changes[settingsKey]) {
             settings = facade.normalizeSettings(changes[settingsKey].newValue);
             applyStateToUi();
+            if (!getConnectionStatus().connected && settings.onboarding?.privacyAccepted && currentScreen !== 'setup' && currentScreen !== 'dev') {
+                setupReturnScreen = null;
+                setupIntent = 'connect';
+                showScreen('setup');
+            }
         }
     });
 
@@ -1150,7 +1144,6 @@ document.addEventListener('DOMContentLoaded', async () => {
             refs.backendApiToken.value = '';
             const target = setupReturnScreen || 'app';
             setupReturnScreen = null;
-            selectedPlatform = 'openedu';
             void sendToTab(detectedTab.tabId, {
                 type: 'SETTINGS_UPDATED',
                 settings: getPublicSettingsForTab(settings),
@@ -1165,23 +1158,6 @@ document.addEventListener('DOMContentLoaded', async () => {
                 activeSetupAbortController = null;
                 refs.setupContinueBtn.disabled = false;
             }
-        }
-    });
-
-    refs.setupMoodleOnlyBtn.addEventListener('click', async () => {
-        cancelInFlightAuthChecks();
-        selectedPlatform = 'moodle';
-        setupReturnScreen = null;
-        const res = await patchSettings({
-            onboarding: {
-                moodleOnly: true,
-                completed: Boolean(settings.onboarding?.privacyAccepted)
-            },
-            ui: { lastTab: 'moodle' }
-        }, 'setup-moodle-only');
-        if (res.ok) {
-            showScreen('app');
-            void reportExtensionEvent('moodle_only_enabled', 'moodle-only-v1', 'moodle');
         }
     });
 
@@ -1245,7 +1221,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         hideOriginChangeBox(true);
         showScreen('dev');
     });
-    refs.devBackBtn.addEventListener('click', () => showScreen('settings'));
+    refs.devBackBtn.addEventListener('click', () => {
+        if (!getConnectionStatus().connected) {
+            setupReturnScreen = null;
+            setupIntent = 'connect';
+            showScreen('setup');
+        } else {
+            showScreen('settings');
+        }
+    });
 
     refs.openStatsBtn.addEventListener('click', () => {
         showScreen('stats');
@@ -1278,14 +1262,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (typeof facade.disconnect === 'function') {
             const res = await facade.disconnect();
             if (!res || !res.ok) {
-                showSaveStatus(res?.error || 'Не удалось отвязать токен', true);
+                showSaveStatus(res?.error || 'Не удалось отвязать аккаунт', true);
                 return;
             }
             settings = res.settings;
         } else {
             const res = await patchSettings({
                 backend: { openedu: { apiToken: '' } },
-                onboarding: { moodleOnly: true }
+                onboarding: { moodleOnly: false }
             }, 'disconnect');
             if (!res.ok) return;
         }
@@ -1295,6 +1279,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             reason: 'disconnect'
         });
         applyStateToUi();
+        setupReturnScreen = null;
+        setupIntent = 'connect';
+        showScreen('setup');
     });
 
     // P1-5: Per-tab Moodle Auto-Solve start/stop (never writes autoSolving: true into global storage!)
@@ -1601,8 +1588,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     activeTabMoodleAutoSolving = Boolean(detectedTab.platform === 'moodle' && detectedTab.confirmed && detectedTab.autoSolving);
     if (detectedTab.platform === 'openedu' || detectedTab.platform === 'moodle') {
         selectedPlatform = detectedTab.platform;
-    } else if (settings.onboarding?.moodleOnly && !getConnectionStatus().connected) {
-        selectedPlatform = 'moodle';
     } else if (settings.ui?.lastTab === 'moodle' || settings.ui?.lastTab === 'openedu') {
         selectedPlatform = settings.ui.lastTab;
     }

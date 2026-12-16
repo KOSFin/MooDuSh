@@ -1017,9 +1017,14 @@ test('P2-12 & P2-13: popup visual polish structure, conditional fields, hygiene,
         assert.equal(w.document.querySelector('#mainBrandBar #telegramChannelLink'), null, 'Telegram link removed from header');
         assert.ok(w.document.querySelector('.tools-bar #telegramChannelLink'), 'Telegram link placed in tools-bar');
 
-        // Formatted compact hotkey Alt+S and single onboarding button "Только Moodle"
+        // Formatted compact hotkey Alt+S and unified mandatory auth ("Войти в MooDuSh", no Moodle-only skip)
         assert.equal(w.document.getElementById('openeduHotkey').value, 'Alt+S');
-        assert.equal(w.document.getElementById('setupMoodleOnlyBtn').textContent.trim(), 'Только Moodle');
+        assert.equal(w.document.getElementById('setupMoodleOnlyBtn'), null, 'Moodle-only skip button removed');
+        assert.equal(w.document.getElementById('setupOnboardingTitle').textContent.trim(), 'Войти в MooDuSh');
+        assert.equal(w.document.getElementById('setupSubtitle').textContent.trim(), 'Один аккаунт для OpenEdu, Moodle и будущих сайтов.');
+        assert.equal(w.document.getElementById('openeduTokenBadge'), null, 'OpenEdu token badge removed from platform row');
+        assert.equal(w.document.getElementById('moodleTokenBadge'), null, 'Moodle token badge removed from platform row');
+        assert.ok(w.document.getElementById('connectionStatusLabel').textContent.trim().startsWith('Аккаунт подключён'));
         assert.equal(w.document.getElementById('backendApiToken').value, '');
 
         // Conditional OpenEdu autoCheck row: visible in assist, hidden in autoSolve!
@@ -3142,4 +3147,122 @@ test('Round-5 #3: clearing a field during armed transition resumes bounded wait 
             }
         })()
     ]);
+});
+
+test('Item 122: unified mandatory auth "Войти в MooDuSh", moodleOnly upgrade preserves settings, disconnect returns to login, and Stick UI visual polish tokens/icons', async () => {
+    // 1. Existing moodleOnly=true user without token sees "Войти в MooDuSh" login screen;
+    //    after entering a valid token, all prior Moodle & OpenEdu settings are preserved untouched;
+    //    disconnecting in Settings clears token via port and returns to "Войти в MooDuSh".
+    const mock = createMockStorage({
+        [SettingsFacade.STORAGE_KEY]: SettingsFacade.normalizeSettings({
+            onboarding: { privacyAccepted: true, completed: true, moodleOnly: true },
+            ui: { theme: 'dark', lastTab: 'moodle' },
+            platforms: { openedu: { enabled: false }, moodle: { enabled: true } },
+            openedu: { mode: 'assist', stickHotkey: 'Alt+KeyQ' },
+            moodle: { mode: 'autoInsert', wandHotkey: 'Alt+KeyM', nextButtonText: 'Вперёд' },
+            backend: { openedu: { apiToken: '' } }
+        })
+    });
+
+    const p = await mountPopup({}, {
+        mock,
+        tab: { id: 1, url: 'https://example.com/' },
+        pingResponse: null,
+        onFetch: async (url, init) => {
+            if (url.endsWith('/v2/users/me/stats') && init?.headers?.Authorization === 'Bearer UNIFIED-TOK') {
+                return { ok: true, status: 200, redirected: false, json: async () => ({ ok: true, stats: { courses: 3, tests: 7, questions: 42, completions: 39 } }) };
+            }
+            return { ok: false, status: 401, redirected: false, json: async () => ({ detail: 'Unauthorized' }) };
+        }
+    });
+
+    try {
+        const { w } = p;
+        // Lands on unified login screen despite legacy moodleOnly: true
+        assert.equal(w.document.getElementById('setupScreen').classList.contains('hidden'), false, 'moodleOnly without token shows setupScreen');
+        assert.equal(w.document.getElementById('appScreen').classList.contains('hidden'), true, 'appScreen stays hidden until signed in');
+        assert.equal(w.document.getElementById('setupOnboardingTitle').textContent.trim(), 'Войти в MooDuSh');
+        assert.equal(w.document.getElementById('setupContinueBtn').textContent.trim(), 'Войти');
+        assert.equal(w.document.getElementById('setupMoodleOnlyBtn'), null);
+
+        // Sign in with valid token -> opens main screen and preserves ALL previous settings!
+        w.document.getElementById('backendApiToken').value = 'UNIFIED-TOK';
+        w.document.getElementById('setupContinueBtn').click();
+        await new Promise((r) => setTimeout(r, 60));
+
+        assert.equal(w.document.getElementById('appScreen').classList.contains('hidden'), false, 'signed-in user reaches appScreen');
+        assert.equal(w.document.getElementById('setupScreen').classList.contains('hidden'), true);
+        const savedAfterLogin = mock.store[SettingsFacade.STORAGE_KEY];
+        assert.equal(savedAfterLogin.backend.openedu.apiToken, 'UNIFIED-TOK');
+        assert.equal(savedAfterLogin.onboarding.moodleOnly, false);
+        assert.equal(savedAfterLogin.platforms.openedu.enabled, false, 'previous OpenEdu enabled state preserved');
+        assert.equal(savedAfterLogin.platforms.moodle.enabled, true, 'previous Moodle enabled state preserved');
+        assert.equal(savedAfterLogin.openedu.mode, 'assist', 'previous OpenEdu mode preserved');
+        assert.equal(savedAfterLogin.moodle.mode, 'autoInsert', 'previous Moodle mode preserved');
+        assert.equal(savedAfterLogin.moodle.nextButtonText, 'Вперёд', 'previous Moodle nextButtonText preserved');
+        assert.equal(savedAfterLogin.ui.lastTab, 'moodle', 'previous lastTab preserved');
+        assert.equal(w.document.querySelector('.platform-row[data-platform="moodle"]').getAttribute('data-selected'), 'true', 'previous selected platform preserved');
+
+        // Open Settings -> check unified connection label -> Disconnect -> returns to setupScreen while preserving platform settings
+        w.document.getElementById('openSettingsBtn').click();
+        assert.ok(w.document.getElementById('connectionStatusLabel').textContent.trim().startsWith('Аккаунт подключён'));
+        w.document.getElementById('disconnectTokenBtn').click();
+        assert.equal(w.document.getElementById('disconnectConfirmRow').classList.contains('hidden'), false);
+        w.document.getElementById('confirmDisconnectBtn').click();
+        await new Promise((r) => setTimeout(r, 60));
+
+        assert.equal(w.document.getElementById('setupScreen').classList.contains('hidden'), false, 'disconnect returns to unified login screen');
+        assert.equal(w.document.getElementById('settingsScreen').classList.contains('hidden'), true);
+        const savedAfterDisc = mock.store[SettingsFacade.STORAGE_KEY];
+        assert.equal(savedAfterDisc.backend.openedu.apiToken, '', 'token cleared on disconnect');
+        assert.equal(savedAfterDisc.moodle.mode, 'autoInsert', 'Moodle settings preserved after disconnect');
+        assert.equal(savedAfterDisc.openedu.mode, 'assist', 'OpenEdu settings preserved after disconnect');
+    } finally {
+        p.dom.window.close();
+    }
+
+    // 2. Popup CSS alignment rule check + Stick UI visual polish (weights, semantic counter tokens, SVG person icon on verified)
+    const popupCss = fs.readFileSync(path.join(REPO, 'css/popup/popup_new.css'), 'utf8');
+    assert.match(popupCss, /\.platform-select\s*\{[^}]*align-items:\s*center;/s, 'platform-select centers items vertically');
+
+    const stickCss = fs.readFileSync(path.join(REPO, 'css/widgets/moodush_stick_shadow.css'), 'utf8');
+    assert.match(stickCss, /\.ms-card__prompt\s*\{[^}]*font-weight:\s*600;/s, 'question prompt is font-weight 600');
+    assert.match(stickCss, /\.ms-answer__text\s*\{[^}]*font-weight:\s*400;/s, 'answer text is calm font-weight 400');
+    assert.ok(stickCss.includes('--ms-verified-count: #16794b;'), 'light verified green token');
+    assert.ok(stickCss.includes('--ms-verified-count: #5cc996;'), 'dark verified green token');
+    assert.ok(stickCss.includes('--ms-incorrect-count: #b91c1c;'), 'light incorrect red token');
+    assert.ok(stickCss.includes('--ms-incorrect-count: #e57373;'), 'dark incorrect red token');
+    assert.ok(stickCss.includes('--ms-incorrect-strike: rgba(185, 28, 28, 0.55);'), 'light red strikethrough token');
+    assert.ok(stickCss.includes('--ms-incorrect-strike: rgba(229, 115, 115, 0.6);'), 'dark red strikethrough token');
+
+    const stickDom = new JSDOM('<!doctype html><body></body>', { url: 'https://courses.openedu.ru/test' });
+    try {
+        const ui = MoodushStickUI.createMoodushStickUI({ document: stickDom.window.document, initialOpen: true });
+        ui.setQuestions([
+            {
+                id: 'q1',
+                number: 1,
+                prompt: 'Принцип критического рационализма К. Поппера',
+                answers: [
+                    { id: 'v1', text: 'Принцип фальсифицируемости', source: 'verified', count: 14 },
+                    { id: 'i1', text: 'Принцип верификации', source: 'incorrect', count: 5 },
+                    { id: 'f1', text: 'Индукция', source: 'fallback', count: 3 }
+                ]
+            }
+        ]);
+        const sr = ui.getShadowRoot();
+        const vCount = sr.querySelector('[data-answer-id="v1"] [data-testid="answer-count"]');
+        const iCount = sr.querySelector('[data-answer-id="i1"] [data-testid="answer-count"]');
+        const fCount = sr.querySelector('[data-answer-id="f1"] [data-testid="answer-count"]');
+
+        assert.equal(vCount.textContent, '14', 'verified count textContent stays clean numeric string');
+        assert.ok(vCount.querySelector('svg.ms-ans-count__icon'), 'verified count includes minimalist person SVG icon');
+        assert.equal(iCount.textContent, '×5', 'incorrect count renders ×5');
+        assert.equal(iCount.querySelector('svg'), null, 'incorrect count does not render person SVG icon');
+        assert.equal(fCount.textContent, '3');
+        assert.equal(fCount.querySelector('svg'), null, 'fallback count does not render person SVG icon');
+        ui.destroy();
+    } finally {
+        stickDom.window.close();
+    }
 });

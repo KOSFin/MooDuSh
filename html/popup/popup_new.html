@@ -38,16 +38,17 @@
             </div>
         </section>
 
-        <!-- Screen 1: Onboarding / Token Connect / Replace Token -->
-        <section id="setupScreen" class="screen hidden" aria-label="Подключение OpenEdu">
+        <!-- Screen 1: Unified Auth / Sign in to MooDuSh / Replace Token -->
+        <section id="setupScreen" class="screen hidden" aria-label="Вход в MooDuSh">
             <div class="sub-header hidden" id="setupSubHeader">
                 <button type="button" id="setupBackBtn" class="back-btn" aria-label="Назад">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
                 </button>
-                <h2 id="setupTitle" class="sub-title">Подключить OpenEdu</h2>
+                <h2 id="setupTitle" class="sub-title">Войти в MooDuSh</h2>
             </div>
             <div class="section-pad">
-                <h2 id="setupOnboardingTitle" class="screen-title">Подключить OpenEdu</h2>
+                <h2 id="setupOnboardingTitle" class="screen-title">Войти в MooDuSh</h2>
+                <p id="setupSubtitle" class="setup-subtitle">Один аккаунт для OpenEdu, Moodle и будущих сайтов.</p>
                 <ol id="setupDescription" class="setup-steps">
                     <li>Откройте <a id="botLink" href="https://t.me/paramext_bot" target="_blank" rel="noopener noreferrer" translate="no">@paramext_bot</a> в Telegram.</li>
                     <li>Отправьте <strong>/start</strong> и скопируйте токен из ответа бота.</li>
@@ -58,10 +59,8 @@
                     <input type="password" id="backendApiToken" name="openedu_token" autocomplete="off" spellcheck="false" placeholder="Токен из Telegram…">
                 </label>
                 <p id="setupError" class="field-error hidden" role="alert"></p>
-                <p id="setupMoodleHint" class="hint">Для Moodle токен не нужен.</p>
                 <div class="setup-actions">
-                    <button type="button" id="setupMoodleOnlyBtn" class="btn btn-ghost">Только Moodle</button>
-                    <button type="button" id="setupContinueBtn" class="btn btn-primary">Подключить</button>
+                    <button type="button" id="setupContinueBtn" class="btn btn-primary">Войти</button>
                 </div>
             </div>
         </section>
@@ -92,14 +91,12 @@
                     <div class="platform-row" data-platform="openedu" role="listitem">
                         <button type="button" class="platform-select" data-select-platform="openedu" aria-current="true">
                             <span class="platform-name" translate="no">OpenEdu</span>
-                            <span id="openeduTokenBadge" class="platform-meta">Токен подключён</span>
                         </button>
                         <button type="button" id="toggleOpenedu" class="switch" role="switch" aria-checked="true" aria-label="Включить OpenEdu"></button>
                     </div>
                     <div class="platform-row" data-platform="moodle" role="listitem">
                         <button type="button" class="platform-select" data-select-platform="moodle" aria-current="false">
                             <span class="platform-name" translate="no">Moodle</span>
-                            <span id="moodleTokenBadge" class="platform-meta">Без токена</span>
                         </button>
                         <button type="button" id="toggleMoodle" class="switch" role="switch" aria-checked="true" aria-label="Включить Moodle"></button>
                     </div>
@@ -238,19 +235,19 @@
             <div class="connection-strip" id="connectionRow">
                 <div class="connection-status" id="connectionStatusText">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12l5 5L20 6"/></svg>
-                    <span id="connectionStatusLabel">Токен OpenEdu подключён</span>
+                    <span id="connectionStatusLabel">Аккаунт подключён</span>
                 </div>
                 <div class="connection-actions" id="connectionActionsConnected">
                     <button type="button" id="changeTokenBtn" class="text-btn">Изменить</button>
                     <button type="button" id="disconnectTokenBtn" class="text-btn text-btn--danger">Отвязать</button>
                 </div>
                 <div class="connection-actions hidden" id="connectionActionsDisconnected">
-                    <button type="button" id="connectTokenBtn" class="text-btn">Подключить</button>
+                    <button type="button" id="connectTokenBtn" class="text-btn">Войти</button>
                 </div>
             </div>
 
             <div id="disconnectConfirmRow" class="confirm-strip hidden" role="alert">
-                <p>Удалить локальный токен OpenEdu? Настройки Moodle сохранятся.</p>
+                <p>Отвязать аккаунт MooDuSh? Настройки OpenEdu и Moodle сохранятся.</p>
                 <div class="confirm-actions">
                     <button type="button" id="cancelDisconnectBtn" class="btn btn-sm btn-outline">Отмена</button>
                     <button type="button" id="confirmDisconnectBtn" class="btn btn-sm btn-danger">Отвязать</button>

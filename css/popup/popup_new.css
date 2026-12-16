@@ -287,6 +287,13 @@ input[type="checkbox"] {
     margin-bottom: 10px;
 }
 
+.setup-subtitle {
+    font-size: 13px;
+    color: var(--sub);
+    line-height: 1.45;
+    margin: -4px 0 12px;
+}
+
 .setup-steps {
     margin: 0 0 14px;
     padding: 0 0 0 20px;
@@ -430,20 +437,17 @@ input[type="checkbox"] {
 
 .setup-actions {
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
-    justify-content: space-between;
+    justify-content: flex-end;
     gap: 8px 10px;
     margin-top: 14px;
     padding-top: 12px;
     border-top: 1px solid var(--line);
 }
 
-.setup-actions .btn-ghost {
-    white-space: nowrap;
-    text-align: left;
-    min-height: 34px;
-    padding: 0 6px;
+.setup-actions .btn-primary {
+    width: 100%;
+    min-height: 36px;
 }
 
 .text-btn {
@@ -579,7 +583,7 @@ input[type="checkbox"] {
     outline: none;
 }
 
-/* Platform Rows with Independent Toggles — exact vertical alignment, zero horizontal shift */
+/* Platform Rows with Independent Toggles — exact vertical alignment on one center axis */
 .platform-list {
     display: flex;
     flex-direction: column;
@@ -593,15 +597,16 @@ input[type="checkbox"] {
     justify-content: space-between;
     gap: 10px;
     min-height: 38px;
-    padding: 2px 0;
+    padding: 0;
 }
 
 .platform-row[data-selected="true"]::before {
     content: "";
     position: absolute;
     left: -10px;
-    top: 8px;
-    bottom: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+    height: 20px;
     width: 2px;
     border-radius: 2px;
     background-color: var(--accent);
@@ -609,12 +614,13 @@ input[type="checkbox"] {
 
 .platform-select {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     justify-content: space-between;
     gap: 10px;
     flex: 1;
     min-width: 0;
-    min-height: 34px;
+    min-height: 38px;
+    padding: 0;
     text-align: left;
     background-color: transparent;
 }
@@ -625,6 +631,7 @@ input[type="checkbox"] {
 
 .platform-name {
     font-size: 14px;
+    line-height: 1.3;
     font-weight: 500;
     color: var(--ink);
 }
@@ -633,33 +640,22 @@ input[type="checkbox"] {
     font-weight: 600;
 }
 
-.platform-meta {
-    font-size: 12px;
-    color: var(--accent);
-    white-space: nowrap;
-}
-
-.platform-meta[data-state="warn"] {
-    color: var(--warn);
-}
-
-.platform-meta[data-state="muted"] {
-    color: var(--sub);
-}
-
 /* Accessible role="switch" toggle */
 .switch {
     position: relative;
-    display: inline-grid;
-    place-items: center;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     width: 34px;
     height: 28px;
+    padding: 0;
     flex: none;
     background-color: transparent;
 }
 
 .switch::before {
     content: "";
+    display: block;
     width: 34px;
     height: 19px;
     border-radius: 999px;
@@ -671,6 +667,8 @@ input[type="checkbox"] {
     content: "";
     position: absolute;
     left: 3px;
+    top: 50%;
+    transform: translateY(-50%);
     width: 13px;
     height: 13px;
     border-radius: 50%;
@@ -683,7 +681,7 @@ input[type="checkbox"] {
 }
 
 .switch[aria-checked="true"]::after {
-    transform: translateX(15px);
+    transform: translate(15px, -50%);
 }
 
 /* Setting rows */

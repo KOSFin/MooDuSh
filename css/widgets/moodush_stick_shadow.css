@@ -48,6 +48,10 @@
     --ms-danger: #9f2222;
     --ms-danger-soft: #fef2f2;
 
+    --ms-verified-count: #16794b;
+    --ms-incorrect-count: #b91c1c;
+    --ms-incorrect-strike: rgba(185, 28, 28, 0.55);
+
     --ms-shadow: 0 8px 24px rgba(23, 35, 42, 0.11), 0 1px 3px rgba(23, 35, 42, 0.08);
     --ms-backdrop: rgba(23, 35, 42, 0.28);
 }
@@ -84,6 +88,10 @@
 
     --ms-danger: #f89a9a;
     --ms-danger-soft: #361d20;
+
+    --ms-verified-count: #5cc996;
+    --ms-incorrect-count: #e57373;
+    --ms-incorrect-strike: rgba(229, 115, 115, 0.6);
 
     --ms-shadow: 0 12px 30px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.32);
     --ms-backdrop: rgba(0, 0, 0, 0.48);
@@ -125,6 +133,11 @@ a:focus-visible {
 .ms-icon--xs {
     width: 13px;
     height: 13px;
+}
+
+.ms-icon--xxs {
+    width: 11.5px;
+    height: 11.5px;
 }
 
 .ms-sr-only {
@@ -688,7 +701,7 @@ a:focus-visible {
     grid-template-columns: 20px minmax(0, 1fr);
     align-items: first baseline;
     gap: 0 6px;
-    padding: 6px 14px 5px;
+    padding: 7px 14px 6px;
     border-top: 1px solid var(--ms-border);
     background: var(--ms-bg);
 }
@@ -703,10 +716,10 @@ a:focus-visible {
 
 .ms-card__num {
     font-size: 12px;
-    line-height: 1.38;
+    line-height: 1.36;
     font-variant-numeric: tabular-nums;
     color: var(--ms-text-secondary);
-    font-weight: 500;
+    font-weight: 600;
     user-select: none;
 }
 
@@ -726,8 +739,9 @@ a:focus-visible {
 
 .ms-card__prompt {
     font-size: 13px;
-    font-weight: 500;
-    line-height: 1.38;
+    font-weight: 600;
+    line-height: 1.36;
+    letter-spacing: -0.008em;
     color: var(--ms-text);
     overflow-wrap: anywhere;
     min-width: 0;
@@ -786,7 +800,7 @@ a:focus-visible {
 /* Direct-click answer rows */
 .ms-answers {
     list-style: none;
-    margin: 2px 0 0;
+    margin: 3px 0 0;
     padding: 0;
     display: flex;
     flex-direction: column;
@@ -846,9 +860,9 @@ a:focus-visible {
     grid-column: 1;
     grid-row: 1;
     min-width: 0;
-    font-size: 13.5px;
-    line-height: 1.36;
-    font-weight: 500;
+    font-size: 13px;
+    line-height: 1.4;
+    font-weight: 400;
     color: var(--ms-text);
     overflow-wrap: anywhere;
     white-space: pre-wrap;
@@ -874,12 +888,14 @@ a:focus-visible {
 .ms-answer[data-source="similar"] .ms-answer__text,
 .ms-answer[data-source="fallback"] .ms-answer__text {
     color: var(--ms-text);
-    font-weight: 450;
+    font-weight: 400;
 }
 
 .ms-answer[data-source="incorrect"] .ms-answer__text {
     color: var(--ms-text-secondary);
     text-decoration: line-through;
+    text-decoration-color: var(--ms-incorrect-strike);
+    text-decoration-thickness: 1.25px;
     font-weight: 400;
 }
 
@@ -895,6 +911,10 @@ a:focus-visible {
 }
 
 .ms-ans-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 2.5px;
     min-width: 2.5ch;
     text-align: right;
     font-size: 11.5px;
@@ -902,6 +922,21 @@ a:focus-visible {
     font-variant-numeric: tabular-nums;
     color: var(--ms-text-secondary);
     font-weight: 500;
+}
+
+.ms-answer[data-source="verified"] .ms-ans-count {
+    color: var(--ms-verified-count);
+}
+
+.ms-answer[data-source="incorrect"] .ms-ans-count {
+    color: var(--ms-incorrect-count);
+}
+
+.ms-ans-count__icon {
+    display: inline-block;
+    width: 11.5px;
+    height: 11.5px;
+    flex-shrink: 0;
 }
 
 .ms-ans-icon {
