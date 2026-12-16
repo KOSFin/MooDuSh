@@ -2,6 +2,7 @@
     const V2_KEY = 'paramExtPlatformSettingsV2';
     const LEGACY_KEY = 'paramExtSettings';
     const OLD_SETTINGS_KEY = 'settings';
+    const SETTINGS_PORT_NAME = 'moodush.settings.v3';
 
     function storageGet(keys) {
         return new Promise((resolve) => {
@@ -9,91 +10,64 @@
         });
     }
 
-    function storageSet(payload) {
-        return new Promise((resolve) => {
-            chrome.storage.local.set(payload, () => resolve());
-        });
-    }
-
-    function defaultSettings() {
-        return {
-            platforms: {
-                openedu: { enabled: true },
-                moodle: { enabled: true }
-            },
-            backend: {
-                moodle: { apiBaseUrl: 'https://syncshare.naloaty.me/api', apiToken: '', requestTimeoutMs: 4000 },
-                openedu: { apiBaseUrl: 'https://paramext.ruka.me/api', apiToken: '', requestTimeoutMs: 4000 }
-            },
-            onboarding: {
-                privacyAccepted: false,
-                allowTechnicalDataCollection: true,
-                completed: false,
-                moodleOnly: false
-            },
-            ui: {
-                lastTab: 'openedu',
-                theme: 'auto'
-            },
-            moodle: {
-                mode: 'wand',
-                wandHotkey: 'Alt+KeyS',
-                insertHotkey: 'Alt+KeyA',
-                autoInsertOnLoad: true,
-                nextButtonText: 'Следующая страница',
-                autoSolving: false,
-                hideWidgetByDefault: false
-            },
-            openedu: {
-                mode: 'stick',
-                backendVersion: 'v2',
-                stickHotkey: 'Alt+KeyS',
-                collapsedMode: 'strip',
-                autoAdvanceEnabled: false,
-                activeTabRefreshEnabled: true,
-                activeTabPostSubmitRefreshEnabled: false,
-                autoAdvanceDelayMs: 1800,
-                requiredCompletionOnly: true,
-                showFallbackStats: true,
-                autoUseSimilarAnswers: false,
-                autoUseFallbackAnswers: false,
-                autoCheckAnswers: false,
-                missingAnswerAction: 'stop'
-            },
-            diagnostics: {
-                openeduDebugOverlay: false
+    function sendConsentViaWorkerPort(allowTechnical) {
+        return new Promise((resolve, reject) => {
+            let port;
+            try {
+                port = chrome.runtime.connect({ name: SETTINGS_PORT_NAME });
+            } catch (err) {
+                reject(err);
+                return;
             }
-        };
+            const requestId = 'pp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                try { port.disconnect(); } catch (_) {}
+                reject(new Error('privacy_port_timeout'));
+            }, 10000);
+            port.onMessage.addListener((msg) => {
+                if (settled || !msg || msg.requestId !== requestId) return;
+                settled = true;
+                clearTimeout(timer);
+                try { port.disconnect(); } catch (_) {}
+                if (msg.ok === true) {
+                    resolve(msg.settings);
+                } else {
+                    reject(new Error(msg.error || 'privacy_port_failed'));
+                }
+            });
+            port.onDisconnect.addListener(() => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                reject(new Error('privacy_port_disconnected'));
+            });
+            port.postMessage({
+                requestId,
+                op: 'acceptPrivacyConsent',
+                payload: { allowTechnicalDataCollection: allowTechnical }
+            });
+        });
     }
 
+    /**
+     * P1-11: Consent changes go strictly through the single serialized worker writer
+     * (MoodushSettingsFacade.acceptPrivacyConsent / 'moodush.settings.v3' port) as a
+     * consent-only patch — NEVER writing a full V2 snapshot from the client page.
+     */
     async function markAccepted() {
-        const payload = await storageGet([V2_KEY, LEGACY_KEY, OLD_SETTINGS_KEY]);
-        const settings = Object.assign(defaultSettings(), payload[V2_KEY] || {});
-        delete settings.activePlatform;
-        settings.platforms = Object.assign(defaultSettings().platforms, settings.platforms || {});
-        settings.onboarding = Object.assign(defaultSettings().onboarding, settings.onboarding || {}, {
-            privacyAccepted: true,
-            allowTechnicalDataCollection: document.getElementById('technicalConsent')?.checked !== false
-        });
-        settings.onboarding.completed = Boolean(
-            settings.onboarding.privacyAccepted
-            && (settings.onboarding.moodleOnly || settings.backend?.openedu?.apiToken)
-        );
-
-        const legacy = Object.assign({}, payload[LEGACY_KEY] || {}, {
-            privacyPolicyAcceptedByUser: true,
-            allowTechnicalDataCollection: settings.onboarding.allowTechnicalDataCollection
-        });
-        const oldSettings = Object.assign({}, payload[OLD_SETTINGS_KEY] || {}, {
-            privacyPolicyAcceptedByUser: true,
-            allowTechnicalDataCollection: settings.onboarding.allowTechnicalDataCollection
-        });
-
-        await storageSet({
-            [V2_KEY]: settings,
-            [LEGACY_KEY]: legacy,
-            [OLD_SETTINGS_KEY]: oldSettings
-        });
+        const allowTechnical = document.getElementById('technicalConsent')?.checked !== false;
+        if (window.MoodushSettingsFacade && typeof window.MoodushSettingsFacade.acceptPrivacyConsent === 'function') {
+            await window.MoodushSettingsFacade.acceptPrivacyConsent({
+                allowTechnicalDataCollection: allowTechnical
+            });
+            return;
+        }
+        if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.connect === 'function') {
+            await sendConsentViaWorkerPort(allowTechnical);
+        }
     }
 
     async function loadConsentState() {
@@ -101,8 +75,9 @@
         const v2 = payload[V2_KEY] || {};
         const legacy = payload[LEGACY_KEY] || {};
         const oldSettings = payload[OLD_SETTINGS_KEY] || {};
+        const v2Accepted = Boolean(v2?.onboarding?.privacyAccepted);
         const accepted = Boolean(
-            v2?.onboarding?.privacyAccepted
+            v2Accepted
             || legacy?.privacyPolicyAcceptedByUser
             || oldSettings?.privacyPolicyAcceptedByUser
         );
@@ -110,7 +85,7 @@
             ?? legacy?.allowTechnicalDataCollection
             ?? oldSettings?.allowTechnicalDataCollection
             ?? true;
-        return { accepted, allowTechnical: allowTechnical !== false };
+        return { accepted, v2Accepted, allowTechnical: allowTechnical !== false };
     }
 
     function decline() {
@@ -132,14 +107,15 @@
                 technicalConsent.checked = state.allowTechnical;
             }
             if (state.accepted) {
-                markAccepted().finally(() => window.close());
+                // P1-11: Already-accepted consent MUST NOT re-write V2 on page load.
+                window.close();
             }
         }).catch(() => {});
 
         document.getElementById('acceptBtn')?.addEventListener('click', (event) => {
             event.preventDefault();
             event.stopImmediatePropagation();
-            markAccepted().finally(() => window.close());
+            markAccepted().catch(() => {}).finally(() => window.close());
         }, { capture: true });
 
         document.getElementById('declineBtn')?.addEventListener('click', (event) => {

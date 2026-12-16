@@ -144,6 +144,16 @@ async function handleWorkerSettingsMutate(message) {
             const saved = await facade.patchSettingsObject(payload.patch || {});
             return { handledByWorker: true, ok: true, settings: saved };
         }
+        if (op === 'ensureMigrated') {
+            const res = await facade.ensureMigratedLocal();
+            return Object.assign({ handledByWorker: true }, res);
+        }
+        if (op === 'acceptPrivacyConsent') {
+            const res = await facade.acceptPrivacyConsentLocal({
+                allowTechnicalDataCollection: payload.allowTechnicalDataCollection !== false
+            });
+            return Object.assign({ handledByWorker: true }, res);
+        }
         if (op === 'clearBackendApiBaseUrl') {
             const saved = await facade.clearBackendApiBaseUrl(payload.platform || 'openedu');
             return { handledByWorker: true, ok: true, settings: saved };

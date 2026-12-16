@@ -499,10 +499,15 @@ test('P1-5: Moodle Start in Tab 0 never starts auto-navigation in Tab 1 (strictl
         const w = dom.window;
         let clicked = false;
         let msgListener = null;
-        let timerFn = null;
+        const timers = new Map();
+        let nextTimerId = 1;
         w.document.querySelector('input[type="submit"]').addEventListener('click', () => { clicked = true; });
-        w.setTimeout = (fn) => { timerFn = fn; return 42; };
-        w.clearTimeout = () => { timerFn = null; };
+        w.setTimeout = (fn) => {
+            const id = nextTimerId++;
+            timers.set(id, fn);
+            return id;
+        };
+        w.clearTimeout = (id) => { timers.delete(id); };
         w.chrome = {
             runtime: { onMessage: { addListener: (fn) => { msgListener = fn; } }, lastError: null },
             storage: { local: mock.local, onChanged: mock.onChanged }
@@ -511,7 +516,17 @@ test('P1-5: Moodle Start in Tab 0 never starts auto-navigation in Tab 1 (strictl
         w.eval(fs.readFileSync(path.join(REPO, 'js/platform_settings.js'), 'utf8'));
         w.eval(fs.readFileSync(path.join(REPO, 'js/content_logic.js'), 'utf8'));
         await new Promise((r) => setImmediate(r));
-        return { dom, w, msgListener, fireTimer: () => timerFn && timerFn(), isClicked: () => clicked };
+        return {
+            dom,
+            w,
+            msgListener,
+            fireTimer: () => {
+                const pending = Array.from(timers.entries());
+                timers.clear();
+                pending.forEach(([, fn]) => fn());
+            },
+            isClicked: () => clicked
+        };
     }
 
     const tab0 = await makeMoodleTab(101);
@@ -2314,4 +2329,397 @@ test('Round-3 P1-5: Page 2 Moodle drains incrementally arriving 2-question queue
     } finally {
         domB.window.close();
     }
+});
+
+test('Round-4 P1-11: pure legacy migration via worker ensureMigrated & privacy_policy_bridge port-only consent prevent token resurrection (Reproducers A & B)', async () => {
+    const vm = require('node:vm');
+    const EXT_ID = 'moodush-ext-r4';
+    const sharedStore = {};
+    const workerV2SetLog = [];
+    const clientV2SetLog = [];
+    const onConnectListeners = [];
+
+    // Verify html/privacy_policy/index.html loads settings_facade.js before privacy_policy_bridge.js
+    const ppHtml = fs.readFileSync(path.join(REPO, 'html/privacy_policy/index.html'), 'utf8');
+    const facadeIdx = ppHtml.indexOf('js/core/settings_facade.js');
+    const bridgeIdx = ppHtml.indexOf('js/privacy_policy_bridge.js');
+    assert.ok(facadeIdx > 0 && bridgeIdx > facadeIdx, 'privacy_policy/index.html must load core/settings_facade.js before privacy_policy_bridge.js');
+
+    function makeStorage(logTarget, holdNextGetRef) {
+        return {
+            get(keys, cb) {
+                const res = {};
+                const list = Array.isArray(keys) ? keys : (typeof keys === 'string' ? [keys] : Object.keys(sharedStore));
+                for (const k of list) {
+                    if (Object.prototype.hasOwnProperty.call(sharedStore, k)) {
+                        res[k] = JSON.parse(JSON.stringify(sharedStore[k]));
+                    }
+                }
+                const deliver = () => cb && cb(res);
+                if (holdNextGetRef && holdNextGetRef.hold) {
+                    holdNextGetRef.hold = false;
+                    holdNextGetRef.release = deliver;
+                    return;
+                }
+                setTimeout(deliver, 1);
+            },
+            set(items, cb) {
+                if (Object.prototype.hasOwnProperty.call(items || {}, SettingsFacade.STORAGE_KEY)) {
+                    logTarget.push({
+                        v2Rev: items[SettingsFacade.STORAGE_KEY]?.meta?.connectionRevision,
+                        token: items[SettingsFacade.STORAGE_KEY]?.backend?.openedu?.apiToken
+                    });
+                }
+                setTimeout(() => {
+                    for (const [k, v] of Object.entries(items || {})) {
+                        sharedStore[k] = JSON.parse(JSON.stringify(v));
+                    }
+                    cb && cb();
+                }, 2);
+            },
+            remove(keys, cb) {
+                const list = Array.isArray(keys) ? keys : [keys];
+                setTimeout(() => {
+                    for (const k of list) delete sharedStore[k];
+                    cb && cb();
+                }, 1);
+            }
+        };
+    }
+
+    function createPortPair(name) {
+        const clientMsgs = [];
+        const clientDiscs = [];
+        const serverMsgs = [];
+        const serverDiscs = [];
+        let closed = false;
+        const clientPort = {
+            name,
+            postMessage(msg) {
+                if (closed) throw new Error('Port closed');
+                const cloned = JSON.parse(JSON.stringify(msg));
+                setTimeout(() => { if (!closed) serverMsgs.forEach((fn) => fn(cloned)); }, 0);
+            },
+            disconnect() {
+                if (closed) return;
+                closed = true;
+                setTimeout(() => serverDiscs.forEach((fn) => fn()), 0);
+            },
+            onMessage: { addListener: (fn) => clientMsgs.push(fn) },
+            onDisconnect: { addListener: (fn) => clientDiscs.push(fn) }
+        };
+        const serverPort = {
+            name,
+            sender: { id: EXT_ID },
+            postMessage(msg) {
+                if (closed) throw new Error('Port closed');
+                const cloned = JSON.parse(JSON.stringify(msg));
+                setTimeout(() => { if (!closed) clientMsgs.forEach((fn) => fn(cloned)); }, 0);
+            },
+            disconnect() {
+                if (closed) return;
+                closed = true;
+                setTimeout(() => clientDiscs.forEach((fn) => fn()), 0);
+            },
+            onMessage: { addListener: (fn) => serverMsgs.push(fn) },
+            onDisconnect: { addListener: (fn) => serverDiscs.push(fn) }
+        };
+        return { clientPort, serverPort };
+    }
+
+    // Boot real background_worker.js
+    const workerCtx = vm.createContext({
+        console,
+        setTimeout,
+        clearTimeout,
+        URL,
+        addEventListener: () => {},
+        AbortController: globalThis.AbortController,
+        fetch: async () => ({ ok: true, status: 200, text: async () => '{}', headers: { get: () => '' } }),
+        importScripts: (...files) => {
+            for (const f of files) {
+                if (f === 'background.js' || f === 'reminders_background.js') continue;
+                vm.runInContext(fs.readFileSync(path.join(REPO, 'js', f), 'utf8'), workerCtx);
+            }
+        },
+        chrome: {
+            runtime: {
+                id: EXT_ID,
+                getURL: (p) => p,
+                onInstalled: { addListener() {} },
+                onStartup: { addListener() {} },
+                onMessage: { addListener() {} },
+                onConnect: { addListener: (fn) => onConnectListeners.push(fn) },
+                lastError: null
+            },
+            storage: { local: makeStorage(workerV2SetLog, null) },
+            tabs: { create: () => {}, query: (_q, cb) => cb([]), update: () => {}, onRemoved: { addListener() {} } }
+        }
+    });
+    workerCtx.self = workerCtx;
+    workerCtx.globalThis = workerCtx;
+    vm.runInContext(fs.readFileSync(path.join(REPO, 'js/background_worker.js'), 'utf8'), workerCtx);
+
+    function createClientFacade(holdGetRef) {
+        const ctx = vm.createContext({
+            console,
+            setTimeout,
+            clearTimeout,
+            URL,
+            chrome: {
+                runtime: {
+                    id: EXT_ID,
+                    lastError: null,
+                    connect: ({ name }) => {
+                        const pair = createPortPair(name);
+                        onConnectListeners.forEach((fn) => fn(pair.serverPort));
+                        return pair.clientPort;
+                    }
+                },
+                storage: { local: makeStorage(clientV2SetLog, holdGetRef) }
+            }
+        });
+        ctx.window = ctx;
+        ctx.globalThis = ctx;
+        vm.runInContext(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'), ctx);
+        return ctx.MoodushSettingsFacade;
+    }
+
+    // --- Reproducer A: two delayed legacy migrations vs disconnect ---
+    sharedStore[SettingsFacade.LEGACY_KEY] = {
+        privacyPolicyAcceptedByUser: true,
+        allowTechnicalDataCollection: true,
+        backend: { apiBaseUrl: 'https://test.invalid/api', apiToken: 'SHARED', requestTimeoutMs: 4000 }
+    };
+    delete sharedStore[SettingsFacade.STORAGE_KEY];
+
+    const holdB = { hold: true, release: null };
+    const winA = createClientFacade(null);
+    const winB = createClientFacade(holdB);
+
+    // Window B begins getSettings() and holds its stale legacy read callback
+    const winBGetPromise = winB.getSettings();
+    assert.equal(typeof holdB.release, 'function', 'Window B legacy read captured');
+
+    // Window A runs getSettings() (migrates via worker ensureMigrated) and disconnect()
+    const winASettings = await winA.getSettings();
+    assert.equal(winASettings.backend.openedu.apiToken, 'SHARED');
+    const discA = await winA.disconnect();
+    assert.equal(discA.ok, true);
+    assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].backend.openedu.apiToken, '');
+    assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].backend.moodle.apiToken, '');
+    assert.equal(sharedStore[SettingsFacade.LEGACY_KEY].backend.apiToken, '');
+    assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].meta.connectionRevision, 1);
+
+    const workerWritesBeforeRelease = workerV2SetLog.length;
+    // Release Window B's stale pre-migration legacy read!
+    holdB.release();
+    const winBSettings = await winBGetPromise;
+    assert.equal(winBSettings.backend.openedu.apiToken, '', 'Window B receives fresh disconnected V2');
+    assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].backend.openedu.apiToken, '', 'Reproducer A: SHARED must NOT resurrect in openedu');
+    assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].backend.moodle.apiToken, '', 'Reproducer A: SHARED must NOT resurrect in moodle');
+    assert.equal(sharedStore[SettingsFacade.LEGACY_KEY].backend.apiToken, '', 'Reproducer A: SHARED must NOT resurrect in legacy');
+    assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].meta.connectionRevision, 1, 'Reproducer A: connectionRevision must remain 1');
+    assert.equal(clientV2SetLog.length, 0, 'Reproducer A: ZERO client V2 writes');
+    assert.equal(workerV2SetLog.length, workerWritesBeforeRelease, 'Reproducer A: second ensureMigrated must perform ZERO redundant writes');
+
+    // Also verify single-write mutation directly from legacy without prior V2 (no intermediate migration write)
+    delete sharedStore[SettingsFacade.STORAGE_KEY];
+    sharedStore[SettingsFacade.LEGACY_KEY] = {
+        privacyPolicyAcceptedByUser: true,
+        backend: { apiBaseUrl: 'https://test.invalid/api', apiToken: 'DIRECT-LEG' }
+    };
+    const writesBeforeDirect = workerV2SetLog.length;
+    await winA.disconnect();
+    assert.equal(workerV2SetLog.length - writesBeforeDirect, 1, 'direct mutation from legacy must write V2 exactly ONCE (no intermediate snapshot)');
+    assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].backend.openedu.apiToken, '');
+
+    // --- Reproducer B: delayed read in privacy_policy/index.html with already-accepted consent vs disconnect ---
+    sharedStore[SettingsFacade.STORAGE_KEY] = SettingsFacade.normalizeSettings({
+        meta: { connectionRevision: 0 },
+        onboarding: { privacyAccepted: true, allowTechnicalDataCollection: true, completed: true, moodleOnly: false },
+        backend: { openedu: { apiBaseUrl: 'https://paramext.ruka.me/api', apiToken: 'OLD' } }
+    });
+    sharedStore[SettingsFacade.LEGACY_KEY] = SettingsFacade.toLegacySettings(sharedStore[SettingsFacade.STORAGE_KEY]);
+
+    const holdPP = { hold: true, release: null };
+    const domPP = new JSDOM(ppHtml, { runScripts: 'outside-only', url: `chrome-extension://${EXT_ID}/html/privacy_policy/index.html` });
+    const wPP = domPP.window;
+    let ppClosed = false;
+    wPP.close = () => { ppClosed = true; };
+    wPP.chrome = {
+        runtime: {
+            id: EXT_ID,
+            lastError: null,
+            connect: ({ name }) => {
+                const pair = createPortPair(name);
+                onConnectListeners.forEach((fn) => fn(pair.serverPort));
+                return pair.clientPort;
+            }
+        },
+        storage: { local: makeStorage(clientV2SetLog, holdPP) }
+    };
+    try {
+        wPP.eval(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'));
+        wPP.eval(fs.readFileSync(path.join(REPO, 'js/privacy_policy_bridge.js'), 'utf8'));
+        wPP.document.dispatchEvent(new wPP.Event('DOMContentLoaded'));
+        assert.equal(typeof holdPP.release, 'function', 'privacy_policy initial read captured');
+
+        // Popup disconnects while privacy_policy read is delayed
+        const discB = await winA.disconnect();
+        assert.equal(discB.ok, true);
+        assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].backend.openedu.apiToken, '');
+        assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].meta.connectionRevision, 1);
+
+        const workerWritesBeforePPRelease = workerV2SetLog.length;
+        holdPP.release();
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(ppClosed, true, 'already-accepted privacy policy closes cleanly');
+        assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].backend.openedu.apiToken, '', 'Reproducer B: OLD must NOT resurrect');
+        assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].meta.connectionRevision, 1, 'Reproducer B: connectionRevision must stay 1');
+        assert.equal(clientV2SetLog.length, 0, 'Reproducer B: ZERO client V2 writes');
+        assert.equal(workerV2SetLog.length, workerWritesBeforePPRelease, 'Reproducer B: already-accepted load must NOT rewrite V2');
+
+        // Also test explicit click on #acceptBtn in parallel with disconnect -> consent-only patch via port!
+        sharedStore[SettingsFacade.STORAGE_KEY] = SettingsFacade.normalizeSettings({
+            meta: { connectionRevision: 5 },
+            onboarding: { privacyAccepted: false, allowTechnicalDataCollection: true, completed: false, moodleOnly: false },
+            backend: { openedu: { apiBaseUrl: 'https://paramext.ruka.me/api', apiToken: 'RACE-TOK' } }
+        });
+        ppClosed = false;
+        wPP.document.getElementById('acceptBtn').click();
+        await winA.disconnect();
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].onboarding.privacyAccepted, true, 'explicit acceptBtn sets privacyAccepted via worker port');
+        assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].backend.openedu.apiToken, '', 'explicit acceptBtn never resurrects disconnected token');
+        assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].meta.connectionRevision, 6, 'connectionRevision stays monotonic');
+        assert.equal(clientV2SetLog.length, 0, 'explicit acceptBtn performs ZERO client V2 writes');
+    } finally {
+        domPP.window.close();
+    }
+});
+
+test('Round-4 P1-5: composite .que Moodle handles (1) 2 ready checkboxes, (2) 2 staggered checkboxes (0/380ms), and (3) 2 text inputs with field1=MANUAL_X + field2 empty (0/380ms)', async () => {
+    const initial = SettingsFacade.normalizeSettings({
+        platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
+        moodle: { mode: 'autoSolve', nextButtonText: 'Следующая страница' }
+    });
+    const mock = createMockStorage({ [SettingsFacade.STORAGE_KEY]: initial });
+
+    function bootCompositePage(html, url) {
+        const dom = new JSDOM(html, { runScripts: 'outside-only', url });
+        const w = dom.window;
+        let nextClicks = 0;
+        w.document.querySelector('input[type="submit"]').addEventListener('click', () => { nextClicks += 1; });
+        const api = {
+            items: [],
+            apply() { let n = 0; this.items.forEach((fn) => { fn(); n += 1; }); return n; },
+            clear() { this.items = []; }
+        };
+        w.ParamExtMoodleAutoInsert = api;
+        w.chrome = {
+            runtime: {
+                onMessage: { addListener() {} },
+                sendMessage: (msg, cb) => {
+                    if (msg?.type === 'MOODUSH_MOODLE_AUTOSOLVE_STATE' && msg.action === 'get') {
+                        cb && cb({ ok: true, active: true, tabId: 91, attemptId: msg.attemptId });
+                        return;
+                    }
+                    cb && cb({ ok: true, active: false });
+                },
+                lastError: null
+            },
+            storage: { local: mock.local, onChanged: mock.onChanged }
+        };
+        const run = () => {
+            w.eval(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'));
+            w.eval(fs.readFileSync(path.join(REPO, 'js/platform_settings.js'), 'utf8'));
+            w.eval(fs.readFileSync(path.join(REPO, 'js/content_logic.js'), 'utf8'));
+        };
+        return { dom, w, api, run, getNextClicks: () => nextClicks };
+    }
+
+    // Run all 3 composite scenarios concurrently so total wall-clock test time stays ~4.2s!
+    await Promise.all([
+        // Scenario 1: Single .que, 2 checkboxes, BOTH commands already in queue -> [true, true], calls [1, 1], 1 transition
+        (async () => {
+            const p = bootCompositePage(
+                `<!doctype html><body><div class="que">
+                    <input id="c1" type="checkbox"><input id="c2" type="checkbox">
+                </div><input type="submit" value="Следующая страница"></body>`,
+                'https://moodle.example.edu/mod/quiz/attempt.php?attempt=91&page=2'
+            );
+            const calls = [0, 0];
+            p.api.items.push(() => { calls[0] += 1; p.w.document.getElementById('c1').checked = true; });
+            p.api.items.push(() => { calls[1] += 1; p.w.document.getElementById('c2').checked = true; });
+            try {
+                p.run();
+                await new Promise((r) => setTimeout(r, 3850));
+                assert.deepEqual(
+                    [p.w.document.getElementById('c1').checked, p.w.document.getElementById('c2').checked],
+                    [true, true],
+                    'Scenario 1: both checkboxes must remain checked'
+                );
+                assert.deepEqual(calls, [1, 1], 'Scenario 1: each checkbox callback invoked once');
+                assert.equal(p.getNextClicks(), 1, 'Scenario 1: exactly 1 transition');
+            } finally {
+                p.dom.window.close();
+            }
+        })(),
+
+        // Scenario 2: Single .que, 2 checkboxes, 2nd arrives at 380ms -> [true, true], calls [1, 1], 1 transition
+        (async () => {
+            const p = bootCompositePage(
+                `<!doctype html><body><div class="que">
+                    <input id="c1" type="checkbox"><input id="c2" type="checkbox">
+                </div><input type="submit" value="Следующая страница"></body>`,
+                'https://moodle.example.edu/mod/quiz/attempt.php?attempt=92&page=2'
+            );
+            const calls = [0, 0];
+            p.api.items.push(() => { calls[0] += 1; p.w.document.getElementById('c1').checked = true; });
+            try {
+                p.run();
+                await new Promise((r) => setTimeout(r, 380));
+                p.api.items.push(() => { calls[1] += 1; p.w.document.getElementById('c2').checked = true; });
+                await new Promise((r) => setTimeout(r, 3600));
+                assert.deepEqual(
+                    [p.w.document.getElementById('c1').checked, p.w.document.getElementById('c2').checked],
+                    [true, true],
+                    'Scenario 2: staggered 2nd checkbox (380ms) must also be checked before transition'
+                );
+                assert.deepEqual(calls, [1, 1], 'Scenario 2: each checkbox callback invoked once');
+                assert.equal(p.getNextClicks(), 1, 'Scenario 2: exactly 1 transition');
+            } finally {
+                p.dom.window.close();
+            }
+        })(),
+
+        // Scenario 3: Single .que with 2 text inputs (field1=MANUAL_X, field2=""), answers A (0ms) and B (380ms) -> ["MANUAL_X", "B"], 1 transition
+        (async () => {
+            const p = bootCompositePage(
+                `<!doctype html><body><div class="que">
+                    <input id="t1" type="text" value="MANUAL_X"><input id="t2" type="text" value="">
+                </div><input type="submit" value="Следующая страница"></body>`,
+                'https://moodle.example.edu/mod/quiz/attempt.php?attempt=93&page=2'
+            );
+            const calls = [0, 0];
+            p.api.items.push(() => { calls[0] += 1; p.w.document.getElementById('t1').value = 'A'; });
+            try {
+                p.run();
+                await new Promise((r) => setTimeout(r, 380));
+                assert.equal(p.w.document.getElementById('t1').value, 'MANUAL_X', 'Scenario 3: field1 manual value protected even while field2 is empty');
+                p.api.items.push(() => { calls[1] += 1; p.w.document.getElementById('t2').value = 'B'; });
+                await new Promise((r) => setTimeout(r, 4050));
+                assert.deepEqual(
+                    [p.w.document.getElementById('t1').value, p.w.document.getElementById('t2').value],
+                    ['MANUAL_X', 'B'],
+                    'Scenario 3: manual field1 preserved and empty field2 filled with B'
+                );
+                assert.deepEqual(calls, [1, 1], 'Scenario 3: each callback invoked once');
+                assert.equal(p.getNextClicks(), 1, 'Scenario 3: exactly 1 transition');
+            } finally {
+                p.dom.window.close();
+            }
+        })()
+    ]);
 });

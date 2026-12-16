@@ -12,6 +12,11 @@
     const appliedQueueItems = new WeakSet();
     let appliedFallbackWithoutItems = false;
     const MAX_AUTO_SOLVE_WAIT_ATTEMPTS = 20;
+    const seenControls = new WeakSet();
+    const autoFilledControls = new WeakSet();
+    const protectedControls = new Map();
+    const protectedRadioGroups = new Map();
+    let isApplyingQueueItem = false;
     let userHiddenWands = false;
     let lastAppliedEnabled = null;
     const observedShadowRoots = new WeakMap();
@@ -381,48 +386,175 @@
             && (!checks.length || checks.some(e => e.checked));
     }
 
-    function snapshotAnsweredQuestions() {
-        if (typeof document === 'undefined' || !document) return [];
-        const questions = Array.from(document.querySelectorAll('.que')).filter(q => q.querySelector('input:not([type="hidden"]), textarea, select'));
-        const snapshots = [];
-        questions.forEach((q) => {
-            if (!isQuestionAnswered(q)) return;
-            const controls = Array.from(q.querySelectorAll('input:not([type="hidden"]), textarea, select')).map((el) => ({
-                el,
-                value: el.value,
-                checked: Boolean(el.checked),
-                selectedIndex: el.tagName === 'SELECT' ? el.selectedIndex : undefined
-            }));
-            snapshots.push({ q, controls });
+    function recordProtectedRadioGroup(q, groupName) {
+        if (!q || typeof q.querySelectorAll !== 'function') return;
+        const key = String(groupName || '');
+        const radios = Array.from(q.querySelectorAll('input[type="radio"]')).filter(
+            (r) => !r.disabled && String(r.name || '') === key
+        );
+        if (radios.length === 0) return;
+        let byGroup = protectedRadioGroups.get(q);
+        if (!byGroup) {
+            byGroup = new Map();
+            protectedRadioGroups.set(q, byGroup);
+        }
+        const stateMap = new Map();
+        radios.forEach((r) => {
+            stateMap.set(r, Boolean(r.checked));
+            autoFilledControls.delete(r);
         });
-        return snapshots;
+        byGroup.set(key, stateMap);
     }
 
-    function restoreAnsweredQuestions(snapshots) {
-        if (!Array.isArray(snapshots) || snapshots.length === 0) return;
-        snapshots.forEach(({ controls }) => {
-            controls.forEach((entry) => {
-                const el = entry.el;
-                if (!el || !el.isConnected) return;
-                if (el.type === 'radio' || el.type === 'checkbox') {
-                    if (Boolean(el.checked) !== entry.checked) {
-                        el.checked = entry.checked;
+    /**
+     * P1-5: Per-control manual-input provenance scanner.
+     * Classifies each newly-seen control individually BEFORE our queue touches it:
+     * pre-filled controls are recorded in protectedControls / protectedRadioGroups,
+     * whereas empty controls and autoFilledControls are NEVER protected against
+     * subsequent items from our own ParamExtMoodleAutoInsert queue.
+     */
+    function scanInitialManualControls() {
+        if (typeof document === 'undefined' || !document) return;
+        const questions = Array.from(document.querySelectorAll('.que'));
+        questions.forEach((q) => {
+            const radios = Array.from(q.querySelectorAll('input[type="radio"]')).filter((e) => !e.disabled);
+            const radioGroups = new Map();
+            radios.forEach((r) => {
+                const key = String(r.name || '');
+                if (!radioGroups.has(key)) radioGroups.set(key, []);
+                radioGroups.get(key).push(r);
+            });
+            radioGroups.forEach((groupRadios, groupName) => {
+                const hasUnseen = groupRadios.some((r) => !seenControls.has(r));
+                if (!hasUnseen) return;
+                groupRadios.forEach((r) => seenControls.add(r));
+                const anyPreCheckedManual = groupRadios.some((r) => r.checked && !autoFilledControls.has(r));
+                if (anyPreCheckedManual) {
+                    recordProtectedRadioGroup(q, groupName);
+                }
+            });
+
+            const controls = Array.from(q.querySelectorAll('textarea, input[type="text"], input[type="number"], select, input[type="checkbox"]')).filter((e) => !e.disabled);
+            controls.forEach((el) => {
+                if (seenControls.has(el)) return;
+                seenControls.add(el);
+                if (autoFilledControls.has(el)) return;
+                if (el.type === 'checkbox') {
+                    if (el.checked) {
+                        protectedControls.set(el, { kind: 'checkbox', checked: true });
                     }
-                } else if (el.tagName === 'SELECT' && typeof entry.selectedIndex === 'number') {
-                    if (el.selectedIndex !== entry.selectedIndex) {
-                        el.selectedIndex = entry.selectedIndex;
+                } else if (el.tagName === 'SELECT') {
+                    if (el.selectedIndex > 0) {
+                        protectedControls.set(el, { kind: 'select', selectedIndex: el.selectedIndex, value: el.value });
                     }
-                } else if (el.value !== entry.value) {
-                    el.value = entry.value;
+                } else if (String(el.value || '').trim().length > 0) {
+                    protectedControls.set(el, { kind: 'value', value: el.value });
                 }
             });
         });
     }
 
+    function handleUserControlEdit(event) {
+        if (isApplyingQueueItem) return;
+        const el = event && event.target;
+        if (!el || typeof el.matches !== 'function') return;
+        if (!el.matches('textarea, input[type="text"], input[type="number"], select, input[type="checkbox"], input[type="radio"]')) {
+            return;
+        }
+        const q = typeof el.closest === 'function' ? el.closest('.que') : null;
+        if (!q) return;
+        seenControls.add(el);
+        autoFilledControls.delete(el);
+        if (el.type === 'radio') {
+            recordProtectedRadioGroup(q, el.name || '');
+        } else if (el.type === 'checkbox') {
+            protectedControls.set(el, { kind: 'checkbox', checked: Boolean(el.checked) });
+        } else if (el.tagName === 'SELECT') {
+            if (el.selectedIndex > 0) {
+                protectedControls.set(el, { kind: 'select', selectedIndex: el.selectedIndex, value: el.value });
+            } else {
+                protectedControls.delete(el);
+            }
+        } else if (String(el.value || '').trim().length > 0) {
+            protectedControls.set(el, { kind: 'value', value: el.value });
+        } else {
+            protectedControls.delete(el);
+        }
+    }
+
+    if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+        document.addEventListener('input', handleUserControlEdit, true);
+        document.addEventListener('change', handleUserControlEdit, true);
+    }
+
+    function captureUnprotectedControlStates() {
+        const states = [];
+        if (typeof document === 'undefined' || !document) return states;
+        document.querySelectorAll('.que input:not([type="hidden"]), .que textarea, .que select').forEach((el) => {
+            if (el.disabled || protectedControls.has(el)) return;
+            states.push({
+                el,
+                value: el.value,
+                checked: Boolean(el.checked),
+                selectedIndex: el.tagName === 'SELECT' ? el.selectedIndex : undefined
+            });
+        });
+        return states;
+    }
+
+    function markAutoFilledChanges(beforeStates) {
+        beforeStates.forEach((entry) => {
+            const el = entry.el;
+            if (!el || !el.isConnected || protectedControls.has(el)) return;
+            const changed = (el.type === 'radio' || el.type === 'checkbox')
+                ? (Boolean(el.checked) !== entry.checked)
+                : (el.tagName === 'SELECT'
+                    ? (el.selectedIndex !== entry.selectedIndex)
+                    : (el.value !== entry.value));
+            if (changed) {
+                seenControls.add(el);
+                autoFilledControls.add(el);
+            }
+        });
+    }
+
+    function restoreProtectedControls() {
+        for (const [el, entry] of protectedControls.entries()) {
+            if (!el || !el.isConnected) {
+                protectedControls.delete(el);
+                continue;
+            }
+            if (entry.kind === 'checkbox') {
+                if (Boolean(el.checked) !== entry.checked) {
+                    el.checked = entry.checked;
+                }
+            } else if (entry.kind === 'select') {
+                if (el.selectedIndex !== entry.selectedIndex) {
+                    el.selectedIndex = entry.selectedIndex;
+                }
+            } else if (el.value !== entry.value) {
+                el.value = entry.value;
+            }
+        }
+        for (const [q, byGroup] of protectedRadioGroups.entries()) {
+            if (!q || !q.isConnected) {
+                protectedRadioGroups.delete(q);
+                continue;
+            }
+            for (const [, stateMap] of byGroup.entries()) {
+                for (const [radio, checked] of stateMap.entries()) {
+                    if (radio && radio.isConnected && Boolean(radio.checked) !== checked) {
+                        radio.checked = checked;
+                    }
+                }
+            }
+        }
+    }
+
     /**
      * P1-5: Apply only newly-arrived items from window.ParamExtMoodleAutoInsert.items,
-     * ensuring each callback executes at most once and never clobbers already-answered
-     * manual questions. Falls back to single api.apply() only for mocks without .items.
+     * ensuring each callback executes at most once, protecting manually-filled controls
+     * individually (never per-question), and never treating auto-filled controls as manual.
      */
     function applyPendingQueuedAnswersForAutoSolve() {
         if (!settings.enabled) {
@@ -432,6 +564,7 @@
         if (!api) {
             return 0;
         }
+        scanInitialManualControls();
         if (Array.isArray(api.items)) {
             let appliedCount = 0;
             for (let i = 0; i < api.items.length; i += 1) {
@@ -440,21 +573,32 @@
                     continue;
                 }
                 appliedQueueItems.add(item);
-                const snap = snapshotAnsweredQuestions();
+                const beforeStates = captureUnprotectedControlStates();
+                isApplyingQueueItem = true;
                 try {
                     item();
                     appliedCount += 1;
                 } catch (error) {
                     console.error(error);
+                } finally {
+                    isApplyingQueueItem = false;
                 }
-                restoreAnsweredQuestions(snap);
+                restoreProtectedControls();
+                markAutoFilledChanges(beforeStates);
             }
             return appliedCount;
         }
         if (typeof api.apply === 'function' && !appliedFallbackWithoutItems) {
-            const snap = snapshotAnsweredQuestions();
-            const count = applyQueuedAnswers();
-            restoreAnsweredQuestions(snap);
+            const beforeStates = captureUnprotectedControlStates();
+            isApplyingQueueItem = true;
+            let count = 0;
+            try {
+                count = applyQueuedAnswers();
+            } finally {
+                isApplyingQueueItem = false;
+            }
+            restoreProtectedControls();
+            markAutoFilledChanges(beforeStates);
             if (count > 0) {
                 appliedFallbackWithoutItems = true;
             }
@@ -483,6 +627,38 @@
         }
     }
 
+    /**
+     * P1-5: Continue draining late-arriving queue items (e.g. 2nd checkbox in a multi-checkbox
+     * .que arriving 380ms after the 1st) while the 3500ms next-page timer is armed.
+     */
+    function scheduleQueueDrainWhileArmed(expectedGen) {
+        if (autoSolveQueueTimer !== null) {
+            clearTimeout(autoSolveQueueTimer);
+            autoSolveQueueTimer = null;
+        }
+        if (expectedGen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve' || autoSolveTimer === null) {
+            return;
+        }
+        autoSolveQueueTimer = setTimeout(() => {
+            autoSolveQueueTimer = null;
+            if (expectedGen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve' || autoSolveTimer === null) {
+                return;
+            }
+            applyPendingQueuedAnswersForAutoSolve();
+            if (expectedGen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
+                return;
+            }
+            if (!hasAnsweredDataOnPage()) {
+                if (autoSolveTimer !== null) {
+                    clearTimeout(autoSolveTimer);
+                    autoSolveTimer = null;
+                }
+                return;
+            }
+            scheduleQueueDrainWhileArmed(expectedGen);
+        }, 150);
+    }
+
     function scheduleAutoSolveNextPage(expectedGen) {
         if (autoSolveTimer !== null) {
             clearTimeout(autoSolveTimer);
@@ -494,6 +670,14 @@
         }
         autoSolveTimer = setTimeout(() => {
             autoSolveTimer = null;
+            if (autoSolveQueueTimer !== null) {
+                clearTimeout(autoSolveQueueTimer);
+                autoSolveQueueTimer = null;
+            }
+            if (gen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
+                return;
+            }
+            applyPendingQueuedAnswersForAutoSolve();
             if (gen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
                 return;
             }
@@ -501,22 +685,20 @@
                 clickNextButton();
             }
         }, 3500);
+        scheduleQueueDrainWhileArmed(gen);
     }
 
     /**
      * P1-5: On every page of an active tab's auto-solve attempt (including page 2+),
      * drain newly-arriving ParamExtMoodleAutoInsert queue items (each item exactly once,
-     * preserving manual edits), schedule the single next-page click once every question
-     * is filled, and pause cleanly (STOP in worker) if the wait budget expires.
+     * protecting manual inputs per control), keep draining late items during the next-page
+     * window, and pause cleanly (STOP in worker) if the wait budget expires.
      */
     function runTabAutoSolveStep(attemptCount = 0, expectedGen = moodleRuntimeGeneration) {
         if (expectedGen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
             return;
         }
-        if (hasAnsweredDataOnPage()) {
-            scheduleAutoSolveNextPage(expectedGen);
-            return;
-        }
+        scanInitialManualControls();
         applyPendingQueuedAnswersForAutoSolve();
         if (expectedGen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
             return;
@@ -732,6 +914,7 @@
         }
     });
 
+    scanInitialManualControls();
     const bootSeq = storageSyncSeq;
     const bootGen = moodleRuntimeGeneration;
     await loadSettings();
