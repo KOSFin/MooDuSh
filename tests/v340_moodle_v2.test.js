@@ -674,10 +674,17 @@ test('bounded cache purges expired keys and unknown tasks never include private 
     assert.equal(disk.data[key].length, 2000);
     client.dispose();
     const doc = fixture('4', 'review');
-    doc.querySelector('.shortanswer input').value = 'Иванов Иван Иванович';
+    doc.querySelector('.shortanswer input').value = 'student@example.edu';
     const [q] = await parser.parseQuestions(doc);
     assert.equal(q.selected, null);
     assert.equal(await parser.attemptItem(q, 'review', 'opaque'), null);
+    // Item 131 P2: legitimate 3-word educational shortanswer values MUST be accepted
+    for (const phrase of ['Лев Николаевич Толстой', 'Central Processing Unit']) {
+        const eduDoc = fixture('4', 'review');
+        eduDoc.querySelector('.shortanswer input').value = phrase;
+        const [eq] = await parser.parseQuestions(eduDoc);
+        assert.equal(eq.selected, phrase);
+    }
 });
 test('multi-answer reference is uniquely decomposed, and unbound prose never creates a slot vote', async () => {
     const doc = fixture('3', 'review');

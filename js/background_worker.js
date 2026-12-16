@@ -86,7 +86,15 @@ function openPrivacyPolicyTabGuarded(url, callback) {
 installPrivacyPolicyTabsGuard();
 self.__MOODUSH_SETTINGS_WORKER__ = true;
 if (typeof importScripts === 'function') {
-    importScripts('build_config.js', 'core/settings_facade.js');
+    importScripts('build_config.js', 'core/settings_facade.js', 'core/lms_v3_worker_bridge.js');
+    if (
+        globalThis.MoodushLmsV3WorkerBridge
+        && typeof globalThis.MoodushLmsV3WorkerBridge.registerLmsV3WorkerPort === 'function'
+        && typeof chrome !== 'undefined'
+        && chrome.runtime?.onConnect?.addListener
+    ) {
+        globalThis.MoodushLmsV3WorkerBridge.registerLmsV3WorkerPort();
+    }
 }
 importScripts('background.js');
 
@@ -297,6 +305,23 @@ function callCaptureFrameRpc(entry, rpcAction, payload, timeoutMs = 2200) {
     });
 }
 
+function resolveCapturePlatform(tabUrl, requestedPlatform) {
+    const rawUrl = String(tabUrl || '').trim();
+    if (rawUrl) {
+        try {
+            const parsed = new URL(rawUrl);
+            const host = String(parsed.hostname || '').toLowerCase();
+            if (host === 'openedu.ru' || host.endsWith('.openedu.ru')) {
+                return 'openedu';
+            }
+            if (/\/mod\/quiz\/(?:attempt|review)\.php/i.test(parsed.pathname || '')) {
+                return 'moodle';
+            }
+        } catch (_) {}
+    }
+    return requestedPlatform === 'moodle' ? 'moodle' : 'openedu';
+}
+
 async function isScreenshotOptedInForPlatform(platformKey) {
     const key = platformKey === 'moodle' ? 'moodle' : 'openedu';
     const data = await getLocalStorage([PARAMEXT_SETTINGS_KEY]);
@@ -304,7 +329,7 @@ async function isScreenshotOptedInForPlatform(platformKey) {
     if (!stored || typeof stored !== 'object') {
         return false;
     }
-    const platformEnabled = stored.platforms?.[key]?.enabled !== false;
+    const platformEnabled = stored.platforms?.[key]?.enabled !== false && stored[key]?.enabled !== false;
     const optedIn = stored[key]?.screenshotButtonEnabled === true;
     return Boolean(platformEnabled && optedIn);
 }
@@ -324,7 +349,6 @@ async function handleTrustedCaptureRequest(initiatorEntry, msg) {
 
     const tabId = initiatorEntry.tabId;
     const windowId = initiatorEntry.windowId;
-    const platformKey = msg?.platform === 'moodle' ? 'moodle' : 'openedu';
 
     // 1. Strict active tab check
     const activeTab = await getTabById(tabId);
@@ -332,7 +356,8 @@ async function handleTrustedCaptureRequest(initiatorEntry, msg) {
         return { ok: false, reason: 'inactive_tab', message: 'Вкладка не активна' };
     }
 
-    // 2. Strict opt-in verification directly from chrome.storage.local
+    // 2. Strict platform binding + opt-in verification directly from chrome.storage.local
+    const platformKey = resolveCapturePlatform(activeTab.url, msg?.platform || initiatorEntry.platform);
     const optedIn = await isScreenshotOptedInForPlatform(platformKey);
     if (!optedIn) {
         return { ok: false, reason: 'not_opted_in', message: 'Кнопка скриншота отключена в настройках' };

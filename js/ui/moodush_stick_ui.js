@@ -4037,7 +4037,13 @@ a:focus-visible {
                 if (sourceView === 'popover' || openPopoverQuestionId === question.id) {
                     setPopoverStatusMessage(msg, ok ? 'ok' : 'error');
                 }
-                applyAllFeedback = { status: ok ? 'ok' : 'error', text: msg };
+                const holdMs = ok ? 2000 : 2800;
+                applyAllFeedback = {
+                    status: ok ? 'ok' : 'error',
+                    text: msg,
+                    isScreenshotFeedback: true,
+                    expiresAt: Date.now() + holdMs
+                };
                 renderHeaderAndFooter();
                 announce(msg);
                 if (screenshotStatusTimer) {
@@ -4054,7 +4060,7 @@ a:focus-visible {
                     if (popoverScreenshotFeedback && popoverScreenshotFeedback.text === msg) {
                         setPopoverStatusMessage('', '');
                     }
-                }, ok ? 2000 : 2800);
+                }, holdMs);
             };
 
             if (typeof opts.onScreenshotQuestion !== 'function') {
@@ -6498,6 +6504,11 @@ a:focus-visible {
             const nextIdsSig = questions.map((q) => q.id).join('|');
             if (nextIdsSig !== lastQuestionIdsSig) {
                 if (lastQuestionIdsSig !== '') {
+                    const keepScreenshotMsg = Boolean(
+                        applyAllFeedback
+                        && applyAllFeedback.isScreenshotFeedback
+                        && Number(applyAllFeedback.expiresAt || 0) > Date.now()
+                    );
                     // Only drop undo context if none of its referenced questions remain on the page
                     // (preserves local Undo/confirm when an iframe syncs an additional question on a mixed page!).
                     if (lastUndoContext) {
@@ -6505,9 +6516,9 @@ a:focus-visible {
                         const stillPresent = undoIds.length > 0 && undoIds.some((qId) => questionsById.has(qId));
                         if (!stillPresent) {
                             lastUndoContext = null;
-                            applyAllFeedback = null;
+                            if (!keepScreenshotMsg) applyAllFeedback = null;
                         }
-                    } else {
+                    } else if (!keepScreenshotMsg) {
                         applyAllFeedback = null;
                     }
                 }

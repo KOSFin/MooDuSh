@@ -1,0 +1,433 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { JSDOM } = require('jsdom');
+
+const REPO = path.resolve(__dirname, '..');
+const SettingsFacade = require('../js/core/settings_facade.js');
+const MoodushStickUI = require('../js/ui/moodush_stick_ui.js');
+const MoodushScreenshot = require('../js/ui/moodush_screenshot.js');
+const MoodleParser = require('../js/adapters/moodle_v2_parser.js');
+const MoodleContent = require('../js/adapters/moodle_v2_content.js');
+const MoodleLegacyGate = require('../js/adapters/moodle_legacy_gate.js');
+const LmsV3Client = require('../js/core/lms_v3_client.js');
+
+// =============================================================================
+// 1. Real manifest.json 3-point integration contract & strict parity
+// =============================================================================
+test('v3.4.0 integration #1: manifest.json wires Moodle V2 content scripts, web_accessible_resources, stays v3.3.1, and keeps strict Buffer.equals parity', () => {
+    const manifest = JSON.parse(fs.readFileSync(path.join(REPO, 'manifest.json'), 'utf8'));
+    assert.equal(manifest.version, '3.3.1');
+    assert.deepEqual(manifest.permissions, ['storage', 'contextMenus']);
+    assert.deepEqual(manifest.host_permissions, ['<all_urls>']);
+
+    const moodleEntry = manifest.content_scripts.find(
+        (cs) => Array.isArray(cs.include_globs) && cs.include_globs.includes('*mod/quiz/attempt.php*')
+    );
+    assert.ok(moodleEntry, 'Moodle attempt/review content script registration exists');
+    assert.deepEqual(moodleEntry.js, [
+        'js/build_config.js',
+        'js/core/settings_facade.js',
+        'js/platform_settings.js',
+        'js/telemetry.js',
+        'js/core/lms_v3_client.js',
+        'js/adapters/moodle_v2_parser.js',
+        'js/adapters/moodle_legacy_gate.js',
+        'js/ui/moodush_screenshot.js',
+        'js/ui/moodush_stick_ui.js',
+        'js/adapters/moodle_v2_content.js'
+    ]);
+    assert.equal(moodleEntry.run_at, 'document_idle');
+
+    const war = manifest.web_accessible_resources?.[0];
+    assert.ok(war, 'web_accessible_resources exists');
+    assert.equal(war.use_dynamic_url, true);
+    for (const res of ['css/widgets/context_menu.css', 'js/commons.js', 'js/quiz_attempt.js', 'js/content_logic.js']) {
+        assert.ok(war.resources.includes(res), `web_accessible_resources includes ${res}`);
+    }
+
+    // Strict Buffer.equals parity
+    const cssBuf = fs.readFileSync(path.join(REPO, 'css/widgets/moodush_stick_shadow.css'));
+    const jsBuf = fs.readFileSync(path.join(REPO, 'js/ui/moodush_stick_ui.js'));
+    assert.equal(cssBuf.equals(Buffer.from(MoodushStickUI.DEFAULT_SHADOW_CSS, 'utf8')), true);
+    const previewHtml = fs.readFileSync(path.join(REPO, 'docs/stick-ui-preview.html'), 'utf8');
+    const tag = '<script data-moodush-bundle="inline">';
+    const s = previewHtml.indexOf(tag) + tag.length;
+    const e = previewHtml.indexOf('</script>', s);
+    assert.equal(jsBuf.equals(Buffer.from(previewHtml.slice(s, e), 'utf8')), true);
+});
+
+// =============================================================================
+// 2. Real background_worker.js hosting all 3 ports simultaneously
+// =============================================================================
+test('v3.4.0 integration #2: background_worker.js co-hosts moodush.settings.v3, moodush.capture.v1 (OpenEdu + Moodle platform binding), and moodush.lms.v3 without conflict', async () => {
+    const connectListeners = [];
+    const fetchCalls = [];
+    const captureCalls = [];
+    const storageData = {
+        paramExtPlatformSettingsV2: SettingsFacade.normalizeSettings({
+            platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
+            backend: {
+                openedu: { apiBaseUrl: 'https://paramext.ruka.me/api', apiToken: 'INTEGRATION-TOKEN-340' }
+            },
+            openedu: { displayMode: 'sidebar', screenshotButtonEnabled: true },
+            moodle: { providerMode: 'moodush', displayMode: 'popover', collectEnabled: true, screenshotButtonEnabled: false }
+        })
+    };
+    let activeTab = { id: 21, windowId: 7, active: true, url: 'https://elearn.urfu.ru/mod/quiz/attempt.php?attempt=10&cmid=55' };
+
+    const sandbox = {
+        self: null,
+        globalThis: null,
+        URL,
+        AbortController,
+        setTimeout,
+        clearTimeout,
+        btoa: (str) => Buffer.from(str, 'binary').toString('base64'),
+        atob: (str) => Buffer.from(str, 'base64').toString('binary'),
+        Blob: globalThis.Blob,
+        createImageBitmap: async () => ({ width: 2000, height: 1400, close() {} }),
+        OffscreenCanvas: class MockOffscreenCanvas {
+            constructor(w, h) { this.width = w; this.height = h; }
+            getContext() { return { drawImage() {} }; }
+            async convertToBlob() {
+                return { arrayBuffer: async () => new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]).buffer };
+            }
+        },
+        fetch: async (url, init) => {
+            fetchCalls.push({ url: String(url), init });
+            return {
+                ok: true,
+                status: 200,
+                headers: { get: () => null },
+                text: async () => JSON.stringify({ items: [] }),
+                json: async () => ({ items: [] })
+            };
+        },
+        addEventListener() {},
+        importScripts(...files) {
+            for (const f of files) {
+                if (f === 'background.js') continue;
+                const full = path.join(REPO, 'js', f);
+                vm.runInContext(fs.readFileSync(full, 'utf8'), ctx);
+            }
+        },
+        chrome: {
+            runtime: {
+                id: 'moodush-integrated-id',
+                lastError: null,
+                getURL: (p) => 'chrome-extension://moodush-integrated-id' + p,
+                onInstalled: { addListener() {} },
+                onStartup: { addListener() {} },
+                onConnect: { addListener(fn) { connectListeners.push(fn); } },
+                onMessage: { addListener() {} }
+            },
+            storage: {
+                local: {
+                    get(keys, cb) {
+                        const out = {};
+                        const list = Array.isArray(keys) ? keys : [keys];
+                        for (const k of list) if (k in storageData) out[k] = JSON.parse(JSON.stringify(storageData[k]));
+                        if (cb) cb(out);
+                        return Promise.resolve(out);
+                    },
+                    set(items, cb) {
+                        Object.assign(storageData, JSON.parse(JSON.stringify(items)));
+                        if (cb) cb();
+                        return Promise.resolve();
+                    }
+                }
+            },
+            tabs: {
+                create() {},
+                query(_q, cb) { cb([]); },
+                get(id, cb) { cb(id === activeTab.id ? Object.assign({}, activeTab) : null); },
+                update() {},
+                onRemoved: { addListener() {} },
+                captureVisibleTab(winId, _opts, cb) {
+                    captureCalls.push(winId);
+                    cb('data:image/png;base64,iVBORw0KGgo=');
+                }
+            },
+            windows: { update() {} }
+        }
+    };
+    sandbox.self = sandbox;
+    sandbox.globalThis = sandbox;
+    const ctx = vm.createContext(sandbox);
+    vm.runInContext(fs.readFileSync(path.join(REPO, 'js/background_worker.js'), 'utf8'), ctx);
+
+    assert.ok(connectListeners.length >= 2, 'both background_worker.js and lms_v3_worker_bridge.js registered onConnect listeners');
+
+    function openPort(name, sender) {
+        const msgListeners = [];
+        const discListeners = [];
+        const received = [];
+        let disconnected = false;
+        const port = {
+            name,
+            sender,
+            received,
+            get disconnected() { return disconnected; },
+            disconnect() {
+                disconnected = true;
+                discListeners.forEach((fn) => fn());
+            },
+            postMessage(m) { received.push(m); },
+            onMessage: { addListener(fn) { msgListeners.push(fn); } },
+            onDisconnect: { addListener(fn) { discListeners.push(fn); } },
+            send(m) { msgListeners.forEach((fn) => fn(m)); }
+        };
+        connectListeners.forEach((fn) => fn(port));
+        return port;
+    }
+
+    // A. moodush.capture.v1 binds Moodle tab URL strictly to moodle.screenshotButtonEnabled (OpenEdu=true does NOT unlock Moodle!)
+    const capPort = openPort('moodush.capture.v1', {
+        id: 'moodush-integrated-id',
+        tab: { id: 21, windowId: 7 },
+        frameId: 0
+    });
+    const origCapPost = capPort.postMessage.bind(capPort);
+    capPort.postMessage = (m) => {
+        origCapPost(m);
+        if (m.type === 'CAPTURE_RPC') {
+            if (m.action === 'HIDE_UI') {
+                capPort.send({ type: 'CAPTURE_RPC_REPLY', callId: m.callId, result: { ok: true } });
+            } else if (m.action === 'PREPARE_LOCAL_TARGET') {
+                capPort.send({
+                    type: 'CAPTURE_RPC_REPLY',
+                    callId: m.callId,
+                    result: { ok: true, rect: { left: 40, top: 100, width: 620, height: 180 }, viewport: { width: 1200, height: 800 }, dpr: 2, stickyTop: 60 }
+                });
+            }
+        }
+    };
+    capPort.send({ type: 'CAPTURE_REGISTER', frameSyncId: 'moodle-top', platform: 'moodle' });
+
+    const awaitCapture = async (reqId, platformArg) => {
+        capPort.send({ type: 'CAPTURE_QUESTION', requestId: reqId, platform: platformArg, target: { mode: 'local', questionRef: { id: 'q1' } } });
+        for (let i = 0; i < 40; i++) {
+            await new Promise((r) => setTimeout(r, 5));
+            const m = capPort.received.find((x) => x.type === 'CAPTURE_QUESTION_RESULT' && x.requestId === reqId);
+            if (m) return m.result;
+        }
+        throw new Error('capture timeout');
+    };
+
+    // Even if caller claims platform='openedu' on a Moodle URL, worker resolves 'moodle' and rejects while moodle.screenshotButtonEnabled=false!
+    const deniedMoodle = await awaitCapture('m-deny', 'openedu');
+    assert.equal(deniedMoodle.ok, false);
+    assert.equal(deniedMoodle.reason, 'not_opted_in');
+    assert.equal(captureCalls.length, 0);
+
+    // B. Use moodush.settings.v3 port to enable moodle.screenshotButtonEnabled = true
+    const setPort = openPort('moodush.settings.v3', { id: 'moodush-integrated-id' });
+    setPort.send({
+        type: 'MOODUSH_SETTINGS_MUTATE',
+        requestId: 'set-1',
+        op: 'patch',
+        payload: { patch: { moodle: { screenshotButtonEnabled: true } } }
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const setReply = setPort.received.find((x) => x.requestId === 'set-1');
+    assert.equal(setReply?.ok, true);
+    assert.equal(storageData.paramExtPlatformSettingsV2.moodle.screenshotButtonEnabled, true);
+
+    // Now Moodle capture succeeds via SW OffscreenCanvas!
+    const okMoodle = await awaitCapture('m-ok', 'moodle');
+    assert.equal(okMoodle.ok, true);
+    assert.equal(captureCalls.length, 1);
+    assert.ok(okMoodle.croppedDataUrl.startsWith('data:image/png;base64,'));
+
+    // C. moodush.lms.v3 port dispatches /api/v3/lms/query with Bearer token from backend.openedu.apiToken
+    const lmsPort = openPort('moodush.lms.v3', {
+        id: 'moodush-integrated-id',
+        tab: { id: 21, windowId: 7 },
+        frameId: 0,
+        url: 'https://elearn.urfu.ru/mod/quiz/attempt.php?attempt=10&cmid=55'
+    });
+    lmsPort.send({ id: 1, op: 'query', payload: { scope: { platform: 'moodle', siteHost: 'elearn.urfu.ru' }, items: [] } });
+    for (let i = 0; i < 40 && !lmsPort.received.length; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(lmsPort.received[0]?.ok, true);
+    assert.equal(fetchCalls.length, 1);
+    assert.match(fetchCalls[0].url, /\/v3\/lms\/query$/);
+    assert.equal(fetchCalls[0].init.headers.Authorization, 'Bearer INTEGRATION-TOKEN-340');
+});
+
+// =============================================================================
+// 3. Item 131 P2 + Item 130 P2 regressions
+// =============================================================================
+test('v3.4.0 integration #3: Item 131 P2 (3-word shortanswer accepted, prefilled invalid text never overwritten) & Item 130 P2 (screenshot error survives setQuestions)', async () => {
+    // Part A: Item 131 P2
+    const html = fs.readFileSync(path.join(REPO, 'tests/fixtures/moodle_4_attempt.html'), 'utf8');
+    const dom = new JSDOM(html, { url: 'https://elearn.urfu.ru/mod/quiz/attempt.php?attempt=99&cmid=42' });
+    try {
+        const doc = dom.window.document;
+        const input = doc.querySelector('.shortanswer input[type="text"]');
+        // 1. Legitimate 3-word educational answers pass parsing & selection
+        input.value = 'Лев Николаевич Толстой';
+        let [q] = await MoodleParser.parseQuestions(doc);
+        assert.equal(q.selected, 'Лев Николаевич Толстой');
+
+        input.value = 'Central Processing Unit';
+        [q] = await MoodleParser.parseQuestions(doc);
+        assert.equal(q.selected, 'Central Processing Unit');
+
+        // 2. PII email still blocked for collection (selected === null), YET applyMoodleAnswer refuses to treat prefilled text field as empty!
+        input.value = 'student@example.edu';
+        [q] = await MoodleParser.parseQuestions(doc);
+        assert.equal(q.selected, null, 'email stays blocked from collection');
+        const applyRes = await MoodleParser.applyMoodleAnswer(q, 'Central Processing Unit');
+        assert.equal(applyRes.status, 'failed');
+        assert.equal(applyRes.reason, 'manual_input', 'prefilled text input must NEVER be treated as empty');
+        assert.equal(input.value, 'student@example.edu', 'user text untouched');
+    } finally {
+        dom.window.close();
+    }
+
+    // Part B: Item 130 P2 — screenshot error persists across immediate setQuestions rerender
+    const uiDom = new JSDOM('<!doctype html><body></body>', { url: 'https://apps.openedu.ru/course/test' });
+    const w = uiDom.window;
+    w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    const ui = MoodushStickUI.createMoodushStickUI({
+        document: w.document,
+        displayMode: 'sidebar',
+        initialOpen: true,
+        screenshotButtonEnabled: true,
+        onScreenshotQuestion: async () => ({ ok: false, reason: 'missing_target', message: 'Вопрос не найден на экране' })
+    });
+    try {
+        ui.setQuestions([
+            { id: 'q1', number: 1, prompt: 'Вопрос 1', answers: [] },
+            { id: 'q2', number: 2, prompt: 'Вопрос 2', answers: [] }
+        ]);
+        const sr = ui.getShadowRoot();
+        sr.querySelector('[data-testid="screenshot-question-btn"]').click();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(sr.querySelector('[data-testid="apply-all-status"]').textContent, 'Вопрос не найден на экране');
+
+        // Immediately remove q1 via setQuestions -> screenshot error MUST survive!
+        ui.setQuestions([{ id: 'q2', number: 1, prompt: 'Вопрос 2', answers: [] }]);
+        assert.equal(
+            sr.querySelector('[data-testid="apply-all-status"]').textContent,
+            'Вопрос не найден на экране',
+            'screenshot error feedback must NOT be overwritten immediately by setQuestions'
+        );
+    } finally {
+        ui.destroy();
+        uiDom.window.close();
+    }
+});
+
+// =============================================================================
+// 4. Moodle V2 controller wired directly with real MoodushStickUI + MoodushScreenshot port + Popup ping/show
+// =============================================================================
+test('v3.4.0 integration #4: moodle_v2_content wires real MoodushStickUI, real MoodushScreenshot port client, and MOODUSH_PING_TAB/SHOW_STICK', async () => {
+    const html = fs.readFileSync(path.join(REPO, 'tests/fixtures/moodle_3_attempt.html'), 'utf8');
+    const dom = new JSDOM(html, { url: 'https://elearn.urfu.ru/learn/mod/quiz/attempt.php?attempt=77&cmid=731' });
+    const w = dom.window;
+    w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    w.MoodushStickUI = MoodushStickUI;
+    w.MoodushScreenshot = MoodushScreenshot;
+    w.MoodushSettingsFacade = SettingsFacade;
+
+    const msgListeners = [];
+    const connectedPorts = [];
+    const stored = {
+        paramExtPlatformSettingsV2: SettingsFacade.normalizeSettings({
+            platforms: { moodle: { enabled: true }, openedu: { enabled: true } },
+            backend: { openedu: { apiBaseUrl: 'https://paramext.ruka.me/api', apiToken: 'TOK' } },
+            moodle: { providerMode: 'moodush', displayMode: 'sidebar', collectEnabled: true, screenshotButtonEnabled: true }
+        })
+    };
+
+    const mockChrome = {
+        runtime: {
+            id: 'moodush-test',
+            onMessage: {
+                addListener(fn) { msgListeners.push(fn); },
+                removeListener(fn) { const i = msgListeners.indexOf(fn); if (i >= 0) msgListeners.splice(i, 1); }
+            },
+            connect({ name }) {
+                const port = {
+                    name,
+                    posted: [],
+                    postMessage(m) { this.posted.push(m); },
+                    disconnect() {},
+                    onMessage: { addListener() {} },
+                    onDisconnect: { addListener() {} }
+                };
+                connectedPorts.push(port);
+                return port;
+            }
+        },
+        storage: {
+            local: {
+                async get(k) {
+                    const keys = Array.isArray(k) ? k : [k];
+                    const out = {};
+                    keys.forEach((key) => { if (key in stored) out[key] = JSON.parse(JSON.stringify(stored[key])); });
+                    return out;
+                },
+                async set(items) { Object.assign(stored, JSON.parse(JSON.stringify(items))); }
+            },
+            onChanged: { addListener() {}, removeListener() {} }
+        }
+    };
+
+    const prevStick = globalThis.MoodushStickUI;
+    const prevShot = globalThis.MoodushScreenshot;
+    globalThis.MoodushStickUI = MoodushStickUI;
+    globalThis.MoodushScreenshot = MoodushScreenshot;
+
+    let ctrl;
+    try {
+        ctrl = await MoodleContent.start({
+            document: w.document,
+            chrome: mockChrome,
+            facade: SettingsFacade,
+            loadLegacy: async () => { throw new Error('legacy must NOT load in providerMode=moodush'); },
+            createClient: () => ({
+                send: async () => [],
+                dispose() {}
+            })
+        });
+        await new Promise((r) => setTimeout(r, 40));
+
+        // Capture port connected for platform='moodle'!
+        const capPort = connectedPorts.find((p) => p.name === 'moodush.capture.v1');
+        assert.ok(capPort, 'Moodle V2 connected moodush.capture.v1 port when screenshotButtonEnabled=true');
+        assert.equal(capPort.posted[0]?.type, 'CAPTURE_REGISTER');
+        assert.equal(capPort.posted[0]?.platform, 'moodle');
+
+        // Real MoodushStickUI mounted with sidebar + camera buttons!
+        const rootHost = w.document.querySelector('[data-moodush-host="root"]');
+        assert.ok(rootHost?.shadowRoot, 'real MoodushStickUI mounted on Moodle');
+        assert.ok(rootHost.shadowRoot.querySelector('[data-testid="stick-panel"]'));
+        assert.ok(rootHost.shadowRoot.querySelectorAll('[data-testid="screenshot-question-btn"]').length >= 1);
+
+        // Alt+S hides UI, MOODUSH_PING_TAB reports hidden:true, MOODUSH_SHOW_STICK restores sidebar!
+        w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 's', code: 'KeyS', altKey: true, bubbles: true }));
+        let pingRes = null;
+        msgListeners.forEach((fn) => fn({ type: 'MOODUSH_PING_TAB' }, {}, (r) => { pingRes = r; }));
+        assert.equal(pingRes?.platform, 'moodle');
+        assert.equal(pingRes?.hidden, true);
+
+        let showRes = null;
+        msgListeners.forEach((fn) => fn({ type: 'MOODUSH_SHOW_STICK' }, {}, (r) => { showRes = r; }));
+        assert.equal(showRes?.ok, true);
+        assert.equal(rootHost.shadowRoot.querySelector('[data-testid="stick-panel"]').getAttribute('data-open'), 'true');
+    } finally {
+        ctrl?.dispose();
+        globalThis.MoodushStickUI = prevStick;
+        globalThis.MoodushScreenshot = prevShot;
+        dom.window.close();
+    }
+});

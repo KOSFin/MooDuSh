@@ -55,6 +55,14 @@
                     if (activeUI.mode === 'sidebar') openSidebar(activeUI.ui);
                 }
                 reply({ ok: canShow });
+            } else if (message?.type === 'SETTINGS_UPDATED') {
+                Promise.resolve(storage.get(key))
+                    .then((res) => restart(res?.[key] || {}))
+                    .then(
+                        () => reply({ ok: true }),
+                        () => reply({ ok: false }),
+                    );
+                return true;
             }
         }
         function dispose() {
@@ -121,6 +129,7 @@
             let ui,
                 observer,
                 timer,
+                captureClient = null,
                 running = false,
                 dirty = false;
             const questions = new Map(),
@@ -155,7 +164,9 @@
                     (e.altKey && e.code === 'KeyS' && !e.ctrlKey && !e.metaKey && !e.shiftKey);
                 if (matches) {
                     e.preventDefault();
-                    ui.setHidden(!ui.isHidden());
+                    const nextHidden = !ui.isHidden();
+                    ui.setHidden(nextHidden);
+                    if (!nextHidden && opts.displayMode === 'sidebar') openSidebar(ui);
                 }
             }
             async function apply({ questionId, answer }) {
@@ -190,18 +201,112 @@
                     message: result.undo ? 'Вставлено' : 'Проверьте поля и введите ответ вручную',
                 };
             }
+            function ensureMoodleCaptureClient() {
+                if (captureClient) {
+                    captureClient.connect();
+                    return captureClient;
+                }
+                const api = root.MoodushScreenshot;
+                if (
+                    !api ||
+                    typeof api.createCapturePortClient !== 'function' ||
+                    !chrome?.runtime ||
+                    typeof chrome.runtime.connect !== 'function'
+                ) {
+                    return null;
+                }
+                captureClient = api.createCapturePortClient({
+                    document: doc,
+                    window: win,
+                    chrome,
+                    platform: 'moodle',
+                    frameSyncId: 'moodle-top',
+                    rpcHandlers: {
+                        async PREPARE_LOCAL_TARGET(payload) {
+                            const ref = payload?.questionRef || {};
+                            const target =
+                                (ref.id ? questions.get(ref.id) : null) ||
+                                [...questions.values()].find(
+                                    (q) => ref.questionKey && q.question.questionKey === ref.questionKey,
+                                );
+                            if (!target?.node?.isConnected || typeof target.node.getBoundingClientRect !== 'function') {
+                                return { ok: false, reason: 'missing_target', message: 'Вопрос не найден на экране' };
+                            }
+                            const stickyTop =
+                                typeof api.measureStickyHeaderHeight === 'function'
+                                    ? api.measureStickyHeaderHeight(doc, win)
+                                    : 0;
+                            const vh = Math.max(200, Number(win.innerHeight) || 768);
+                            let r = target.node.getBoundingClientRect();
+                            if (r.top < stickyTop + 8 || r.bottom > vh - 12) {
+                                const topMargin = Math.max(stickyTop + 12, Math.min(96, Math.round(vh * 0.16)));
+                                const curY = Number(win.scrollY ?? win.pageYOffset ?? doc.documentElement?.scrollTop ?? 0) || 0;
+                                const nextY = Math.max(0, Math.round(curY + r.top - topMargin));
+                                try {
+                                    win.scrollTo({ top: nextY, behavior: 'instant' });
+                                } catch (_) {
+                                    try { win.scrollTo(0, nextY); } catch (__) {}
+                                }
+                                if (doc.scrollingElement) doc.scrollingElement.scrollTop = nextY;
+                                if (typeof api.waitCompositorCommit === 'function') {
+                                    await api.waitCompositorCommit(win);
+                                } else if (typeof api.waitTwoFrames === 'function') {
+                                    await api.waitTwoFrames(win);
+                                }
+                                r = target.node.getBoundingClientRect();
+                            }
+                            return {
+                                ok: true,
+                                rect: {
+                                    left: Number(r.left || 0),
+                                    top: Number(r.top || 0),
+                                    width: Math.max(0, Number(r.width || 0)),
+                                    height: Math.max(0, Number(r.height || 0)),
+                                },
+                                stickyTop,
+                                viewport: {
+                                    width: Math.max(1, Number(win.innerWidth) || 1280),
+                                    height: Math.max(1, Number(win.innerHeight) || 800),
+                                },
+                                dpr: Number(win.devicePixelRatio) > 0 ? Number(win.devicePixelRatio) : 1,
+                            };
+                        },
+                    },
+                });
+                return captureClient;
+            }
             async function onScreenshotQuestion(question) {
                 const id = question?.questionId ?? question?.id ?? question?.question?.id;
                 const target = questions.get(id);
                 const api = root.MoodushScreenshot;
                 if (
-                    opts.screenshotButtonEnabled &&
+                    opts.screenshotButtonEnabled === true &&
                     !signal.aborted &&
                     target?.node.isConnected &&
                     (!question.questionKey || question.questionKey === target.question.questionKey)
                 ) {
                     if (typeof api?.captureQuestionElement === 'function')
                         return api.captureQuestionElement(target.node);
+                    const portClient = ensureMoodleCaptureClient();
+                    if (portClient) {
+                        if (question?.isTrusted !== true) {
+                            return {
+                                ok: false,
+                                reason: 'untrusted_event',
+                                message: 'Скриншот доступен только по клику пользователя',
+                            };
+                        }
+                        return portClient.captureQuestionViaPort({
+                            isTrusted: true,
+                            target: {
+                                mode: 'local',
+                                questionRef: {
+                                    id,
+                                    questionKey: target.question.questionKey,
+                                },
+                            },
+                        });
+                    }
                     if (typeof api?.captureQuestionScreenshot === 'function')
                         return api.captureQuestionScreenshot({ targetElement: target.node });
                 }
@@ -213,10 +318,24 @@
                     const factory = deps.createUI || root.MoodushStickUI.createMoodushStickUI;
                     ui = factory({
                         document: doc,
+                        theme: raw?.ui?.theme || 'auto',
                         displayMode: opts.displayMode,
-                        inlineOnly: opts.displayMode === 'popover',
-                        screenshotButtonEnabled: opts.screenshotButtonEnabled,
+                        inlineOnly: false,
+                        screenshotButtonEnabled: opts.screenshotButtonEnabled === true,
                         onScreenshotQuestion,
+                        onScrollToQuestion: (qRaw, meta) => {
+                            const target = questions.get(meta?.questionId || qRaw?.id);
+                            if (!target?.node?.isConnected) return false;
+                            const r = target.node.getBoundingClientRect();
+                            const curY = Number(win.scrollY ?? win.pageYOffset ?? doc.documentElement?.scrollTop ?? 0) || 0;
+                            const nextY = Math.max(0, Math.round(curY + r.top - 96));
+                            try {
+                                win.scrollTo({ top: nextY, behavior: 'smooth' });
+                            } catch (_) {
+                                try { win.scrollTo(0, nextY); } catch (__) {}
+                            }
+                            return true;
+                        },
                         hotkeyHint: opts.hotkey,
                         onApplyAnswer: apply,
                         onUndo: ({ undoToken }) => {
@@ -227,6 +346,7 @@
                     });
                     activeUI = { ui, mode: opts.displayMode };
                     if (opts.displayMode === 'sidebar') openSidebar(ui);
+                    if (opts.screenshotButtonEnabled === true) ensureMoodleCaptureClient();
                     doc.addEventListener('keydown', onKey, true);
                 }
                 ui.setQuestions(
@@ -249,8 +369,13 @@
                     }),
                 );
                 ui.setState(hits.size ? 'ready' : 'empty');
-                if (opts.displayMode === 'popover')
-                    for (const q of questions.values()) ui.mountInlineTrigger(q.node, q.ref);
+                for (const q of questions.values()) {
+                    const anchor =
+                        q.node.querySelector('.qtext') ||
+                        q.node.querySelector('.formulation') ||
+                        q.node;
+                    ui.mountInlineTrigger(anchor, q.ref);
+                }
             }
             async function refresh(parsed) {
                 check();
@@ -398,6 +523,8 @@
                     clearTimeout(timer);
                     observer.disconnect();
                     client.dispose();
+                    captureClient?.disconnect();
+                    captureClient = null;
                     if (activeUI?.ui === ui) activeUI = undefined;
                     ui?.destroy();
                     undos.clear();

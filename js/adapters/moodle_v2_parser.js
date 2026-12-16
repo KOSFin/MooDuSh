@@ -228,9 +228,9 @@
         !/[\0]|(?:sesskey|user_?id|password|cookie|token|signature)\s*[:=]|[\w.+-]+@[\w.-]+\.[a-z]+/iu.test(
             s,
         );
-    // Capitalized academic terms are common in prompts and fixed options.
-    const validInput = (s) =>
-        valid(s) && !/(?:^|\s)\p{Lu}\p{Ll}+\s+\p{Lu}\p{Ll}+\s+\p{Lu}\p{Ll}+(?:\s|$)/u.test(s);
+    // Keep PII/secret/email/token/password filtering via valid(s) without rejecting legitimate
+    // 3-word capitalized academic answers ("Лев Николаевич Толстой", "Central Processing Unit").
+    const validInput = (s) => valid(s);
     function ensure(ok) {
         if (!ok) throw new Error('Unsupported or ambiguous Moodle controls');
     }
@@ -838,7 +838,9 @@
         if (!live() || matchPage(q.node.ownerDocument.URL, q.node.ownerDocument) !== 'attempt')
             return fail('unavailable');
         if (['ordering', 'ddwtos'].includes(q.question.qtype)) return fail('manual_only');
-        if (!same(q.initial, snapshot(q)) || q.fields.some((f) => valueOf(f) !== null))
+        const isFieldPopulated = (f) =>
+            !f.options.size ? String(f.el.value || '').trim() !== '' : valueOf(f) !== null;
+        if (!same(q.initial, snapshot(q)) || q.fields.some(isFieldPopulated))
             return fail('manual_input');
         let target;
         try {

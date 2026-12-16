@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const {JSDOM} = require('jsdom');
 test('manifest loads Shadow UI before both LMS adapters without broader host permissions', () => {
  const m = require('../manifest.json');
- for (const adapter of ['js/openedu_content.js','js/content_logic.js']) {
+ for (const adapter of ['js/openedu_content.js','js/adapters/moodle_v2_content.js']) {
  const scripts = m.content_scripts.find(cs => cs.js.includes(adapter)).js;
  assert.ok(scripts.indexOf('js/ui/moodush_stick_ui.js') < scripts.indexOf(adapter));
  }

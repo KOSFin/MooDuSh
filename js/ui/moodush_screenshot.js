@@ -345,6 +345,7 @@
         const platform = opts.platform === 'moodle' ? 'moodle' : 'openedu';
         const frameSyncId = String(opts.frameSyncId || '');
         const rpcHandlers = opts.rpcHandlers && typeof opts.rpcHandlers === 'object' ? opts.rpcHandlers : {};
+        const runtimeChrome = opts.chrome || (typeof chrome !== 'undefined' ? chrome : null);
 
         let port = null;
         let activeRestoreFn = null;
@@ -428,11 +429,11 @@
 
         function connect() {
             if (port) return port;
-            if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.connect !== 'function') {
+            if (!runtimeChrome || !runtimeChrome.runtime || typeof runtimeChrome.runtime.connect !== 'function') {
                 return null;
             }
             try {
-                const nextPort = chrome.runtime.connect({ name: CAPTURE_PORT_NAME });
+                const nextPort = runtimeChrome.runtime.connect({ name: CAPTURE_PORT_NAME });
                 port = nextPort;
                 if (nextPort.onMessage && typeof nextPort.onMessage.addListener === 'function') {
                     nextPort.onMessage.addListener(handleIncomingPortMessage);
