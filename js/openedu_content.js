@@ -797,13 +797,15 @@
                     const childStatsEntry = lastMergedStatsByQuestion && lastMergedStatsByQuestion[question.questionKey]
                         ? lastMergedStatsByQuestion[question.questionKey]
                         : null;
-                    if (childStatsEntry) {
-                        const childPresentation = getQuestionPresentationState(childStatsEntry);
-                        const childLivePlan = inspectQuestionVerifiedPlan(question, childPresentation, childStatsEntry);
-                        if (childLivePlan.isLocked || childLivePlan.alreadyMatchesVerified || childLivePlan.verifiedTargetsFingerprint !== expectedTargetFp) {
-                            replyToApplySource(false, { skipped: true, reason: 'plan_changed', applied: 0, total: Math.max(1, answers.length) });
-                            return;
-                        }
+                    if (!childStatsEntry) {
+                        replyToApplySource(false, { skipped: true, reason: 'plan_changed', applied: 0, total: Math.max(1, answers.length) });
+                        return;
+                    }
+                    const childPresentation = getQuestionPresentationState(childStatsEntry);
+                    const childLivePlan = inspectQuestionVerifiedPlan(question, childPresentation, childStatsEntry);
+                    if (!childLivePlan.hasVerified || childLivePlan.isLocked || childLivePlan.alreadyMatchesVerified || !childLivePlan.verifiedTargetsFingerprint || childLivePlan.verifiedTargetsFingerprint !== expectedTargetFp) {
+                        replyToApplySource(false, { skipped: true, reason: 'plan_changed', applied: 0, total: Math.max(1, answers.length) });
+                        return;
                     }
                     const payloadFp = buildVerifiedTargetsFingerprint(answers);
                     if (payloadFp && payloadFp !== expectedTargetFp) {
@@ -11747,6 +11749,16 @@
     function captureQuestionDomSnapshot(question) {
         const block = locateQuestionBlock(question);
         if (!(block instanceof HTMLElement) || !block.isConnected) {
+            return null;
+        }
+        // Complex widgets whose complete DOM/component state (range inputs, row order, Vue internal state)
+        // cannot be faithfully restored by a DOM snapshot must NOT mint an undoToken!
+        const isUnsupportedUndoWidget = question?.rawType === 'video_errors_app'
+            || question?.rawType === 'drag_matching_table'
+            || (Array.isArray(question?.options) && question.options.some((o) => o && (o.inputType === 'video-errors' || o.inputType === 'drag-table' || o.inputType === 'drag-order')))
+            || Boolean(getDragMatchingTableData(block))
+            || Boolean(typeof getVideoErrorsAppData === 'function' && getVideoErrorsAppData(block));
+        if (isUnsupportedUndoWidget) {
             return null;
         }
         const matchingState = readMatchingTableSemanticState(block);

@@ -107,6 +107,7 @@ function loadOpeneduHarness(bodyHtml, options = {}) {
                     getFrameSyncId: () => frameSyncId,
                     setCrossFrameApplyTimeoutMs: (ms) => { crossFrameApplyTimeoutMs = ms; },
                     getPendingCrossFrameApplyCount: () => pendingCrossFrameApplies.size,
+                    setLastMergedStatsByQuestion: (st) => { lastMergedStatsByQuestion = st; },
                     setApplyAnswersOverride: (fn) => { applyAnswersToQuestion = fn; },
                     setRequestApplyOverride: (fn) => { requestApplyAnswers = fn; }
                 };`
@@ -1381,8 +1382,9 @@ test('P1 #1: Cross-frame requestApplyAnswers / onApplyAll uses request/response 
         assert.equal(rejectedOk, false, 'rejected apply in child frame must resolve false');
         assert.equal(parent.api.getPendingCrossFrameApplyCount(), 0);
 
-        // 4. Real child frame applies cleanly -> replies ok:true, DOM radio checked, onApplyAll shows ✓ Применено 1 из 1
+        // 4. Real child frame applies cleanly -> replies ok:true, DOM radio checked, onApplyAll shows ✓ Вставлено 1
         child.api.setApplyAnswersOverride(origChildApply);
+        child.api.setLastMergedStatsByQuestion(missingStats);
         parent.api.renderShadowStick(missingStats, [realIframeQ]);
         sr.querySelector('[data-testid="apply-all-btn"]').click();
         await new Promise((r) => setTimeout(r, 80));

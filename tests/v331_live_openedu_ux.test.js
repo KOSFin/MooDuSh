@@ -136,6 +136,7 @@ function mountOpenEduHarness(html, options = {}) {
              executeUndoRecord,
              setIframeQuestionsCache: (qs) => { iframeQuestionsCache = qs; },
              setLastMergedStatsByQuestion: (st) => { lastMergedStatsByQuestion = st; },
+             resetConnectionState,
              getTopFrameLocalQuestions: () => topFrameLocalQuestions,
              getTopFrameLocalStats: () => topFrameLocalStats
          };`
@@ -1900,4 +1901,233 @@ test('Round 3 P2-5: Shadow CSS sets :host([data-moodush-inline-host]) margin-inl
     const pStart = previewText.indexOf(jsStartMarker) + jsStartMarker.length;
     const pEnd = previewText.indexOf(jsEndMarker, pStart);
     assert.equal(jsBuf.equals(Buffer.from(previewText.slice(pStart, pEnd), 'utf8')), true, 'js/ui/moodush_stick_ui.js === docs/stick-ui-preview.html byte-for-byte');
+});
+
+// =============================================================================
+// Round 4 Micro-Fix Regression Tests (2 P1 in js/openedu_content.js)
+// =============================================================================
+
+test('Round 4 P1-1: VideoErrorsApp and DragMatchingTable never mint an unreliable undoToken on single, group, or iframe apply (no false Undo button in UI)', async () => {
+    const videoHtml = `
+        <div class="problems-wrapper" data-problem-id="block-v1:urfu+SoftSkills+fall_2026+type@problem+block@f1464295">
+            <div class="problem">
+                <div data-type="VideoErrorsApp" class="adv-app">
+                    <div class="video-errors-source-video">
+                        <video></video>
+                        <p>Посмотрите видеофрагмент выступления и найдите допущенные коммуникативные ошибки.</p>
+                    </div>
+                    <div class="video-errors-find-block">
+                        <div class="video-error">
+                            <div class="video-error-inputs">
+                                <div class="time-error">
+                                    <input type="range" min="0" max="120" value="17" class="error-time-input">
+                                </div>
+                                <div class="type-error">
+                                    <select class="err-cat">
+                                        <option value="">Выберите тип ошибки</option>
+                                        <option value="err_eye" selected>Отсутствие зрительного контакта</option>
+                                        <option value="err_tone">Монотонный тон</option>
+                                    </select>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="video-error">
+                            <div class="video-error-inputs">
+                                <div class="time-error">
+                                    <input type="range" min="0" max="120" value="0" class="error-time-input">
+                                </div>
+                                <div class="type-error">
+                                    <select class="err-cat">
+                                        <option value="" selected>Выберите тип ошибки</option>
+                                        <option value="err_eye">Отсутствие зрительного контакта</option>
+                                        <option value="err_tone">Монотонный тон</option>
+                                    </select>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div class="capa_inputtype textline">
+                    <input type="text" id="input_f1464295_2_1" name="input_f1464295_2_1" value="">
+                </div>
+            </div>
+        </div>
+        <div class="problems-wrapper" data-problem-id="p-drag-r4">
+            <div class="problem">
+                <p>Перетащите карточки в правильный порядок</p>
+                <div class="drag-matching-table">
+                    <table class="drag-table"><tr><td class="cell" id="dc1">Позиция 1</td></tr></table>
+                    <div class="dragAnswer" id="da1">Карточка 1</div>
+                    <textarea name="drag_in"></textarea>
+                </div>
+            </div>
+        </div>`;
+
+    const verifiedJson = JSON.stringify([{ time: 5, type: 'err_tone' }, { time: 8, type: 'err_eye' }]);
+
+    // 1. Local single-click on VideoErrorsApp applies answer but mints NO undoToken and hides Undo button!
+    const h = mountOpenEduHarness(videoHtml);
+    try {
+        const qs = h.api.parseQuestions();
+        const qVid = qs.find((q) => q.rawType === 'video_errors_app');
+        const qDrag = qs.find((q) => String(q.prompt || '').includes('Перетащите'));
+        assert.ok(qVid && qDrag);
+
+        assert.equal(h.api.captureQuestionDomSnapshot(qVid), null, 'VideoErrorsApp must NOT capture incomplete DOM snapshot');
+        assert.equal(h.api.captureQuestionDomSnapshot(qDrag), null, 'DragMatchingTable must NOT capture incomplete DOM snapshot');
+
+        const stats = {
+            [qVid.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: 'v_vid_1', answerText: verifiedJson, count: 6 }]
+            }
+        };
+        h.api.renderShadowStick(stats, [qVid]);
+        const ui = h.api.ensureShadowStickUI();
+        ui.openPanel();
+        const sr = ui.getShadowRoot();
+        const card = sr.querySelector(`[data-question-id="${qVid.questionKey}"]`);
+        card.querySelector('[data-testid="apply-answer-btn"]').click();
+        await new Promise((r) => setTimeout(r, 80));
+
+        assert.equal(h.w.document.getElementById('input_f1464295_2_1').value, verifiedJson, 'manual click applied VideoErrorsApp answer');
+        const cardUndo = card.querySelector('[data-testid="undo-question-btn"]');
+        assert.ok(!cardUndo || cardUndo.style.display === 'none', 'NO false card Undo button shown for VideoErrorsApp');
+        const footerUndo = sr.querySelector('[data-testid="footer-undo-btn"]');
+        assert.ok(!footerUndo || footerUndo.style.display === 'none', 'NO false footer Undo button shown for VideoErrorsApp');
+    } finally {
+        h.close();
+    }
+
+    // 2. Iframe single-click on VideoErrorsApp also returns empty frameUndoToken!
+    const child = mountOpenEduHarness(videoHtml, { isChildFrame: true });
+    try {
+        const childQs = child.api.parseQuestions();
+        const qVid = childQs.find((q) => q.rawType === 'video_errors_app');
+        child.api.setIframeQuestionsCache(childQs);
+        const replies = [];
+        const fakeParent = { postMessage(data) { replies.push(data); } };
+        child.w.dispatchEvent(new child.w.MessageEvent('message', {
+            data: {
+                type: 'PARAMEXT_APPLY_ANSWERS',
+                requestId: 'vid-iframe-single-1',
+                frameId: child.api.getFrameSyncId(),
+                question: { questionKey: qVid.questionKey, domId: qVid.domId },
+                answers: [{ answerKey: 'v_vid_1', answerText: verifiedJson }],
+                mode: 'set-all',
+                isBulkApply: false
+            },
+            source: fakeParent
+        }));
+        await new Promise((r) => setTimeout(r, 80));
+        const reply = replies.find((r) => r.requestId === 'vid-iframe-single-1');
+        assert.ok(reply, 'child replied to iframe single VideoErrorsApp apply');
+        assert.equal(reply.ok, true);
+        assert.equal(reply.frameUndoToken, '', 'iframe VideoErrorsApp returns empty frameUndoToken');
+    } finally {
+        child.close();
+    }
+});
+
+test('Round 4 P1-2: child iframe rejects PARAMEXT_APPLY_ANSWERS fail-closed with plan_changed when expectedTargetFingerprint is sent after child stats clear or resetConnectionState (using full parent payload with inputId/inputName)', async () => {
+    const childHtml = `
+        <div class="problems-wrapper" data-problem-id="p-iframe-r4">
+            <div class="problem">
+                <fieldset>
+                    <legend>Вопрос 20 из iframe для fail-closed проверки</legend>
+                    <label><input type="radio" name="ifr_20" id="r20_0" value="a"> Первый вариант 20</label>
+                    <label><input type="radio" name="ifr_20" id="r20_1" value="b" checked> Второй вариант 20</label>
+                </fieldset>
+            </div>
+        </div>`;
+
+    const parent = mountOpenEduHarness('<iframe id="ifr-r4"></iframe>');
+    const child = mountOpenEduHarness(childHtml, { isChildFrame: true });
+    try {
+        const ifr = parent.w.document.getElementById('ifr-r4');
+        const childReplies = [];
+        const parentProxy = {
+            postMessage(data) {
+                if (data?.type === 'paramext-openedu-apply-result') childReplies.push(data);
+                parent.w.dispatchEvent(new parent.w.MessageEvent('message', { data, source: childProxy }));
+            }
+        };
+        const childProxy = {
+            postMessage(data) {
+                child.w.dispatchEvent(new child.w.MessageEvent('message', { data, source: parentProxy }));
+            }
+        };
+        Object.defineProperty(ifr, 'contentWindow', { value: childProxy, configurable: true });
+        child.w.__PARAMEXT_TOP_PROXY = parentProxy;
+
+        const childQs = child.api.parseQuestions();
+        assert.equal(childQs.length, 1);
+        const q20 = childQs[0];
+        child.api.setIframeQuestionsCache(childQs);
+        const childStatsA = {
+            [q20.questionKey]: {
+                matchSource: 'exact',
+                verifiedAnswers: [{ answerKey: q20.options[0].answerKey, answerText: 'Первый вариант 20', count: 5 }]
+            }
+        };
+        child.api.setLastMergedStatsByQuestion(childStatsA);
+        child.api.syncIframeStateToTop(childStatsA, childQs, { online: true, text: 'OK' });
+
+        const ui = parent.api.ensureShadowStickUI();
+        ui.openPanel();
+        const sr = ui.getShadowRoot();
+        const qModel = ui.getQuestions()[0];
+        const expectedFp = qModel.verifiedTargetsFingerprint;
+        const expectedSig = qModel.stateSignature;
+        assert.ok(expectedFp.startsWith('r20_0::'), `canonical fingerprint includes inputId: ${expectedFp}`);
+
+        // Open Replace All confirm on parent while parent still holds snapshot A
+        sr.querySelector('[data-testid="apply-all-btn"]').click();
+        assert.equal(sr.querySelector('[data-testid="replace-confirm-bar"]').getAttribute('data-open'), 'true');
+
+        // Subcase A: Clear child stats ONLY (empty {}) and send FULL parent payload (including inputId & inputName!)
+        child.api.setLastMergedStatsByQuestion({});
+        childProxy.postMessage({
+            type: 'PARAMEXT_APPLY_ANSWERS',
+            requestId: 'r4-empty-stats-1',
+            frameId: child.api.getFrameSyncId(),
+            question: { questionKey: q20.questionKey, domId: q20.domId },
+            answers: [{
+                answerKey: q20.options[0].answerKey,
+                answerText: 'Первый вариант 20',
+                inputId: 'r20_0',
+                inputName: 'ifr_20'
+            }],
+            mode: 'set-all',
+            isBulkApply: true,
+            requireStateSignature: true,
+            expectedStateSignature: expectedSig,
+            expectedTargetFingerprint: expectedFp
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        const replyA = childReplies.find((r) => r.requestId === 'r4-empty-stats-1');
+        assert.ok(replyA, 'child replied to empty-stats RPC');
+        assert.equal(replyA.ok, false);
+        assert.equal(replyA.skipped, true);
+        assert.equal(replyA.reason, 'plan_changed');
+        assert.equal(child.w.document.getElementById('r20_1').checked, true, 'manual B preserved when child stats cleared');
+        assert.equal(child.w.document.getElementById('r20_0').checked, false, 'stale A NOT written');
+
+        // Subcase B: Call real resetConnectionState in child (clears iframeQuestionsCache + lastMergedStatsByQuestion)
+        // and click parent's real confirm-replace-btn!
+        child.api.resetConnectionState('backend-settings-changed');
+        sr.querySelector('[data-testid="confirm-replace-btn"]').click();
+        await new Promise((r) => setTimeout(r, 60));
+
+        const confirmReply = childReplies[childReplies.length - 1];
+        assert.ok(confirmReply, 'child replied to real parent confirm after resetConnectionState');
+        assert.equal(confirmReply.ok, false);
+        assert.equal(confirmReply.skipped, true);
+        assert.equal(confirmReply.reason, 'plan_changed');
+        assert.equal(child.w.document.getElementById('r20_1').checked, true, 'manual B preserved after resetConnectionState');
+        assert.equal(child.w.document.getElementById('r20_0').checked, false, 'stale A NOT written after resetConnectionState');
+    } finally {
+        parent.close();
+        child.close();
+    }
 });
