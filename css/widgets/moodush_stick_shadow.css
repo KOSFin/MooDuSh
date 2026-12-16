@@ -172,8 +172,8 @@ a:focus-visible {
         transition-duration: 0.01ms !important;
     }
 }
-/* Guaranteed screenshot capture suppression (declared after :host { all: initial !important }) */
-:host([data-moodush-capturing="true"]) {
+/* Guaranteed screenshot capture suppression for fixed root host (zero page layout shift) */
+:host([data-moodush-host="root"][data-moodush-capturing="true"]) {
     display: none !important;
     visibility: hidden !important;
     opacity: 0 !important;
@@ -299,10 +299,15 @@ a:focus-visible {
     display: none;
 }
 
-/* Screenshot capture suppression (beats :host([data-moodush-inline-host]) in Chromium Shadow DOM) */
-:host([data-moodush-capturing="true"]),
+/* Zero-layout-shift screenshot suppression for inline triggers (preserves exact box flow, hides painting only) */
 :host([data-moodush-inline-host][data-moodush-capturing="true"]) {
-    display: none !important;
+    display: inline-flex !important;
+    visibility: hidden !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+}
+
+:host([data-moodush-inline-host][data-moodush-capturing="true"]) .ms-inline-trigger {
     visibility: hidden !important;
     opacity: 0 !important;
     pointer-events: none !important;

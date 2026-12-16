@@ -344,100 +344,124 @@ async function handleTrustedCaptureRequest(initiatorEntry, msg) {
     const targetMode = String(target.mode || 'local');
     const questionRef = target.questionRef && typeof target.questionRef === 'object' ? target.questionRef : {};
     const isGroupedBlanks = target.isGroupedBlanks === true;
+    const isLocalTop = initiatorEntry.frameId === 0 && targetMode === 'local';
+
+    let childEntry = null;
+    const targetFrameSyncId = String(target.targetFrameSyncId || initiatorEntry.frameSyncId || '').trim();
+    if (!isLocalTop) {
+        childEntry = initiatorEntry.frameId !== 0
+            ? initiatorEntry
+            : (tabPorts.find((e) => e.frameId !== 0 && targetFrameSyncId && e.frameSyncId === targetFrameSyncId)
+                || tabPorts.find((e) => e.frameId !== 0 && Number.isInteger(target.targetBrowserFrameId) && e.frameId === target.targetBrowserFrameId)
+                || null);
+        if (!childEntry || !topEntry) {
+            return { ok: false, reason: 'frame_not_connected', message: 'Не удалось найти фрейм вопроса' };
+        }
+    }
 
     let cssRect = null;
     let viewport = null;
     let dpr = 1;
     let clipBounds = null;
-
-    if (initiatorEntry.frameId === 0 && targetMode === 'local') {
-        // Local question in top frame
-        const prep = await callCaptureFrameRpc(initiatorEntry, 'PREPARE_LOCAL_TARGET', {
-            questionRef,
-            isGroupedBlanks
-        });
-        if (!prep || prep.ok !== true || !prep.rect) {
-            return { ok: false, reason: prep?.reason || 'missing_target', message: prep?.message || 'Вопрос не найден на экране' };
-        }
-        cssRect = prep.rect;
-        viewport = prep.viewport;
-        dpr = Number(prep.dpr) > 0 ? Number(prep.dpr) : 1;
-        const stickyTop = Math.max(0, Number(prep.stickyTop || 0));
-        clipBounds = {
-            left: 0,
-            top: stickyTop,
-            right: Number(viewport?.width || 1280),
-            bottom: Number(viewport?.height || 800)
-        };
-    } else {
-        // Cross-frame question (either initiated from top sidebar targeting child_frame, or initiated from child popover)
-        const targetFrameSyncId = String(target.targetFrameSyncId || initiatorEntry.frameSyncId || '').trim();
-        const childEntry = initiatorEntry.frameId !== 0
-            ? initiatorEntry
-            : (tabPorts.find((e) => e.frameId !== 0 && targetFrameSyncId && e.frameSyncId === targetFrameSyncId)
-                || tabPorts.find((e) => e.frameId !== 0 && Number.isInteger(target.targetBrowserFrameId) && e.frameId === target.targetBrowserFrameId)
-                || null);
-
-        if (!childEntry || !topEntry) {
-            return { ok: false, reason: 'frame_not_connected', message: 'Не удалось найти фрейм вопроса' };
-        }
-
-        // Step A1: Measure & instant-scroll inside child frame (if child itself scrolls)
-        const childPrep = await callCaptureFrameRpc(childEntry, 'PREPARE_CHILD_TARGET', {
-            questionRef,
-            isGroupedBlanks
-        });
-        if (!childPrep || childPrep.ok !== true || !childPrep.rect) {
-            return { ok: false, reason: childPrep?.reason || 'missing_target', message: childPrep?.message || 'Вопрос не найден на экране' };
-        }
-
-        // Step A2: Instant-scroll top frame so child target is visible below sticky header, wait 2x rAF, re-measure iframeRect
-        const topAlign = await callCaptureFrameRpc(topEntry, 'ALIGN_IFRAME_TARGET', {
-            targetFrameSyncId: childEntry.frameSyncId || targetFrameSyncId,
-            childRect: childPrep.rect
-        });
-        if (!topAlign || topAlign.ok !== true || !topAlign.iframeRect) {
-            return { ok: false, reason: topAlign?.reason || 'iframe_not_found', message: 'Не удалось найти фрейм вопроса' };
-        }
-
-        // Step A3: Re-measure child target after top scroll settled (instant scroll + 2x rAF)
-        const childFinal = await callCaptureFrameRpc(childEntry, 'REMEASURE_CHILD_TARGET', {
-            questionRef,
-            isGroupedBlanks
-        });
-        const finalChildRect = (childFinal && childFinal.ok === true && childFinal.rect) ? childFinal.rect : childPrep.rect;
-        const iframeRect = topAlign.iframeRect;
-        viewport = topAlign.viewport;
-        dpr = Number(topAlign.dpr) > 0 ? Number(topAlign.dpr) : 1;
-        const stickyTop = Math.max(0, Number(topAlign.stickyTop || 0));
-
-        cssRect = {
-            left: Number(iframeRect.left || 0) + Number(finalChildRect.left || 0),
-            top: Number(iframeRect.top || 0) + Number(finalChildRect.top || 0),
-            width: Math.max(0, Number(finalChildRect.width || 0)),
-            height: Math.max(0, Number(finalChildRect.height || 0))
-        };
-        clipBounds = {
-            left: Math.max(0, Number(iframeRect.left || 0)),
-            top: Math.max(stickyTop, Number(iframeRect.top || 0)),
-            right: Math.min(Number(viewport?.width || 1280), Number(iframeRect.left || 0) + Math.max(0, Number(iframeRect.width || 0))),
-            bottom: Math.min(Number(viewport?.height || 800), Number(iframeRect.top || 0) + Math.max(0, Number(iframeRect.height || 0)))
-        };
-    }
-
-    // Pre-check visible intersection (>= 16x16 CSS px) BEFORE hiding UI or capturing!
-    const preCheck = computeWorkerCropRect(cssRect, viewport, dpr, null, clipBounds, CAPTURE_DEFAULT_PADDING_PX);
-    if (!preCheck.ok) {
-        return { ok: false, reason: 'not_visible', message: 'Вопрос вне видимой области' };
-    }
-
-    // Hide MooDuSh UI across ALL connected frames in this tab, capture, and ALWAYS restore in finally!
-    const livePorts = Array.from(capturePortsByTab.get(tabId) || []).filter((e) => !e.disconnected);
     let captureRes = null;
+
+    // 3. Hide MooDuSh UI across ALL connected frames FIRST, verify EVERY ACK,
+    //    then align & measure strictly on the hidden stable layout, then capture,
+    //    and ALWAYS restore UI in finally!
+    const livePorts = Array.from(capturePortsByTab.get(tabId) || []).filter((e) => !e.disconnected);
+    if (!livePorts.length) {
+        return { ok: false, reason: 'no_connected_frames', message: 'Не удалось скрыть интерфейс перед снимком' };
+    }
     try {
-        await Promise.allSettled(
-            livePorts.map((entry) => callCaptureFrameRpc(entry, 'HIDE_UI', { failsafeMs: CAPTURE_HIDE_FAILSAFE_MS }, 1500))
+        const hideResults = await Promise.all(
+            livePorts.map(async (entry) => {
+                const res = await callCaptureFrameRpc(entry, 'HIDE_UI', { failsafeMs: CAPTURE_HIDE_FAILSAFE_MS }, 1800);
+                return { entry, res };
+            })
         );
+        const failedHide = hideResults.find((item) => !item.res || item.res.ok !== true);
+        if (failedHide) {
+            return {
+                ok: false,
+                reason: String(failedHide.res?.reason || 'hide_ui_failed'),
+                message: 'Не удалось скрыть интерфейс перед снимком'
+            };
+        }
+
+        if (isLocalTop) {
+            const prep = await callCaptureFrameRpc(initiatorEntry, 'PREPARE_LOCAL_TARGET', {
+                questionRef,
+                isGroupedBlanks
+            });
+            if (!prep || prep.ok !== true || !prep.rect) {
+                return { ok: false, reason: prep?.reason || 'missing_target', message: prep?.message || 'Вопрос не найден на экране' };
+            }
+            cssRect = prep.rect;
+            viewport = prep.viewport;
+            dpr = Number(prep.dpr) > 0 ? Number(prep.dpr) : 1;
+            const stickyTop = Math.max(0, Number(prep.stickyTop || 0));
+            clipBounds = {
+                left: 0,
+                top: stickyTop,
+                right: Number(viewport?.width || 1280),
+                bottom: Number(viewport?.height || 800)
+            };
+        } else {
+            // Step A1: Measure & instant-scroll inside child frame on the hidden layout
+            const childPrep = await callCaptureFrameRpc(childEntry, 'PREPARE_CHILD_TARGET', {
+                questionRef,
+                isGroupedBlanks
+            });
+            if (!childPrep || childPrep.ok !== true || !childPrep.rect) {
+                return { ok: false, reason: childPrep?.reason || 'missing_target', message: childPrep?.message || 'Вопрос не найден на экране' };
+            }
+
+            // Step A2: Instant-scroll top frame so child target sits below sticky header, wait compositor commit, re-measure iframeRect
+            const topAlign = await callCaptureFrameRpc(topEntry, 'ALIGN_IFRAME_TARGET', {
+                targetFrameSyncId: childEntry.frameSyncId || targetFrameSyncId,
+                childRect: childPrep.rect
+            });
+            if (!topAlign || topAlign.ok !== true || !topAlign.iframeRect) {
+                return { ok: false, reason: topAlign?.reason || 'iframe_not_found', message: 'Не удалось найти фрейм вопроса' };
+            }
+
+            // Step A3: Strictly re-measure child target after top scroll settled (NEVER fall back to stale childPrep.rect!)
+            const childFinal = await callCaptureFrameRpc(childEntry, 'REMEASURE_CHILD_TARGET', {
+                questionRef,
+                isGroupedBlanks
+            });
+            if (!childFinal || childFinal.ok !== true || !childFinal.rect) {
+                return {
+                    ok: false,
+                    reason: String(childFinal?.reason || 'remeasure_failed'),
+                    message: 'Вопрос не найден на экране'
+                };
+            }
+            const finalChildRect = childFinal.rect;
+            const iframeRect = topAlign.iframeRect;
+            viewport = topAlign.viewport;
+            dpr = Number(topAlign.dpr) > 0 ? Number(topAlign.dpr) : 1;
+            const stickyTop = Math.max(0, Number(topAlign.stickyTop || 0));
+
+            cssRect = {
+                left: Number(iframeRect.left || 0) + Number(finalChildRect.left || 0),
+                top: Number(iframeRect.top || 0) + Number(finalChildRect.top || 0),
+                width: Math.max(0, Number(finalChildRect.width || 0)),
+                height: Math.max(0, Number(finalChildRect.height || 0))
+            };
+            clipBounds = {
+                left: Math.max(0, Number(iframeRect.left || 0)),
+                top: Math.max(stickyTop, Number(iframeRect.top || 0)),
+                right: Math.min(Number(viewport?.width || 1280), Number(iframeRect.left || 0) + Math.max(0, Number(iframeRect.width || 0))),
+                bottom: Math.min(Number(viewport?.height || 800), Number(iframeRect.top || 0) + Math.max(0, Number(iframeRect.height || 0)))
+            };
+        }
+
+        // Verify visible intersection (>= 16x16 CSS px) on the final hidden-layout coordinates
+        const preCheck = computeWorkerCropRect(cssRect, viewport, dpr, null, clipBounds, CAPTURE_DEFAULT_PADDING_PX);
+        if (!preCheck.ok) {
+            return { ok: false, reason: 'not_visible', message: 'Вопрос вне видимой области' };
+        }
 
         // Re-verify tab is still active & belongs to same window right before captureVisibleTab
         const tabBeforeShot = await getTabById(tabId);

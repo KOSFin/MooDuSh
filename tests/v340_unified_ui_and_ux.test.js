@@ -178,11 +178,15 @@ test('v3.4.0 #1: DESIGN.md exists, manifest stays v3.3.1 without extra permissio
     assert.ok(openeduScriptEntry, 'OpenEdu content script entry exists');
     assert.ok(openeduScriptEntry.js.includes('js/ui/moodush_screenshot.js'), 'moodush_screenshot.js registered for OpenEdu');
 
-    // Strict Buffer.equals parity (no trim, including final LF!) + capturing attribute CSS rule
+    // Strict Buffer.equals parity (no trim, including final LF!) + zero-shift capturing CSS rules
     const cssBuf = fs.readFileSync(path.join(REPO, 'css/widgets/moodush_stick_shadow.css'));
     const cssText = cssBuf.toString('utf8');
-    assert.match(cssText, /:host\(\[data-moodush-capturing="true"\]\)[\s\S]*display:\s*none\s*!important/i);
-    assert.match(cssText, /:host\(\[data-moodush-inline-host\]\[data-moodush-capturing="true"\]\)[\s\S]*display:\s*none\s*!important/i);
+    assert.match(cssText, /:host\(\[data-moodush-host="root"\]\[data-moodush-capturing="true"\]\)[\s\S]*display:\s*none\s*!important/i);
+    const inlineBlockMatch = cssText.match(/:host\(\[data-moodush-inline-host\]\[data-moodush-capturing="true"\]\)\s*\{([^}]*)\}/i);
+    assert.ok(inlineBlockMatch, 'inline capturing CSS block exists');
+    assert.match(inlineBlockMatch[1], /visibility:\s*hidden\s*!important/i);
+    assert.match(inlineBlockMatch[1], /opacity:\s*0\s*!important/i);
+    assert.doesNotMatch(inlineBlockMatch[1], /display:\s*none/i, 'inline capturing rule MUST NOT use display:none (zero layout shift!)');
     const jsBuf = fs.readFileSync(path.join(REPO, 'js/ui/moodush_stick_ui.js'));
     const embeddedCssBuf = Buffer.from(MoodushStickUI.DEFAULT_SHADOW_CSS, 'utf8');
     assert.equal(cssBuf.equals(embeddedCssBuf), true, 'css/widgets/moodush_stick_shadow.css === DEFAULT_SHADOW_CSS byte-for-byte');
@@ -1174,10 +1178,115 @@ test('v3.4.0 #7c: background_worker.js moodush.capture.v1 enforces sender/active
     assert.ok(okRes.croppedDataUrl.startsWith('data:image/png;base64,'));
     assert.notEqual(okRes.croppedDataUrl, 'data:image/png;base64,FULL_TAB_SECRET_PNG', 'full-tab PNG never leaves Service Worker');
     assert.equal(okRes.dataUrl, undefined, 'raw full dataUrl not exposed');
+    const firstHideIdx = rpcEvents.findIndex((e) => e.action === 'HIDE_UI');
+    const firstPrepIdx = rpcEvents.findIndex((e) => e.action === 'PREPARE_LOCAL_TARGET');
+    assert.ok(firstHideIdx >= 0 && firstPrepIdx > firstHideIdx, 'HIDE_UI strictly precedes target measurement (P1-3)');
     assert.ok(rpcEvents.some((e) => e.frame === 'top' && e.action === 'HIDE_UI'), 'top frame hidden');
     assert.ok(rpcEvents.some((e) => e.frame === 'child' && e.action === 'HIDE_UI'), 'child frame hidden');
     assert.ok(rpcEvents.some((e) => e.frame === 'top' && e.action === 'RESTORE_UI'), 'top frame restored');
     assert.ok(rpcEvents.some((e) => e.frame === 'child' && e.action === 'RESTORE_UI'), 'child frame restored');
+
+    // 7. P1-2: Failed HIDE_UI ACK aborts captureVisibleTab & still restores ALL frames!
+    let failChildHide = true;
+    const prevChildPost = childPort.postMessage.bind(childPort);
+    childPort.postMessage = (m) => {
+        if (failChildHide && m.type === 'CAPTURE_RPC' && m.action === 'HIDE_UI') {
+            origChildPost(m);
+            rpcEvents.push({ frame: 'child', action: 'HIDE_UI_FAIL' });
+            childPort.sendFromFrame({ type: 'CAPTURE_RPC_REPLY', callId: m.callId, result: { ok: false, reason: 'hide_timeout' } });
+            return;
+        }
+        prevChildPost(m);
+    };
+    const beforeCapOnHideFail = captureCalls.length;
+    const beforeRestores = rpcEvents.filter((e) => e.action === 'RESTORE_UI').length;
+    const hideFailRes = await sendCaptureAndAwait(topPort, 'req-hide-fail');
+    assert.equal(hideFailRes.ok, false, 'failed HIDE_UI ACK must abort capture');
+    assert.equal(captureCalls.length, beforeCapOnHideFail, 'captureVisibleTab NOT called when HIDE_UI ACK fails');
+    assert.ok(rpcEvents.filter((e) => e.action === 'RESTORE_UI').length > beforeRestores, 'RESTORE_UI still sent in finally after HIDE_UI failure');
+    failChildHide = false;
+
+    // 8. P1-3: Failed REMEASURE_CHILD_TARGET aborts captureVisibleTab (NEVER falls back to stale childPrep.rect!) & restores ALL frames!
+    const topPostWithAlign = topPort.postMessage.bind(topPort);
+    topPort.postMessage = (m) => {
+        if (m.type === 'CAPTURE_RPC' && m.action === 'ALIGN_IFRAME_TARGET') {
+            origTopPost(m);
+            topPort.sendFromFrame({
+                type: 'CAPTURE_RPC_REPLY',
+                callId: m.callId,
+                result: { ok: true, iframeRect: { left: 50, top: 80, width: 800, height: 2500 }, viewport: { width: 1250, height: 740 }, dpr: 2, stickyTop: 80 }
+            });
+            return;
+        }
+        topPostWithAlign(m);
+    };
+    const childPostWithRemeasureFail = childPort.postMessage.bind(childPort);
+    childPort.postMessage = (m) => {
+        if (m.type === 'CAPTURE_RPC' && m.action === 'PREPARE_CHILD_TARGET') {
+            origChildPost(m);
+            childPort.sendFromFrame({ type: 'CAPTURE_RPC_REPLY', callId: m.callId, result: { ok: true, rect: { left: 20, top: 100, width: 600, height: 100 } } });
+            return;
+        }
+        if (m.type === 'CAPTURE_RPC' && m.action === 'REMEASURE_CHILD_TARGET') {
+            origChildPost(m);
+            childPort.sendFromFrame({ type: 'CAPTURE_RPC_REPLY', callId: m.callId, result: { ok: false, reason: 'detached' } });
+            return;
+        }
+        childPostWithRemeasureFail(m);
+    };
+    const beforeCapOnRemeasure = captureCalls.length;
+    const beforeRes2 = rpcEvents.filter((e) => e.action === 'RESTORE_UI').length;
+    topPort.sendFromFrame({
+        type: 'CAPTURE_QUESTION',
+        requestId: 'req-remeasure-fail',
+        platform: 'openedu',
+        target: { mode: 'child_frame', targetFrameSyncId: 'child-5', questionRef: { questionKey: 'q12' } }
+    });
+    let remeasureRes = null;
+    for (let i = 0; i < 40; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+        const found = topPort.postedToFrame.find((m) => m.type === 'CAPTURE_QUESTION_RESULT' && m.requestId === 'req-remeasure-fail');
+        if (found) { remeasureRes = found.result; break; }
+    }
+    assert.ok(remeasureRes);
+    assert.equal(remeasureRes.ok, false, 'failed REMEASURE_CHILD_TARGET must abort capture');
+    assert.equal(captureCalls.length, beforeCapOnRemeasure, 'captureVisibleTab NOT called when REMEASURE_CHILD_TARGET fails');
+    assert.ok(rpcEvents.filter((e) => e.action === 'RESTORE_UI').length > beforeRes2, 'RESTORE_UI still sent in finally after REMEASURE failure');
+});
+
+test('v3.4.0 #7d: hideMoodushHosts is single-document only (never touches same-origin iframe) and strictly idempotent on overlapping hides', () => {
+    const parentDom = new JSDOM('<!doctype html><body><div data-moodush-host="root" id="p-root"></div><iframe id="same-origin-frame"></iframe></body>', {
+        url: 'https://apps.openedu.ru/course/test'
+    });
+    const childDom = new JSDOM('<!doctype html><body><div data-moodush-host="root" id="c-root"></div><div data-moodush-inline-host="true" id="c-inline"></div></body>', {
+        url: 'https://apps.openedu.ru/child.html'
+    });
+    try {
+        const pDoc = parentDom.window.document;
+        const cDoc = childDom.window.document;
+        const iframeEl = pDoc.getElementById('same-origin-frame');
+        Object.defineProperty(iframeEl, 'contentDocument', { configurable: true, value: cDoc });
+
+        // 1. Single-document ownership: hiding parentDoc MUST NOT touch same-origin childDoc!
+        const restoreParent = MoodushScreenshot.hideMoodushHosts(pDoc);
+        assert.equal(pDoc.getElementById('p-root').getAttribute('data-moodush-capturing'), 'true');
+        assert.equal(cDoc.getElementById('c-root').getAttribute('data-moodush-capturing'), null, 'parent hide must NOT touch same-origin child root');
+        assert.equal(cDoc.getElementById('c-inline').getAttribute('data-moodush-capturing'), null, 'parent hide must NOT touch same-origin child inline');
+        restoreParent();
+        assert.equal(pDoc.getElementById('p-root').getAttribute('data-moodush-capturing'), null);
+
+        // 2. Idempotency: overlapping hide1 + hide2 -> restore1 then restore2 MUST NEVER re-apply 'true'!
+        const r1 = MoodushScreenshot.hideMoodushHosts(cDoc);
+        const r2 = MoodushScreenshot.hideMoodushHosts(cDoc);
+        assert.equal(cDoc.querySelectorAll('[data-moodush-capturing]').length, 2);
+        r1();
+        assert.equal(cDoc.querySelectorAll('[data-moodush-capturing]').length, 0);
+        r2();
+        assert.equal(cDoc.querySelectorAll('[data-moodush-capturing]').length, 0, 'second restore must NEVER resurrect data-moodush-capturing="true"');
+    } finally {
+        parentDom.window.close();
+        childDom.window.close();
+    }
 });
 
 // =============================================================================

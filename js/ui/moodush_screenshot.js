@@ -53,31 +53,37 @@
         });
     }
 
-    function collectTargetDocuments(rootDoc) {
-        const docs = [];
-        const seen = new Set();
-        const visit = (doc) => {
-            if (!doc || seen.has(doc) || typeof doc.querySelectorAll !== 'function') return;
-            seen.add(doc);
-            docs.push(doc);
-            try {
-                doc.querySelectorAll('iframe, frame').forEach((frame) => {
-                    try {
-                        if (frame.contentDocument) visit(frame.contentDocument);
-                    } catch (_) {
-                        // Cross-origin frames are coordinated by Service Worker over moodush.capture.v1 ports.
-                    }
-                });
-            } catch (_) {}
-        };
-        visit(rootDoc);
-        return docs;
+    function waitCompositorCommit(win) {
+        return waitTwoFrames(win).then(() => new Promise((resolve) => setTimeout(resolve, 32)));
     }
 
-    function hideMoodushHosts(rootDoc, options) {
-        const saved = [];
-        const docs = collectTargetDocuments(rootDoc);
-        docs.forEach((doc) => {
+    function restoreMoodushHostsInDocument(doc, trackedHosts) {
+        const seen = new Set();
+        const clearEl = (el) => {
+            if (!el || seen.has(el)) return;
+            seen.add(el);
+            try {
+                if (typeof el.removeAttribute === 'function') {
+                    el.removeAttribute(CAPTURING_ATTR);
+                }
+            } catch (_) {}
+        };
+        if (Array.isArray(trackedHosts)) {
+            trackedHosts.forEach(clearEl);
+        }
+        if (doc && typeof doc.querySelectorAll === 'function') {
+            try {
+                doc.querySelectorAll('[' + CAPTURING_ATTR + ']').forEach(clearEl);
+            } catch (_) {}
+        }
+    }
+
+    // Strictly single-document ownership: each frame hides and restores ONLY its own document
+    // (never traverses iframe.contentDocument, eliminating same-origin double-hide/restore races).
+    // Strictly idempotent: NEVER saves 'true' as prior state; restore always removes data-moodush-capturing.
+    function hideMoodushHosts(doc, options) {
+        const trackedHosts = [];
+        if (doc && typeof doc.querySelectorAll === 'function') {
             let hosts = [];
             try {
                 hosts = Array.from(doc.querySelectorAll(MOODUSH_HOST_SELECTOR));
@@ -86,12 +92,10 @@
             }
             hosts.forEach((host) => {
                 if (!host || typeof host.setAttribute !== 'function') return;
-                const hadAttr = typeof host.hasAttribute === 'function' ? host.hasAttribute(CAPTURING_ATTR) : false;
-                const prevAttr = hadAttr ? host.getAttribute(CAPTURING_ATTR) : null;
-                saved.push({ el: host, hadAttr, prevAttr });
+                trackedHosts.push(host);
                 host.setAttribute(CAPTURING_ATTR, 'true');
             });
-        });
+        }
 
         let restored = false;
         let failsafeTimer = null;
@@ -103,16 +107,7 @@
                 clearTimeout(failsafeTimer);
                 failsafeTimer = null;
             }
-            saved.forEach(({ el, hadAttr, prevAttr }) => {
-                try {
-                    if (!el) return;
-                    if (hadAttr && prevAttr !== null) {
-                        el.setAttribute(CAPTURING_ATTR, prevAttr);
-                    } else if (typeof el.removeAttribute === 'function') {
-                        el.removeAttribute(CAPTURING_ATTR);
-                    }
-                } catch (_) {}
-            });
+            restoreMoodushHostsInDocument(doc, trackedHosts);
         }
 
         const failsafeMs = Number(options?.failsafeMs);
@@ -362,6 +357,8 @@
                 const fn = activeRestoreFn;
                 activeRestoreFn = null;
                 fn();
+            } else {
+                restoreMoodushHostsInDocument(doc);
             }
         }
 
@@ -395,10 +392,16 @@
                 };
 
                 if (action === 'HIDE_UI') {
-                    restoreLocalUi();
+                    // Idempotently replace failsafe timer and keep capturing attr set cleanly (no flash!)
+                    if (typeof activeRestoreFn === 'function') {
+                        const prevFn = activeRestoreFn;
+                        activeRestoreFn = null;
+                        // Only clear old timer; immediately re-apply in hideMoodushHosts
+                        prevFn();
+                    }
                     const failsafeMs = Number(payload.failsafeMs) > 0 ? Number(payload.failsafeMs) : DEFAULT_FAILSAFE_MS;
                     activeRestoreFn = hideMoodushHosts(doc, { failsafeMs });
-                    waitTwoFrames(win).then(() => sendReply({ ok: true }), () => sendReply({ ok: true }));
+                    waitCompositorCommit(win).then(() => sendReply({ ok: true }), () => sendReply({ ok: false, reason: 'hide_wait_failed' }));
                     return;
                 }
 
@@ -741,6 +744,8 @@
         hideMoodushHosts,
         measureStickyHeaderHeight,
         waitTwoFrames,
+        waitCompositorCommit,
+        restoreMoodushHostsInDocument,
         pngDataUrlToBlob,
         writePngBlobToClipboard,
         createCapturePortClient,

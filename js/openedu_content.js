@@ -12604,7 +12604,7 @@
                     const clipped = measured.rect.top < stickyTop + 8 || (measured.rect.top + measured.rect.height) > vh - 12;
                     if (clipped) {
                         scrollViewportYToTopOffset(measured.block || measured.element, measured.rect.top, topMargin, document, { instant: true });
-                        await screenshotApi.waitTwoFrames(window);
+                        await (screenshotApi.waitCompositorCommit ? screenshotApi.waitCompositorCommit(window) : screenshotApi.waitTwoFrames(window));
                         measured = measureSemanticQuestionRect(question, isGrouped) || measured;
                     }
                     return {
@@ -12631,7 +12631,7 @@
                         const vh = Math.max(200, Number(window.innerHeight) || 768);
                         if (measured.rect.top < 12 || (measured.rect.top + measured.rect.height) > vh - 12) {
                             scrollViewportYToTopOffset(measured.block || measured.element, measured.rect.top, SCROLL_TOP_OFFSET_PX, document, { instant: true });
-                            await screenshotApi.waitTwoFrames(window);
+                            await (screenshotApi.waitCompositorCommit ? screenshotApi.waitCompositorCommit(window) : screenshotApi.waitTwoFrames(window));
                             measured = measureSemanticQuestionRect(question, isGrouped) || measured;
                         }
                     }
@@ -12661,7 +12661,7 @@
                     const absBottom = absTop + Math.max(0, Number(childRect.height || 0));
                     if (absTop < stickyTop + 8 || absBottom > vh - 12) {
                         scrollViewportYToTopOffset(matchedFrame, absTop, topMargin, document, { instant: true });
-                        await screenshotApi.waitTwoFrames(window);
+                        await (screenshotApi.waitCompositorCommit ? screenshotApi.waitCompositorCommit(window) : screenshotApi.waitTwoFrames(window));
                         iframeRect = matchedFrame.getBoundingClientRect();
                     }
                     return {
