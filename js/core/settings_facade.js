@@ -9,6 +9,8 @@
 
     const STORAGE_KEY = 'paramExtPlatformSettingsV2';
     const LEGACY_KEY = 'paramExtSettings';
+    const SETTINGS_PORT_NAME = 'moodush.settings.v3';
+    const WORKER_PORT_TIMEOUT_MS = 10000;
     const PRIVATE_OPENEDU_CACHE_KEYS = [
         'paramExtOpeneduStatsCache',
         'moodushOpeneduPrivateCache',
@@ -693,41 +695,113 @@
     }
 
     function isRunningInServiceWorker() {
-        return typeof window === 'undefined' && typeof self !== 'undefined' && typeof importScripts === 'function';
+        return Boolean(
+            (global && global.__MOODUSH_SETTINGS_WORKER__ === true)
+            || (typeof window === 'undefined' && typeof self !== 'undefined' && typeof importScripts === 'function')
+        );
     }
 
-    function tryWorkerMutate(payload) {
-        if (isRunningInServiceWorker()) {
-            return Promise.resolve(null);
+    function canUseWorkerPort(overrideStorage) {
+        if (overrideStorage) return false;
+        if (isRunningInServiceWorker()) return false;
+        return Boolean(
+            typeof chrome !== 'undefined'
+            && chrome.runtime
+            && typeof chrome.runtime.connect === 'function'
+        );
+    }
+
+    let settingsPort = null;
+    let settingsPortSeq = 0;
+    const pendingPortRequests = new Map();
+
+    function rejectAllPendingPortRequests(code, message) {
+        const entries = Array.from(pendingPortRequests.entries());
+        pendingPortRequests.clear();
+        entries.forEach(([, pending]) => {
+            clearTimeout(pending.timer);
+            const err = new Error(message || code || 'worker_port_disconnected');
+            err.code = code || 'worker_port_disconnected';
+            pending.reject(err);
+        });
+    }
+
+    function ensureSettingsPort() {
+        if (settingsPort) {
+            return settingsPort;
         }
-        if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') {
-            return Promise.resolve(null);
+        const port = chrome.runtime.connect({ name: SETTINGS_PORT_NAME });
+        if (!port || typeof port.postMessage !== 'function') {
+            const err = new Error('Не удалось подключиться к фоновому процессу');
+            err.code = 'worker_port_unavailable';
+            throw err;
         }
-        return new Promise((resolve) => {
-            try {
-                let settled = false;
-                const done = (resp) => {
-                    if (settled) return;
-                    settled = true;
-                    if (chrome.runtime?.lastError) {
-                        resolve(null);
-                        return;
-                    }
-                    if (resp && resp.handledByWorker === true) {
-                        resolve(resp);
-                    } else {
-                        resolve(null);
-                    }
-                };
-                const maybePromise = chrome.runtime.sendMessage(
-                    Object.assign({ type: 'MOODUSH_SETTINGS_MUTATE' }, payload),
-                    done
-                );
-                if (maybePromise && typeof maybePromise.then === 'function') {
-                    maybePromise.then(done, () => done(null));
+        if (port.onMessage && typeof port.onMessage.addListener === 'function') {
+            port.onMessage.addListener((msg) => {
+                if (!msg || typeof msg !== 'object' || !msg.requestId) return;
+                const pending = pendingPortRequests.get(String(msg.requestId));
+                if (!pending) return;
+                pendingPortRequests.delete(String(msg.requestId));
+                clearTimeout(pending.timer);
+                pending.resolve(msg);
+            });
+        }
+        if (port.onDisconnect && typeof port.onDisconnect.addListener === 'function') {
+            port.onDisconnect.addListener(() => {
+                if (settingsPort === port) {
+                    settingsPort = null;
                 }
-            } catch (_) {
-                resolve(null);
+                const lastErr = chrome.runtime?.lastError?.message;
+                rejectAllPendingPortRequests(
+                    'worker_port_disconnected',
+                    lastErr || 'Соединение с фоновым процессом прервано'
+                );
+            });
+        }
+        settingsPort = port;
+        return port;
+    }
+
+    /**
+     * P1-11: Route settings writes strictly through the dedicated named runtime.Port
+     * ('moodush.settings.v3') handled by background_worker.js, completely bypassing
+     * the legacy Bus onMessage handler in commons.js.
+     * NEVER falls back to local storage.local.set after connecting/sending via port!
+     */
+    function mutateViaWorkerPort(op, payload, timeoutMs) {
+        const effectiveTimeout = Math.max(1000, toNumberOrFallback(timeoutMs, WORKER_PORT_TIMEOUT_MS));
+        return new Promise((resolve, reject) => {
+            let port;
+            try {
+                port = ensureSettingsPort();
+            } catch (err) {
+                reject(err);
+                return;
+            }
+            const requestId = 'ms_' + Date.now() + '_' + (++settingsPortSeq);
+            const timer = setTimeout(() => {
+                if (!pendingPortRequests.has(requestId)) return;
+                pendingPortRequests.delete(requestId);
+                const err = new Error('Таймаут записи настроек в фоновый процесс');
+                err.code = 'worker_port_timeout';
+                reject(err);
+            }, effectiveTimeout);
+            pendingPortRequests.set(requestId, { resolve, reject, timer });
+            try {
+                port.postMessage({
+                    requestId,
+                    op: String(op || ''),
+                    payload: payload && typeof payload === 'object' ? payload : {}
+                });
+            } catch (err) {
+                pendingPortRequests.delete(requestId);
+                clearTimeout(timer);
+                if (settingsPort === port) {
+                    settingsPort = null;
+                }
+                const wrapped = new Error((err && err.message) ? String(err.message) : 'Ошибка отправки в фоновый процесс');
+                wrapped.code = 'worker_port_post_failed';
+                reject(wrapped);
             }
         });
     }
@@ -847,13 +921,15 @@
             const { settings, legacyInStore, hadV2 } = await readLatestSettingsRaw(overrideStorage);
             const nextLegacy = toLegacySettings(settings);
             if (!hadV2) {
-                await storageSet({
-                    [STORAGE_KEY]: settings,
-                    [LEGACY_KEY]: nextLegacy
-                }, overrideStorage);
+                if (!canUseWorkerPort(overrideStorage)) {
+                    await storageSet({
+                        [STORAGE_KEY]: settings,
+                        [LEGACY_KEY]: nextLegacy
+                    }, overrideStorage);
+                }
                 return deepClone(settings);
             }
-            if (JSON.stringify(legacyInStore) !== JSON.stringify(nextLegacy)) {
+            if (!canUseWorkerPort(overrideStorage) && JSON.stringify(legacyInStore) !== JSON.stringify(nextLegacy)) {
                 await storageSet({ [LEGACY_KEY]: nextLegacy }, overrideStorage);
             }
             return settings;
@@ -887,26 +963,33 @@
     }
 
     /**
-     * P1-11: Declarative patch mutation routed through single worker writer when available,
-     * falling back cleanly to the shared cross-realm storage queue.
+     * P1-11: Declarative patch mutation routed strictly through single worker port when
+     * chrome.runtime.connect is available (NEVER falls back to local storage.local.set).
+     * Local cross-realm storage queue is used only inside the worker itself or in
+     * standalone tests without chrome.runtime.connect / with explicit overrideStorage.
      */
     async function patchSettingsObject(patch, overrideStorage) {
-        if (!overrideStorage) {
-            const workerRes = await tryWorkerMutate({ op: 'patch', patch });
-            if (workerRes) {
-                if (!workerRes.ok) {
-                    throw new Error(workerRes.error || 'worker_patch_failed');
-                }
-                return normalizeSettings(workerRes.settings);
+        if (canUseWorkerPort(overrideStorage)) {
+            const workerRes = await mutateViaWorkerPort('patch', { patch: patch || {} });
+            if (!workerRes || workerRes.ok !== true) {
+                const err = new Error(workerRes?.error || 'worker_patch_failed');
+                err.code = workerRes?.code || 'worker_patch_failed';
+                throw err;
             }
+            return normalizeSettings(workerRes.settings);
         }
         return updateSettings((draft) => applyObjectPatch(draft, patch), overrideStorage);
     }
 
     /**
      * P1-11: Serialized patch mutation against the latest stored revision.
+     * Accepts either a declarative JSON patch object (routed via worker port when available)
+     * or a mutator function (for worker-internal / local-storage mutations).
      */
     async function updateSettings(mutatorFn, overrideStorage) {
+        if (mutatorFn && typeof mutatorFn === 'object' && !Array.isArray(mutatorFn)) {
+            return patchSettingsObject(mutatorFn, overrideStorage);
+        }
         if (typeof mutatorFn !== 'function') {
             return getSettings(overrideStorage);
         }
@@ -929,22 +1012,26 @@
      */
     async function clearBackendApiBaseUrl(platform, overrideStorage) {
         const selected = platform === 'moodle' ? 'moodle' : 'openedu';
-        if (!overrideStorage) {
-            const workerRes = await tryWorkerMutate({ op: 'clearBackendApiBaseUrl', platform: selected });
-            if (workerRes) {
-                if (!workerRes.ok) throw new Error(workerRes.error || 'clear_url_failed');
-                return normalizeSettings(workerRes.settings);
+        if (canUseWorkerPort(overrideStorage)) {
+            const workerRes = await mutateViaWorkerPort('clearBackendApiBaseUrl', { platform: selected });
+            if (!workerRes || workerRes.ok !== true) {
+                const err = new Error(workerRes?.error || 'clear_url_failed');
+                err.code = workerRes?.code || 'clear_url_failed';
+                throw err;
             }
+            return normalizeSettings(workerRes.settings);
         }
 
         const defaultUrl = selected === 'moodle'
             ? getDefaultMoodleApiBaseUrl()
             : getDefaultOpeneduApiBaseUrl();
 
-        let shouldClearPrivateCache = false;
-        const saved = await updateSettings((draft) => {
+        return enqueueMutation(overrideStorage, async () => {
+            const { settings: current } = await readLatestSettingsRaw(overrideStorage);
+            const draft = deepClone(current);
             const prevUrl = draft.backend?.[selected]?.apiBaseUrl || defaultUrl;
             const originChanged = !isSameBackendOrigin(prevUrl, defaultUrl);
+            let shouldClearPrivateCache = false;
             draft.backend[selected].apiBaseUrl = defaultUrl;
             draft.backend[selected].rejectedApiBaseUrl = '';
             if (originChanged) {
@@ -961,14 +1048,16 @@
                     draft.backend.moodle.tokenInheritedFromLegacy = false;
                 }
             }
-            return draft;
-        }, overrideStorage);
-
-        if (shouldClearPrivateCache) {
-            await storageRemove(PRIVATE_OPENEDU_CACHE_KEYS, overrideStorage);
-        }
-
-        return saved;
+            const normalized = normalizeSettings(draft);
+            await storageSet({
+                [STORAGE_KEY]: normalized,
+                [LEGACY_KEY]: toLegacySettings(normalized)
+            }, overrideStorage);
+            if (shouldClearPrivateCache) {
+                await storageRemove(PRIVATE_OPENEDU_CACHE_KEYS, overrideStorage);
+            }
+            return normalized;
+        });
     }
 
     function isPlatformEnabled(settings, platform) {
@@ -1178,21 +1267,20 @@
             };
         }
 
-        if (!opts.storage) {
-            const workerRes = await tryWorkerMutate({
-                op: 'commitCredential',
-                token,
-                apiBaseUrl: validatedUrl.normalized,
-                backendVersion: targetVersion,
-                expectedConnectionRevision: startRevision
-            });
-            if (workerRes) {
-                if (!workerRes.ok) {
+        if (canUseWorkerPort(opts.storage)) {
+            try {
+                const workerRes = await mutateViaWorkerPort('commitCredential', {
+                    token,
+                    apiBaseUrl: validatedUrl.normalized,
+                    backendVersion: targetVersion,
+                    expectedConnectionRevision: startRevision
+                });
+                if (!workerRes || workerRes.ok !== true) {
                     return {
                         ok: false,
-                        code: workerRes.code || 'storage_error',
+                        code: workerRes?.code || 'storage_error',
                         status: 0,
-                        error: workerRes.error || 'Не удалось сохранить токен'
+                        error: workerRes?.error || 'Не удалось сохранить токен'
                     };
                 }
                 const saved = normalizeSettings(workerRes.settings);
@@ -1201,53 +1289,161 @@
                     settings: saved,
                     connection: getConnectionStatus(saved)
                 };
+            } catch (err) {
+                return {
+                    ok: false,
+                    code: err?.code || 'worker_port_error',
+                    status: 0,
+                    error: (err && err.message) ? String(err.message) : 'Не удалось сохранить токен'
+                };
             }
         }
 
+        return commitCredentialLocal({
+            token,
+            apiBaseUrl: validatedUrl.normalized,
+            backendVersion: targetVersion,
+            expectedConnectionRevision: startRevision
+        }, opts.storage);
+    }
+
+    /**
+     * Atomically commits a verified OpenEdu credential inside the serialized queue,
+     * skipping storageSet completely if connectionRevision changed concurrently.
+     */
+    async function commitCredentialLocal(params, overrideStorage) {
+        const opts = params && typeof params === 'object' ? params : {};
+        const token = typeof opts.token === 'string' ? opts.token.trim() : '';
+        const defaultUrl = getDefaultOpeneduApiBaseUrl();
+        const validatedUrl = validateBackendUrl(opts.apiBaseUrl, defaultUrl);
+        if (!token) {
+            return { ok: false, code: 'empty_token', status: 0, error: 'Введите токен из @paramext_bot' };
+        }
+        if (!validatedUrl.ok) {
+            return { ok: false, code: 'invalid_url', status: 0, error: validatedUrl.error };
+        }
+        const expectedRev = opts.expectedConnectionRevision;
+        const hasExpectedRev = Number.isFinite(Number(expectedRev));
+        const targetVersion = (opts.backendVersion === 'v1' || opts.backendVersion === 'v2')
+            ? opts.backendVersion
+            : null;
         try {
-            let revisionConflict = false;
-            const saved = await enqueueMutation(opts.storage, async () => {
-                const { settings: fresh } = await readLatestSettingsRaw(opts.storage);
-                if ((fresh.meta.connectionRevision || 0) !== startRevision) {
-                    revisionConflict = true;
-                    return fresh;
+            return await enqueueMutation(overrideStorage, async () => {
+                const { settings: fresh } = await readLatestSettingsRaw(overrideStorage);
+                const currentRev = Number(fresh.meta?.connectionRevision || 0);
+                if (hasExpectedRev && currentRev !== Number(expectedRev)) {
+                    return {
+                        ok: false,
+                        code: 'connection_revision_changed',
+                        status: 0,
+                        error: 'Состояние подключения изменилось во время проверки'
+                    };
                 }
                 const draft = deepClone(fresh);
                 draft.backend.openedu.apiToken = token;
                 draft.backend.openedu.apiBaseUrl = validatedUrl.normalized;
                 draft.backend.openedu.rejectedApiBaseUrl = '';
-                draft.openedu.backendVersion = targetVersion;
+                if (targetVersion) {
+                    draft.openedu.backendVersion = targetVersion;
+                }
                 draft.onboarding.moodleOnly = false;
                 draft.onboarding.completed = Boolean(draft.onboarding.privacyAccepted);
-                draft.meta.connectionRevision = startRevision + 1;
+                draft.meta.connectionRevision = currentRev + 1;
                 const normalized = normalizeSettings(draft);
                 await storageSet({
                     [STORAGE_KEY]: normalized,
                     [LEGACY_KEY]: toLegacySettings(normalized)
-                }, opts.storage);
-                return normalized;
-            });
-
-            if (revisionConflict) {
+                }, overrideStorage);
                 return {
-                    ok: false,
-                    code: 'connection_revision_changed',
-                    status: 0,
-                    error: 'Состояние подключения изменилось во время проверки'
+                    ok: true,
+                    settings: normalized,
+                    connection: getConnectionStatus(normalized)
                 };
-            }
-
-            return {
-                ok: true,
-                settings: saved,
-                connection: getConnectionStatus(saved)
-            };
+            });
         } catch (err) {
             return {
                 ok: false,
                 code: 'storage_error',
                 status: 0,
                 error: (err && err.message) ? `Не удалось сохранить токен: ${err.message}` : 'Не удалось сохранить токен'
+            };
+        }
+    }
+
+    /**
+     * Atomically commits an OpenEdu backend origin/URL change inside the serialized queue.
+     */
+    async function commitBackendOriginChangeLocal(params, overrideStorage) {
+        const opts = params && typeof params === 'object' ? params : {};
+        const defaultUrl = getDefaultOpeneduApiBaseUrl();
+        const validated = validateBackendUrl(opts.apiBaseUrl, defaultUrl);
+        if (!validated.ok) {
+            return { ok: false, code: 'invalid_url', status: 0, error: validated.error };
+        }
+        const expectedRev = opts.expectedConnectionRevision;
+        const hasExpectedRev = Number.isFinite(Number(expectedRev));
+        try {
+            return await enqueueMutation(overrideStorage, async () => {
+                const { settings: fresh } = await readLatestSettingsRaw(overrideStorage);
+                const currentRev = Number(fresh.meta?.connectionRevision || 0);
+                if (hasExpectedRev && currentRev !== Number(expectedRev)) {
+                    return {
+                        ok: false,
+                        code: 'connection_revision_changed',
+                        status: 0,
+                        error: 'Состояние подключения изменилось во время проверки'
+                    };
+                }
+                const currentUrl = normalizeUrl(fresh.backend.openedu.apiBaseUrl) || defaultUrl;
+                const originChanged = !isSameBackendOrigin(currentUrl, validated.normalized);
+                if (originChanged && opts.allowDisconnectOnOriginChange !== true) {
+                    return {
+                        ok: false,
+                        code: 'token_required_for_new_origin',
+                        status: 0,
+                        targetOrigin: validated.origin,
+                        targetUrl: validated.normalized,
+                        error: `Для нового сервера ${validated.origin} нужен отдельный токен`
+                    };
+                }
+                const targetVersion = (opts.backendVersion === 'v1' || opts.backendVersion === 'v2')
+                    ? opts.backendVersion
+                    : (fresh.openedu.backendVersion || 'v2');
+                const draft = deepClone(fresh);
+                draft.backend.openedu.apiBaseUrl = validated.normalized;
+                draft.backend.openedu.rejectedApiBaseUrl = '';
+                draft.openedu.backendVersion = targetVersion;
+                if (originChanged) {
+                    draft.backend.openedu.apiToken = '';
+                    draft.onboarding.moodleOnly = true;
+                    draft.meta.connectionRevision = currentRev + 1;
+                    if (draft.backend.moodle?.tokenInheritedFromLegacy) {
+                        draft.backend.moodle.apiToken = '';
+                        draft.backend.moodle.tokenInheritedFromLegacy = false;
+                    }
+                }
+                const normalized = normalizeSettings(draft);
+                await storageSet({
+                    [STORAGE_KEY]: normalized,
+                    [LEGACY_KEY]: toLegacySettings(normalized)
+                }, overrideStorage);
+                if (originChanged) {
+                    await storageRemove(PRIVATE_OPENEDU_CACHE_KEYS, overrideStorage);
+                }
+                return {
+                    ok: true,
+                    originChanged,
+                    disconnected: originChanged,
+                    settings: normalized,
+                    connection: getConnectionStatus(normalized)
+                };
+            });
+        } catch (err) {
+            return {
+                ok: false,
+                code: 'storage_error',
+                status: 0,
+                error: (err && err.message) ? `Не удалось сменить сервер: ${err.message}` : 'Не удалось сменить сервер'
             };
         }
     }
@@ -1332,36 +1528,46 @@
                 }
             }
 
-            try {
-                const saved = await updateSettings((draft) => {
-                    draft.backend.openedu.apiBaseUrl = validated.normalized;
-                    draft.backend.openedu.apiToken = '';
-                    draft.backend.openedu.rejectedApiBaseUrl = '';
-                    draft.openedu.backendVersion = targetVersion;
-                    draft.onboarding.moodleOnly = true;
-                    draft.meta.connectionRevision = Math.max(startRevision, draft.meta.connectionRevision || 0) + 1;
-                    if (draft.backend.moodle?.tokenInheritedFromLegacy) {
-                        draft.backend.moodle.apiToken = '';
-                        draft.backend.moodle.tokenInheritedFromLegacy = false;
+            if (canUseWorkerPort(opts.storage)) {
+                try {
+                    const workerRes = await mutateViaWorkerPort('changeBackendOrigin', {
+                        apiBaseUrl: validated.normalized,
+                        backendVersion: targetVersion,
+                        allowDisconnectOnOriginChange: true,
+                        expectedConnectionRevision: startRevision
+                    });
+                    if (!workerRes || workerRes.ok !== true) {
+                        return {
+                            ok: false,
+                            code: workerRes?.code || 'storage_error',
+                            status: 0,
+                            error: workerRes?.error || 'Не удалось сменить сервер'
+                        };
                     }
-                    return draft;
-                }, opts.storage);
-                await storageRemove(PRIVATE_OPENEDU_CACHE_KEYS, opts.storage);
-                return {
-                    ok: true,
-                    originChanged: true,
-                    disconnected: true,
-                    settings: saved,
-                    connection: getConnectionStatus(saved)
-                };
-            } catch (err) {
-                return {
-                    ok: false,
-                    code: 'storage_error',
-                    status: 0,
-                    error: (err && err.message) ? `Не удалось сменить сервер: ${err.message}` : 'Не удалось сменить сервер'
-                };
+                    const saved = normalizeSettings(workerRes.settings);
+                    return {
+                        ok: true,
+                        originChanged: Boolean(workerRes.originChanged),
+                        disconnected: Boolean(workerRes.disconnected),
+                        settings: saved,
+                        connection: getConnectionStatus(saved)
+                    };
+                } catch (err) {
+                    return {
+                        ok: false,
+                        code: err?.code || 'worker_port_error',
+                        status: 0,
+                        error: (err && err.message) ? String(err.message) : 'Не удалось сменить сервер'
+                    };
+                }
             }
+
+            return commitBackendOriginChangeLocal({
+                apiBaseUrl: validated.normalized,
+                backendVersion: targetVersion,
+                allowDisconnectOnOriginChange: true,
+                expectedConnectionRevision: startRevision
+            }, opts.storage);
         }
 
         if (incomingToken) {
@@ -1376,28 +1582,46 @@
             });
         }
 
-        try {
-            const saved = await updateSettings((draft) => {
-                draft.backend.openedu.apiBaseUrl = validated.normalized;
-                draft.backend.openedu.rejectedApiBaseUrl = '';
-                draft.openedu.backendVersion = targetVersion;
-                return draft;
-            }, opts.storage);
-            return {
-                ok: true,
-                originChanged: false,
-                disconnected: false,
-                settings: saved,
-                connection: getConnectionStatus(saved)
-            };
-        } catch (err) {
-            return {
-                ok: false,
-                code: 'storage_error',
-                status: 0,
-                error: (err && err.message) ? `Не удалось сохранить адрес сервера: ${err.message}` : 'Не удалось сохранить адрес сервера'
-            };
+        if (canUseWorkerPort(opts.storage)) {
+            try {
+                const workerRes = await mutateViaWorkerPort('changeBackendOrigin', {
+                    apiBaseUrl: validated.normalized,
+                    backendVersion: targetVersion,
+                    allowDisconnectOnOriginChange: false,
+                    expectedConnectionRevision: startRevision
+                });
+                if (!workerRes || workerRes.ok !== true) {
+                    return {
+                        ok: false,
+                        code: workerRes?.code || 'storage_error',
+                        status: 0,
+                        error: workerRes?.error || 'Не удалось сохранить адрес сервера'
+                    };
+                }
+                const saved = normalizeSettings(workerRes.settings);
+                return {
+                    ok: true,
+                    originChanged: Boolean(workerRes.originChanged),
+                    disconnected: Boolean(workerRes.disconnected),
+                    settings: saved,
+                    connection: getConnectionStatus(saved)
+                };
+            } catch (err) {
+                return {
+                    ok: false,
+                    code: err?.code || 'worker_port_error',
+                    status: 0,
+                    error: (err && err.message) ? String(err.message) : 'Не удалось сохранить адрес сервера'
+                };
+            }
         }
+
+        return commitBackendOriginChangeLocal({
+            apiBaseUrl: validated.normalized,
+            backendVersion: targetVersion,
+            allowDisconnectOnOriginChange: false,
+            expectedConnectionRevision: startRevision
+        }, opts.storage);
     }
 
     /**
@@ -1407,17 +1631,16 @@
      */
     async function disconnect(options) {
         const opts = options && typeof options === 'object' ? options : {};
-        if (!opts.storage) {
-            const workerRes = await tryWorkerMutate({
-                op: 'disconnect',
-                privateCacheKeys: Array.isArray(opts.privateCacheKeys) ? opts.privateCacheKeys : []
-            });
-            if (workerRes) {
-                if (!workerRes.ok) {
+        if (canUseWorkerPort(opts.storage)) {
+            try {
+                const workerRes = await mutateViaWorkerPort('disconnect', {
+                    privateCacheKeys: Array.isArray(opts.privateCacheKeys) ? opts.privateCacheKeys : []
+                });
+                if (!workerRes || workerRes.ok !== true) {
                     return {
                         ok: false,
-                        code: workerRes.code || 'storage_error',
-                        error: workerRes.error || 'Не удалось полностью очистить данные'
+                        code: workerRes?.code || 'storage_error',
+                        error: workerRes?.error || 'Не удалось полностью очистить данные'
                     };
                 }
                 const saved = normalizeSettings(workerRes.settings);
@@ -1426,11 +1649,19 @@
                     settings: saved,
                     connection: getConnectionStatus(saved)
                 };
+            } catch (err) {
+                return {
+                    ok: false,
+                    code: err?.code || 'worker_port_error',
+                    error: (err && err.message) ? String(err.message) : 'Не удалось полностью очистить данные'
+                };
             }
         }
 
         try {
-            const saved = await updateSettings((draft) => {
+            const saved = await enqueueMutation(opts.storage, async () => {
+                const { settings: current } = await readLatestSettingsRaw(opts.storage);
+                const draft = deepClone(current);
                 draft.backend.openedu.apiToken = '';
                 draft.backend.openedu.rejectedApiBaseUrl = '';
                 draft.onboarding.moodleOnly = true;
@@ -1440,13 +1671,17 @@
                     draft.backend.moodle.apiToken = '';
                     draft.backend.moodle.tokenInheritedFromLegacy = false;
                 }
-                return draft;
-            }, opts.storage);
-
-            const keysToClear = PRIVATE_OPENEDU_CACHE_KEYS.concat(
-                Array.isArray(opts.privateCacheKeys) ? opts.privateCacheKeys : []
-            );
-            await storageRemove(keysToClear, opts.storage);
+                const normalized = normalizeSettings(draft);
+                await storageSet({
+                    [STORAGE_KEY]: normalized,
+                    [LEGACY_KEY]: toLegacySettings(normalized)
+                }, opts.storage);
+                const keysToClear = PRIVATE_OPENEDU_CACHE_KEYS.concat(
+                    Array.isArray(opts.privateCacheKeys) ? opts.privateCacheKeys : []
+                );
+                await storageRemove(keysToClear, opts.storage);
+                return normalized;
+            });
 
             return {
                 ok: true,
@@ -1552,6 +1787,7 @@
     return {
         STORAGE_KEY,
         LEGACY_KEY,
+        SETTINGS_PORT_NAME,
         PRIVATE_OPENEDU_CACHE_KEYS,
         DEFAULT_SETTINGS,
         createDefaultSettings,
@@ -1570,6 +1806,8 @@
         patchSettingsObject,
         clearBackendApiBaseUrl,
         changeBackendOrigin,
+        commitCredentialLocal,
+        commitBackendOriginChangeLocal,
         isPlatformEnabled,
         setPlatformEnabled,
         getRefreshPolicy,

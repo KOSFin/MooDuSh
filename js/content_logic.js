@@ -7,7 +7,11 @@
     let autoSolveQueueTimer = null;
     let disabledHideObserver = null;
     let tabAutoSolving = false;
-    let appliedQueueOnThisPage = false;
+    let moodleRuntimeGeneration = 0;
+    let storageSyncSeq = 0;
+    const appliedQueueItems = new WeakSet();
+    let appliedFallbackWithoutItems = false;
+    const MAX_AUTO_SOLVE_WAIT_ATTEMPTS = 20;
     let userHiddenWands = false;
     let lastAppliedEnabled = null;
     const observedShadowRoots = new WeakMap();
@@ -91,15 +95,22 @@
         return settings;
     }
 
-    async function loadSettings() {
+    async function loadSettings(expectedSeq) {
+        const capturedSeq = typeof expectedSeq === 'number' ? expectedSeq : storageSyncSeq;
         if (window.ParamExtSettings) {
             const merged = await window.ParamExtSettings.getSettings();
+            if (capturedSeq !== storageSyncSeq) {
+                return null;
+            }
             settings = extractMoodleSettings(merged);
-            return;
+            return settings;
         }
 
         try {
             const data = await chrome.storage.local.get('paramExtSettings');
+            if (capturedSeq !== storageSyncSeq) {
+                return null;
+            }
             if (data.paramExtSettings) {
                 settings = {
                     enabled: data.paramExtSettings.moodleEnabled !== false,
@@ -111,8 +122,10 @@
                     hideWidgetByDefault: Boolean(data.paramExtSettings.hideWidgetByDefault)
                 };
             }
+            return settings;
         } catch (_) {
             // Keep defaults if storage cannot be read.
+            return capturedSeq === storageSyncSeq ? settings : null;
         }
     }
 
@@ -356,31 +369,135 @@
         }
     }
 
-    function hasAnsweredDataOnPage() {
+    function isQuestionAnswered(q) {
+        if (!q || typeof q.querySelectorAll !== 'function') return false;
+        const fields = Array.from(q.querySelectorAll('textarea, input[type="text"], input[type="number"], select')).filter(e => !e.disabled);
+        if (fields.some(e => !String(e.value || '').trim() || (e.tagName === 'SELECT' && e.selectedIndex <= 0))) return false;
+        const choices = Array.from(q.querySelectorAll('input[type="radio"], input[type="checkbox"]')).filter(e => !e.disabled);
+        const radios = choices.filter(e => e.type === 'radio');
+        const groups = new Set(radios.map(e => e.name));
+        const checks = choices.filter(e => e.type === 'checkbox');
+        return [...groups].every(name => radios.some(e => e.name === name && e.checked))
+            && (!checks.length || checks.some(e => e.checked));
+    }
+
+    function snapshotAnsweredQuestions() {
+        if (typeof document === 'undefined' || !document) return [];
         const questions = Array.from(document.querySelectorAll('.que')).filter(q => q.querySelector('input:not([type="hidden"]), textarea, select'));
-        return questions.length > 0 && questions.every(q => {
-            const fields = Array.from(q.querySelectorAll('textarea, input[type="text"], input[type="number"], select')).filter(e => !e.disabled);
-            if (fields.some(e => !String(e.value || '').trim() || (e.tagName === 'SELECT' && e.selectedIndex <= 0))) return false;
-            const choices = Array.from(q.querySelectorAll('input[type="radio"], input[type="checkbox"]')).filter(e => !e.disabled);
-            const radios = choices.filter(e => e.type === 'radio');
-            const groups = new Set(radios.map(e => e.name));
-            const checks = choices.filter(e => e.type === 'checkbox');
-            return [...groups].every(name => radios.some(e => e.name === name && e.checked))
-                && (!checks.length || checks.some(e => e.checked));
+        const snapshots = [];
+        questions.forEach((q) => {
+            if (!isQuestionAnswered(q)) return;
+            const controls = Array.from(q.querySelectorAll('input:not([type="hidden"]), textarea, select')).map((el) => ({
+                el,
+                value: el.value,
+                checked: Boolean(el.checked),
+                selectedIndex: el.tagName === 'SELECT' ? el.selectedIndex : undefined
+            }));
+            snapshots.push({ q, controls });
+        });
+        return snapshots;
+    }
+
+    function restoreAnsweredQuestions(snapshots) {
+        if (!Array.isArray(snapshots) || snapshots.length === 0) return;
+        snapshots.forEach(({ controls }) => {
+            controls.forEach((entry) => {
+                const el = entry.el;
+                if (!el || !el.isConnected) return;
+                if (el.type === 'radio' || el.type === 'checkbox') {
+                    if (Boolean(el.checked) !== entry.checked) {
+                        el.checked = entry.checked;
+                    }
+                } else if (el.tagName === 'SELECT' && typeof entry.selectedIndex === 'number') {
+                    if (el.selectedIndex !== entry.selectedIndex) {
+                        el.selectedIndex = entry.selectedIndex;
+                    }
+                } else if (el.value !== entry.value) {
+                    el.value = entry.value;
+                }
+            });
         });
     }
 
-    function scheduleAutoSolveNextPage() {
+    /**
+     * P1-5: Apply only newly-arrived items from window.ParamExtMoodleAutoInsert.items,
+     * ensuring each callback executes at most once and never clobbers already-answered
+     * manual questions. Falls back to single api.apply() only for mocks without .items.
+     */
+    function applyPendingQueuedAnswersForAutoSolve() {
+        if (!settings.enabled) {
+            return 0;
+        }
+        const api = window.ParamExtMoodleAutoInsert;
+        if (!api) {
+            return 0;
+        }
+        if (Array.isArray(api.items)) {
+            let appliedCount = 0;
+            for (let i = 0; i < api.items.length; i += 1) {
+                const item = api.items[i];
+                if (typeof item !== 'function' || appliedQueueItems.has(item)) {
+                    continue;
+                }
+                appliedQueueItems.add(item);
+                const snap = snapshotAnsweredQuestions();
+                try {
+                    item();
+                    appliedCount += 1;
+                } catch (error) {
+                    console.error(error);
+                }
+                restoreAnsweredQuestions(snap);
+            }
+            return appliedCount;
+        }
+        if (typeof api.apply === 'function' && !appliedFallbackWithoutItems) {
+            const snap = snapshotAnsweredQuestions();
+            const count = applyQueuedAnswers();
+            restoreAnsweredQuestions(snap);
+            if (count > 0) {
+                appliedFallbackWithoutItems = true;
+            }
+            return count;
+        }
+        return 0;
+    }
+
+    function hasAnsweredDataOnPage() {
+        if (typeof document === 'undefined' || !document) return false;
+        const questions = Array.from(document.querySelectorAll('.que')).filter(q => q.querySelector('input:not([type="hidden"]), textarea, select'));
+        return questions.length > 0 && questions.every(isQuestionAnswered);
+    }
+
+    function deactivateMoodleRuntime(options) {
+        const opts = options && typeof options === 'object' ? options : {};
+        moodleRuntimeGeneration += 1;
+        settings.enabled = false;
+        tabAutoSolving = false;
+        clearAutoSolveTimers();
+        setWandsVisible(false, { fromUser: false });
+        ensureDisabledHideObserver();
+        lastAppliedEnabled = false;
+        if (opts.stopWorker !== false) {
+            void queryWorkerAutoSolve('stop');
+        }
+    }
+
+    function scheduleAutoSolveNextPage(expectedGen) {
         if (autoSolveTimer !== null) {
             clearTimeout(autoSolveTimer);
             autoSolveTimer = null;
         }
-        if (!settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
+        const gen = typeof expectedGen === 'number' ? expectedGen : moodleRuntimeGeneration;
+        if (gen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
             return;
         }
         autoSolveTimer = setTimeout(() => {
             autoSolveTimer = null;
-            if (settings.enabled && tabAutoSolving && settings.mode === 'autoSolve' && hasAnsweredDataOnPage()) {
+            if (gen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
+                return;
+            }
+            if (hasAnsweredDataOnPage()) {
                 clickNextButton();
             }
         }, 3500);
@@ -388,50 +505,44 @@
 
     /**
      * P1-5: On every page of an active tab's auto-solve attempt (including page 2+),
-     * wait for ParamExtMoodleAutoInsert queue readiness, apply it once, and only then
-     * schedule navigation after verifying full page completion.
+     * drain newly-arriving ParamExtMoodleAutoInsert queue items (each item exactly once,
+     * preserving manual edits), schedule the single next-page click once every question
+     * is filled, and pause cleanly (STOP in worker) if the wait budget expires.
      */
-    function runTabAutoSolveStep(attemptCount = 0) {
-        if (!settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
+    function runTabAutoSolveStep(attemptCount = 0, expectedGen = moodleRuntimeGeneration) {
+        if (expectedGen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
             return;
         }
         if (hasAnsweredDataOnPage()) {
-            scheduleAutoSolveNextPage();
+            scheduleAutoSolveNextPage(expectedGen);
             return;
         }
-        if (!appliedQueueOnThisPage) {
-            const applied = applyQueuedAnswers();
-            if (applied > 0) {
-                appliedQueueOnThisPage = true;
-                if (hasAnsweredDataOnPage()) {
-                    scheduleAutoSolveNextPage();
-                    return;
-                }
-            }
+        applyPendingQueuedAnswersForAutoSolve();
+        if (expectedGen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
+            return;
         }
-        if (attemptCount < 15) {
+        if (hasAnsweredDataOnPage()) {
+            scheduleAutoSolveNextPage(expectedGen);
+            return;
+        }
+        if (attemptCount < MAX_AUTO_SOLVE_WAIT_ATTEMPTS) {
             autoSolveQueueTimer = setTimeout(() => {
                 autoSolveQueueTimer = null;
-                runTabAutoSolveStep(attemptCount + 1);
+                runTabAutoSolveStep(attemptCount + 1, expectedGen);
             }, 200);
             return;
         }
-        if (hasAnsweredDataOnPage()) {
-            scheduleAutoSolveNextPage();
-        }
+        // Wait timeout exhausted while page still has unanswered questions: pause cleanly.
+        tabAutoSolving = false;
+        clearAutoSolveTimers();
+        void queryWorkerAutoSolve('stop');
     }
 
     function applySettings() {
         clearAutoSolveTimers();
 
         if (!settings.enabled) {
-            if (tabAutoSolving) {
-                tabAutoSolving = false;
-                void queryWorkerAutoSolve('stop');
-            }
-            setWandsVisible(false, { fromUser: false });
-            ensureDisabledHideObserver();
-            lastAppliedEnabled = false;
+            deactivateMoodleRuntime({ stopWorker: true });
             return;
         }
 
@@ -454,12 +565,13 @@
         lastAppliedEnabled = true;
 
         if (settings.mode !== 'autoSolve' && tabAutoSolving) {
+            moodleRuntimeGeneration += 1;
             tabAutoSolving = false;
             void queryWorkerAutoSolve('stop');
         }
 
         if (settings.mode === 'autoSolve' && tabAutoSolving) {
-            runTabAutoSolveStep(0);
+            runTabAutoSolveStep(0, moodleRuntimeGeneration);
         }
     }
 
@@ -494,6 +606,7 @@
         }
 
         if (message.type === 'SETTINGS_UPDATED') {
+            storageSyncSeq += 1;
             if (message.settings && message.settings.moodle) {
                 settings = extractMoodleSettings(message.settings);
             } else if (message.settings) {
@@ -516,8 +629,9 @@
                 if (typeof sendResponse === 'function') sendResponse({ ok: false });
                 return;
             }
+            moodleRuntimeGeneration += 1;
             tabAutoSolving = true;
-            appliedQueueOnThisPage = false;
+            appliedFallbackWithoutItems = false;
             void queryWorkerAutoSolve('start');
             applySettings();
             if (typeof sendResponse === 'function') sendResponse({ ok: true, autoSolving: true });
@@ -525,8 +639,9 @@
         }
 
         if (message.type === 'STOP_AUTO_SOLVE') {
+            moodleRuntimeGeneration += 1;
             tabAutoSolving = false;
-            appliedQueueOnThisPage = false;
+            appliedFallbackWithoutItems = false;
             clearAutoSolveTimers();
             void queryWorkerAutoSolve('stop');
             if (typeof sendResponse === 'function') sendResponse({ ok: true, autoSolving: false });
@@ -543,7 +658,30 @@
             if (!Object.prototype.hasOwnProperty.call(changes, watchKey)) {
                 return;
             }
-            loadSettings().then(() => applySettings()).catch(() => {});
+            const seq = ++storageSyncSeq;
+            const rawNew = changes[watchKey]?.newValue;
+            const syncDisabled = Boolean(
+                (rawNew && rawNew.platforms && rawNew.platforms.moodle && rawNew.platforms.moodle.enabled === false)
+                || (rawNew && rawNew.moodleEnabled === false)
+            );
+            const syncMode = rawNew?.moodle?.mode || rawNew?.mode || null;
+            if (syncDisabled) {
+                // P1-4 / P1-5: Synchronously invalidate generation, cancel both timers, hide buttons,
+                // and STOP worker BEFORE any async loadSettings() await!
+                deactivateMoodleRuntime({ stopWorker: true });
+            } else if (syncMode && syncMode !== 'autoSolve' && tabAutoSolving) {
+                moodleRuntimeGeneration += 1;
+                tabAutoSolving = false;
+                clearAutoSolveTimers();
+                void queryWorkerAutoSolve('stop');
+            }
+            const genAfterSync = moodleRuntimeGeneration;
+            loadSettings(seq).then((loaded) => {
+                if (!loaded || seq !== storageSyncSeq || genAfterSync !== moodleRuntimeGeneration) {
+                    return;
+                }
+                applySettings();
+            }).catch(() => {});
         });
     }
 
@@ -594,11 +732,19 @@
         }
     });
 
+    const bootSeq = storageSyncSeq;
+    const bootGen = moodleRuntimeGeneration;
     await loadSettings();
+    if (bootSeq !== storageSyncSeq || bootGen !== moodleRuntimeGeneration) {
+        return;
+    }
     const workerState = settings.enabled && settings.mode === 'autoSolve'
         ? await queryWorkerAutoSolve('get')
         : null;
-    tabAutoSolving = Boolean(workerState && workerState.ok === true && workerState.active === true);
+    if (bootSeq !== storageSyncSeq || bootGen !== moodleRuntimeGeneration) {
+        return;
+    }
+    tabAutoSolving = Boolean(settings.enabled && settings.mode === 'autoSolve' && workerState && workerState.ok === true && workerState.active === true);
 
     if (settings.enabled && window.ParamExtTelemetry) {
         window.ParamExtTelemetry.push('system_state', {

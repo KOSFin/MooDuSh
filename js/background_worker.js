@@ -84,11 +84,13 @@ function openPrivacyPolicyTabGuarded(url, callback) {
 }
 
 installPrivacyPolicyTabsGuard();
+self.__MOODUSH_SETTINGS_WORKER__ = true;
 if (typeof importScripts === 'function') {
     importScripts('build_config.js', 'core/settings_facade.js');
 }
 importScripts('background.js');
 
+const SETTINGS_PORT_NAME = 'moodush.settings.v3';
 const moodleAutoSolveByTab = new Map();
 
 if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.onRemoved && typeof chrome.tabs.onRemoved.addListener === 'function') {
@@ -131,63 +133,100 @@ function handleMoodleAutoSolveMessage(message, sender) {
 async function handleWorkerSettingsMutate(message) {
     const facade = self.MoodushSettingsFacade;
     if (!facade) {
-        return { handledByWorker: false, ok: false, error: 'facade_unavailable' };
+        return { handledByWorker: false, ok: false, code: 'facade_unavailable', error: 'facade_unavailable' };
     }
     try {
-        const op = String(message.op || '');
+        const op = String(message?.op || '');
+        const payload = (message && message.payload && typeof message.payload === 'object')
+            ? message.payload
+            : (message || {});
         if (op === 'patch') {
-            const saved = await facade.patchSettingsObject(message.patch || {});
+            const saved = await facade.patchSettingsObject(payload.patch || {});
             return { handledByWorker: true, ok: true, settings: saved };
         }
         if (op === 'clearBackendApiBaseUrl') {
-            const saved = await facade.clearBackendApiBaseUrl(message.platform || 'openedu');
+            const saved = await facade.clearBackendApiBaseUrl(payload.platform || 'openedu');
             return { handledByWorker: true, ok: true, settings: saved };
         }
         if (op === 'disconnect') {
             const res = await facade.disconnect({
-                privateCacheKeys: Array.isArray(message.privateCacheKeys) ? message.privateCacheKeys : []
+                privateCacheKeys: Array.isArray(payload.privateCacheKeys) ? payload.privateCacheKeys : []
             });
             return Object.assign({ handledByWorker: true }, res);
         }
-        if (op === 'commitCredential') {
-            const expectedRev = Number(message.expectedConnectionRevision);
-            let conflict = false;
-            const saved = await facade.updateSettings((draft) => {
-                const currentRev = Number(draft.meta?.connectionRevision || 0);
-                if (Number.isFinite(expectedRev) && currentRev !== expectedRev) {
-                    conflict = true;
-                    return draft;
-                }
-                draft.backend.openedu.apiToken = String(message.token || '').trim();
-                draft.backend.openedu.apiBaseUrl = String(message.apiBaseUrl || draft.backend.openedu.apiBaseUrl);
-                draft.backend.openedu.rejectedApiBaseUrl = '';
-                if (message.backendVersion === 'v1' || message.backendVersion === 'v2') {
-                    draft.openedu.backendVersion = message.backendVersion;
-                }
-                draft.onboarding.moodleOnly = false;
-                draft.onboarding.completed = Boolean(draft.onboarding.privacyAccepted);
-                draft.meta = Object.assign({}, draft.meta || {}, { connectionRevision: currentRev + 1 });
-                return draft;
+        if (op === 'commitCredential' || op === 'replaceCredential') {
+            const res = await facade.commitCredentialLocal({
+                token: payload.token,
+                apiBaseUrl: payload.apiBaseUrl,
+                backendVersion: payload.backendVersion,
+                expectedConnectionRevision: payload.expectedConnectionRevision
             });
-            if (conflict) {
-                return {
-                    handledByWorker: true,
-                    ok: false,
-                    code: 'connection_revision_changed',
-                    error: 'Состояние подключения изменилось во время проверки'
-                };
-            }
-            return { handledByWorker: true, ok: true, settings: saved };
+            return Object.assign({ handledByWorker: true }, res);
         }
-        return { handledByWorker: true, ok: false, error: 'unknown_op' };
+        if (op === 'changeBackendOrigin') {
+            const res = await facade.commitBackendOriginChangeLocal({
+                apiBaseUrl: payload.apiBaseUrl,
+                backendVersion: payload.backendVersion,
+                allowDisconnectOnOriginChange: Boolean(payload.allowDisconnectOnOriginChange === true),
+                expectedConnectionRevision: payload.expectedConnectionRevision
+            });
+            return Object.assign({ handledByWorker: true }, res);
+        }
+        return { handledByWorker: true, ok: false, code: 'unknown_op', error: 'unknown_op' };
     } catch (err) {
         return {
             handledByWorker: true,
             ok: false,
-            code: 'storage_error',
+            code: (err && err.code) ? String(err.code) : 'storage_error',
             error: (err && err.message) ? String(err.message) : 'storage_error'
         };
     }
+}
+
+if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onConnect && typeof chrome.runtime.onConnect.addListener === 'function') {
+    chrome.runtime.onConnect.addListener((port) => {
+        if (!port || port.name !== SETTINGS_PORT_NAME) {
+            return;
+        }
+        const expectedExtId = chrome.runtime?.id;
+        if (expectedExtId && (!port.sender || port.sender.id !== expectedExtId)) {
+            try { port.disconnect(); } catch (_) {}
+            return;
+        }
+        let disconnected = false;
+        if (port.onDisconnect && typeof port.onDisconnect.addListener === 'function') {
+            port.onDisconnect.addListener(() => {
+                disconnected = true;
+            });
+        }
+        if (port.onMessage && typeof port.onMessage.addListener === 'function') {
+            port.onMessage.addListener((msg) => {
+                if (!msg || typeof msg !== 'object' || !msg.requestId) {
+                    return;
+                }
+                const requestId = String(msg.requestId);
+                handleWorkerSettingsMutate(msg).then((res) => {
+                    if (!disconnected) {
+                        try {
+                            port.postMessage(Object.assign({ requestId }, res));
+                        } catch (_) {}
+                    }
+                }, (err) => {
+                    if (!disconnected) {
+                        try {
+                            port.postMessage({
+                                requestId,
+                                handledByWorker: true,
+                                ok: false,
+                                code: 'storage_error',
+                                error: (err && err.message) ? String(err.message) : 'storage_error'
+                            });
+                        } catch (_) {}
+                    }
+                });
+            });
+        }
+    });
 }
 
 const PARAMEXT_SETTINGS_KEY = 'paramExtPlatformSettingsV2';

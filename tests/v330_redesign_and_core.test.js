@@ -1848,3 +1848,470 @@ test('Round-2 P1-11 + P2-11: two independent facade instances serialize disconne
     assert.equal(pub.backend.openedu.hasToken, true);
     assert.equal(pub.backend.moodle.hasToken, true);
 });
+
+test('Round-3 P1-11: chrome.runtime.connect(moodush.settings.v3) bypasses legacy Bus, serializes 15 parallel disconnect vs theme races with 1 write/op, rejects foreign sender, and never falls back locally', async () => {
+    const vm = require('node:vm');
+    const EXT_ID = 'moodush-ext-id-1234';
+    const sharedStore = {};
+    const workerSetLog = [];
+    const clientSetLog = [];
+    let jitterToggle = 0;
+
+    function makeWrappedStorage(setLog) {
+        return {
+            get(keys, cb) {
+                const res = {};
+                const list = Array.isArray(keys) ? keys : (typeof keys === 'string' ? [keys] : Object.keys(sharedStore));
+                for (const k of list) {
+                    if (Object.prototype.hasOwnProperty.call(sharedStore, k)) {
+                        res[k] = JSON.parse(JSON.stringify(sharedStore[k]));
+                    }
+                }
+                setTimeout(() => cb && cb(res), 2);
+            },
+            set(items, cb) {
+                jitterToggle = (jitterToggle + 1) % 3;
+                const delay = jitterToggle === 0 ? 1 : (jitterToggle === 1 ? 8 : 3);
+                setLog.push({
+                    keys: Object.keys(items),
+                    v2Rev: items[SettingsFacade.STORAGE_KEY]?.meta?.connectionRevision,
+                    token: items[SettingsFacade.STORAGE_KEY]?.backend?.openedu?.apiToken
+                });
+                setTimeout(() => {
+                    for (const [k, v] of Object.entries(items)) {
+                        sharedStore[k] = JSON.parse(JSON.stringify(v));
+                    }
+                    cb && cb();
+                }, delay);
+            },
+            remove(keys, cb) {
+                const list = Array.isArray(keys) ? keys : [keys];
+                setTimeout(() => {
+                    for (const k of list) delete sharedStore[k];
+                    cb && cb();
+                }, 1);
+            }
+        };
+    }
+
+    const onConnectListeners = [];
+    const onMessageListeners = [];
+
+    function createPortPair(name, senderId) {
+        const clientMsgListeners = [];
+        const clientDiscListeners = [];
+        const serverMsgListeners = [];
+        const serverDiscListeners = [];
+        let closed = false;
+        const clientPort = {
+            name,
+            postMessage(msg) {
+                if (closed) throw new Error('Port closed');
+                const cloned = JSON.parse(JSON.stringify(msg));
+                setTimeout(() => {
+                    if (!closed) serverMsgListeners.forEach((fn) => fn(cloned));
+                }, 0);
+            },
+            disconnect() {
+                if (closed) return;
+                closed = true;
+                setTimeout(() => serverDiscListeners.forEach((fn) => fn()), 0);
+            },
+            onMessage: { addListener: (fn) => clientMsgListeners.push(fn) },
+            onDisconnect: { addListener: (fn) => clientDiscListeners.push(fn) }
+        };
+        const serverPort = {
+            name,
+            sender: { id: senderId },
+            postMessage(msg) {
+                if (closed) throw new Error('Port closed');
+                const cloned = JSON.parse(JSON.stringify(msg));
+                setTimeout(() => {
+                    if (!closed) clientMsgListeners.forEach((fn) => fn(cloned));
+                }, 0);
+            },
+            disconnect() {
+                if (closed) return;
+                closed = true;
+                setTimeout(() => clientDiscListeners.forEach((fn) => fn()), 0);
+            },
+            onMessage: { addListener: (fn) => serverMsgListeners.push(fn) },
+            onDisconnect: { addListener: (fn) => serverDiscListeners.push(fn) }
+        };
+        return { clientPort, serverPort, isClosed: () => closed };
+    }
+
+    // Boot real background_worker.js with simulated legacy commons.js Bus onMessage interference!
+    const workerCtx = vm.createContext({
+        console,
+        setTimeout,
+        clearTimeout,
+        URL,
+        addEventListener: () => {},
+        AbortController: globalThis.AbortController,
+        fetch: async () => ({ ok: true, status: 200, text: async () => '{}', headers: { get: () => '' } }),
+        importScripts: (...files) => {
+            for (const f of files) {
+                if (f === 'background.js') {
+                    // Simulate legacy commons.js Bus.messageHandler replying synchronously with error to non-parcel messages!
+                    onMessageListeners.push((_msg, _sender, sendResponse) => {
+                        sendResponse({ error_type: 'Bus.messageHandler isParcel ==> false' });
+                    });
+                    continue;
+                }
+                if (f === 'reminders_background.js') continue;
+                vm.runInContext(fs.readFileSync(path.join(REPO, 'js', f), 'utf8'), workerCtx);
+            }
+        },
+        chrome: {
+            runtime: {
+                id: EXT_ID,
+                getURL: (p) => p,
+                onInstalled: { addListener() {} },
+                onStartup: { addListener() {} },
+                onMessage: { addListener: (fn) => onMessageListeners.push(fn) },
+                onConnect: { addListener: (fn) => onConnectListeners.push(fn) },
+                lastError: null
+            },
+            storage: { local: makeWrappedStorage(workerSetLog) },
+            tabs: {
+                create: () => {},
+                query: (_q, cb) => cb([]),
+                update: () => {},
+                onRemoved: { addListener() {} }
+            }
+        }
+    });
+    workerCtx.self = workerCtx;
+    workerCtx.globalThis = workerCtx;
+    vm.runInContext(fs.readFileSync(path.join(REPO, 'js/background_worker.js'), 'utf8'), workerCtx);
+
+    // Verify foreign sender.id is rejected/disconnected by worker onConnect!
+    const foreignPair = createPortPair('moodush.settings.v3', 'evil-other-extension');
+    onConnectListeners.forEach((fn) => fn(foreignPair.serverPort));
+    assert.equal(foreignPair.isClosed(), true, 'foreign sender.id port must be disconnected immediately');
+
+    // Create TWO completely independent extension page contexts (separate chrome.storage.local objects!)
+    function createExtensionWindowFacade() {
+        const ctx = vm.createContext({
+            console,
+            setTimeout,
+            clearTimeout,
+            URL,
+            chrome: {
+                runtime: {
+                    id: EXT_ID,
+                    lastError: null,
+                    sendMessage: (msg, cb) => {
+                        // Legacy Bus listener fires first and responds with isParcel==>false!
+                        let responded = false;
+                        for (const fn of onMessageListeners) {
+                            fn(msg, { id: EXT_ID }, (resp) => {
+                                if (!responded) {
+                                    responded = true;
+                                    cb && cb(resp);
+                                }
+                            });
+                        }
+                    },
+                    connect: ({ name }) => {
+                        const pair = createPortPair(name, EXT_ID);
+                        onConnectListeners.forEach((fn) => fn(pair.serverPort));
+                        return pair.clientPort;
+                    }
+                },
+                storage: { local: makeWrappedStorage(clientSetLog) }
+            }
+        });
+        ctx.window = ctx;
+        ctx.globalThis = ctx;
+        vm.runInContext(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'), ctx);
+        return ctx.MoodushSettingsFacade;
+    }
+
+    const winA = createExtensionWindowFacade();
+    const winB = createExtensionWindowFacade();
+
+    // Run 15 real parallel disconnect() vs patchSettingsObject({ ui: { theme: 'dark' } }) races!
+    for (let i = 0; i < 15; i += 1) {
+        sharedStore[SettingsFacade.STORAGE_KEY] = SettingsFacade.normalizeSettings({
+            meta: { connectionRevision: i * 10 },
+            onboarding: { privacyAccepted: true, completed: true, moodleOnly: false },
+            ui: { theme: 'light' },
+            backend: { openedu: { apiBaseUrl: 'https://paramext.ruka.me/api', apiToken: `OLD-${i}` } }
+        });
+        sharedStore[SettingsFacade.LEGACY_KEY] = SettingsFacade.toLegacySettings(sharedStore[SettingsFacade.STORAGE_KEY]);
+        const setsBefore = workerSetLog.length;
+
+        const [discRes, patchRes] = await Promise.all([
+            winA.disconnect(),
+            winB.patchSettingsObject({ ui: { theme: 'dark' } })
+        ]);
+        assert.equal(discRes.ok, true, `run ${i}: disconnect ok`);
+        assert.equal(patchRes.ui.theme, 'dark', `run ${i}: patch ok`);
+
+        const finalV2 = sharedStore[SettingsFacade.STORAGE_KEY];
+        assert.equal(finalV2.backend.openedu.apiToken, '', `run ${i}: OLD-${i} must NEVER resurrect after parallel disconnect + theme change`);
+        assert.equal(finalV2.ui.theme, 'dark', `run ${i}: dark theme must survive`);
+        assert.equal(finalV2.meta.connectionRevision, i * 10 + 1, `run ${i}: connectionRevision must advance monotonically`);
+        assert.equal(workerSetLog.length - setsBefore, 2, `run ${i}: exactly 1 storage.local.set per operation (2 total, 0 double writes)`);
+    }
+    assert.equal(clientSetLog.length, 0, 'client contexts must perform ZERO direct storage.local.set writes when worker port exists');
+
+    // Verify changeBackendOrigin also routes strictly through worker port with 0 client storage writes!
+    const originRes = await winB.changeBackendOrigin({
+        apiBaseUrl: 'https://selfhost.example.edu/api',
+        allowDisconnectOnOriginChange: true,
+        verifyAvailabilityFn: async () => ({ ok: true, status: 200 })
+    });
+    assert.equal(originRes.ok, true);
+    assert.equal(originRes.originChanged, true);
+    assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].backend.openedu.apiBaseUrl, 'https://selfhost.example.edu/api');
+    assert.equal(clientSetLog.length, 0, 'changeBackendOrigin must also perform ZERO direct client storage writes');
+
+    // Verify port disconnect mid-flight NEVER falls back to local storage.local.set!
+    const brokenClientSets = [];
+    const brokenCtx = vm.createContext({
+        console,
+        setTimeout,
+        clearTimeout,
+        URL,
+        chrome: {
+            runtime: {
+                id: EXT_ID,
+                lastError: null,
+                connect: () => {
+                    const discListeners = [];
+                    return {
+                        postMessage: () => {
+                            setTimeout(() => discListeners.forEach((fn) => fn()), 5);
+                        },
+                        onMessage: { addListener() {} },
+                        onDisconnect: { addListener: (fn) => discListeners.push(fn) }
+                    };
+                }
+            },
+            storage: { local: makeWrappedStorage(brokenClientSets) }
+        }
+    });
+    brokenCtx.window = brokenCtx;
+    brokenCtx.globalThis = brokenCtx;
+    vm.runInContext(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'), brokenCtx);
+    await assert.rejects(
+        () => brokenCtx.MoodushSettingsFacade.patchSettingsObject({ ui: { theme: 'light' } }),
+        (err) => err && err.code === 'worker_port_disconnected'
+    );
+    assert.equal(brokenClientSets.length, 0, 'port failure must NEVER fall back to local storage.local.set');
+});
+
+test('Round-3 P1-4 / P1-5: Moodle storage.onChanged synchronously cancels 3500ms next-page click BEFORE 600ms delayed getSettings resolves (including rapid off->on)', async () => {
+    const initial = SettingsFacade.normalizeSettings({
+        platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
+        moodle: { mode: 'autoSolve', nextButtonText: 'Следующая страница' }
+    });
+    const mock = createMockStorage({ [SettingsFacade.STORAGE_KEY]: initial });
+    let getDelayMs = 0;
+    const delayedLocal = {
+        get(keys, cb) {
+            setTimeout(() => mock.local.get(keys, cb), getDelayMs);
+        },
+        set: mock.local.set,
+        remove: mock.local.remove
+    };
+
+    const dom = new JSDOM('<!doctype html><body><div class="que"><input type="text" value="already-filled"></div><input type="submit" value="Следующая страница"></body>', {
+        runScripts: 'outside-only',
+        url: 'https://moodle.example.edu/mod/quiz/attempt.php?attempt=77'
+    });
+    const w = dom.window;
+    let nextClicks = 0;
+    const workerActions = [];
+    let msgListener = null;
+    w.document.querySelector('input[type="submit"]').addEventListener('click', () => { nextClicks += 1; });
+
+    w.chrome = {
+        runtime: {
+            onMessage: { addListener: (fn) => { msgListener = fn; } },
+            sendMessage: (msg, cb) => {
+                if (msg?.type === 'MOODUSH_MOODLE_AUTOSOLVE_STATE') {
+                    workerActions.push(msg.action);
+                    cb && cb({ ok: true, active: msg.action === 'start' });
+                    return;
+                }
+                cb && cb({ ok: true });
+            },
+            lastError: null
+        },
+        storage: { local: delayedLocal, onChanged: mock.onChanged }
+    };
+
+    try {
+        w.eval(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'));
+        w.eval(fs.readFileSync(path.join(REPO, 'js/platform_settings.js'), 'utf8'));
+        w.eval(fs.readFileSync(path.join(REPO, 'js/content_logic.js'), 'utf8'));
+        await new Promise((r) => setTimeout(r, 40));
+
+        // Now delay getSettings by 600ms (matching Astra Chromium reproducer) and start auto-solve (3500ms timer)
+        getDelayMs = 600;
+        msgListener({ type: 'START_AUTO_SOLVE' }, {}, () => {});
+
+        // Wait 3300ms (200ms before 3500ms click timer), then deliver storage.onChanged enabled=false
+        await new Promise((r) => setTimeout(r, 3300));
+        const disabledV2 = SettingsFacade.normalizeSettings({
+            platforms: { openedu: { enabled: true }, moodle: { enabled: false } },
+            moodle: { mode: 'autoSolve', nextButtonText: 'Следующая страница' }
+        });
+        mock.local.set({ [SettingsFacade.STORAGE_KEY]: disabledV2 });
+
+        // Rapid off -> on 40ms later (still before 600ms getSettings finishes!)
+        await new Promise((r) => setTimeout(r, 40));
+        mock.local.set({ [SettingsFacade.STORAGE_KEY]: initial });
+
+        // Wait well past both the original 3500ms timer and the 600ms delayed getSettings
+        await new Promise((r) => setTimeout(r, 900));
+        assert.equal(nextClicks, 0, 'synchronous storage.onChanged cancel must produce ZERO next-page clicks even across 600ms getSettings delay and off->on');
+        assert.ok(workerActions.includes('stop'), 'worker must receive STOP synchronously on disable');
+        let ping = null;
+        msgListener({ type: 'MOODUSH_PING_TAB' }, {}, (r) => { ping = r; });
+        assert.equal(ping.autoSolving, false, 'autoSolving stays false after off->on');
+    } finally {
+        dom.window.close();
+    }
+});
+
+test('Round-3 P1-5: Page 2 Moodle drains incrementally arriving 2-question queue (0ms + 380ms) with 1 call per question, preserves manual input, clicks Next once, and pauses on timeout', async () => {
+    const initial = SettingsFacade.normalizeSettings({
+        platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
+        moodle: { mode: 'autoSolve', nextButtonText: 'Следующая страница' }
+    });
+    const mock = createMockStorage({ [SettingsFacade.STORAGE_KEY]: initial });
+
+    // Part A: 2 questions on &page=2, item 1 immediate, item 2 after 380ms
+    const domA = new JSDOM(`<!doctype html><body>
+        <div class="que"><input id="q1" type="text" value=""></div>
+        <div class="que"><input id="q2" type="text" value=""></div>
+        <input type="submit" value="Следующая страница">
+    </body>`, {
+        runScripts: 'outside-only',
+        url: 'https://moodle.example.edu/mod/quiz/attempt.php?attempt=88&page=2'
+    });
+    const wA = domA.window;
+    let clicksA = 0;
+    let q1Calls = 0;
+    let q2Calls = 0;
+    wA.document.querySelector('input[type="submit"]').addEventListener('click', () => { clicksA += 1; });
+
+    // Exact quiz_attempt.js ParamExtMoodleAutoInsert shape
+    const apiA = {
+        items: [],
+        apply() {
+            let count = 0;
+            this.items.forEach((fn) => { fn(); count += 1; });
+            return count;
+        },
+        clear() { this.items = []; }
+    };
+    apiA.items.push(() => {
+        q1Calls += 1;
+        wA.document.getElementById('q1').value = 'A';
+    });
+    wA.ParamExtMoodleAutoInsert = apiA;
+
+    wA.chrome = {
+        runtime: {
+            onMessage: { addListener() {} },
+            sendMessage: (msg, cb) => {
+                if (msg?.type === 'MOODUSH_MOODLE_AUTOSOLVE_STATE' && msg.action === 'get') {
+                    cb && cb({ ok: true, active: true, tabId: 50, attemptId: msg.attemptId });
+                    return;
+                }
+                cb && cb({ ok: true, active: false });
+            },
+            lastError: null
+        },
+        storage: { local: mock.local, onChanged: mock.onChanged }
+    };
+
+    try {
+        wA.eval(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'));
+        wA.eval(fs.readFileSync(path.join(REPO, 'js/platform_settings.js'), 'utf8'));
+        wA.eval(fs.readFileSync(path.join(REPO, 'js/content_logic.js'), 'utf8'));
+
+        // Item 2 arrives asynchronously after 380ms
+        await new Promise((r) => setTimeout(r, 380));
+        assert.equal(wA.document.getElementById('q1').value, 'A');
+        assert.equal(q1Calls, 1, 'Q1 applied exactly once while waiting for Q2');
+        assert.equal(clicksA, 0, 'must not click Next while Q2 is still empty');
+
+        apiA.items.push(() => {
+            q2Calls += 1;
+            wA.document.getElementById('q2').value = 'B';
+        });
+
+        // Wait for next 200ms poll + 3500ms next-page timer
+        await new Promise((r) => setTimeout(r, 3950));
+        assert.deepEqual(
+            [wA.document.getElementById('q1').value, wA.document.getElementById('q2').value],
+            ['A', 'B'],
+            'both incremental answers must be applied'
+        );
+        assert.equal(q1Calls, 1, 'Q1 callback must NEVER be invoked a second time');
+        assert.equal(q2Calls, 1, 'Q2 callback must be invoked exactly once');
+        assert.equal(clicksA, 1, 'exactly one Next page click after all questions are filled');
+    } finally {
+        domA.window.close();
+    }
+
+    // Part B: Manual answer protection + timeout pause when Q2 never arrives
+    const domB = new JSDOM(`<!doctype html><body>
+        <div class="que"><input id="q1" type="text" value="MANUAL_X"></div>
+        <div class="que"><input id="q2" type="text" value=""></div>
+        <input type="submit" value="Следующая страница">
+    </body>`, {
+        runScripts: 'outside-only',
+        url: 'https://moodle.example.edu/mod/quiz/attempt.php?attempt=89&page=2'
+    });
+    const wB = domB.window;
+    let clicksB = 0;
+    let msgListenerB = null;
+    const workerActionsB = [];
+    wB.document.querySelector('input[type="submit"]').addEventListener('click', () => { clicksB += 1; });
+    wB.ParamExtMoodleAutoInsert = {
+        items: [
+            () => { wB.document.getElementById('q1').value = 'SHOULD_NOT_OVERWRITE'; }
+        ],
+        apply() { this.items.forEach((fn) => fn()); return this.items.length; }
+    };
+    wB.chrome = {
+        runtime: {
+            onMessage: { addListener: (fn) => { msgListenerB = fn; } },
+            sendMessage: (msg, cb) => {
+                if (msg?.type === 'MOODUSH_MOODLE_AUTOSOLVE_STATE') {
+                    workerActionsB.push(msg.action);
+                    cb && cb({ ok: true, active: msg.action === 'get' });
+                    return;
+                }
+                cb && cb({ ok: true });
+            },
+            lastError: null
+        },
+        storage: { local: mock.local, onChanged: mock.onChanged }
+    };
+
+    try {
+        wB.eval(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'));
+        wB.eval(fs.readFileSync(path.join(REPO, 'js/platform_settings.js'), 'utf8'));
+        wB.eval(fs.readFileSync(path.join(REPO, 'js/content_logic.js'), 'utf8'));
+
+        // Wait past the 20 * 200ms = 4000ms wait timeout
+        await new Promise((r) => setTimeout(r, 4350));
+        assert.equal(wB.document.getElementById('q1').value, 'MANUAL_X', 'already-answered manual field must not be overwritten');
+        assert.equal(clicksB, 0, 'incomplete page must never click Next');
+        assert.ok(workerActionsB.includes('stop'), 'timeout must pause and send STOP to worker');
+        let pingB = null;
+        msgListenerB({ type: 'MOODUSH_PING_TAB' }, {}, (r) => { pingB = r; });
+        assert.equal(pingB.autoSolving, false, 'timeout must pause autoSolving instead of hanging true');
+    } finally {
+        domB.window.close();
+    }
+});
