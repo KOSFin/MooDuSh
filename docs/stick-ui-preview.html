@@ -1121,12 +1121,64 @@ a:focus-visible {
     display: none;
 }
 
+.ms-card.ms-question-focused {
+    background: var(--ms-accent-soft);
+    box-shadow: inset 0 0 0 1px var(--ms-accent);
+    transition: background-color 0.25s ease, box-shadow 0.25s ease;
+}
+
 .ms-card__head {
     display: flex;
     flex-wrap: wrap;
     align-items: flex-start;
     justify-content: space-between;
     gap: 3px 8px;
+}
+
+.ms-card__head-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 4px;
+    width: 100%;
+    min-width: 0;
+}
+
+.ms-shot-btn {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    margin-top: -1px;
+    border: 0;
+    border-radius: var(--ms-radius-xs);
+    background: transparent;
+    color: var(--ms-text-secondary);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.ms-shot-btn:hover:not(:disabled),
+.ms-shot-btn:focus-visible {
+    background: var(--ms-bg-hover);
+    color: var(--ms-accent);
+}
+
+.ms-shot-btn[data-status="ok"] {
+    color: var(--ms-verified-count);
+}
+
+.ms-shot-btn[data-status="error"] {
+    color: var(--ms-danger);
+}
+
+.ms-shot-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
 }
 
 /* Unified clickable question jump button: number + prompt + visible jump icon */
@@ -1514,6 +1566,43 @@ a:focus-visible {
     line-height: 25px;
 }
 
+.ms-slot-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 22px;
+    height: 18px;
+    padding: 0 4px;
+    margin-right: 6px;
+    border-radius: var(--ms-radius-xs);
+    border: 1px solid var(--ms-border);
+    background: var(--ms-bg-subtle);
+    color: var(--ms-text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+    vertical-align: baseline;
+}
+
+.ms-ans-row:hover:not(:disabled) .ms-slot-badge,
+.ms-ans-row:focus-visible .ms-slot-badge {
+    border-color: var(--ms-accent);
+    color: var(--ms-accent);
+    background: var(--ms-bg);
+}
+
+.ms-slot-empty-row {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    min-height: 25px;
+    padding: 2px 0;
+    font-size: 12.5px;
+    color: var(--ms-text-secondary);
+}
+
 .ms-show-more-btn {
     appearance: none;
     display: block;
@@ -1745,7 +1834,7 @@ a:focus-visible {
 
 .ms-popover__header {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
     gap: 8px;
     padding: 8px 8px 8px 12px;
@@ -1753,14 +1842,34 @@ a:focus-visible {
     background: var(--ms-bg);
 }
 
+.ms-popover__header-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+}
+
 .ms-popover__title {
     font-size: 12.5px;
     font-weight: 600;
+    line-height: 1.35;
     color: var(--ms-text);
     min-width: 0;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+}
+
+.ms-popover__status {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--ms-accent);
+    line-height: 1.3;
+}
+
+.ms-popover__status[data-tone="error"] {
+    color: var(--ms-danger);
 }
 
 .ms-popover__body {
@@ -1856,6 +1965,7 @@ a:focus-visible {
 
     const THEME_MODES = ['auto', 'light', 'dark'];
     const COLLAPSED_MODES = ['strip', 'hidden'];
+    const DISPLAY_MODES = ['sidebar', 'popover'];
 
     const STATE_CATALOG = {
         [STATES.INITIALIZING]: {
@@ -2023,6 +2133,10 @@ a:focus-visible {
                 add('path', { d: 'M3 10 14 21' });
                 add('path', { d: 'M3 16 8 21' });
                 break;
+            case 'camera':
+                add('path', { d: 'M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3Z' });
+                add('circle', { cx: '12', cy: '13', r: '3' });
+                break;
         }
         return svg;
     }
@@ -2086,6 +2200,9 @@ a:focus-visible {
     function getAnswerSlotId(raw) {
         if (!raw || typeof raw !== 'object') return '';
         const src = raw.original && typeof raw.original === 'object' ? raw.original : raw;
+        if (Number.isFinite(Number(raw.slotNumber)) && Number(raw.slotNumber) > 0) {
+            return 'slot:' + String(Math.round(Number(raw.slotNumber)));
+        }
         const explicit = raw.slotKey ?? src.slotKey ?? src.fieldKey ?? src.matchingCellId ?? src.inputId ?? src.inputName ?? src.rowKey ?? src.rowId ?? src.rowIndex ?? src.position ?? '';
         const explicitStr = String(explicit).trim().toLowerCase();
         if (explicitStr) return explicitStr;
@@ -2235,6 +2352,10 @@ a:focus-visible {
             ? Boolean(item.willReplaceExisting)
             : (!allowsMultiple && hasExisting && applyMode !== 'add');
 
+        const slotNumber = Number.isFinite(Number(item.slotNumber)) && Number(item.slotNumber) > 0
+            ? Math.round(Number(item.slotNumber))
+            : null;
+
         return {
             id,
             text,
@@ -2246,6 +2367,12 @@ a:focus-visible {
             isStale: Boolean(item.isStale || item.stale || source === ANSWER_SOURCES.STALE),
             applyMode,
             willReplaceExisting,
+            slotNumber,
+            slotQuestionId: item.slotQuestionId ? String(item.slotQuestionId) : '',
+            slotQuestionKey: item.slotQuestionKey ? String(item.slotQuestionKey) : '',
+            slotInstanceKey: item.slotInstanceKey ? String(item.slotInstanceKey) : '',
+            slotDomId: item.slotDomId ? String(item.slotDomId) : '',
+            slotFrameId: item.slotFrameId ? String(item.slotFrameId) : '',
             note: typeof item.note === 'string' ? item.note : '',
             raw: item
         };
@@ -2398,6 +2525,13 @@ a:focus-visible {
             prompt,
             questionType: String(q.questionType || q.type || '').trim().toLowerCase(),
             allowsMultipleAnswers: Boolean(q.allowsMultipleAnswers),
+            isGroupedBlanks: Boolean(q.isGroupedBlanks),
+            slotCount: Number.isFinite(Number(q.slotCount)) && Number(q.slotCount) > 0 ? Math.round(Number(q.slotCount)) : 0,
+            slots: Array.isArray(q.slots) ? q.slots : null,
+            memberQuestionIds: Array.isArray(q.memberQuestionIds) ? q.memberQuestionIds.map(String) : [],
+            memberQuestionKeys: Array.isArray(q.memberQuestionKeys) ? q.memberQuestionKeys.map(String) : [],
+            memberInstanceKeys: Array.isArray(q.memberInstanceKeys) ? q.memberInstanceKeys.map(String) : [],
+            memberPlans: Array.isArray(q.memberPlans) ? q.memberPlans : null,
             hasExistingValue,
             alreadyMatchesVerified,
             canApplyEmpty,
@@ -2564,7 +2698,9 @@ a:focus-visible {
         const dockPosition = opts.dockPosition === 'top-right' ? 'top-right' : 'bottom-right';
 
         let destroyed = false;
-        let isOpen = Boolean(opts.initialOpen);
+        let displayMode = DISPLAY_MODES.includes(opts.displayMode) ? opts.displayMode : 'sidebar';
+        let screenshotButtonEnabled = Boolean(opts.screenshotButtonEnabled);
+        let isOpen = displayMode === 'popover' ? false : Boolean(opts.initialOpen);
         let isHidden = Boolean(opts.initialHidden);
         let themePreference = THEME_MODES.includes(opts.theme) ? opts.theme : 'auto';
         let collapsedMode = COLLAPSED_MODES.includes(opts.collapsedMode) ? opts.collapsedMode : 'strip';
@@ -2575,6 +2711,10 @@ a:focus-visible {
         let searchManuallyToggled = false;
         let isReplaceConfirmOpen = false;
         let pendingReplacePlan = null;
+        let focusedCardEl = null;
+        let focusedCardTimer = null;
+        let screenshotStatusTimer = null;
+        let popoverScreenshotFeedback = null;
 
         let preferredPanelSize = null;
         if (!opts.inlineOnly && opts.initialPanelSize && typeof opts.initialPanelSize === 'object') {
@@ -2680,9 +2820,12 @@ a:focus-visible {
         let resizeHandleS = null;
         let resizeHandleSW = null;
         let popoverEl = null;
+        let popoverHeaderActionsEl = null;
+        let popoverShotBtn = null;
         let popoverTitleEl = null;
         let popoverCloseBtn = null;
         let popoverMetaEl = null;
+        let popoverStatusEl = null;
         let popoverQuickWrap = null;
         let popoverApplyQuestionBtn = null;
         let popoverApplyQuestionStatus = null;
@@ -3599,6 +3742,9 @@ a:focus-visible {
             popoverTitleEl.className = 'ms-popover__title';
             popoverTitleEl.setAttribute('data-testid', 'popover-title');
 
+            popoverHeaderActionsEl = doc.createElement('div');
+            popoverHeaderActionsEl.className = 'ms-popover__header-actions';
+
             popoverCloseBtn = doc.createElement('button');
             popoverCloseBtn.type = 'button';
             popoverCloseBtn.className = 'ms-icon-btn';
@@ -3610,14 +3756,22 @@ a:focus-visible {
                 closePopover({ restoreFocus: true });
             });
 
+            popoverHeaderActionsEl.appendChild(popoverCloseBtn);
             popHeader.appendChild(popoverTitleEl);
-            popHeader.appendChild(popoverCloseBtn);
+            popHeader.appendChild(popoverHeaderActionsEl);
 
             popoverBodyEl = doc.createElement('div');
             popoverBodyEl.className = 'ms-popover__body';
 
             popoverMetaEl = doc.createElement('div');
             popoverMetaEl.className = 'ms-popover__meta';
+
+            popoverStatusEl = doc.createElement('div');
+            popoverStatusEl.className = 'ms-popover__status';
+            popoverStatusEl.setAttribute('data-testid', 'popover-status');
+            popoverStatusEl.setAttribute('role', 'status');
+            popoverStatusEl.setAttribute('aria-live', 'polite');
+            popoverStatusEl.style.display = 'none';
 
             popoverQuickWrap = doc.createElement('div');
             popoverQuickWrap.className = 'ms-quick-apply';
@@ -3695,6 +3849,7 @@ a:focus-visible {
             });
 
             popoverBodyEl.appendChild(popoverMetaEl);
+            popoverBodyEl.appendChild(popoverStatusEl);
             popoverBodyEl.appendChild(popoverQuickWrap);
             popoverBodyEl.appendChild(popoverErrorEl);
             popoverBodyEl.appendChild(popoverListEl);
@@ -3821,16 +3976,169 @@ a:focus-visible {
             }
         }
 
-        function buildFrozenTargetPlan(list) {
-            return (Array.isArray(list) ? list : []).map((q) => ({
-                instanceKey: q.instanceKey || '',
-                questionId: q.id,
-                questionKey: q.questionKey || q.id,
-                frameId: q.frameId || '',
-                domId: q.domId || '',
-                stateSignature: q.stateSignature || '',
-                targetAnswersFingerprint: q.verifiedTargetsFingerprint || ''
-            }));
+        function isSidebarDisabled() {
+            return Boolean(opts.inlineOnly || displayMode === 'popover');
+        }
+
+        function createScreenshotButton(onClick) {
+            const btn = doc.createElement('button');
+            btn.type = 'button';
+            btn.className = 'ms-shot-btn';
+            btn.setAttribute('data-testid', 'screenshot-question-btn');
+            btn.setAttribute('aria-label', 'Скопировать скриншот вопроса');
+            btn.setAttribute('title', 'Скриншот вопроса в буфер');
+            btn.appendChild(createSvgIcon(doc, 'camera', 'ms-icon--xs'));
+            btn.addEventListener('click', (event) => {
+                event.stopPropagation();
+                onClick(btn);
+            });
+            return btn;
+        }
+
+        function setPopoverStatusMessage(text, tone) {
+            if (!popoverStatusEl) return;
+            if (!text) {
+                popoverScreenshotFeedback = null;
+                popoverStatusEl.style.display = 'none';
+                setTextIfChanged(popoverStatusEl, '');
+                return;
+            }
+            popoverScreenshotFeedback = { text: String(text), tone: tone || 'ok' };
+            popoverStatusEl.style.display = 'block';
+            setAttrIfChanged(popoverStatusEl, 'data-tone', popoverScreenshotFeedback.tone);
+            setTextIfChanged(popoverStatusEl, popoverScreenshotFeedback.text);
+        }
+
+        function triggerScreenshotQuestion(question, btnEl, sourceView) {
+            if (destroyed || !question || !btnEl || btnEl.disabled) return;
+            const restoreBtn = (status) => {
+                if (!btnEl || destroyed) return;
+                btnEl.disabled = false;
+                btnEl.removeAttribute('data-loading');
+                if (status === 'ok') {
+                    btnEl.setAttribute('data-status', 'ok');
+                    btnEl.replaceChildren(createSvgIcon(doc, 'check', 'ms-icon--xs'));
+                } else if (status === 'error') {
+                    btnEl.setAttribute('data-status', 'error');
+                    btnEl.replaceChildren(createSvgIcon(doc, 'camera', 'ms-icon--xs'));
+                } else {
+                    btnEl.removeAttribute('data-status');
+                    btnEl.replaceChildren(createSvgIcon(doc, 'camera', 'ms-icon--xs'));
+                }
+                if (status === 'ok' || status === 'error') {
+                    setTimeout(() => {
+                        if (destroyed || !btnEl) return;
+                        btnEl.removeAttribute('data-status');
+                        btnEl.replaceChildren(createSvgIcon(doc, 'camera', 'ms-icon--xs'));
+                    }, status === 'ok' ? 2000 : 2500);
+                }
+            };
+
+            const reportOutcome = (res) => {
+                if (destroyed) return;
+                const ok = res === true || Boolean(res && typeof res === 'object' && res.ok === true);
+                const msg = ok
+                    ? String((res && typeof res === 'object' && res.message) || 'Скриншот скопирован')
+                    : String((res && typeof res === 'object' && res.message) || 'Не удалось скопировать в буфер');
+                restoreBtn(ok ? 'ok' : 'error');
+                if (sourceView === 'popover' || openPopoverQuestionId === question.id) {
+                    setPopoverStatusMessage(msg, ok ? 'ok' : 'error');
+                }
+                applyAllFeedback = { status: ok ? 'ok' : 'error', text: msg };
+                renderHeaderAndFooter();
+                announce(msg);
+                if (screenshotStatusTimer) {
+                    clearTimeout(screenshotStatusTimer);
+                    screenshotStatusTimer = null;
+                }
+                screenshotStatusTimer = setTimeout(() => {
+                    screenshotStatusTimer = null;
+                    if (destroyed) return;
+                    if (applyAllFeedback && applyAllFeedback.text === msg) {
+                        applyAllFeedback = null;
+                        renderHeaderAndFooter();
+                    }
+                    if (popoverScreenshotFeedback && popoverScreenshotFeedback.text === msg) {
+                        setPopoverStatusMessage('', '');
+                    }
+                }, ok ? 2000 : 2800);
+            };
+
+            if (typeof opts.onScreenshotQuestion !== 'function') {
+                reportOutcome({ ok: false, reason: 'unavailable', message: 'Скриншот недоступен на этой странице' });
+                return;
+            }
+
+            btnEl.disabled = true;
+            btnEl.setAttribute('data-loading', 'true');
+            btnEl.removeAttribute('data-status');
+            btnEl.replaceChildren(createSvgIcon(doc, 'spinner', 'ms-icon--xs'));
+
+            try {
+                const res = opts.onScreenshotQuestion({
+                    questionId: question.id,
+                    questionKey: question.questionKey || question.id,
+                    frameId: question.frameId || '',
+                    domId: question.domId || '',
+                    instanceKey: question.instanceKey || '',
+                    question: question.raw,
+                    normalizedQuestion: question,
+                    ui: api
+                });
+                if (res && typeof res.then === 'function') {
+                    res.then(reportOutcome, (err) => {
+                        reportOutcome({
+                            ok: false,
+                            reason: 'capture_error',
+                            message: (err && err.message) ? String(err.message) : 'Не удалось скопировать в буфер'
+                        });
+                    });
+                } else {
+                    reportOutcome(res);
+                }
+            } catch (err) {
+                reportOutcome({
+                    ok: false,
+                    reason: 'capture_error',
+                    message: (err && err.message) ? String(err.message) : 'Не удалось скопировать в буфер'
+                });
+            }
+        }
+
+        function buildFrozenTargetPlan(list, options) {
+            const replaceFilled = Boolean(options && options.replaceFilled === true);
+            const entries = [];
+            (Array.isArray(list) ? list : []).forEach((q) => {
+                if (q.isGroupedBlanks && Array.isArray(q.memberPlans) && q.memberPlans.length > 0) {
+                    q.memberPlans.forEach((mp) => {
+                        const eligible = replaceFilled
+                            ? Boolean(mp.canApplyEmpty || mp.canReplaceFilled)
+                            : Boolean(mp.canApplyEmpty);
+                        if (!eligible) return;
+                        entries.push({
+                            instanceKey: mp.instanceKey || '',
+                            questionId: mp.questionId || mp.questionKey || '',
+                            groupQuestionId: q.id,
+                            questionKey: mp.questionKey || '',
+                            frameId: mp.frameId || q.frameId || '',
+                            domId: mp.domId || q.domId || '',
+                            stateSignature: mp.stateSignature || '',
+                            targetAnswersFingerprint: mp.verifiedTargetsFingerprint || ''
+                        });
+                    });
+                    return;
+                }
+                entries.push({
+                    instanceKey: q.instanceKey || '',
+                    questionId: q.id,
+                    questionKey: q.questionKey || q.id,
+                    frameId: q.frameId || '',
+                    domId: q.domId || '',
+                    stateSignature: q.stateSignature || '',
+                    targetAnswersFingerprint: q.verifiedTargetsFingerprint || ''
+                });
+            });
+            return entries;
         }
 
         function openReplaceConfirm() {
@@ -3849,7 +4157,7 @@ a:focus-visible {
                 emptyCount,
                 replaceCount,
                 totalCount,
-                targetPlan: buildFrozenTargetPlan(combined)
+                targetPlan: buildFrozenTargetPlan(combined, { replaceFilled: true })
             };
             isReplaceConfirmOpen = true;
             if (replaceConfirmTitleEl) {
@@ -3988,10 +4296,11 @@ a:focus-visible {
             if (!toggleBtn) return;
             const meta = STATE_CATALOG[currentState.status] || STATE_CATALOG[STATES.INITIALIZING];
             const summary = computeStatsSummary();
+            const sidebarOff = isSidebarDisabled();
 
             setAttrIfChanged(toggleBtn, 'data-tone', meta.tone);
-            setAttrIfChanged(toggleBtn, 'aria-expanded', String(isOpen && !isHidden && !opts.inlineOnly));
-            const toggleHidden = Boolean(isHidden || isOpen || opts.inlineOnly);
+            setAttrIfChanged(toggleBtn, 'aria-expanded', String(isOpen && !isHidden && !sidebarOff));
+            const toggleHidden = Boolean(isHidden || isOpen || sidebarOff);
             setAttrIfChanged(toggleBtn, 'data-hidden', String(toggleHidden));
 
             const desiredIcon = meta.icon === 'spinner' ? 'spinner' : 'wand';
@@ -4014,7 +4323,7 @@ a:focus-visible {
                 && updateInfo.releaseUrl
                 && isOpen
                 && !isHidden
-                && !opts.inlineOnly
+                && !isSidebarDisabled()
             );
             setAttrIfChanged(updateNoticeBarEl, 'data-visible', String(shouldShow));
             setAttrIfChanged(updateNoticeBarEl, 'aria-hidden', String(!shouldShow));
@@ -4028,16 +4337,17 @@ a:focus-visible {
 
         function renderVisibility() {
             if (!panelEl || !toggleBtn || !restorePillBtn || !popoverEl) return;
-            const toggleHidden = Boolean(isHidden || isOpen || opts.inlineOnly);
+            const sidebarOff = isSidebarDisabled();
+            const toggleHidden = Boolean(isHidden || isOpen || sidebarOff);
             setAttrIfChanged(toggleBtn, 'data-hidden', String(toggleHidden));
-            setAttrIfChanged(panelEl, 'data-hidden', String(isHidden || Boolean(opts.inlineOnly)));
-            setAttrIfChanged(panelEl, 'data-open', String(isOpen && !isHidden && !opts.inlineOnly));
+            setAttrIfChanged(panelEl, 'data-hidden', String(isHidden || sidebarOff));
+            setAttrIfChanged(panelEl, 'data-open', String(isOpen && !isHidden && !sidebarOff));
             setAttrIfChanged(popoverEl, 'data-hidden', String(isHidden));
             setAttrIfChanged(popoverEl, 'data-open', String(Boolean(openPopoverQuestionId) && !isHidden));
-            setAttrIfChanged(restorePillBtn, 'data-visible', String(isHidden && showRestorePill && !opts.inlineOnly));
+            setAttrIfChanged(restorePillBtn, 'data-visible', String(isHidden && showRestorePill && !sidebarOff));
 
             const isNarrow = Boolean(win && Number(win.innerWidth) > 0 && win.innerWidth < 640);
-            setAttrIfChanged(backdropEl, 'data-visible', String(!isHidden && isOpen && isNarrow && !opts.inlineOnly));
+            setAttrIfChanged(backdropEl, 'data-visible', String(!isHidden && isOpen && isNarrow && !sidebarOff));
 
             inlineTriggers.forEach((rec) => {
                 if (rec.button) {
@@ -4431,13 +4741,62 @@ a:focus-visible {
 
         function markPerQuestionResultsFromBatch(batchResults, targetQuestions) {
             const byId = new Map();
+            const byGroupId = new Map();
             if (Array.isArray(batchResults)) {
                 batchResults.forEach((item) => {
-                    if (item && item.questionId) byId.set(String(item.questionId), item);
+                    if (!item) return;
+                    if (item.questionId) byId.set(String(item.questionId), item);
+                    const grpId = item.groupQuestionId ? String(item.groupQuestionId) : '';
+                    if (grpId) {
+                        if (!byGroupId.has(grpId)) byGroupId.set(grpId, []);
+                        byGroupId.get(grpId).push(item);
+                    }
                 });
             }
             const appliedQuestionIds = [];
             targetQuestions.forEach((q) => {
+                if (q.isGroupedBlanks) {
+                    const memberEntries = byGroupId.get(q.id)
+                        || (Array.isArray(q.memberQuestionIds) ? q.memberQuestionIds.map((mId) => byId.get(mId)).filter(Boolean) : []);
+                    if (!memberEntries.length) return;
+                    let totalApplied = 0;
+                    let totalExpected = 0;
+                    const appliedAnsIds = [];
+                    memberEntries.forEach((entry) => {
+                        const fmt = formatAnswerApplyResult(entry);
+                        totalApplied += fmt.appliedCount || (fmt.status === 'ok' ? 1 : 0);
+                        totalExpected += fmt.totalCount || 1;
+                        if (fmt.status === 'ok' || fmt.status === 'partial') {
+                            const explicitIds = Array.isArray(entry.appliedAnswerIds) && entry.appliedAnswerIds.length
+                                ? entry.appliedAnswerIds
+                                : (Array.isArray(entry.answerIds) && entry.answerIds.length ? entry.answerIds : []);
+                            explicitIds.forEach((aId) => appliedAnsIds.push(String(aId)));
+                        }
+                    });
+                    const groupStatus = totalApplied > 0
+                        ? (totalApplied >= totalExpected ? 'ok' : 'partial')
+                        : 'error';
+                    questionApplyFeedbackById.set(q.id, {
+                        status: groupStatus,
+                        text: groupStatus === 'ok' ? 'Вставлено' : (groupStatus === 'partial' ? `Вставлено ${totalApplied} из ${totalExpected}` : 'Ошибка вставки'),
+                        canUndo: false,
+                        undoToken: '',
+                        appliedCount: totalApplied,
+                        totalCount: totalExpected,
+                        appliedAnswerIds: appliedAnsIds
+                    });
+                    if (totalApplied > 0) {
+                        appliedQuestionIds.push(q.id);
+                        const idsToMark = appliedAnsIds.length
+                            ? appliedAnsIds
+                            : (groupStatus === 'ok' ? getQuestionVerifiedAnswers(q).map((a) => a.id) : []);
+                        idsToMark.forEach((aId) => {
+                            applyFeedbackByKey.set(q.id + '::' + aId, { status: 'ok', text: 'Вставлено', canUndo: false });
+                        });
+                    }
+                    syncQuestionViews(q);
+                    return;
+                }
                 const entry = byId.get(q.id);
                 if (!entry) return;
                 const formatted = formatAnswerApplyResult(entry);
@@ -4472,9 +4831,21 @@ a:focus-visible {
             if (isApplyingAll || typeof opts.onApplyAll !== 'function') return;
             const replaceFilled = Boolean(applyOpts && applyOpts.replaceFilled === true);
             const targetPlan = Array.isArray(applyOpts?.targetPlan) ? applyOpts.targetPlan : null;
+            const resolvePlanQuestions = (plan) => {
+                const seen = new Set();
+                const out = [];
+                plan.forEach((p) => {
+                    const q = questionsById.get(String(p.groupQuestionId || p.questionId));
+                    if (q && !seen.has(q.id)) {
+                        seen.add(q.id);
+                        out.push(q);
+                    }
+                });
+                return out;
+            };
             const targetQuestions = replaceFilled
                 ? (targetPlan
-                    ? targetPlan.map((p) => questionsById.get(String(p.questionId))).filter(Boolean)
+                    ? resolvePlanQuestions(targetPlan)
                     : getAllReplaceableVerifiedQuestions())
                 : getBulkApplyTargetQuestions();
             if (!targetQuestions.length) return;
@@ -4862,11 +5233,13 @@ a:focus-visible {
                 const a = rowRec.boundAnswer;
                 if (!q || !a || a.source === ANSWER_SOURCES.INCORRECT || rowRec.isIncorrectRow || typeof opts.onApplyAnswer !== 'function') return;
                 const payload = {
-                    questionId: q.id,
-                    questionKey: q.questionKey || q.id,
-                    frameId: q.frameId || '',
-                    domId: q.domId || '',
-                    instanceKey: q.instanceKey || '',
+                    questionId: a.slotQuestionId || q.id,
+                    groupQuestionId: q.isGroupedBlanks ? q.id : '',
+                    slotNumber: a.slotNumber || null,
+                    questionKey: a.slotQuestionKey || q.questionKey || q.id,
+                    frameId: a.slotFrameId || q.frameId || '',
+                    domId: a.slotDomId || q.domId || '',
+                    instanceKey: a.slotInstanceKey || q.instanceKey || '',
                     question: q.raw,
                     normalizedQuestion: q,
                     answer: a.raw,
@@ -4996,7 +5369,27 @@ a:focus-visible {
 
             const isLong = answer.text.length > longAnswerThreshold || answer.text.includes('\n');
             const isExpanded = expandedAnswerTexts.has(compositeKey);
-            setTextIfChanged(rowRec.textEl, answer.text || 'Пустой вариант ответа');
+            const displayAnswerText = answer.text || 'Пустой вариант ответа';
+            if (answer.slotNumber && answer.slotNumber > 0) {
+                const slotSig = String(answer.slotNumber) + '|' + displayAnswerText;
+                if (rowRec.textEl.dataset.slotSig !== slotSig) {
+                    rowRec.textEl.dataset.slotSig = slotSig;
+                    rowRec.textEl.replaceChildren();
+                    const badge = doc.createElement('span');
+                    badge.className = 'ms-slot-badge';
+                    badge.setAttribute('data-testid', 'slot-badge');
+                    badge.textContent = '[' + String(answer.slotNumber) + ']';
+                    const labelSpan = doc.createElement('span');
+                    labelSpan.textContent = displayAnswerText;
+                    rowRec.textEl.appendChild(badge);
+                    rowRec.textEl.appendChild(labelSpan);
+                }
+            } else {
+                if (rowRec.textEl.dataset.slotSig) {
+                    delete rowRec.textEl.dataset.slotSig;
+                }
+                setTextIfChanged(rowRec.textEl, displayAnswerText);
+            }
             setAttrIfChanged(rowRec.textEl, 'data-clamped', String(isLong && !isExpanded));
 
             const feedback = applyFeedbackByKey.get(compositeKey);
@@ -5110,9 +5503,10 @@ a:focus-visible {
 
         function reconcileAnswerList(listEl, rowMap, showMoreBtn, question) {
             const allVisibleAnswers = getVisibleAnswersForQuestion(question);
+            const isGrouped = Boolean(question.isGroupedBlanks && Array.isArray(question.slots) && question.slots.length > 0);
             const isExpanded = expandedAnswerLists.has(question.id);
             const totalAnswers = allVisibleAnswers.length;
-            const visibleAnswers = isExpanded
+            const visibleAnswers = (isExpanded || isGrouped)
                 ? allVisibleAnswers
                 : allVisibleAnswers.slice(0, initialVisibleAnswers);
 
@@ -5128,12 +5522,53 @@ a:focus-visible {
                 }
             });
 
+            listEl.querySelectorAll(':scope > [data-slot-empty]').forEach((node) => node.remove());
+
             const existingEmpty = listEl.querySelector(':scope > [data-empty-placeholder="true"]');
-            if (visibleAnswers.length > 0 && existingEmpty) {
+            if ((visibleAnswers.length > 0 || isGrouped) && existingEmpty) {
                 listEl.removeChild(existingEmpty);
             }
 
-            if (visibleAnswers.length === 0) {
+            if (isGrouped) {
+                let domIdx = 0;
+                const sortedSlots = question.slots.slice().sort((a, b) => Number(a.slotNumber || 0) - Number(b.slotNumber || 0));
+                sortedSlots.forEach((slot, sIdx) => {
+                    const slotNum = Number(slot.slotNumber) || (sIdx + 1);
+                    const slotAnswers = visibleAnswers.filter((a) => Number(a.slotNumber) === slotNum);
+                    if (slotAnswers.length === 0) {
+                        const emptySlotLi = doc.createElement('li');
+                        emptySlotLi.className = 'ms-slot-empty-row';
+                        emptySlotLi.setAttribute('data-slot-empty', String(slotNum));
+                        const badge = doc.createElement('span');
+                        badge.className = 'ms-slot-badge';
+                        badge.setAttribute('data-testid', 'slot-badge');
+                        badge.textContent = '[' + String(slotNum) + ']';
+                        const txt = doc.createElement('span');
+                        txt.textContent = slot.validationError ? 'Ошибка формата' : 'Вручную';
+                        emptySlotLi.appendChild(badge);
+                        emptySlotLi.appendChild(txt);
+                        const currentAtIdx = listEl.children[domIdx];
+                        if (currentAtIdx !== emptySlotLi) {
+                            listEl.insertBefore(emptySlotLi, currentAtIdx || null);
+                        }
+                        domIdx += 1;
+                        return;
+                    }
+                    slotAnswers.forEach((answer) => {
+                        let rowRec = rowMap.get(answer.id);
+                        if (!rowRec) {
+                            rowRec = createAnswerRow(question.id, answer.id, answer.source === ANSWER_SOURCES.INCORRECT);
+                            rowMap.set(answer.id, rowRec);
+                        }
+                        updateAnswerRow(rowRec, question, answer, domIdx);
+                        const currentAtIdx = listEl.children[domIdx];
+                        if (currentAtIdx !== rowRec.root) {
+                            listEl.insertBefore(rowRec.root, currentAtIdx || null);
+                        }
+                        domIdx += 1;
+                    });
+                });
+            } else if (visibleAnswers.length === 0) {
                 if (!existingEmpty) {
                     const emptyLi = doc.createElement('li');
                     emptyLi.className = 'ms-empty-row';
@@ -5160,7 +5595,7 @@ a:focus-visible {
             }
 
             if (showMoreBtn) {
-                if (totalAnswers > initialVisibleAnswers) {
+                if (!isGrouped && totalAnswers > initialVisibleAnswers) {
                     showMoreBtn.style.display = 'block';
                     setTextIfChanged(
                         showMoreBtn,
@@ -5183,6 +5618,9 @@ a:focus-visible {
             const head = doc.createElement('div');
             head.className = 'ms-card__head';
 
+            const headRow = doc.createElement('div');
+            headRow.className = 'ms-card__head-row';
+
             const jumpBtn = doc.createElement('button');
             jumpBtn.type = 'button';
             jumpBtn.className = 'ms-card__jump-btn';
@@ -5202,6 +5640,8 @@ a:focus-visible {
             jumpBtn.appendChild(numEl);
             jumpBtn.appendChild(promptEl);
             jumpBtn.appendChild(jumpIconEl);
+
+            headRow.appendChild(jumpBtn);
 
             const headActions = doc.createElement('div');
             headActions.className = 'ms-card__head-actions';
@@ -5228,7 +5668,7 @@ a:focus-visible {
             headActions.appendChild(questionStatusEl);
             headActions.appendChild(undoQuestionBtn);
 
-            head.appendChild(jumpBtn);
+            head.appendChild(headRow);
             head.appendChild(headActions);
 
             const bodyCol = doc.createElement('div');
@@ -5267,6 +5707,8 @@ a:focus-visible {
 
             const rec = {
                 root: card,
+                headRow,
+                shotBtn: null,
                 jumpBtn,
                 numEl,
                 promptEl,
@@ -5360,10 +5802,50 @@ a:focus-visible {
             reconcileAnswerList(cardRec.answersListEl, cardRec.answerRowMap, cardRec.showMoreBtn, question);
         }
 
+        function syncCardScreenshotButton(cardRec) {
+            if (!cardRec || !cardRec.headRow) return;
+            if (screenshotButtonEnabled) {
+                if (!cardRec.shotBtn) {
+                    cardRec.shotBtn = createScreenshotButton((btn) => {
+                        if (cardRec.boundQuestion) {
+                            triggerScreenshotQuestion(cardRec.boundQuestion, btn, 'card');
+                        }
+                    });
+                    cardRec.headRow.appendChild(cardRec.shotBtn);
+                }
+            } else if (cardRec.shotBtn) {
+                if (cardRec.shotBtn.parentNode) {
+                    cardRec.shotBtn.parentNode.removeChild(cardRec.shotBtn);
+                }
+                cardRec.shotBtn = null;
+            }
+        }
+
+        function syncPopoverScreenshotButton() {
+            if (!popoverHeaderActionsEl || !popoverCloseBtn) return;
+            if (screenshotButtonEnabled) {
+                if (!popoverShotBtn) {
+                    popoverShotBtn = createScreenshotButton((btn) => {
+                        if (!openPopoverQuestionId) return;
+                        const q = questionsById.get(openPopoverQuestionId);
+                        if (q) triggerScreenshotQuestion(q, btn, 'popover');
+                    });
+                    popoverHeaderActionsEl.insertBefore(popoverShotBtn, popoverCloseBtn);
+                }
+            } else if (popoverShotBtn) {
+                if (popoverShotBtn.parentNode) {
+                    popoverShotBtn.parentNode.removeChild(popoverShotBtn);
+                }
+                popoverShotBtn = null;
+            }
+        }
+
         function updateQuestionCard(cardRec, question) {
             cardRec.boundQuestion = question;
             setAttrIfChanged(cardRec.root, 'data-kind', question.kind);
+            setAttrIfChanged(cardRec.root, 'data-grouped-blanks', String(Boolean(question.isGroupedBlanks)));
             setTextIfChanged(cardRec.numEl, String(question.number));
+            syncCardScreenshotButton(cardRec);
 
             const isLongPrompt = question.prompt.length > DEFAULT_LONG_PROMPT_THRESHOLD;
             const isPromptExpanded = expandedPrompts.has(question.id);
@@ -5503,6 +5985,18 @@ a:focus-visible {
                 if (q.validationError) {
                     tone = 'error';
                     countLabel = '!';
+                } else if (q.isGroupedBlanks && Array.isArray(q.slots) && q.slots.length > 0) {
+                    const answeredSlots = q.slots.filter((slot) => {
+                        const slotNum = Number(slot.slotNumber || 0);
+                        return usefulAnswers.some((a) => Number(a.slotNumber) === slotNum);
+                    });
+                    if (answeredSlots.length > 0) {
+                        tone = usefulAnswers.some((a) => a.source === ANSWER_SOURCES.VERIFIED) ? 'verified' : 'fallback';
+                        countLabel = String(answeredSlots.length);
+                    } else {
+                        tone = 'neutral';
+                        countLabel = '';
+                    }
                 } else if (usefulAnswers.some((a) => a.source === ANSWER_SOURCES.VERIFIED)) {
                     tone = 'verified';
                     countLabel = String(usefulAnswers.length);
@@ -5538,12 +6032,16 @@ a:focus-visible {
                 popoverRowMap.clear();
                 popoverListEl.replaceChildren();
                 popoverRenderQuestionId = question.id;
+                setPopoverStatusMessage('', '');
             }
+            syncPopoverScreenshotButton();
 
             setTextIfChanged(popoverTitleEl, `${question.number}. ${question.prompt}`);
             const visibleAnswers = getVisibleAnswersForQuestion(question);
             const metaParts = [];
-            if (visibleAnswers.length > 0) {
+            if (question.isGroupedBlanks && question.slotCount > 0) {
+                metaParts.push(`${question.slotCount} пропуск${question.slotCount === 1 ? '' : (question.slotCount <= 4 ? 'а' : 'ов')}`);
+            } else if (visibleAnswers.length > 0) {
                 metaParts.push(`${visibleAnswers.length} ${pluralVariants(visibleAnswers.length)}`);
             }
             if (question.isStale || currentState.status === STATES.OFFLINE_WITH_CACHE) {
@@ -5710,6 +6208,7 @@ a:focus-visible {
         function openPanel() {
             if (destroyed) return;
             ensureMounted();
+            if (isSidebarDisabled()) return;
             if (isHidden) setHidden(false);
             if (!isOpen) {
                 isOpen = true;
@@ -5730,15 +6229,47 @@ a:focus-visible {
             if (typeof opts.onPanelToggle === 'function') {
                 opts.onPanelToggle(false, { ui: api });
             }
-            if (restoreFocus && !isHidden && collapsedMode === 'strip' && toggleBtn && typeof toggleBtn.focus === 'function') {
+            if (restoreFocus && !isHidden && !isSidebarDisabled() && collapsedMode === 'strip' && toggleBtn && typeof toggleBtn.focus === 'function') {
                 toggleBtn.focus();
             }
         }
 
         function togglePanel(force) {
+            if (isSidebarDisabled()) return;
             const next = typeof force === 'boolean' ? force : !isOpen;
             if (next) openPanel();
             else closePanel({ restoreFocus: false });
+        }
+
+        function setDisplayMode(mode) {
+            if (!DISPLAY_MODES.includes(mode)) return;
+            if (displayMode === mode) return;
+            displayMode = mode;
+            if (displayMode === 'popover') {
+                closeReplaceConfirm();
+                if (isOpen) {
+                    isOpen = false;
+                }
+            }
+            renderVisibility();
+            renderToggleState();
+            syncAllInlineTriggers();
+        }
+
+        function getDisplayMode() {
+            return displayMode;
+        }
+
+        function setScreenshotButtonEnabled(enabled) {
+            const next = Boolean(enabled);
+            if (screenshotButtonEnabled === next) return;
+            screenshotButtonEnabled = next;
+            cardMap.forEach((cardRec) => syncCardScreenshotButton(cardRec));
+            syncPopoverScreenshotButton();
+        }
+
+        function getScreenshotButtonEnabled() {
+            return screenshotButtonEnabled;
         }
 
         function setHidden(hidden) {
@@ -5870,6 +6401,8 @@ a:focus-visible {
                 rateLimitRemaining,
                 isOpen,
                 isHidden,
+                displayMode,
+                screenshotButtonEnabled,
                 collapsedMode,
                 showFallbackStats,
                 theme: getTheme(),
@@ -5913,8 +6446,15 @@ a:focus-visible {
 
             if (isReplaceConfirmOpen && pendingReplacePlan && Array.isArray(pendingReplacePlan.targetPlan)) {
                 const planStillValid = pendingReplacePlan.targetPlan.every((entry) => {
-                    const matchQ = questionsById.get(String(entry.questionId));
+                    const matchQ = questionsById.get(String(entry.groupQuestionId || entry.questionId));
                     if (!matchQ) return false;
+                    if (entry.groupQuestionId && Array.isArray(matchQ.memberPlans)) {
+                        const mp = matchQ.memberPlans.find((m) => String(m.questionId) === String(entry.questionId) || String(m.questionKey) === String(entry.questionKey));
+                        if (!mp) return false;
+                        if (entry.stateSignature && mp.stateSignature && entry.stateSignature !== mp.stateSignature) return false;
+                        if (entry.targetAnswersFingerprint && mp.verifiedTargetsFingerprint && entry.targetAnswersFingerprint !== mp.verifiedTargetsFingerprint) return false;
+                        return true;
+                    }
                     if (entry.stateSignature && matchQ.stateSignature && entry.stateSignature !== matchQ.stateSignature) return false;
                     if (entry.targetAnswersFingerprint && matchQ.verifiedTargetsFingerprint && entry.targetAnswersFingerprint !== matchQ.verifiedTargetsFingerprint) return false;
                     return true;
@@ -6038,18 +6578,34 @@ a:focus-visible {
 
             btn.addEventListener('click', (event) => {
                 event.stopPropagation();
-                if (!isOpen) {
-                    if (opts.inlineOnly) {
-                        if (typeof opts.onInlineTriggerOpen === 'function') {
-                            opts.onInlineTriggerOpen({ questionId: qId, ui: api });
-                            return;
-                        }
+                if (displayMode === 'popover') {
+                    if (openPopoverQuestionId === qId) {
+                        closePopover({ restoreFocus: true });
                     } else {
+                        openPopover(qId, btn);
+                    }
+                    return;
+                }
+                if (opts.inlineOnly) {
+                    if (typeof opts.onInlineTriggerOpen === 'function') {
+                        const q = questionsById.get(qId);
+                        opts.onInlineTriggerOpen({
+                            questionId: qId,
+                            questionKey: q?.questionKey || qId,
+                            domId: q?.domId || '',
+                            frameId: q?.frameId || '',
+                            ui: api
+                        });
+                        return;
+                    }
+                } else {
+                    if (!isOpen) {
                         openPanel();
                         focusQuestion(qId);
                         openPopover(qId, btn);
                         return;
                     }
+                    focusQuestion(qId);
                 }
                 if (openPopoverQuestionId === qId) {
                     closePopover({ restoreFocus: true });
@@ -6105,16 +6661,87 @@ a:focus-visible {
             inlineTriggers.delete(qId);
         }
 
+        function clearFocusedCardHighlight() {
+            if (focusedCardTimer) {
+                clearTimeout(focusedCardTimer);
+                focusedCardTimer = null;
+            }
+            if (focusedCardEl) {
+                focusedCardEl.classList.remove('ms-question-focused');
+                focusedCardEl = null;
+            }
+        }
+
         function focusQuestion(questionId) {
             if (destroyed || !questionId) return false;
             const targetId = String(questionId);
             const cardRec = cardMap.get(targetId)
-                || Array.from(cardMap.values()).find((rec) => rec.boundQuestion?.questionKey === targetId || rec.boundQuestion?.instanceKey === targetId);
+                || Array.from(cardMap.values()).find((rec) => {
+                    const bq = rec.boundQuestion;
+                    if (!bq) return false;
+                    return bq.questionKey === targetId
+                        || bq.instanceKey === targetId
+                        || (bq.domId && bq.domId === targetId)
+                        || (Array.isArray(bq.memberQuestionIds) && bq.memberQuestionIds.includes(targetId))
+                        || (Array.isArray(bq.memberQuestionKeys) && bq.memberQuestionKeys.includes(targetId))
+                        || (Array.isArray(bq.memberInstanceKeys) && bq.memberInstanceKeys.includes(targetId));
+                });
             if (!cardRec) return false;
+
+            // Reset blocking filter/search if the target question is currently hidden!
+            if (cardRec.root.getAttribute('data-filtered-out') === 'true') {
+                activeFilter = 'all';
+                searchQuery = '';
+                if (searchInput && searchInput.value !== '') {
+                    searchInput.value = '';
+                }
+                updateToolbarCounts();
+                applyFiltersToCards();
+            }
+
             try {
-                if (typeof cardRec.root.scrollIntoView === 'function') {
+                if (bodyEl) {
+                    const cardRect = typeof cardRec.root.getBoundingClientRect === 'function'
+                        ? cardRec.root.getBoundingClientRect()
+                        : null;
+                    const bodyRect = typeof bodyEl.getBoundingClientRect === 'function'
+                        ? bodyEl.getBoundingClientRect()
+                        : null;
+                    let targetScrollTop = 0;
+                    const bodyHeight = (bodyRect && bodyRect.height > 0)
+                        ? bodyRect.height
+                        : (Number(bodyEl.clientHeight) || 360);
+                    const upperThirdOffset = Math.round(bodyHeight * 0.28);
+                    if (cardRect && bodyRect && (cardRect.height > 0 || bodyRect.height > 0)) {
+                        const currentTop = Number(bodyEl.scrollTop) || 0;
+                        const offsetInBody = (cardRect.top - bodyRect.top) + currentTop;
+                        targetScrollTop = Math.max(0, Math.round(offsetInBody - upperThirdOffset));
+                    } else {
+                        const offsetTop = Number(cardRec.root.offsetTop) || 0;
+                        targetScrollTop = Math.max(0, Math.round(offsetTop - upperThirdOffset));
+                    }
+                    const reduced = Boolean(win && typeof win.matchMedia === 'function' && win.matchMedia('(prefers-reduced-motion: reduce)').matches);
+                    const behavior = reduced ? 'auto' : 'smooth';
+                    if (typeof bodyEl.scrollTo === 'function') {
+                        try {
+                            bodyEl.scrollTo({ top: targetScrollTop, behavior });
+                        } catch (_) {
+                            bodyEl.scrollTop = targetScrollTop;
+                        }
+                    } else {
+                        bodyEl.scrollTop = targetScrollTop;
+                    }
+                } else if (typeof cardRec.root.scrollIntoView === 'function') {
                     cardRec.root.scrollIntoView({ behavior: 'auto', block: 'nearest' });
                 }
+
+                clearFocusedCardHighlight();
+                focusedCardEl = cardRec.root;
+                focusedCardEl.classList.add('ms-question-focused');
+                focusedCardTimer = setTimeout(() => {
+                    clearFocusedCardHighlight();
+                }, 1600);
+
                 if (cardRec.jumpBtn && typeof cardRec.jumpBtn.focus === 'function') {
                     cardRec.jumpBtn.focus({ preventScroll: true });
                 }
@@ -6170,7 +6797,7 @@ a:focus-visible {
                 return;
             }
 
-            if (!isOpen || opts.inlineOnly) {
+            if (!isOpen || isSidebarDisabled()) {
                 return;
             }
 
@@ -6261,6 +6888,11 @@ a:focus-visible {
             if (destroyed) return;
             destroyed = true;
             endActiveResizeSession(false);
+            clearFocusedCardHighlight();
+            if (screenshotStatusTimer) {
+                clearTimeout(screenshotStatusTimer);
+                screenshotStatusTimer = null;
+            }
             stopRateLimitTimer();
             if (healObserver) {
                 healObserver.disconnect();
@@ -6299,6 +6931,10 @@ a:focus-visible {
             focusQuestion,
             setHidden,
             isHidden: () => isHidden,
+            setDisplayMode,
+            getDisplayMode,
+            setScreenshotButtonEnabled,
+            getScreenshotButtonEnabled,
             setTheme,
             getTheme,
             setCollapsedMode,

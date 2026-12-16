@@ -573,19 +573,20 @@ test('v3.3.1 #4 & #5: 3-state visibility (Alt+S stealth toggle, Esc collapse, fo
         assert.equal(doc.getElementById('showStickBtn').classList.contains('hidden'), true);
         assert.equal(doc.getElementById('hiddenStickStrip').classList.contains('hidden'), true);
 
-        // 3. Explicit tablist auto-selected Moodle on boot; toggling OpenEdu switch does NOT change selected tab!
-        const tabOpenedu = doc.getElementById('tabOpenedu');
-        const tabMoodle = doc.getElementById('tabMoodle');
-        assert.equal(tabMoodle.getAttribute('aria-selected'), 'true');
-        assert.equal(tabOpenedu.getAttribute('aria-selected'), 'false');
+        // 3. No duplicate platform tabs on main screen; toggling OpenEdu switch does NOT navigate away!
+        assert.equal(doc.getElementById('platformTabs'), null, 'duplicate inline platform tabs removed in v3.4.0');
         doc.getElementById('toggleOpenedu').click();
         await new Promise((r) => setTimeout(r, 30));
-        assert.equal(tabMoodle.getAttribute('aria-selected'), 'true', 'toggling platform switch must NOT change active settings tab');
-
-        // 4. ArrowLeft switches tab to OpenEdu; disabled notice appears when disabled; collapsedMode dropdown is removed
-        tabMoodle.dispatchEvent(new p.w.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+        assert.equal(doc.getElementById('appScreen').classList.contains('hidden'), false, 'toggling platform switch on stays on main screen');
+        doc.getElementById('toggleOpenedu').click();
         await new Promise((r) => setTimeout(r, 30));
-        assert.equal(tabOpenedu.getAttribute('aria-selected'), 'true');
+        assert.equal(doc.getElementById('appScreen').classList.contains('hidden'), false, 'toggling platform switch off stays on main screen');
+
+        // 4. Clicking OpenEdu gear opens dedicated OpenEdu subscreen; disabled notice appears while disabled; collapsedMode dropdown stays removed
+        doc.getElementById('openeduGearBtn').click();
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(doc.getElementById('openeduScreen').classList.contains('hidden'), false, 'OpenEdu subscreen opens');
+        assert.equal(doc.getElementById('openeduDisabledHint').classList.contains('hidden'), false, 'disabled hint visible on OpenEdu subscreen');
         assert.equal(doc.getElementById('openeduCollapsedMode'), null, 'confusing collapsedMode dropdown removed');
 
         // 5. Hotkey field (#openeduHotkey) stays visible across ALL 3 modes: stick, assist, autoSolve
@@ -1305,13 +1306,14 @@ test('P2-1 + P2-2 + P2-3 + P2-5: Esc auto-search & <dialog open>, inline-from-co
     const mig2 = SettingsFacade.normalizeSettings({ stickCollapsedMode: 'hidden' });
     assert.equal(mig2.openedu.collapsedMode, 'hidden');
 
-    // P2-5: popup heading "Настройки платформы" & Escape message
+    // P2-5: popup single "Платформы" block & Escape message on OpenEdu subscreen
     const p = await mountPopupHarness({ openedu: { mode: 'stick', stickHotkey: 'Alt+KeyS' } });
     try {
-        assert.equal(p.w.document.querySelector('#platformSettingsBlock .group-title').textContent.trim(), 'Настройки платформы');
+        assert.equal(p.w.document.querySelector('#platformsBlock .group-title').textContent.trim(), 'Платформы');
+        p.w.document.getElementById('openeduGearBtn').click();
         const hkInput = p.w.document.getElementById('openeduHotkey');
         hkInput.dispatchEvent(new p.w.KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
-        assert.equal(p.w.document.getElementById('saveStatus').textContent, 'Esc зарезервирован для сворачивания панели');
+        assert.equal(p.w.document.getElementById('openeduSaveStatus').textContent, 'Esc зарезервирован для сворачивания панели');
     } finally {
         p.close();
     }

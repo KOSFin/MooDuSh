@@ -3226,7 +3226,7 @@ test('Item 122: unified mandatory auth "Войти в MooDuSh", moodleOnly upgra
         assert.equal(savedAfterLogin.moodle.mode, 'autoInsert', 'previous Moodle mode preserved');
         assert.equal(savedAfterLogin.moodle.nextButtonText, 'Вперёд', 'previous Moodle nextButtonText preserved');
         assert.equal(savedAfterLogin.ui.lastTab, 'moodle', 'previous lastTab preserved');
-        assert.equal(w.document.querySelector('.platform-row[data-platform="moodle"]').getAttribute('data-selected'), 'true', 'previous selected platform preserved');
+        assert.equal(w.document.querySelectorAll('#platformList .platform-row').length, 2, 'single deduplicated platform list');
 
         // Open Settings -> check unified connection label -> Disconnect -> returns to setupScreen while preserving platform settings
         w.document.getElementById('openSettingsBtn').click();
@@ -3248,7 +3248,8 @@ test('Item 122: unified mandatory auth "Войти в MooDuSh", moodleOnly upgra
 
     // 2. Popup CSS alignment rule check + Stick UI visual polish (weights, semantic counter tokens, SVG person icon on verified)
     const popupCss = fs.readFileSync(path.join(REPO, 'css/popup/popup_new.css'), 'utf8');
-    assert.match(popupCss, /\.platform-select\s*\{[^}]*align-items:\s*center;/s, 'platform-select centers items vertically');
+    assert.match(popupCss, /\.platform-row\s*\{[^}]*align-items:\s*center;/s, 'platform-row centers items vertically');
+    assert.match(popupCss, /\.platform-controls\s*\{[^}]*align-items:\s*center;/s, 'platform-controls centers gear and toggle vertically');
 
     const stickCss = fs.readFileSync(path.join(REPO, 'css/widgets/moodush_stick_shadow.css'), 'utf8');
     assert.match(stickCss, /\.ms-card__prompt\s*\{[^}]*font-weight:\s*600;/s, 'question prompt is font-weight 600');

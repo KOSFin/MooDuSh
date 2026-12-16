@@ -536,6 +536,11 @@
             return;
         }
 
+        if (event.data.type === 'paramext-openedu-screenshot-reply') {
+            handleCrossFrameScreenshotReply(event);
+            return;
+        }
+
         if (event.data.type === 'PARAMEXT_OPENEDU_WANDS_VISIBILITY') {
             if (!isOpeneduPlatformEnabled()) return;
             const nextHidden = Boolean(event.data.hidden);
@@ -615,11 +620,21 @@
                 const combined = getTopFrameCombinedState(topFrameLocalStats, topFrameLocalQuestions);
                 renderStick(combined.stats, combined.questions, { isCombined: true });
             } else if (event.data.type === 'PARAMEXT_OPENEDU_OPEN_PANEL') {
-                showStickPanel({ forceOpen: true, propagate: true });
-                const targetKey = String(event.data.questionId || event.data.questionKey || '').trim();
-                if (targetKey) {
-                    shadowStickUI?.focusQuestion?.(targetKey);
+                if (settings?.openedu?.displayMode !== 'popover') {
+                    showStickPanel({ forceOpen: true, propagate: true });
+                    const candidates = [
+                        event.data.questionId,
+                        event.data.questionKey,
+                        event.data.domId
+                    ].map((v) => String(v || '').trim()).filter(Boolean);
+                    for (const targetKey of candidates) {
+                        if (shadowStickUI?.focusQuestion?.(targetKey)) {
+                            break;
+                        }
+                    }
                 }
+            } else if (event.data.type === 'PARAMEXT_OPENEDU_CAPTURE_IFRAME_SCREENSHOT') {
+                handleTopCaptureIframeScreenshotRequest(event);
             } else if (event.data.type === 'PARAMEXT_OPENEDU_STICK_ONLINE') {
                 topFrameOnlineState = { online: Boolean(event.data.online), text: String(event.data.text || '') };
                 window.__PARAMEXT_TOPFRAME_ONLINE_STATE = topFrameOnlineState;
@@ -649,14 +664,18 @@
                 return;
             }
             const requestId = String(event.data.requestId || '').trim();
-            const replyScroll = (ok) => {
+            const replyScroll = (outcome) => {
                 if (!requestId || !event.source || typeof event.source.postMessage !== 'function') return;
+                const found = Boolean(outcome && outcome.ok === true);
                 try {
                     event.source.postMessage({
                         type: 'paramext-openedu-scroll-result',
                         requestId,
                         frameId: frameSyncId,
-                        ok: ok === true
+                        ok: found,
+                        found,
+                        offsetTopInFrame: found ? Number(outcome.offsetTopInFrame || 0) : 0,
+                        targetHeight: found ? Number(outcome.targetHeight || 0) : 0
                     }, '*');
                 } catch (_) {}
             };
@@ -670,8 +689,20 @@
                 iframeQuestionsCache = parseQuestions();
                 question = findQuestionByExactOrReference(iframeQuestionsCache, reference);
             }
-            const scrolled = Boolean(question && scrollToQuestion(question));
-            replyScroll(scrolled);
+            const scrollOutcome = question ? scrollToQuestionDetailed(question) : { ok: false, found: false, offsetTopInFrame: 0, targetHeight: 0 };
+            replyScroll(scrollOutcome);
+        } else if (event.data.type === 'PARAMEXT_OPENEDU_PREPARE_SCREENSHOT') {
+            if (!isTopFrame && event.data.frameId && event.data.frameId !== frameSyncId) {
+                return;
+            }
+            handleChildPrepareScreenshotRequest(event);
+            return;
+        } else if (event.data.type === 'PARAMEXT_OPENEDU_FINISH_SCREENSHOT') {
+            if (!isTopFrame && event.data.frameId && event.data.frameId !== frameSyncId) {
+                return;
+            }
+            restoreChildScreenshotHosts();
+            return;
         } else if (event.data.type === 'PARAMEXT_UNDO_APPLY') {
             const targetFrameId = String(event.data.frameId || '').trim();
             if (!isTopFrame && targetFrameId && targetFrameId !== frameSyncId) {
@@ -1934,7 +1965,9 @@
         const opts = options && typeof options === 'object' ? options : {};
         setWandsHidden(false, opts.propagate !== false, opts.excludeSource);
         if (isTopFrame) {
-            if (opts.forceOpen !== false) {
+            if (settings?.openedu?.displayMode === 'popover') {
+                ensureShadowStickUI()?.closePanel?.({ restoreFocus: false });
+            } else if (opts.forceOpen !== false) {
                 ensureShadowStickUI()?.openPanel?.();
                 void syncShadowUpdateNotice();
             } else {
@@ -7255,6 +7288,137 @@
     const pendingCrossFrameApplies = new Map();
     const pendingCrossFrameUndos = new Map();
     const pendingCrossFrameScrolls = new Map();
+    const pendingCrossFrameScreenshots = new Map();
+    let childScreenshotRestoreFn = null;
+
+    function restoreChildScreenshotHosts() {
+        if (typeof childScreenshotRestoreFn === 'function') {
+            const fn = childScreenshotRestoreFn;
+            childScreenshotRestoreFn = null;
+            try { fn(); } catch (_) {}
+        }
+    }
+
+    function handleCrossFrameScreenshotReply(event) {
+        const data = event?.data;
+        if (!data || data.type !== 'paramext-openedu-screenshot-reply') return;
+        const requestId = String(data.requestId || '').trim();
+        if (!requestId) return;
+        const record = pendingCrossFrameScreenshots.get(requestId);
+        if (!record || record.settled) return;
+        if (!event.source || !record.sentWindows.has(event.source)) return;
+        record.settle(data);
+    }
+
+    function handleChildPrepareScreenshotRequest(event) {
+        const requestId = String(event?.data?.requestId || '').trim();
+        const reply = (payload) => {
+            if (!requestId || !event.source || typeof event.source.postMessage !== 'function') return;
+            try {
+                event.source.postMessage(Object.assign({
+                    type: 'paramext-openedu-screenshot-reply',
+                    requestId,
+                    frameId: frameSyncId
+                }, payload), '*');
+            } catch (_) {}
+        };
+        const reference = event?.data?.question || {
+            questionKey: event?.data?.questionKey || '',
+            domId: event?.data?.domId || '',
+            prompt: event?.data?.prompt || ''
+        };
+        let question = findQuestionByExactOrReference(iframeQuestionsCache, reference);
+        if (!question || !(locateQuestionBlock(question)?.isConnected)) {
+            iframeQuestionsCache = parseQuestions();
+            question = findQuestionByExactOrReference(iframeQuestionsCache, reference);
+        }
+        const block = question ? resolveScreenshotTargetElement(question, Boolean(event?.data?.isGroupedBlanks)) : null;
+        if (!(block instanceof HTMLElement) || !block.isConnected || typeof block.getBoundingClientRect !== 'function') {
+            reply({ ok: false, reason: 'missing_target' });
+            return;
+        }
+        if (window.MoodushScreenshot && typeof window.MoodushScreenshot.hideMoodushHosts === 'function') {
+            restoreChildScreenshotHosts();
+            childScreenshotRestoreFn = window.MoodushScreenshot.hideMoodushHosts(document);
+        }
+        const r = block.getBoundingClientRect();
+        reply({
+            ok: true,
+            rect: {
+                left: Number(r.left || 0),
+                top: Number(r.top || 0),
+                width: Number(r.width || 0),
+                height: Number(r.height || 0)
+            }
+        });
+    }
+
+    async function handleTopCaptureIframeScreenshotRequest(event) {
+        const requestId = String(event?.data?.requestId || '').trim();
+        const reply = (payload) => {
+            if (!requestId || !event.source || typeof event.source.postMessage !== 'function') return;
+            try {
+                event.source.postMessage(Object.assign({
+                    type: 'paramext-openedu-screenshot-reply',
+                    requestId,
+                    frameId: frameSyncId
+                }, payload), '*');
+            } catch (_) {}
+        };
+        const frameId = String(event?.data?.frameId || '').trim();
+        const frames = Array.from(document.querySelectorAll('iframe, frame'));
+        const matchedFrame = frames.find((f) => {
+            try { return f.contentWindow === event.source; } catch (_) { return false; }
+        }) || findIframeElementForFrameId(frameId);
+        if (!matchedFrame || typeof matchedFrame.getBoundingClientRect !== 'function') {
+            reply({ ok: false, error: 'missing_iframe' });
+            return;
+        }
+        const restoreTop = (window.MoodushScreenshot && typeof window.MoodushScreenshot.hideMoodushHosts === 'function')
+            ? window.MoodushScreenshot.hideMoodushHosts(document)
+            : null;
+        try {
+            await new Promise((r) => {
+                if (typeof window.requestAnimationFrame === 'function') {
+                    window.requestAnimationFrame(() => window.requestAnimationFrame(r));
+                } else {
+                    setTimeout(r, 32);
+                }
+            });
+            const captureRes = await new Promise((resolve) => {
+                if (!chrome?.runtime?.sendMessage) {
+                    resolve({ ok: false, error: 'runtime_unavailable' });
+                    return;
+                }
+                chrome.runtime.sendMessage({ type: 'MOODUSH_CAPTURE_VISIBLE_TAB' }, (resp) => {
+                    if (chrome.runtime?.lastError) {
+                        resolve({ ok: false, error: chrome.runtime.lastError.message || 'capture_failed' });
+                        return;
+                    }
+                    resolve(resp || { ok: false, error: 'empty_response' });
+                });
+            });
+            const iframeRect = matchedFrame.getBoundingClientRect();
+            reply({
+                ok: Boolean(captureRes && captureRes.ok === true && captureRes.dataUrl),
+                dataUrl: captureRes?.dataUrl || '',
+                error: captureRes?.error || '',
+                iframeRect: {
+                    left: Number(iframeRect.left || 0),
+                    top: Number(iframeRect.top || 0),
+                    width: Number(iframeRect.width || 0),
+                    height: Number(iframeRect.height || 0)
+                },
+                viewport: {
+                    width: Math.max(1, Number(window.innerWidth) || 1280),
+                    height: Math.max(1, Number(window.innerHeight) || 800)
+                },
+                devicePixelRatio: Number(window.devicePixelRatio) || 1
+            });
+        } finally {
+            if (typeof restoreTop === 'function') restoreTop();
+        }
+    }
 
     function handleCrossFrameScrollResult(event) {
         const data = event?.data;
@@ -7270,17 +7434,23 @@
         if (record.targetFrameId && respFrameId && respFrameId !== record.targetFrameId) {
             return;
         }
-        if (data.ok === true) {
-            record.settle({ ok: true, frameId: respFrameId });
+        if (data.ok === true || data.found === true) {
+            record.settle({
+                ok: true,
+                found: true,
+                frameId: respFrameId,
+                offsetTopInFrame: Number.isFinite(Number(data.offsetTopInFrame)) ? Number(data.offsetTopInFrame) : 0,
+                targetHeight: Number.isFinite(Number(data.targetHeight)) ? Number(data.targetHeight) : 0
+            });
             return;
         }
         if (record.targetFrameId) {
-            record.settle({ ok: false, frameId: respFrameId });
+            record.settle({ ok: false, found: false, frameId: respFrameId });
             return;
         }
         record.respondedWindows.add(event.source);
         if (record.respondedWindows.size >= record.sentWindows.size) {
-            record.settle({ ok: false, frameId: respFrameId });
+            record.settle({ ok: false, found: false, frameId: respFrameId });
         }
     }
 
@@ -9988,7 +10158,85 @@
         }
     }
 
-    function scrollToQuestion(question) {
+    const SCROLL_TOP_OFFSET_PX = 96;
+
+    function findNearestScrollableAncestor(element) {
+        if (!(element instanceof Element)) return null;
+        const doc = element.ownerDocument || document;
+        const win = doc.defaultView || window;
+        let cur = element.parentElement;
+        while (cur && cur !== doc.body && cur !== doc.documentElement) {
+            try {
+                const cs = win && typeof win.getComputedStyle === 'function' ? win.getComputedStyle(cur) : null;
+                const overflowY = String(cs?.overflowY || cs?.overflow || '').toLowerCase();
+                const scrollableStyle = /(auto|scroll|overlay)/.test(overflowY);
+                if (scrollableStyle && (Number(cur.scrollHeight) || 0) > (Number(cur.clientHeight) || 0) + 2) {
+                    return cur;
+                }
+            } catch (_) {}
+            cur = cur.parentElement;
+        }
+        return null;
+    }
+
+    function scrollViewportYToTopOffset(referenceElement, targetYInViewport, topOffset, docRef) {
+        const doc = docRef || referenceElement?.ownerDocument || document;
+        const win = doc.defaultView || window;
+        const offset = Number.isFinite(Number(topOffset)) ? Number(topOffset) : SCROLL_TOP_OFFSET_PX;
+        const behavior = prefersReducedMotion(doc) ? 'auto' : 'smooth';
+        const ancestor = referenceElement ? findNearestScrollableAncestor(referenceElement) : null;
+
+        if (ancestor) {
+            const containerRect = typeof ancestor.getBoundingClientRect === 'function'
+                ? ancestor.getBoundingClientRect()
+                : { top: 0 };
+            const currentTop = Number(ancestor.scrollTop) || 0;
+            const nextTop = Math.max(0, Math.round(currentTop + (Number(targetYInViewport) - Number(containerRect.top || 0)) - offset));
+            if (typeof ancestor.scrollTo === 'function') {
+                try {
+                    ancestor.scrollTo({ top: nextTop, behavior });
+                } catch (_) {
+                    ancestor.scrollTop = nextTop;
+                }
+            } else {
+                ancestor.scrollTop = nextTop;
+            }
+            return true;
+        }
+
+        const scrollingEl = doc.scrollingElement || doc.documentElement || doc.body;
+        const currentY = Number(
+            (typeof win?.scrollY === 'number' ? win.scrollY : null)
+            ?? (typeof win?.pageYOffset === 'number' ? win.pageYOffset : null)
+            ?? scrollingEl?.scrollTop
+            ?? 0
+        ) || 0;
+        const nextY = Math.max(0, Math.round(currentY + Number(targetYInViewport) - offset));
+        if (win && typeof win.scrollTo === 'function') {
+            try {
+                win.scrollTo({ top: nextY, behavior });
+            } catch (_) {
+                try { win.scrollTo(0, nextY); } catch (__) {}
+            }
+            return true;
+        }
+        if (scrollingEl) {
+            scrollingEl.scrollTop = nextY;
+            return true;
+        }
+        return false;
+    }
+
+    function hasInternalDocumentScroll(docRef) {
+        const doc = docRef || document;
+        const win = doc.defaultView || window;
+        const scrollingEl = doc.scrollingElement || doc.documentElement || doc.body;
+        const scrollH = Number(scrollingEl?.scrollHeight) || 0;
+        const clientH = Number(win?.innerHeight) || Number(scrollingEl?.clientHeight) || 0;
+        return scrollH > 0 && clientH > 0 && scrollH > clientH + 2;
+    }
+
+    function scrollToQuestionDetailed(question) {
         let block = locateQuestionBlock(question);
         if (!(block instanceof HTMLElement) || !block.isConnected) {
             const fresh = parseQuestions();
@@ -10001,33 +10249,56 @@
             }
         }
         if (!(block instanceof HTMLElement) || !block.isConnected) {
-            return false;
+            return { ok: false, found: false, offsetTopInFrame: 0, targetHeight: 0 };
         }
 
-        const win = block.ownerDocument?.defaultView || window;
+        const doc = block.ownerDocument || document;
+        const win = doc.defaultView || window;
         const viewportHeight = Number(win?.innerHeight) || 768;
-        const rect = typeof block.getBoundingClientRect === 'function' ? block.getBoundingClientRect() : null;
-        const isTallBlock = Boolean(rect && rect.height > viewportHeight * 0.65);
+        const blockRect = typeof block.getBoundingClientRect === 'function' ? block.getBoundingClientRect() : null;
+        const isTallBlock = Boolean(blockRect && blockRect.height > viewportHeight * 0.65);
         let scrollTarget = block;
-        let blockAlign = 'center';
-        if (isTallBlock) {
-            const promptEl = (question?.promptElement instanceof HTMLElement && question.promptElement.isConnected)
-                ? question.promptElement
-                : resolveQuestionPromptElement(block, question?.prompt || '', question?.visualRoot || block);
-            if (promptEl instanceof HTMLElement && promptEl.isConnected) {
-                scrollTarget = promptEl;
-                blockAlign = 'start';
-            }
+        const promptEl = (question?.promptElement instanceof HTMLElement && question.promptElement.isConnected)
+            ? question.promptElement
+            : resolveQuestionPromptElement(block, question?.prompt || '', question?.visualRoot || block);
+        if (isTallBlock && promptEl instanceof HTMLElement && promptEl.isConnected) {
+            scrollTarget = promptEl;
         }
 
-        const behavior = prefersReducedMotion(block.ownerDocument) ? 'auto' : 'smooth';
-        try {
-            scrollTarget.scrollIntoView({ behavior, block: blockAlign });
-        } catch (_) {
-            scrollTarget.scrollIntoView();
+        const targetRect = typeof scrollTarget.getBoundingClientRect === 'function'
+            ? scrollTarget.getBoundingClientRect()
+            : { top: 0, height: 0 };
+
+        const hasScrollContainer = Boolean(findNearestScrollableAncestor(scrollTarget)) || hasInternalDocumentScroll(doc);
+        if (isTopFrame) {
+            if (targetRect && (targetRect.top !== 0 || targetRect.height > 0 || hasScrollContainer)) {
+                scrollViewportYToTopOffset(scrollTarget, targetRect.top, SCROLL_TOP_OFFSET_PX, doc);
+            } else if (typeof scrollTarget.scrollIntoView === 'function') {
+                const behavior = prefersReducedMotion(doc) ? 'auto' : 'smooth';
+                try {
+                    scrollTarget.scrollIntoView({ behavior, block: 'start' });
+                } catch (_) {
+                    scrollTarget.scrollIntoView();
+                }
+            }
+        } else if (hasScrollContainer) {
+            scrollViewportYToTopOffset(scrollTarget, targetRect.top, SCROLL_TOP_OFFSET_PX, doc);
         }
+
+        const finalRect = typeof scrollTarget.getBoundingClientRect === 'function'
+            ? scrollTarget.getBoundingClientRect()
+            : targetRect;
         highlightQuestionBlock(block);
-        return true;
+        return {
+            ok: true,
+            found: true,
+            offsetTopInFrame: Number(finalRect?.top || 0),
+            targetHeight: Number(finalRect?.height || 0)
+        };
+    }
+
+    function scrollToQuestion(question) {
+        return Boolean(scrollToQuestionDetailed(question).ok);
     }
 
     function findIframeElementForFrameId(frameId) {
@@ -10104,10 +10375,15 @@
                         pendingCrossFrameScrolls.delete(requestId);
                         if (res && res.ok === true) {
                             const scrollFrame = matchedFrame || findIframeElementForFrameId(res.frameId || targetFrameId);
-                            if (scrollFrame && typeof scrollFrame.scrollIntoView === 'function') {
+                            if (scrollFrame && typeof scrollFrame.getBoundingClientRect === 'function') {
+                                const iframeRect = scrollFrame.getBoundingClientRect();
+                                const hasOffset = Number.isFinite(Number(res.offsetTopInFrame));
+                                const targetYInViewport = Number(iframeRect.top || 0) + (hasOffset ? Number(res.offsetTopInFrame) : 0);
+                                scrollViewportYToTopOffset(scrollFrame, targetYInViewport, SCROLL_TOP_OFFSET_PX, document);
+                            } else if (scrollFrame && typeof scrollFrame.scrollIntoView === 'function') {
                                 const behavior = prefersReducedMotion(document) ? 'auto' : 'smooth';
                                 try {
-                                    scrollFrame.scrollIntoView({ behavior, block: 'nearest' });
+                                    scrollFrame.scrollIntoView({ behavior, block: 'start' });
                                 } catch (_) {
                                     scrollFrame.scrollIntoView();
                                 }
@@ -12144,6 +12420,292 @@
         if (typeof shadowStickUI.setHotkeyHint === 'function') {
             shadowStickUI.setHotkeyHint(settings?.openedu?.stickHotkey || 'Alt+KeyS');
         }
+        if (typeof shadowStickUI.setDisplayMode === 'function') {
+            const nextDisplayMode = settings?.openedu?.displayMode === 'popover' ? 'popover' : 'sidebar';
+            shadowStickUI.setDisplayMode(nextDisplayMode);
+        }
+        if (typeof shadowStickUI.setScreenshotButtonEnabled === 'function') {
+            shadowStickUI.setScreenshotButtonEnabled(Boolean(settings?.openedu?.screenshotButtonEnabled));
+        }
+    }
+
+    const problemGroupElementIds = new WeakMap();
+    let problemGroupElementSeq = 0;
+    let shadowGroupedModelsById = new Map();
+
+    function getQuestionProblemGroupId(question) {
+        if (!question) return '';
+        if (typeof question.problemGroupId === 'string' && question.problemGroupId.trim()) {
+            return question.problemGroupId.trim();
+        }
+        const block = locateQuestionBlock(question);
+        if (block instanceof HTMLElement) {
+            const boundary = block.closest(PROBLEM_BOUNDARY_SELECTOR)
+                || block.closest('.inline-optionresponse, .inline-input-task')
+                || block;
+            const explicit = boundary.getAttribute('data-problem-id')
+                || boundary.getAttribute('data-usage-id')
+                || boundary.getAttribute('data-id')
+                || boundary.id
+                || '';
+            if (explicit.trim()) {
+                return explicit.trim();
+            }
+            if (!problemGroupElementIds.has(boundary)) {
+                problemGroupElementSeq += 1;
+                problemGroupElementIds.set(boundary, 'prob-el-' + String(problemGroupElementSeq));
+            }
+            return problemGroupElementIds.get(boundary);
+        }
+        return String(question.domId || '').trim();
+    }
+
+    function extractInlineBlankPattern(promptText) {
+        const raw = collapseWhitespace(promptText || '');
+        if (!raw) return null;
+        const answerMatch = raw.match(/\[ANSWER\s+(\d+)\]/i);
+        if (!answerMatch) return null;
+        const allMarkers = raw.match(/\[(ANSWER|BLANK)\s+\d+\]/gi);
+        if (!allMarkers || allMarkers.length < 2) return null;
+        const slotNumber = Number(answerMatch[1]);
+        if (!Number.isFinite(slotNumber) || slotNumber <= 0) return null;
+        const cleanPrompt = raw.replace(/\[(ANSWER|BLANK)\s+(\d+)\]/gi, '[$2]');
+        const normalizedTemplate = normalizeText(cleanPrompt);
+        return {
+            slotNumber,
+            cleanPrompt,
+            normalizedTemplate
+        };
+    }
+
+    function resolveScreenshotTargetElement(question, preferGroupContainer) {
+        const block = locateQuestionBlock(question);
+        if (!(block instanceof HTMLElement) || !block.isConnected) return null;
+        if (preferGroupContainer) {
+            const container = block.closest(PROBLEM_BOUNDARY_SELECTOR)
+                || block.closest('.inline-optionresponse, .inline-input-task')
+                || block;
+            if (container instanceof HTMLElement && container.isConnected) {
+                return container;
+            }
+        }
+        return block;
+    }
+
+    function resolveGroupedInlineTriggerPlacement(members) {
+        const firstMember = Array.isArray(members) && members.length ? members[0] : null;
+        if (!firstMember) return null;
+        const block = locateQuestionBlock(firstMember.question);
+        if (!(block instanceof HTMLElement) || !block.isConnected) return null;
+
+        const problemRoot = block.closest(PROBLEM_BOUNDARY_SELECTOR)
+            || block.closest('.inline-optionresponse, .inline-input-task')
+            || block;
+        const inlineSentenceWrap = block.closest('.inline-optionresponse-text-wrap, .inline-optionresponse, .inline-input-task')
+            || block;
+
+        // Prefer placing ONE clean ✨ N trigger on the instruction/header before the blank sentence
+        // (never inside the sentence between <select>/<input> controls!).
+        const headingSelectors = ['.problem-header', '.problem-title', '.question-title', '.problem-group-label', 'legend', 'h3', 'h4'];
+        for (const sel of headingSelectors) {
+            const candidate = problemRoot.querySelector(sel);
+            if (
+                candidate instanceof HTMLElement
+                && candidate.isConnected
+                && !candidate.querySelector('select, input, textarea')
+                && !candidate.closest(PARAMEXT_WIDGET_SELECTOR)
+                && collapseWhitespace(candidate.textContent || '').length > 0
+            ) {
+                return { anchorEl: candidate, placement: 'append', referenceNode: null };
+            }
+        }
+
+        // Check for an instruction paragraph (e.g. "Выберите верные варианты из выпадающего списка")
+        // inside the problem block that has NO inline form controls inside it.
+        const paragraphs = Array.from(problemRoot.querySelectorAll('p'));
+        const instructionP = paragraphs.find((p) => (
+            p instanceof HTMLElement
+            && p.isConnected
+            && !p.querySelector('select, input, textarea')
+            && !p.closest(PARAMEXT_WIDGET_SELECTOR)
+            && !p.closest('.problem-progress, .submission-feedback, .notification, .action, .actions')
+            && collapseWhitespace(p.textContent || '').length > 0
+        ));
+        if (instructionP) {
+            return { anchorEl: instructionP, placement: 'append', referenceNode: null };
+        }
+
+        // Otherwise insert cleanly BEFORE the inline-blanks container/paragraph (never between words/selects!).
+        if (inlineSentenceWrap instanceof HTMLElement && inlineSentenceWrap.parentElement) {
+            const safeParent = liftOutOfInteractiveInlineAncestor(inlineSentenceWrap.parentElement);
+            if (safeParent && safeParent.contains(inlineSentenceWrap)) {
+                const ref = safeParent === inlineSentenceWrap.parentElement ? inlineSentenceWrap : null;
+                return ref
+                    ? { anchorEl: safeParent, placement: 'before', referenceNode: ref }
+                    : { anchorEl: safeParent, placement: 'prepend', referenceNode: null };
+            }
+        }
+
+        return { anchorEl: problemRoot, placement: 'prepend', referenceNode: null };
+    }
+
+    async function requestQuestionScreenshot(ref) {
+        const screenshotApi = window.MoodushScreenshot;
+        if (!screenshotApi || typeof screenshotApi.captureQuestionScreenshot !== 'function') {
+            return { ok: false, reason: 'module_unavailable', message: 'Скриншот недоступен' };
+        }
+        const groupedRec = ref?.questionId ? shadowGroupedModelsById.get(String(ref.questionId)) : null;
+        const question = groupedRec?.members?.[0]?.question || findShadowQuestionByUiRef(ref);
+        if (!question) {
+            return { ok: false, reason: 'question_not_found', message: 'Вопрос не найден' };
+        }
+        const isGrouped = Boolean(groupedRec || ref?.normalizedQuestion?.isGroupedBlanks);
+
+        // Case 1: Top frame capturing a question inside a cross-origin iframe
+        if (isTopFrame && question.fromIframe) {
+            const targetFrameId = String(question.frameId || '').trim();
+            const matchedFrame = findIframeElementForFrameId(targetFrameId);
+            if (!matchedFrame || !matchedFrame.contentWindow) {
+                return { ok: false, reason: 'iframe_not_found', message: 'Не удалось найти фрейм вопроса' };
+            }
+            const requestId = 'shot_prep_' + frameSyncId + '_' + (++crossFrameApplySeq) + '_' + Date.now();
+            const sentWindows = new Set([matchedFrame.contentWindow]);
+            const prepRes = await new Promise((resolve) => {
+                const record = {
+                    requestId,
+                    sentWindows,
+                    settled: false,
+                    timerId: null,
+                    settle(data) {
+                        if (this.settled) return;
+                        this.settled = true;
+                        if (this.timerId) clearTimeout(this.timerId);
+                        pendingCrossFrameScreenshots.delete(requestId);
+                        resolve(data || { ok: false });
+                    }
+                };
+                record.timerId = setTimeout(() => record.settle({ ok: false, reason: 'timeout' }), 1800);
+                pendingCrossFrameScreenshots.set(requestId, record);
+                try {
+                    matchedFrame.contentWindow.postMessage({
+                        type: 'PARAMEXT_OPENEDU_PREPARE_SCREENSHOT',
+                        requestId,
+                        frameId: targetFrameId,
+                        isGroupedBlanks: isGrouped,
+                        question: {
+                            questionKey: question.questionKey,
+                            domId: question.domId,
+                            prompt: question.prompt,
+                            options: Array.isArray(question.options) ? question.options : []
+                        }
+                    }, '*');
+                } catch (_) {
+                    record.settle({ ok: false, reason: 'post_failed' });
+                }
+            });
+            const finishChild = () => {
+                try {
+                    matchedFrame.contentWindow?.postMessage({
+                        type: 'PARAMEXT_OPENEDU_FINISH_SCREENSHOT',
+                        frameId: targetFrameId
+                    }, '*');
+                } catch (_) {}
+            };
+            if (!prepRes || prepRes.ok !== true || !prepRes.rect) {
+                finishChild();
+                return { ok: false, reason: prepRes?.reason || 'missing_target', message: 'Вопрос не найден на экране' };
+            }
+            const iframeRect = matchedFrame.getBoundingClientRect();
+            const absTop = Number(iframeRect.top || 0) + Number(prepRes.rect.top || 0);
+            const vh = Math.max(200, Number(window.innerHeight) || 768);
+            if (absTop < 12 || absTop + Number(prepRes.rect.height || 0) > vh - 12) {
+                scrollViewportYToTopOffset(matchedFrame, absTop, SCROLL_TOP_OFFSET_PX, document);
+            }
+            return screenshotApi.captureQuestionScreenshot({
+                rect: prepRes.rect,
+                iframeElement: matchedFrame,
+                document,
+                window,
+                onAfterRestore: finishChild
+            });
+        }
+
+        // Case 2: Child iframe capturing a question directly (e.g. popover mode inside iframe)
+        if (!isTopFrame) {
+            const targetEl = resolveScreenshotTargetElement(question, isGrouped);
+            if (!targetEl) {
+                return { ok: false, reason: 'missing_target', message: 'Вопрос не найден на экране' };
+            }
+            const r = targetEl.getBoundingClientRect();
+            const childRect = {
+                left: Number(r.left || 0),
+                top: Number(r.top || 0),
+                width: Number(r.width || 0),
+                height: Number(r.height || 0)
+            };
+            const restoreChild = screenshotApi.hideMoodushHosts(document);
+            let topCapture = null;
+            try {
+                const requestId = 'shot_top_' + frameSyncId + '_' + (++crossFrameApplySeq) + '_' + Date.now();
+                topCapture = await new Promise((resolve) => {
+                    const record = {
+                        requestId,
+                        sentWindows: new Set([window.top]),
+                        settled: false,
+                        timerId: null,
+                        settle(data) {
+                            if (this.settled) return;
+                            this.settled = true;
+                            if (this.timerId) clearTimeout(this.timerId);
+                            pendingCrossFrameScreenshots.delete(requestId);
+                            resolve(data || { ok: false });
+                        }
+                    };
+                    record.timerId = setTimeout(() => record.settle({ ok: false, reason: 'timeout' }), 3000);
+                    pendingCrossFrameScreenshots.set(requestId, record);
+                    try {
+                        window.top.postMessage({
+                            type: 'PARAMEXT_OPENEDU_CAPTURE_IFRAME_SCREENSHOT',
+                            requestId,
+                            frameId: frameSyncId
+                        }, '*');
+                    } catch (_) {
+                        record.settle({ ok: false, reason: 'post_failed' });
+                    }
+                });
+            } finally {
+                restoreChild();
+            }
+            if (!topCapture || topCapture.ok !== true || !topCapture.dataUrl) {
+                return { ok: false, reason: topCapture?.error || 'capture_failed', message: 'Не удалось снять экран вкладки' };
+            }
+            const combinedRect = {
+                left: Number(topCapture.iframeRect?.left || 0) + childRect.left,
+                top: Number(topCapture.iframeRect?.top || 0) + childRect.top,
+                width: childRect.width,
+                height: childRect.height
+            };
+            return screenshotApi.captureQuestionScreenshot({
+                rect: combinedRect,
+                viewport: topCapture.viewport,
+                devicePixelRatio: topCapture.devicePixelRatio,
+                document,
+                window,
+                skipScroll: true,
+                captureVisibleTabFn: () => Promise.resolve({ ok: true, dataUrl: topCapture.dataUrl })
+            });
+        }
+
+        // Case 3: Top frame local question
+        const targetEl = resolveScreenshotTargetElement(question, isGrouped);
+        if (!targetEl) {
+            return { ok: false, reason: 'missing_target', message: 'Вопрос не найден на экране' };
+        }
+        return screenshotApi.captureQuestionScreenshot({
+            targetElement: targetEl,
+            document,
+            window
+        });
     }
 
     function findShadowQuestionByUiRef(ref) {
@@ -12286,22 +12848,27 @@
         if (!shadowStickUI) shadowStickUI = window.MoodushStickUI.createMoodushStickUI({
             subtitle: 'OpenEdu',
             theme: settings?.ui?.theme || 'auto',
+            displayMode: settings?.openedu?.displayMode === 'popover' ? 'popover' : 'sidebar',
+            screenshotButtonEnabled: Boolean(settings?.openedu?.screenshotButtonEnabled),
             showFallbackStats: settings?.openedu?.showFallbackStats !== false,
             showRestorePill: false,
             hotkeyHint: settings?.openedu?.stickHotkey || 'Alt+KeyS',
             initialPanelSize: isTopFrame ? cachedSavedPanelSize : null,
             onPanelResize: isTopFrame ? (size) => persistPanelSizeForTopFrame(size) : undefined,
             onPanelToggle: (open) => { if (open) void syncShadowUpdateNotice(); },
-            onInlineTriggerOpen: !isTopFrame ? ({ questionId }) => {
+            onInlineTriggerOpen: !isTopFrame ? ({ questionId, questionKey, domId }) => {
+                if (settings?.openedu?.displayMode === 'popover') return;
                 try {
                     window.top.postMessage({
                         type: 'PARAMEXT_OPENEDU_OPEN_PANEL',
                         frameId: frameSyncId,
                         questionId: String(questionId || ''),
-                        questionKey: String(questionId || '')
+                        questionKey: String(questionKey || questionId || ''),
+                        domId: String(domId || '')
                     }, '*');
                 } catch (_) {}
             } : undefined,
+            onScreenshotQuestion: (ref) => requestQuestionScreenshot(ref),
             onThemeChange: (themeState) => {
                 const pref = themeState?.preference;
                 if (!pref || !settings || settings.ui?.theme === pref) return;
@@ -12384,6 +12951,75 @@
             },
             onApplyQuestion: async ({questionId, questionKey, frameId, domId, instanceKey, answers, normalizedAnswers, mode}) => {
                 if (!isOpeneduPlatformEnabled()) return {ok:false, appliedCount:0, totalCount:1, appliedAnswerIds: [], undoToken: ''};
+                const groupedRec = questionId ? shadowGroupedModelsById.get(String(questionId)) : null;
+                if (groupedRec && Array.isArray(groupedRec.members) && groupedRec.members.length > 0) {
+                    const batchUndoEntries = [];
+                    const appliedAnswerIds = [];
+                    let appliedCount = 0;
+                    let totalCount = 0;
+                    const applyGen = runtimeGeneration;
+                    const applyConn = connectionEpoch;
+                    for (const member of groupedRec.members) {
+                        if (!isRuntimeCurrent(applyGen, applyConn)) break;
+                        const q = member.question;
+                        const entry = getStatsEntryForShadowQuestion(q);
+                        const presentation = getQuestionPresentationState(entry);
+                        const buckets = getShadowQuestionSafeBuckets(presentation, q);
+                        const verifiedList = filterOutKnownIncorrectAnswers(buckets.verified, presentation.incorrectAnswers);
+                        if (!verifiedList.length) continue;
+                        totalCount += 1;
+                        const targetAns = q.allowsMultipleAnswers ? verifiedList : [verifiedList[0]];
+                        const preSnapshot = captureQuestionDomSnapshot(q);
+                        delete q.applyResult;
+                        const isIframeTarget = Boolean(q.fromVirtualContent || (isTopFrame && q.fromIframe));
+                        try {
+                            const resolved = await Promise.resolve(
+                                requestApplyAnswers(q, targetAns, 'set-all', 'manual', undefined, { detailed: isIframeTarget })
+                            );
+                            const isObj = Boolean(resolved && typeof resolved === 'object');
+                            const ok = (isObj ? resolved.ok === true : resolved === true) && isRuntimeCurrent(applyGen, applyConn);
+                            const itemApplied = isObj ? Number(resolved.applied || 0) : (q.applyResult?.applied ?? (ok ? targetAns.length : 0));
+                            if (ok || itemApplied > 0) {
+                                appliedCount += 1;
+                                const slotMatchedIds = (groupedRec.groupModel.answers || [])
+                                    .filter((a) => Number(a.slotNumber) === Number(member.slotNumber) && a.source === 'verified')
+                                    .map((a) => a.id);
+                                slotMatchedIds.forEach((id) => appliedAnswerIds.push(id));
+                                if (isObj && resolved.frameUndoToken) {
+                                    batchUndoEntries.push({
+                                        kind: 'iframe',
+                                        questionId: groupedRec.groupModel.id,
+                                        frameId: resolved.frameId || q.frameId || '',
+                                        frameUndoToken: resolved.frameUndoToken
+                                    });
+                                } else if (preSnapshot) {
+                                    const postSig = captureQuestionControlStateSignature(preSnapshot.block);
+                                    if (postSig !== preSnapshot.preApplySignature) {
+                                        preSnapshot.postApplySignature = postSig;
+                                        batchUndoEntries.push({
+                                            kind: 'single',
+                                            questionId: groupedRec.groupModel.id,
+                                            snapshot: preSnapshot
+                                        });
+                                    }
+                                }
+                            }
+                        } catch (_) {}
+                    }
+                    const undoToken = batchUndoEntries.length > 0
+                        ? saveUndoSnapshotRecord({ kind: 'batch', entries: batchUndoEntries })
+                        : '';
+                    if (appliedCount > 0 || batchUndoEntries.length > 0) {
+                        scheduleShadowModelRefresh(0);
+                    }
+                    return {
+                        ok: totalCount > 0 && appliedCount === totalCount,
+                        appliedCount,
+                        totalCount: Math.max(1, totalCount),
+                        appliedAnswerIds,
+                        undoToken
+                    };
+                }
                 const question = findShadowQuestionByUiRef({ questionId, questionKey, frameId, domId, instanceKey });
                 const rawPairs = (Array.isArray(answers) ? answers : []).map((a, idx) => {
                     const orig = a?.original || a;
@@ -12515,6 +13151,7 @@
                             question: q,
                             uiQuestion,
                             uiQuestionId: uiQuestion?.id || planned.questionId || q.questionKey,
+                            groupQuestionId: planned.groupQuestionId ? String(planned.groupQuestionId) : '',
                             answers: taggedAnswers,
                             expectedStateSignature: planned.stateSignature || livePlan.stateSignature || '',
                             expectedTargetsFingerprint: planned.targetAnswersFingerprint || livePlan.verifiedTargetsFingerprint || ''
@@ -12648,6 +13285,7 @@
                     );
                     results.push({
                         questionId: item.uiQuestionId,
+                        groupQuestionId: item.groupQuestionId || '',
                         ok,
                         appliedCount: itemApplied,
                         totalCount: itemTotal,
@@ -12674,6 +13312,10 @@
                 };
             },
             onScrollToQuestion: (q) => {
+                const groupedRec = q?.id ? shadowGroupedModelsById.get(String(q.id)) : null;
+                if (groupedRec && groupedRec.members && groupedRec.members[0]?.question) {
+                    return requestScrollToQuestion(groupedRec.members[0].question);
+                }
                 const ref = {
                     instanceKey: q?.instanceKey || '',
                     questionKey: q?.questionKey || q?.id || '',
@@ -12731,7 +13373,7 @@
             const k = String(q?.questionKey || '');
             keyCounts.set(k, (keyCounts.get(k) || 0) + 1);
         });
-        const models = shadowQuestions.map((q, index) => {
+        const rawEntries = shadowQuestions.map((q, index) => {
             const entry = getStatsEntryForShadowQuestion(q);
             const presentation = getQuestionPresentationState(entry);
             const buckets = getShadowQuestionSafeBuckets(presentation, q);
@@ -12742,14 +13384,15 @@
                 : null;
             const instanceKey = getQuestionInstanceKey(q);
             const modelId = (keyCounts.get(String(q.questionKey || '')) || 0) > 1 ? instanceKey : q.questionKey;
-            return {
+            const promptText = q.prompt || q.questionText || q.questionKey;
+            const model = {
                 id: modelId,
                 instanceKey,
                 questionKey: q.questionKey,
                 domId: q.domId || '',
                 frameId: q.frameId || '',
                 number: index + 1,
-                prompt: q.prompt || q.questionText || q.questionKey,
+                prompt: promptText,
                 questionType: q.questionType || q.type || '',
                 allowsMultipleAnswers: Boolean(q.allowsMultipleAnswers),
                 hasExistingValue: plan.hasExistingValue,
@@ -12787,7 +13430,156 @@
                     };
                 }))
             };
+            const blankInfo = extractInlineBlankPattern(promptText);
+            const problemGroupId = blankInfo ? getQuestionProblemGroupId(q) : '';
+            const groupScopeKey = (blankInfo && problemGroupId)
+                ? (String(q.frameId || 'top') + '::' + problemGroupId + '::' + blankInfo.normalizedTemplate)
+                : '';
+            return { question: q, model, plan, blankInfo, groupScopeKey };
         });
+
+        // Visual grouping of compound inline blanks ([ANSWER k] / [BLANK k] within the same .problem block)
+        // into ONE card and ONE inline trigger while keeping V2 keys & API DTOs 100% unchanged!
+        const groupBuckets = new Map();
+        rawEntries.forEach((entry) => {
+            if (!entry.groupScopeKey) return;
+            if (!groupBuckets.has(entry.groupScopeKey)) {
+                groupBuckets.set(entry.groupScopeKey, []);
+            }
+            groupBuckets.get(entry.groupScopeKey).push(entry);
+        });
+
+        const validGroupScopes = new Set();
+        groupBuckets.forEach((members, scopeKey) => {
+            const distinctSlots = new Set(members.map((m) => m.blankInfo.slotNumber));
+            if (members.length >= 2 && distinctSlots.size >= 2) {
+                validGroupScopes.add(scopeKey);
+            }
+        });
+
+        const nextGroupedMap = new Map();
+        const emittedGroups = new Set();
+        const visualEntries = [];
+
+        rawEntries.forEach((entry) => {
+            if (!entry.groupScopeKey || !validGroupScopes.has(entry.groupScopeKey)) {
+                visualEntries.push({ isGroup: false, model: entry.model, question: entry.question });
+                return;
+            }
+            if (emittedGroups.has(entry.groupScopeKey)) {
+                return;
+            }
+            emittedGroups.add(entry.groupScopeKey);
+
+            const sortedMembers = groupBuckets.get(entry.groupScopeKey)
+                .slice()
+                .sort((a, b) => Number(a.blankInfo.slotNumber) - Number(b.blankInfo.slotNumber));
+            const first = sortedMembers[0];
+            const groupId = 'group:' + first.model.id;
+
+            const slots = [];
+            const combinedAnswers = [];
+            const memberPlans = [];
+            let anyExisting = false;
+            let anyCanApplyEmpty = false;
+            let anyCanReplaceFilled = false;
+            let verifiedMemberCount = 0;
+            let matchedVerifiedMemberCount = 0;
+            let firstValidationError = null;
+
+            sortedMembers.forEach((member) => {
+                const slotNum = member.blankInfo.slotNumber;
+                if (member.model.hasExistingValue) anyExisting = true;
+                if (member.model.canApplyEmpty) anyCanApplyEmpty = true;
+                if (member.model.canReplaceFilled) anyCanReplaceFilled = true;
+                if (member.plan.hasVerified) {
+                    verifiedMemberCount += 1;
+                    if (member.model.alreadyMatchesVerified) {
+                        matchedVerifiedMemberCount += 1;
+                    }
+                }
+                if (!firstValidationError && member.model.validationError) {
+                    firstValidationError = member.model.validationError;
+                }
+                slots.push({
+                    slotNumber: slotNum,
+                    questionId: member.model.id,
+                    questionKey: member.model.questionKey,
+                    instanceKey: member.model.instanceKey,
+                    domId: member.model.domId,
+                    frameId: member.model.frameId,
+                    validationError: member.model.validationError || null
+                });
+                memberPlans.push({
+                    questionId: member.model.id,
+                    questionKey: member.model.questionKey,
+                    instanceKey: member.model.instanceKey,
+                    domId: member.model.domId,
+                    frameId: member.model.frameId,
+                    canApplyEmpty: member.model.canApplyEmpty,
+                    canReplaceFilled: member.model.canReplaceFilled,
+                    stateSignature: member.model.stateSignature,
+                    verifiedTargetsFingerprint: member.model.verifiedTargetsFingerprint
+                });
+                member.model.answers.forEach((ans) => {
+                    combinedAnswers.push(Object.assign({}, ans, {
+                        id: 's' + String(slotNum) + ':' + ans.id,
+                        slotNumber: slotNum,
+                        slotQuestionId: member.model.id,
+                        slotQuestionKey: member.model.questionKey,
+                        slotInstanceKey: member.model.instanceKey,
+                        slotDomId: member.model.domId,
+                        slotFrameId: member.model.frameId
+                    }));
+                });
+            });
+
+            const groupModel = {
+                id: groupId,
+                instanceKey: first.model.instanceKey,
+                questionKey: first.model.questionKey,
+                domId: first.model.domId,
+                frameId: first.model.frameId,
+                number: visualEntries.length + 1,
+                prompt: first.blankInfo.cleanPrompt,
+                questionType: first.model.questionType || 'select',
+                allowsMultipleAnswers: true,
+                isGroupedBlanks: true,
+                slotCount: sortedMembers.length,
+                slots,
+                memberQuestionIds: sortedMembers.map((m) => m.model.id),
+                memberQuestionKeys: sortedMembers.map((m) => m.model.questionKey),
+                memberInstanceKeys: sortedMembers.map((m) => m.model.instanceKey),
+                memberPlans,
+                hasExistingValue: anyExisting,
+                alreadyMatchesVerified: verifiedMemberCount > 0 && matchedVerifiedMemberCount === verifiedMemberCount,
+                canApplyEmpty: anyCanApplyEmpty,
+                canReplaceFilled: anyCanReplaceFilled,
+                stateSignature: sortedMembers.map((m) => m.model.stateSignature || '').join('|'),
+                verifiedTargetsFingerprint: sortedMembers.map((m) => m.model.verifiedTargetsFingerprint || '').join('|'),
+                matchKind: sortedMembers.some((m) => m.model.matchKind === 'similar' || m.model.matchKind === 'course_fallback') ? 'similar' : first.model.matchKind,
+                isSimilar: sortedMembers.every((m) => m.model.isSimilar),
+                similarity: first.model.similarity,
+                validationError: firstValidationError,
+                answers: combinedAnswers
+            };
+
+            const groupRecord = {
+                groupModel,
+                members: sortedMembers.map((m) => ({
+                    slotNumber: m.blankInfo.slotNumber,
+                    question: m.question,
+                    model: m.model,
+                    plan: m.plan
+                }))
+            };
+            nextGroupedMap.set(groupId, groupRecord);
+            visualEntries.push({ isGroup: true, model: groupModel, groupRecord });
+        });
+
+        shadowGroupedModelsById = nextGroupedMap;
+        const models = visualEntries.map((ve, idx) => Object.assign({}, ve.model, { number: idx + 1 }));
+
         ui.setQuestions(models);
         void syncShadowUpdateNotice();
         const matchedCount = models.filter(q => q.answers.some((a) => a.source !== 'incorrect')).length;
@@ -12804,12 +13596,23 @@
         const activeInlineKeys = new Set(models.map((m) => m.id));
         shadowInlineKeys.forEach(key => { if (!activeInlineKeys.has(key)) ui.unmountInlineTrigger(key); });
         shadowInlineKeys = activeInlineKeys;
-        shadowQuestions.forEach((q, idx) => {
+        visualEntries.forEach((ve, idx) => {
+            const targetId = models[idx]?.id || ve.model.id;
+            if (ve.isGroup && ve.groupRecord) {
+                const placement = resolveGroupedInlineTriggerPlacement(ve.groupRecord.members);
+                if (placement && placement.anchorEl) {
+                    ui.mountInlineTrigger(placement.anchorEl, targetId, {
+                        placement: placement.placement,
+                        referenceNode: placement.referenceNode
+                    });
+                }
+                return;
+            }
+            const q = ve.question;
             const block = locateQuestionBlock(q);
             if (!block) return;
             const placement = resolveInlineTriggerPlacement(q, block);
             if (placement && placement.anchorEl) {
-                const targetId = models[idx]?.id || q.questionKey;
                 ui.mountInlineTrigger(placement.anchorEl, targetId, {
                     placement: placement.placement,
                     referenceNode: placement.referenceNode
@@ -13853,6 +14656,7 @@
                     rawType: question.rawType || '',
                     frameId: frameSyncId,
                     domId: question.domId,
+                    problemGroupId: getQuestionProblemGroupId(question),
                     correct: question.correct,
                     hasVerifiedAnswer: question.hasVerifiedAnswer,
                     allowsMultipleAnswers: Boolean(question.allowsMultipleAnswers),

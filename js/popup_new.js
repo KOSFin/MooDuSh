@@ -1,4 +1,8 @@
 document.addEventListener('DOMContentLoaded', async () => {
+    if (window.__moodushPopupInitialized) {
+        return;
+    }
+    window.__moodushPopupInitialized = true;
     const facade = window.MoodushSettingsFacade || window.ParamExtSettings;
     if (!facade) {
         return;
@@ -46,16 +50,27 @@ document.addEventListener('DOMContentLoaded', async () => {
         platformSearchEmpty: $('platformSearchEmpty'),
         openBadgeOpenedu: $('openBadgeOpenedu'),
         openBadgeMoodle: $('openBadgeMoodle'),
+        openeduSummary: $('openeduSummary'),
+        moodleSummary: $('moodleSummary'),
+        openOpeneduBtn: $('openOpeneduBtn'),
+        openMoodleBtn: $('openMoodleBtn'),
+        openeduGearBtn: $('openeduGearBtn'),
+        moodleGearBtn: $('moodleGearBtn'),
         toggleOpenedu: $('toggleOpenedu'),
         toggleMoodle: $('toggleMoodle'),
-        platformTabs: $('platformTabs'),
-        tabOpenedu: $('tabOpenedu'),
-        tabMoodle: $('tabMoodle'),
 
+        openeduScreen: $('openeduScreen'),
+        openeduBackBtn: $('openeduBackBtn'),
+        openeduDisabledBadge: $('openeduDisabledBadge'),
+        openeduSaveStatus: $('openeduSaveStatus'),
         openeduSettings: $('openeduSettings'),
         openeduDisabledHint: $('openeduDisabledHint'),
         openeduMode: $('openeduMode'),
+        openeduDisplayPopover: $('openeduDisplayPopover'),
+        openeduDisplaySidebar: $('openeduDisplaySidebar'),
+        openeduDisplayModeHint: $('openeduDisplayModeHint'),
         openeduHotkey: $('openeduHotkey'),
+        openeduScreenshotToggle: $('openeduScreenshotToggle'),
         openeduAssistOptions: $('openeduAssistOptions'),
         openeduAutoAccuracy: $('openeduAutoAccuracy'),
         openeduAutoCheckRow: $('openeduAutoCheckRow'),
@@ -66,8 +81,20 @@ document.addEventListener('DOMContentLoaded', async () => {
         openeduAutoAdvancePolicy: $('openeduAutoAdvancePolicy'),
         openeduAutoAdvanceDelaySec: $('openeduAutoAdvanceDelaySec'),
 
+        moodleScreen: $('moodleScreen'),
+        moodleBackBtn: $('moodleBackBtn'),
+        moodleDisabledBadge: $('moodleDisabledBadge'),
+        moodleSaveStatus: $('moodleSaveStatus'),
         moodleSettings: $('moodleSettings'),
         moodleDisabledHint: $('moodleDisabledHint'),
+        moodleProviderMode: $('moodleProviderMode'),
+        moodleProviderHint: $('moodleProviderHint'),
+        moodleDisplayModeRow: $('moodleDisplayModeRow'),
+        moodleDisplayPopover: $('moodleDisplayPopover'),
+        moodleDisplaySidebar: $('moodleDisplaySidebar'),
+        moodleDisplayModeHint: $('moodleDisplayModeHint'),
+        moodleCollectToggle: $('moodleCollectToggle'),
+        moodleScreenshotToggle: $('moodleScreenshotToggle'),
         moodleMode: $('moodleMode'),
         autoSolveControls: $('autoSolveControls'),
         btnMoodleAutoToggle: $('btnMoodleAutoToggle'),
@@ -318,9 +345,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     function showSaveStatus(message, isError = false) {
-        if (!refs.saveStatus) return;
-        refs.saveStatus.textContent = message;
-        refs.saveStatus.setAttribute('data-error', String(Boolean(isError)));
+        const targets = [refs.saveStatus, refs.openeduSaveStatus, refs.moodleSaveStatus].filter(Boolean);
+        if (!targets.length) return;
+        targets.forEach((el) => {
+            el.textContent = message;
+            el.setAttribute('data-error', String(Boolean(isError)));
+        });
         if (saveStatusClearTimer) {
             clearTimeout(saveStatusClearTimer);
             saveStatusClearTimer = 0;
@@ -328,9 +358,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (message && !isError) {
             saveStatusClearTimer = setTimeout(() => {
                 saveStatusClearTimer = 0;
-                if (refs.saveStatus.getAttribute('data-error') !== 'true') {
-                    refs.saveStatus.textContent = '';
-                }
+                targets.forEach((el) => {
+                    if (el.getAttribute('data-error') !== 'true') {
+                        el.textContent = '';
+                    }
+                });
             }, 1800);
         }
     }
@@ -442,11 +474,40 @@ document.addEventListener('DOMContentLoaded', async () => {
             showRestore = Boolean(detectedTab.confirmed && detectedTab.canShow && detectedTab.hidden === true && enabled);
         } else {
             refs.currentSiteCaption.textContent = 'Текущая вкладка';
-            refs.currentSiteTitle.textContent = 'На этой странице расширение не работает';
+            refs.currentSiteTitle.textContent = 'Откройте OpenEdu или Moodle';
             showRestore = false;
         }
         refs.hiddenStickStrip?.classList.toggle('hidden', !showRestore);
         refs.showStickBtn.classList.toggle('hidden', !showRestore);
+    }
+
+    function formatOpeneduSummary() {
+        const modeMap = {
+            stick: 'Палочка',
+            assist: 'Авто-вставка',
+            autoSolve: 'Авто-прохождение'
+        };
+        const displayMap = {
+            popover: 'Всплывающее',
+            sidebar: 'Боковая панель'
+        };
+        const modeLabel = modeMap[settings.openedu?.mode] || 'Палочка';
+        const displayLabel = displayMap[settings.openedu?.displayMode] || 'Боковая панель';
+        return `${modeLabel} · ${displayLabel}`;
+    }
+
+    function formatMoodleSummary() {
+        const provider = settings.moodle?.providerMode || 'auto';
+        const displayLabel = (settings.moodle?.displayMode || 'popover') === 'sidebar'
+            ? 'Боковая панель'
+            : 'Всплывающее';
+        if (provider === 'syncshare') {
+            return 'Только SyncShare';
+        }
+        if (provider === 'moodush') {
+            return `Только MooDuSh · ${displayLabel}`;
+        }
+        return 'Авто (MooDuSh + SyncShare)';
     }
 
     function renderPlatformList() {
@@ -463,25 +524,23 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.toggleOpenedu.setAttribute('aria-checked', String(openeduEnabled));
         refs.toggleMoodle.setAttribute('aria-checked', String(moodleEnabled));
 
+        if (refs.openeduSummary) {
+            refs.openeduSummary.textContent = formatOpeneduSummary();
+        }
+        if (refs.moodleSummary) {
+            refs.moodleSummary.textContent = formatMoodleSummary();
+        }
+
         rows.forEach((row) => {
             const id = row.getAttribute('data-platform');
-            row.setAttribute('data-selected', String(id === selectedPlatform));
+            const enabled = id === 'moodle' ? moodleEnabled : openeduEnabled;
+            row.setAttribute('data-enabled', String(enabled));
         });
 
-        const isOpeneduTab = selectedPlatform === 'openedu';
-        if (refs.tabOpenedu) {
-            refs.tabOpenedu.setAttribute('aria-selected', String(isOpeneduTab));
-            refs.tabOpenedu.setAttribute('tabindex', isOpeneduTab ? '0' : '-1');
-        }
-        if (refs.tabMoodle) {
-            refs.tabMoodle.setAttribute('aria-selected', String(!isOpeneduTab));
-            refs.tabMoodle.setAttribute('tabindex', !isOpeneduTab ? '0' : '-1');
-        }
-
-        refs.openeduSettings.classList.toggle('hidden', !isOpeneduTab);
-        refs.moodleSettings.classList.toggle('hidden', isOpeneduTab);
         refs.openeduDisabledHint?.classList.toggle('hidden', openeduEnabled);
+        refs.openeduDisabledBadge?.classList.toggle('hidden', openeduEnabled);
         refs.moodleDisabledHint?.classList.toggle('hidden', moodleEnabled);
+        refs.moodleDisabledBadge?.classList.toggle('hidden', moodleEnabled);
     }
 
     function renderConnectionStrip() {
@@ -538,6 +597,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.privacyScreen.classList.toggle('hidden', screenName !== 'privacy');
         refs.setupScreen.classList.toggle('hidden', screenName !== 'setup');
         refs.appScreen.classList.toggle('hidden', screenName !== 'app');
+        refs.openeduScreen?.classList.toggle('hidden', screenName !== 'platform-openedu');
+        refs.moodleScreen?.classList.toggle('hidden', screenName !== 'platform-moodle');
         refs.settingsScreen.classList.toggle('hidden', screenName !== 'settings');
         refs.devScreen.classList.toggle('hidden', screenName !== 'dev');
         refs.statsScreen.classList.toggle('hidden', screenName !== 'stats');
@@ -607,6 +668,30 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.moodleAutoInsertRow.classList.toggle('hidden', moodleMode !== 'autoInsert');
         refs.moodleInsertKeyRow.classList.toggle('hidden', moodleMode === 'wand');
 
+        const moodleProvider = refs.moodleProviderMode?.value || settings.moodle.providerMode || 'auto';
+        const moodleProviderHints = {
+            auto: 'SyncShare помогает решать, а твои проверенные ответы пополняют базу MooDuSh',
+            moodush: 'Только база и единый интерфейс MooDuSh',
+            syncshare: 'Классический режим SyncShare'
+        };
+        if (refs.moodleProviderHint) {
+            refs.moodleProviderHint.textContent = moodleProviderHints[moodleProvider] || moodleProviderHints.auto;
+        }
+        const moodleDisplayDisabled = moodleProvider === 'syncshare';
+        refs.moodleDisplayModeRow?.classList.toggle('setting-row--disabled', moodleDisplayDisabled);
+        if (refs.moodleDisplayPopover) refs.moodleDisplayPopover.disabled = moodleDisplayDisabled;
+        if (refs.moodleDisplaySidebar) refs.moodleDisplaySidebar.disabled = moodleDisplayDisabled;
+        if (refs.moodleDisplayModeHint) {
+            if (moodleDisplayDisabled) {
+                refs.moodleDisplayModeHint.textContent = 'Доступно в режимах «Авто» и «Только MooDuSh»';
+            } else {
+                const dm = settings.moodle?.displayMode || 'popover';
+                refs.moodleDisplayModeHint.textContent = dm === 'sidebar'
+                    ? 'Боковая панель со списком и поиском'
+                    : 'Только иконка и выпадающее меню у вопроса';
+            }
+        }
+
         const canStartMoodle = detectedTab.platform === 'moodle'
             && detectedTab.confirmed
             && settings.platforms?.moodle?.enabled !== false;
@@ -628,6 +713,15 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         // CRITICAL: Never pre-fill stored token into #backendApiToken!
         refs.openeduMode.value = settings.openedu.mode || 'stick';
+        const openeduDisplayMode = settings.openedu.displayMode === 'popover' ? 'popover' : 'sidebar';
+        refs.openeduDisplayPopover?.setAttribute('aria-checked', String(openeduDisplayMode === 'popover'));
+        refs.openeduDisplaySidebar?.setAttribute('aria-checked', String(openeduDisplayMode === 'sidebar'));
+        if (refs.openeduDisplayModeHint) {
+            refs.openeduDisplayModeHint.textContent = openeduDisplayMode === 'popover'
+                ? 'Только иконка и выпадающее меню у вопроса'
+                : 'Боковая панель со списком и поиском';
+        }
+        refs.openeduScreenshotToggle?.setAttribute('aria-checked', String(Boolean(settings.openedu.screenshotButtonEnabled)));
         setHotkeyInputValue(refs.openeduHotkey, settings.openedu.stickHotkey || 'Alt+KeyS');
 
         const accuracyPolicy = typeof facade.getAutoAccuracyPolicy === 'function'
@@ -650,6 +744,14 @@ document.addEventListener('DOMContentLoaded', async () => {
             : (settings.openedu.activeTabRefreshEnabled ? 'after_submit_or_empty' : (settings.openedu.activeTabPostSubmitRefreshEnabled ? 'after_submit' : 'never'));
         refs.openeduRefreshPolicy.value = refreshPolicy;
 
+        if (refs.moodleProviderMode) {
+            refs.moodleProviderMode.value = settings.moodle.providerMode || 'auto';
+        }
+        const moodleDisplayMode = settings.moodle.displayMode === 'sidebar' ? 'sidebar' : 'popover';
+        refs.moodleDisplayPopover?.setAttribute('aria-checked', String(moodleDisplayMode === 'popover'));
+        refs.moodleDisplaySidebar?.setAttribute('aria-checked', String(moodleDisplayMode === 'sidebar'));
+        refs.moodleCollectToggle?.setAttribute('aria-checked', String(settings.moodle.collectEnabled !== false));
+        refs.moodleScreenshotToggle?.setAttribute('aria-checked', String(Boolean(settings.moodle.screenshotButtonEnabled)));
         refs.moodleMode.value = settings.moodle.mode || 'wand';
         setHotkeyInputValue(refs.wandKey, settings.moodle.wandHotkey || 'Alt+KeyS');
         refs.moodleAutoInsertOnLoad.checked = settings.moodle.autoInsertOnLoad !== false;
@@ -1185,37 +1287,86 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     });
 
-    // Explicit segmented tabs for platform settings (OpenEdu | Moodle) with arrow navigation
-    const selectPlatformTab = (p, focusTab = false) => {
-        if (p !== 'openedu' && p !== 'moodle') return;
-        selectedPlatform = p;
-        renderPlatformList();
-        updateModeVisibility();
-        if (focusTab) {
-            const targetTab = p === 'openedu' ? refs.tabOpenedu : refs.tabMoodle;
-            targetTab?.focus();
-        }
-        void patchSettings({ ui: { lastTab: p } }, 'select-platform');
+    // Platform row navigation -> dedicated subscreens (OpenEdu / Moodle)
+    const openPlatformScreen = (platform) => {
+        if (platform !== 'openedu' && platform !== 'moodle') return;
+        selectedPlatform = platform;
+        showScreen(platform === 'moodle' ? 'platform-moodle' : 'platform-openedu');
+        void patchSettings({ ui: { lastTab: platform } }, 'open-platform-screen');
     };
 
-    const tabButtons = Array.from(refs.platformTabs?.querySelectorAll('[data-select-platform]') || []);
-    tabButtons.forEach((btn) => {
-        btn.addEventListener('click', () => {
-            selectPlatformTab(btn.getAttribute('data-select-platform'), false);
-        });
-        btn.addEventListener('keydown', (event) => {
-            if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
-                event.preventDefault();
-                const next = selectedPlatform === 'openedu' ? 'moodle' : 'openedu';
-                selectPlatformTab(next, true);
-            } else if (event.key === 'Home') {
-                event.preventDefault();
-                selectPlatformTab('openedu', true);
-            } else if (event.key === 'End') {
-                event.preventDefault();
-                selectPlatformTab('moodle', true);
+    [refs.openOpeneduBtn, refs.openeduGearBtn].filter(Boolean).forEach((btn) => {
+        btn.addEventListener('click', () => openPlatformScreen('openedu'));
+    });
+    [refs.openMoodleBtn, refs.moodleGearBtn].filter(Boolean).forEach((btn) => {
+        btn.addEventListener('click', () => openPlatformScreen('moodle'));
+    });
+
+    const backToMain = () => {
+        if (!getConnectionStatus().connected) {
+            setupReturnScreen = null;
+            setupIntent = 'connect';
+            showScreen('setup');
+            return;
+        }
+        showScreen('app');
+    };
+    refs.openeduBackBtn?.addEventListener('click', backToMain);
+    refs.moodleBackBtn?.addEventListener('click', backToMain);
+
+    function bindSegmentedDisplayMode(popoverBtn, sidebarBtn, platform) {
+        const applyChoice = (val, focusBtn) => {
+            if (val !== 'popover' && val !== 'sidebar') return;
+            popoverBtn?.setAttribute('aria-checked', String(val === 'popover'));
+            sidebarBtn?.setAttribute('aria-checked', String(val === 'sidebar'));
+            if (focusBtn) {
+                (val === 'popover' ? popoverBtn : sidebarBtn)?.focus();
             }
+            void patchSettings({ [platform]: { displayMode: val } }, platform + '-display-mode');
+        };
+        [popoverBtn, sidebarBtn].filter(Boolean).forEach((btn) => {
+            const val = btn === popoverBtn ? 'popover' : 'sidebar';
+            btn.addEventListener('click', () => {
+                if (btn.disabled) return;
+                applyChoice(val, false);
+            });
+            btn.addEventListener('keydown', (event) => {
+                if (btn.disabled) return;
+                if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+                    event.preventDefault();
+                    applyChoice(val === 'popover' ? 'sidebar' : 'popover', true);
+                } else if (event.key === 'Home') {
+                    event.preventDefault();
+                    applyChoice('popover', true);
+                } else if (event.key === 'End') {
+                    event.preventDefault();
+                    applyChoice('sidebar', true);
+                }
+            });
         });
+    }
+    bindSegmentedDisplayMode(refs.openeduDisplayPopover, refs.openeduDisplaySidebar, 'openedu');
+    bindSegmentedDisplayMode(refs.moodleDisplayPopover, refs.moodleDisplaySidebar, 'moodle');
+
+    refs.openeduScreenshotToggle?.addEventListener('click', () => {
+        const nextVal = refs.openeduScreenshotToggle.getAttribute('aria-checked') !== 'true';
+        refs.openeduScreenshotToggle.setAttribute('aria-checked', String(nextVal));
+        void patchSettings({ openedu: { screenshotButtonEnabled: nextVal } }, 'openedu-screenshot-toggle');
+    });
+    refs.moodleProviderMode?.addEventListener('change', () => {
+        const val = refs.moodleProviderMode.value;
+        updateModeVisibility();
+        void patchSettings({ moodle: { providerMode: val } }, 'moodle-provider-mode');
+    });
+    refs.moodleCollectToggle?.addEventListener('click', () => {
+        const nextVal = refs.moodleCollectToggle.getAttribute('aria-checked') !== 'true';
+        refs.moodleCollectToggle.setAttribute('aria-checked', String(nextVal));
+        void patchSettings({ moodle: { collectEnabled: nextVal } }, 'moodle-collect-toggle');
+    });
+    refs.moodleScreenshotToggle?.addEventListener('click', () => {
+        const nextVal = refs.moodleScreenshotToggle.getAttribute('aria-checked') !== 'true';
+        refs.moodleScreenshotToggle.setAttribute('aria-checked', String(nextVal));
+        void patchSettings({ moodle: { screenshotButtonEnabled: nextVal } }, 'moodle-screenshot-toggle');
     });
 
     refs.toggleOpenedu.addEventListener('click', () => {

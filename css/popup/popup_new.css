@@ -270,6 +270,21 @@ input[type="checkbox"] {
     margin-right: auto;
 }
 
+.sub-status-badge {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: 999px;
+    background-color: var(--surface-subtle);
+    border: 1px solid var(--line);
+    color: var(--sub);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
+    white-space: nowrap;
+}
+
 .sub-header-action {
     flex-shrink: 0;
 }
@@ -601,11 +616,11 @@ input[type="checkbox"] {
     outline: none;
 }
 
-/* Platform Rows with Independent Toggles — exact 0.00px vertical center alignment */
+/* Platform Rows: left clickable nav + right gear button & independent toggle — exact 0.00px vertical center alignment */
 .platform-list {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 4px;
 }
 
 .platform-row {
@@ -613,30 +628,51 @@ input[type="checkbox"] {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    height: 36px;
-    padding: 0;
+    gap: 8px;
+    min-height: 52px;
+    margin: 0 -8px;
+    padding: 4px 8px;
+    border-radius: var(--radius-sm);
+    transition: background-color 0.14s ease;
 }
 
-.platform-select {
+.platform-row:hover {
+    background-color: var(--surface-subtle);
+}
+
+.platform-row[data-enabled="false"] .platform-name,
+.platform-row[data-enabled="false"] .platform-summary {
+    opacity: 0.6;
+}
+
+.platform-nav-btn {
     display: flex;
-    align-items: center;
-    justify-content: flex-start;
-    gap: 8px;
-    flex: 1;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 2px;
+    flex: 1 1 auto;
     min-width: 0;
-    height: 36px;
-    padding: 0;
+    min-height: 44px;
+    padding: 2px 4px;
+    border-radius: var(--radius-xs);
     text-align: left;
     background-color: transparent;
+}
+
+.platform-row-top {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
 }
 
 .platform-name {
     display: inline-flex;
     align-items: center;
     font-size: 14px;
-    line-height: 20px;
-    font-weight: 500;
+    line-height: 19px;
+    font-weight: 600;
     color: var(--ink);
 }
 
@@ -644,7 +680,7 @@ input[type="checkbox"] {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    height: 20px;
+    height: 18px;
     padding: 0 7px;
     border-radius: 999px;
     background-color: var(--wash);
@@ -655,19 +691,59 @@ input[type="checkbox"] {
     white-space: nowrap;
 }
 
-/* Explicit Segmented Tabs for Platform Settings (OpenEdu | Moodle) */
-.platform-tabs {
+.platform-summary {
+    display: block;
+    max-width: 100%;
+    font-size: 12px;
+    line-height: 16px;
+    color: var(--sub);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.platform-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+}
+
+.platform-gear-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    border-radius: var(--radius-sm);
+    color: var(--sub);
+    background-color: transparent;
+    transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.platform-gear-btn:hover,
+.platform-gear-btn:focus-visible {
+    background-color: var(--hover);
+    color: var(--ink);
+}
+
+.platform-gear-btn svg {
+    width: 16px;
+    height: 16px;
+}
+
+/* Segmented Radio Control (Всплывающее | Боковая панель) */
+.segmented-control {
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 4px;
     padding: 3px;
-    margin-bottom: 10px;
     border: 1px solid var(--line);
     border-radius: var(--radius-sm);
     background-color: var(--surface-subtle);
 }
 
-.platform-tab {
+.segmented-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -683,12 +759,12 @@ input[type="checkbox"] {
     transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
 }
 
-.platform-tab:hover:not([aria-selected="true"]) {
+.segmented-btn:hover:not([aria-checked="true"]):not(:disabled) {
     background-color: var(--hover);
     color: var(--ink);
 }
 
-.platform-tab[aria-selected="true"] {
+.segmented-btn[aria-checked="true"] {
     background-color: var(--surface);
     color: var(--ink);
     border-color: var(--control);
@@ -696,20 +772,37 @@ input[type="checkbox"] {
     box-shadow: 0 1px 2px rgba(23, 35, 42, 0.08);
 }
 
-html[data-resolved-theme="dark"] .platform-tab[aria-selected="true"] {
+html[data-resolved-theme="dark"] .segmented-btn[aria-checked="true"] {
     background-color: var(--hover);
     border-color: var(--accent);
     color: var(--ink);
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
 }
 
-.platform-tab:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 1px;
+.segmented-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
 }
 
-.tabpanel {
-    display: block;
+.setting-row--disabled {
+    opacity: 0.55;
+}
+
+.setting-row-label {
+    color: var(--ink);
+    font-size: 13.5px;
+    line-height: 1.35;
+}
+
+.setting-row--toggle {
+    align-items: center;
+    padding: 5px 0;
+}
+
+.setting-subgroup {
+    margin-top: 6px;
+    padding-top: 8px;
+    border-top: 1px solid var(--line);
 }
 
 .platform-disabled-note {
@@ -723,14 +816,14 @@ html[data-resolved-theme="dark"] .platform-tab[aria-selected="true"] {
     margin-bottom: 8px;
 }
 
-/* Accessible role="switch" toggle */
+/* Accessible role="switch" toggle — exact 30px hit height matching .platform-gear-btn */
 .switch {
     position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     width: 34px;
-    height: 28px;
+    height: 30px;
     padding: 0;
     flex: none;
     background-color: transparent;

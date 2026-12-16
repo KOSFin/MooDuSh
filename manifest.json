@@ -103,6 +103,7 @@
             "js/openedu_parser.js",
             "js/openedu_debug_overlay.js",
             "js/ui/moodush_update_notice.js",
+            "js/ui/moodush_screenshot.js",
             "js/ui/moodush_stick_ui.js",
             "js/openedu_reminders.js",
             "js/openedu_unknown_capture.js",

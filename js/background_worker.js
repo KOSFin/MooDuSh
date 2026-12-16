@@ -336,6 +336,41 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
     }
 
+    if (message && message.type === 'MOODUSH_CAPTURE_VISIBLE_TAB') {
+        const expectedExtId = chrome.runtime?.id;
+        if (
+            (expectedExtId && (!sender || sender.id !== expectedExtId))
+            || !sender?.tab
+            || typeof sender.tab.windowId !== 'number'
+        ) {
+            sendResponse({ ok: false, error: 'unauthorized_sender' });
+            return;
+        }
+        if (!chrome.tabs || typeof chrome.tabs.captureVisibleTab !== 'function') {
+            sendResponse({ ok: false, error: 'capture_unavailable' });
+            return;
+        }
+        try {
+            chrome.tabs.captureVisibleTab(sender.tab.windowId, { format: 'png' }, (dataUrl) => {
+                const lastErr = chrome.runtime?.lastError;
+                if (lastErr || !dataUrl) {
+                    sendResponse({
+                        ok: false,
+                        error: (lastErr && lastErr.message) ? String(lastErr.message) : 'capture_failed'
+                    });
+                    return;
+                }
+                sendResponse({ ok: true, dataUrl });
+            });
+        } catch (err) {
+            sendResponse({
+                ok: false,
+                error: (err && err.message) ? String(err.message) : 'capture_exception'
+            });
+        }
+        return true;
+    }
+
     if (message && message.type === 'MOODUSH_SETTINGS_MUTATE') {
         handleWorkerSettingsMutate(message).then(sendResponse, (err) => {
             sendResponse({

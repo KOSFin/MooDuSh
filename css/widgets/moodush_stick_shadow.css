@@ -968,12 +968,64 @@ a:focus-visible {
     display: none;
 }
 
+.ms-card.ms-question-focused {
+    background: var(--ms-accent-soft);
+    box-shadow: inset 0 0 0 1px var(--ms-accent);
+    transition: background-color 0.25s ease, box-shadow 0.25s ease;
+}
+
 .ms-card__head {
     display: flex;
     flex-wrap: wrap;
     align-items: flex-start;
     justify-content: space-between;
     gap: 3px 8px;
+}
+
+.ms-card__head-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 4px;
+    width: 100%;
+    min-width: 0;
+}
+
+.ms-shot-btn {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    margin-top: -1px;
+    border: 0;
+    border-radius: var(--ms-radius-xs);
+    background: transparent;
+    color: var(--ms-text-secondary);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.ms-shot-btn:hover:not(:disabled),
+.ms-shot-btn:focus-visible {
+    background: var(--ms-bg-hover);
+    color: var(--ms-accent);
+}
+
+.ms-shot-btn[data-status="ok"] {
+    color: var(--ms-verified-count);
+}
+
+.ms-shot-btn[data-status="error"] {
+    color: var(--ms-danger);
+}
+
+.ms-shot-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
 }
 
 /* Unified clickable question jump button: number + prompt + visible jump icon */
@@ -1361,6 +1413,43 @@ a:focus-visible {
     line-height: 25px;
 }
 
+.ms-slot-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 22px;
+    height: 18px;
+    padding: 0 4px;
+    margin-right: 6px;
+    border-radius: var(--ms-radius-xs);
+    border: 1px solid var(--ms-border);
+    background: var(--ms-bg-subtle);
+    color: var(--ms-text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+    vertical-align: baseline;
+}
+
+.ms-ans-row:hover:not(:disabled) .ms-slot-badge,
+.ms-ans-row:focus-visible .ms-slot-badge {
+    border-color: var(--ms-accent);
+    color: var(--ms-accent);
+    background: var(--ms-bg);
+}
+
+.ms-slot-empty-row {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    min-height: 25px;
+    padding: 2px 0;
+    font-size: 12.5px;
+    color: var(--ms-text-secondary);
+}
+
 .ms-show-more-btn {
     appearance: none;
     display: block;
@@ -1592,7 +1681,7 @@ a:focus-visible {
 
 .ms-popover__header {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
     gap: 8px;
     padding: 8px 8px 8px 12px;
@@ -1600,14 +1689,34 @@ a:focus-visible {
     background: var(--ms-bg);
 }
 
+.ms-popover__header-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+}
+
 .ms-popover__title {
     font-size: 12.5px;
     font-weight: 600;
+    line-height: 1.35;
     color: var(--ms-text);
     min-width: 0;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+}
+
+.ms-popover__status {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--ms-accent);
+    line-height: 1.3;
+}
+
+.ms-popover__status[data-tone="error"] {
+    color: var(--ms-danger);
 }
 
 .ms-popover__body {
