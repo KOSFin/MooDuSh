@@ -19,6 +19,7 @@ from .bot import start_bot, stop_bot
 from .config import settings
 from .database import database
 from .lms_v3_router import router as lms_v3_router
+from .public_stats import create_public_router
 from .runtime_rules import compute_rules_etag, etag_matches
 from .schemas import (
     ApplyEventsBatchIn,
@@ -210,6 +211,9 @@ def create_app(app_env: str | None = None) -> FastAPI:
     application.include_router(admin_router)
     application.include_router(lms_v3_router)
     application.include_router(lms_v3_router, prefix='/api')
+    public_router = create_public_router()
+    application.include_router(public_router)
+    application.include_router(public_router, prefix='/api')
     _register_routes(application)
     return application
 

@@ -4737,6 +4737,35 @@ class Database:
     async def write_log(self, kind: str, payload: dict[str, Any], system: dict[str, Any]) -> None:
         pass
 
+    async def get_public_stats(self) -> dict[str, Any]:
+        """One aggregate-only snapshot, using the two admin inventories' verification rules."""
+        assert self.pool is not None
+        async with self.pool.acquire(timeout=2) as conn:
+            row = await conn.fetchrow(
+                """
+                WITH moodle AS (
+                    SELECT COUNT(*) AS questions,
+                           COUNT(DISTINCT (site_host, course_key)) AS courses,
+                           COUNT(DISTINCT (site_host, course_key, test_key)) AS tests
+                    FROM lms_questions WHERE platform = 'moodle'
+                ), coverage AS (
+                    SELECT (SUM(verified_hits) + SUM(fallback_hits)) /
+                           NULLIF(SUM(queries_total), 0) AS rate
+                    FROM openedu_v2_query_metrics_daily
+                    WHERE metric_date BETWEEN CURRENT_DATE - 6 AND CURRENT_DATE
+                )
+                SELECT (SELECT COALESCE(SUM(verified_count), 0) FROM openedu_v2_answers)
+                       + (SELECT COUNT(*) FROM lms_answers a JOIN lms_questions q ON q.id = a.qid
+                          WHERE q.platform = 'moodle' AND a.verified > 0) AS verified_answers,
+                       (SELECT COUNT(*) FROM openedu_v2_questions) + moodle.questions AS questions,
+                       (SELECT COUNT(*) FROM openedu_v2_courses) + moodle.courses AS courses,
+                       (SELECT COUNT(*) FROM openedu_v2_tests) + moodle.tests AS tests,
+                       CASE WHEN rate IS NOT NULL THEN LEAST(1, GREATEST(0, rate)) END AS coverage_rate_7d
+                FROM moodle CROSS JOIN coverage
+                """
+            )
+        return dict(row)
+
     # ── Admin queries ──────────────────────────────────────────────
 
     async def get_admin_overview(self) -> dict[str, Any]:
