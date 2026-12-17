@@ -1,11 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="154" height="46" viewBox="0 0 154 46" fill="none" role="img" aria-label="Все релизы — GitHub">
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="46" viewBox="0 0 144 46" fill="none" role="img" aria-label="Все релизы — GitHub">
   <defs>
     <linearGradient id="btn-neutral-dark" x1="0" y1="0" x2="0" y2="46" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#1b222b"/>
       <stop offset="100%" stop-color="#161b22"/>
     </linearGradient>
   </defs>
-  <rect x="0.75" y="0.75" width="152.5" height="44.5" rx="10" fill="url(#btn-neutral-dark)" stroke="#30363d" stroke-width="1" stroke-opacity="1"/>
+  <rect x="0.75" y="0.75" width="142.5" height="44.5" rx="10" fill="url(#btn-neutral-dark)" stroke="#30363d" stroke-width="1" stroke-opacity="1"/>
   <rect x="8" y="9" width="28" height="28" rx="7" fill="rgba(201,209,217,0.10)"/>
   
       <path d="M16.5 17.5 h4.8 l6.9 6.9 a1.4 1.4 0 0 1 0 2 l-3.8 3.8 a1.4 1.4 0 0 1 -2 0 l-6.9 -6.9 v-4.8 a1 1 0 0 1 1 -1 z" stroke="#c9d1d9" stroke-width="1.65" stroke-linejoin="round"/>

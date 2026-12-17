@@ -1,11 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="196" height="46" viewBox="0 0 196 46" fill="none" role="img" aria-label="Получить токен — @paramext_bot">
+<svg xmlns="http://www.w3.org/2000/svg" width="178" height="46" viewBox="0 0 178 46" fill="none" role="img" aria-label="Получить токен — @paramext_bot">
   <defs>
     <linearGradient id="btn-bot-dark" x1="0" y1="0" x2="0" y2="46" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#1b222b"/>
       <stop offset="100%" stop-color="#161b22"/>
     </linearGradient>
   </defs>
-  <rect x="0.75" y="0.75" width="194.5" height="44.5" rx="10" fill="url(#btn-bot-dark)" stroke="#30363d" stroke-width="1" stroke-opacity="1"/>
+  <rect x="0.75" y="0.75" width="176.5" height="44.5" rx="10" fill="url(#btn-bot-dark)" stroke="#30363d" stroke-width="1" stroke-opacity="1"/>
   <rect x="8" y="9" width="28" height="28" rx="7" fill="rgba(94,234,212,0.12)"/>
   
       <circle cx="19.5" cy="23" r="3.4" stroke="#5eead4" stroke-width="1.8"/>

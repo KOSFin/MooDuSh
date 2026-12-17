@@ -1,11 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="208" height="46" viewBox="0 0 208 46" fill="none" role="img" aria-label="Новости и релизы — @moodush_news">
+<svg xmlns="http://www.w3.org/2000/svg" width="194" height="46" viewBox="0 0 194 46" fill="none" role="img" aria-label="Новости и релизы — @moodush_news">
   <defs>
     <linearGradient id="btn-telegram-dark" x1="0" y1="0" x2="0" y2="46" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#1b222b"/>
       <stop offset="100%" stop-color="#161b22"/>
     </linearGradient>
   </defs>
-  <rect x="0.75" y="0.75" width="206.5" height="44.5" rx="10" fill="url(#btn-telegram-dark)" stroke="#30363d" stroke-width="1" stroke-opacity="1"/>
+  <rect x="0.75" y="0.75" width="192.5" height="44.5" rx="10" fill="url(#btn-telegram-dark)" stroke="#30363d" stroke-width="1" stroke-opacity="1"/>
   <rect x="8" y="9" width="28" height="28" rx="7" fill="rgba(56,189,248,0.12)"/>
   
       <path d="M28.6 16.8 L15.4 22.1 l4.5 1.8 l1.7 4.7 l2.5 -2.8 l3.2 2.4 l1.3 -11.4 z" stroke="#38bdf8" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round"/>

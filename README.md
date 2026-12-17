@@ -5,7 +5,7 @@
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
       <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.svg">
-      <img src="docs/assets/hero-light.svg" alt="MooDuSh v3.4.0 — расширение для OpenEdu и Moodle" width="840">
+      <img src="docs/assets/hero-light.svg" alt="MooDuSh — расширение для OpenEdu и Moodle" width="840">
     </picture>
   </a>
 
@@ -17,28 +17,28 @@
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-download-dark.svg">
         <source media="(prefers-color-scheme: light)" srcset="docs/assets/btn-download-light.svg">
-        <img src="docs/assets/btn-download-light.svg" alt="Скачать MooDuSh ZIP" width="226" height="46">
+        <img src="docs/assets/btn-download-light.svg" alt="Скачать MooDuSh ZIP" width="242" height="46">
       </picture>
     </a>&nbsp;
     <a href="https://t.me/paramext_bot">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-bot-dark.svg">
         <source media="(prefers-color-scheme: light)" srcset="docs/assets/btn-bot-light.svg">
-        <img src="docs/assets/btn-bot-light.svg" alt="Получить токен в @paramext_bot" width="196" height="46">
+        <img src="docs/assets/btn-bot-light.svg" alt="Получить токен в @paramext_bot" width="178" height="46">
       </picture>
     </a>&nbsp;
     <a href="https://t.me/moodush_news">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-news-dark.svg">
         <source media="(prefers-color-scheme: light)" srcset="docs/assets/btn-news-light.svg">
-        <img src="docs/assets/btn-news-light.svg" alt="Новости и релизы @moodush_news" width="208" height="46">
+        <img src="docs/assets/btn-news-light.svg" alt="Новости и релизы @moodush_news" width="194" height="46">
       </picture>
     </a>&nbsp;
     <a href="https://github.com/KOSFin/MooDuSh/releases">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-releases-dark.svg">
         <source media="(prefers-color-scheme: light)" srcset="docs/assets/btn-releases-light.svg">
-        <img src="docs/assets/btn-releases-light.svg" alt="Все релизы GitHub" width="154" height="46">
+        <img src="docs/assets/btn-releases-light.svg" alt="Все релизы GitHub" width="144" height="46">
       </picture>
     </a>
   </p>
@@ -163,7 +163,11 @@
       <sub><b>← OpenEdu</b> · окно, хоткей и 📷 скриншот</sub>
     </td>
     <td align="center" width="33%">
-      <img src="docs/screenshots/popup-moodle-dark.png" alt="Настройки Moodle V2 в popup MooDuSh v3.4.0" width="268"><br>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/popup-moodle-dark.png">
+        <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/popup-moodle-light.png">
+        <img src="docs/screenshots/popup-moodle-light.png" alt="Настройки Moodle V2 в popup MooDuSh v3.4.0" width="268">
+      </picture><br>
       <sub><b>← Moodle</b> · гибридный источник и 📷 скриншот</sub>
     </td>
   </tr>
@@ -191,6 +195,16 @@
     <td align="center" width="50%">
       <img src="docs/screenshots/popup-openedu-dark.png" alt="Настройки OpenEdu — тёмная тема" width="280"><br>
       <sub><b>← OpenEdu</b> · тёмная тема</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/popup-moodle-light.png" alt="Настройки Moodle — светлая тема" width="280"><br>
+      <sub><b>← Moodle</b> · светлая тема</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/popup-moodle-dark.png" alt="Настройки Moodle — тёмная тема" width="280"><br>
+      <sub><b>← Moodle</b> · тёмная тема</sub>
     </td>
   </tr>
 </table>
@@ -221,7 +235,11 @@
 ### Гибридный Moodle V2 с единым виджетом `MoodushStickUI`
 
 <p align="center">
-  <img src="docs/screenshots/moodle-v2-dark.png" alt="Единый виджет MooDuSh Stick UI в гибридном режиме Moodle V2" width="840"><br>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/moodle-v2-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/moodle-v2-light.png">
+    <img src="docs/screenshots/moodle-v2-light.png" alt="Единый виджет MooDuSh Stick UI в гибридном режиме Moodle V2" width="840">
+  </picture><br>
   <sub>Единая палочка <code>MoodushStickUI</code> на странице теста Moodle: множественный выбор «Все верные (2)», подтверждения <code>👤 N</code> и кнопка 📷 скриншота</sub>
 </p>
 
