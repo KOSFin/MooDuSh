@@ -7,10 +7,8 @@
   </defs>
   <rect x="0.75" y="0.75" width="142.5" height="44.5" rx="10" fill="url(#btn-neutral-dark)" stroke="#30363d" stroke-width="1" stroke-opacity="1"/>
   <rect x="8" y="9" width="28" height="28" rx="7" fill="rgba(201,209,217,0.10)"/>
-  
-      <path d="M16.5 17.5 h4.8 l6.9 6.9 a1.4 1.4 0 0 1 0 2 l-3.8 3.8 a1.4 1.4 0 0 1 -2 0 l-6.9 -6.9 v-4.8 a1 1 0 0 1 1 -1 z" stroke="#c9d1d9" stroke-width="1.65" stroke-linejoin="round"/>
-      <circle cx="19.5" cy="20.5" r="1.15" fill="#c9d1d9"/>
+  <path d="M16.5 17.5 h4.8 l6.9 6.9 a1.4 1.4 0 0 1 0 2 l-3.8 3.8 a1.4 1.4 0 0 1 -2 0 l-6.9 -6.9 v-4.8 a1 1 0 0 1 1 -1 z" stroke="#c9d1d9" stroke-width="1.65" stroke-linejoin="round"/>
+  <circle cx="19.5" cy="20.5" r="1.15" fill="#c9d1d9"/>
   <text x="44" y="21.5" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12.8" font-weight="700" letter-spacing="-0.15">Все релизы</text>
   <text x="44" y="35.5" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="10.8" font-weight="500">GitHub</text>
-  
 </svg>

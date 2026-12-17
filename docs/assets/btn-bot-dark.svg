@@ -7,10 +7,8 @@
   </defs>
   <rect x="0.75" y="0.75" width="176.5" height="44.5" rx="10" fill="url(#btn-bot-dark)" stroke="#30363d" stroke-width="1" stroke-opacity="1"/>
   <rect x="8" y="9" width="28" height="28" rx="7" fill="rgba(94,234,212,0.12)"/>
-  
-      <circle cx="19.5" cy="23" r="3.4" stroke="#5eead4" stroke-width="1.8"/>
-      <path d="M22.9 23 H28.8 M26.4 23 v2.7 M28.6 23 v2.1" stroke="#5eead4" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="19.5" cy="23" r="3.4" stroke="#5eead4" stroke-width="1.8"/>
+  <path d="M22.9 23 H28.8 M26.4 23 v2.7 M28.6 23 v2.1" stroke="#5eead4" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
   <text x="44" y="21.5" fill="#f0f6fc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="12.8" font-weight="700" letter-spacing="-0.15">Получить токен</text>
   <text x="44" y="35.5" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="10.8" font-weight="500">@paramext_bot</text>
-  
 </svg>
