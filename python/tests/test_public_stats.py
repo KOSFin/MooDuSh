@@ -84,17 +84,40 @@ def test_card(client, theme):
     assert response.headers['content-type'] == 'image/svg+xml; charset=utf-8'
     assert response.headers['cache-control'] == FRESH
     svg = ElementTree.fromstring(response.content)
-    assert [svg.get(k) for k in ('width', 'height', 'viewBox')] == ['840', '122', '0 0 840 122']
-    assert svg[0].get('fill') == ('#161b22' if theme == 'dark' else '#ffffff')
-    assert all(n.tag.split('}')[-1] in {'svg', 'rect', 'circle', 'text', 'path', 'g'} for n in svg.iter())
+    assert [svg.get(k) for k in ('width', 'height', 'viewBox')] == ['840', '86', '0 0 840 86']
+    assert svg.findtext('{*}title') == 'Статистика базы MooDuSh'
+    assert 'обновляется автоматически' not in response.text
+    assert 'Живая' not in response.text
+    assert '<circle' not in response.text
+    assert all(n.tag.split('}')[-1] in {'svg', 'title', 'rect', 'text', 'path', 'g'} for n in svg.iter())
     assert not any(term in response.text.lower() for term in
                    ('script', 'foreignobject', 'href', 'url(', 'secret', 'private.example', 'users', 'wau'))
-    assert [n.text for n in svg.findall('.//{*}text')][2:] == [
+    rect = svg.find('{*}rect')
+    text = svg.findall('.//{*}text')
+    assert rect.get('rx') == '10'
+    if theme == 'dark':
+        frame = ['#161b22', '#30363d', '#262c34']
+        colors = ['#5ecdb0', '#f0f6fc', '#f0f6fc', '#3fb950']
+        label = '#8b949e'
+    else:
+        frame = ['#ffffff', '#d0d7de', '#e5ebf0']
+        colors = ['#0f766e', '#172026', '#172026', '#1a7f37']
+        label = '#57606a'
+    assert [rect.get('fill'), rect.get('stroke'), svg.find('{*}path').get('stroke')] == frame
+    assert [n.get('fill') for n in text[::2]] == colors
+    assert all(n.get('fill') == label for n in text[1::2])
+    assert [n.text for n in text] == [
         '253 661', 'Проверенных ответов', '47 955', 'Вопросов в базе',
-        '2 338', 'Тестов в 107 курсах', '92%', 'Покрытие ответами (7 дн.)',
+        '2 338', 'Тестов в 107 курсах', '92%', 'Покрытие за 7 дн.',
     ]
     if theme != 'dark':
         assert response.content == client.get(url).content
+
+
+@pytest.mark.parametrize('courses,word', [(1, 'курсе'), (11, 'курсах'), (21, 'курсе'), (111, 'курсах')])
+def test_course_declension(client, query, courses, word):
+    query.return_value['courses'] = courses
+    assert f'Тестов в {courses} {word}<' in client.get(ROOT + '/stats-card.svg').text
 
 
 def test_large_counts_and_no_coverage(client, query):
@@ -146,6 +169,7 @@ def test_expiration_failure_backoff_and_recovery(client, query, monkeypatch, war
     if warm:
         assert stats.json() == {**prior, 'stale': True}
     else:
+        assert '>Тестов</text>' in card.text
         assert stats.json()['verifiedAnswers'] == 0
         assert stats.json()['updatedAt'] is None
         assert stats.json()['coveragePercent'] is None

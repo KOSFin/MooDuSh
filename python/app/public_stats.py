@@ -77,10 +77,10 @@ class StatsCache:
 def render_card(stats: Stats, theme: str) -> str:
     if theme == 'dark':
         bg, border, ink, label = '#161b22', '#30363d', '#f0f6fc', '#8b949e'
-        muted, teal, green, divider = '#6e7681', '#2dd4bf', '#34d399', '#21262d'
+        teal, green, divider = '#5ecdb0', '#3fb950', '#262c34'
     else:
-        bg, border, ink, label = '#ffffff', '#d0d7de', '#0f172a', '#57606a'
-        muted, teal, green, divider = '#6e7781', '#0f766e', '#15803d', '#e2e8f0'
+        bg, border, ink, label = '#ffffff', '#d0d7de', '#172026', '#57606a'
+        teal, green, divider = '#0f766e', '#1a7f37', '#e5ebf0'
 
     course_word = 'курсе' if stats.courses % 10 == 1 and stats.courses % 100 != 11 else 'курсах'
     tests_label = f"Тестов в {stats.display('courses')} {course_word}" if stats.updated_at else 'Тестов'
@@ -88,22 +88,19 @@ def render_card(stats: Stats, theme: str) -> str:
         ('verified_answers', 'Проверенных ответов', teal),
         ('questions', 'Вопросов в базе', ink),
         ('tests', tests_label, ink),
-        ('coverage', 'Покрытие ответами (7 дн.)', green),
+        ('coverage', 'Покрытие за 7 дн.', green),
     )
     cells = ''.join(
         f'<g transform="translate({105 + i * 210} 0)">'
-        f'<text y="75" font-size="24" font-weight="700" fill="{color}">{escape(stats.display(key))}</text>'
-        f'<text y="99" font-size="12" fill="{label}">{escape(caption)}</text></g>'
+        f'<text y="39" font-size="24" font-weight="700" fill="{color}">{escape(stats.display(key))}</text>'
+        f'<text y="62" font-size="12" fill="{label}">{escape(caption)}</text></g>'
         for i, (key, caption, color) in enumerate(columns)
     )
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="840" height="122" viewBox="0 0 840 122"
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="840" height="86" viewBox="0 0 840 86"
     font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
-  <rect x=".5" y=".5" width="839" height="121" rx="12" fill="{bg}" stroke="{border}"/>
-  <circle cx="21" cy="19" r="7" fill="{green}" opacity=".12"/>
-  <circle cx="21" cy="19" r="3.5" fill="{green}"/>
-  <text x="35" y="23" font-size="13" font-weight="600" fill="{ink}">Живая статистика базы MooDuSh</text>
-  <text x="822" y="23" text-anchor="end" font-size="12" fill="{muted}">OpenEdu + Moodle · обновляется автоматически</text>
-  <path d="M1 37.5H839 M210.5 52V106 M420.5 52V106 M630.5 52V106" stroke="{divider}"/>
+  <title>Статистика базы MooDuSh</title>
+  <rect x=".5" y=".5" width="839" height="85" rx="10" fill="{bg}" stroke="{border}"/>
+  <path d="M210.5 18V68 M420.5 18V68 M630.5 18V68" stroke="{divider}"/>
   <g text-anchor="middle" style="font-variant-numeric:tabular-nums">{cells}</g>
 </svg>"""
 
