@@ -1,50 +1,23 @@
 <div align="center">
 
-  <!-- Hero Banner (GitHub Light & Dark) -->
-  <a href="https://github.com/KOSFin/MooDuSh/releases/latest">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
-      <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.svg">
-      <img src="docs/assets/hero-light.svg" alt="MooDuSh — расширение для OpenEdu и Moodle" width="840">
-    </picture>
-  </a>
-
-  <br>
-
-  <!-- Primary & Secondary Action Image-Buttons -->
-  <p>
-    <a href="https://github.com/KOSFin/MooDuSh/releases/latest/download/moodush-extension.zip">
+  <!-- Hero (GitHub Light & Dark, transparent) -->
+  <p align="center">
+    <a href="https://github.com/KOSFin/MooDuSh/releases/latest">
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-download-dark.svg">
-        <source media="(prefers-color-scheme: light)" srcset="docs/assets/btn-download-light.svg">
-        <img src="docs/assets/btn-download-light.svg" alt="Скачать MooDuSh ZIP" width="242" height="46">
-      </picture>
-    </a>&nbsp;
-    <a href="https://t.me/paramext_bot">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-bot-dark.svg">
-        <source media="(prefers-color-scheme: light)" srcset="docs/assets/btn-bot-light.svg">
-        <img src="docs/assets/btn-bot-light.svg" alt="Получить токен в @paramext_bot" width="178" height="46">
-      </picture>
-    </a>&nbsp;
-    <a href="https://t.me/moodush_news">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-news-dark.svg">
-        <source media="(prefers-color-scheme: light)" srcset="docs/assets/btn-news-light.svg">
-        <img src="docs/assets/btn-news-light.svg" alt="Новости и релизы @moodush_news" width="194" height="46">
-      </picture>
-    </a>&nbsp;
-    <a href="https://github.com/KOSFin/MooDuSh/releases">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-releases-dark.svg">
-        <source media="(prefers-color-scheme: light)" srcset="docs/assets/btn-releases-light.svg">
-        <img src="docs/assets/btn-releases-light.svg" alt="Все релизы GitHub" width="144" height="46">
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
+        <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.svg">
+        <img src="docs/assets/hero-light.svg" alt="MooDuSh — OpenEdu &amp; Moodle" width="840" height="104">
       </picture>
     </a>
   </p>
 
+  <!-- Primary & Secondary Action Buttons -->
+  <p align="center">
+    <a href="https://github.com/KOSFin/MooDuSh/releases/latest/download/moodush-extension.zip"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-download-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/btn-download-light.svg"><img src="docs/assets/btn-download-light.svg" alt="Скачать MooDuSh ZIP" width="232" height="40"></picture></a>&nbsp;&nbsp;<a href="https://t.me/paramext_bot"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-bot-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/btn-bot-light.svg"><img src="docs/assets/btn-bot-light.svg" alt="Токен · @paramext_bot" width="206" height="40"></picture></a>&nbsp;&nbsp;<a href="https://t.me/moodush_news"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-news-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/btn-news-light.svg"><img src="docs/assets/btn-news-light.svg" alt="Канал · @moodush_news" width="212" height="40"></picture></a>&nbsp;&nbsp;<a href="https://github.com/KOSFin/MooDuSh/releases"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-releases-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/btn-releases-light.svg"><img src="docs/assets/btn-releases-light.svg" alt="Все релизы" width="136" height="40"></picture></a>
+  </p>
+
   <!-- Release, Downloads & Build Status Strip -->
-  <p>
+  <p align="center">
     <a href="https://github.com/KOSFin/MooDuSh/releases/latest">
       <img src="https://img.shields.io/github/v/release/KOSFin/MooDuSh?style=flat-square&label=Release&color=0f766e" alt="GitHub Release">
     </a>
@@ -64,7 +37,7 @@
   </p>
 
   <!-- Quick Navigation -->
-  <p>
+  <p align="center">
     <a href="#что-нового-в-v340">v3.4.0</a> ·
     <a href="#возможности">Возможности</a> ·
     <a href="#скриншоты">Скриншоты</a> ·
