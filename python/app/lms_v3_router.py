@@ -60,12 +60,14 @@ async def query(payload: Batch[QueryItem], user_id: Actor):
     return envelope(await service.query_lms_v3_solutions(database, payload, user_id))
 
 
+@router.post('/submit')
 @router.post('/attempts')
 async def attempts(payload: Batch[Attempt], user_id: Actor):
     enforce_lms_site_limit(payload.scope.siteHost)
     return envelope(await service.ingest_lms_v3_attempts(database, payload, user_id))
 
 
+@router.post('/unknown')
 @router.post('/unknown-tasks')
 async def unknown_tasks(payload: Batch[UnknownTask], user_id: Actor):
     enforce_lms_site_limit(payload.scope.siteHost)

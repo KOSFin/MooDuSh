@@ -172,10 +172,62 @@ def spawn_forward(kind: str, payload: dict, system: dict) -> asyncio.Task[Any]:
     return _spawn_task(forward_log_to_telegram(kind, payload, system))
 
 
+_KPFU_ORIGIN = 'https://edu.kpfu.ru/'
+_TOOLTIP_ERROR = re.compile(
+    r"""can't access property "enable", (?:_tooltip\.default|Tooltip)\.getInstance\(\.\.\.\) is null"""
+    r"|Cannot read properties of null \(reading 'enable'\)"
+)
+_DRAWER_SCRIPT = re.compile(r'lib/requirejs\.php/[0-9]+/core/first\.js')
+# Gecko uses name@location, V8 uses "at name (location)" or "at location".
+_STACK_LOCATION = r'https://[^\s()]+:[0-9]+:[0-9]+'
+_GECKO_FRAME = re.compile(rf'([^@:]*)@({_STACK_LOCATION})')
+_V8_FRAME = re.compile(rf'at ([^():]+) \(({_STACK_LOCATION})\)')
+_V8_ANONYMOUS = re.compile(rf'at ({_STACK_LOCATION})')
+
+
+def _kpfu_drawer_rejection(payload: dict, system: dict) -> bool:
+    url, message, stack = system.get('url'), payload.get('message'), payload.get('stack')
+    if not all(isinstance(value, str) for value in (url, message, stack)):
+        return False
+    if not url.startswith(_KPFU_ORIGIN) or not _TOOLTIP_ERROR.fullmatch(message):
+        return False
+
+    lines = stack.strip().splitlines()
+    if lines and lines[0].strip() == f'TypeError: {message}':
+        lines.pop(0)
+    if not lines:
+        return False
+    for index, line in enumerate(lines):
+        line = line.strip()
+        # Never discard unrecognized frames or accept nested locations.
+        if line.count('://') != 1:
+            return False
+        frame = _GECKO_FRAME.fullmatch(line) or _V8_FRAME.fullmatch(line)
+        if frame:
+            name, location = frame.groups()
+        elif anonymous := _V8_ANONYMOUS.fullmatch(line):
+            name, location = '', anonymous[1]
+        else:
+            return False
+        if not location.startswith(_KPFU_ORIGIN):
+            return False
+        if index == 0:
+            path = location[len(_KPFU_ORIGIN):].rsplit(':', 2)[0]
+            if name not in {'enableButtonTooltip', 'Object.enableButtonTooltip'}:
+                return False
+            if not _DRAWER_SCRIPT.fullmatch(path):
+                return False
+    return True
+
+
 async def forward_log_to_telegram_v2(kind: str, payload: dict, system: dict, client: dict, actor: dict) -> None:
     if not _should_forward(kind) and str(actor.get('severity') or '') not in {'error', 'critical'}:
         return
     if not settings.telegram_bot_token or not settings.telegram_chat_id:
+        return
+
+    if (kind == 'unhandledrejection' and actor.get('severity') != 'critical'
+            and _kpfu_drawer_rejection(payload, system)):
         return
 
     signature = '|'.join([

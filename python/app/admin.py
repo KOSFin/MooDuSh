@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from .config import settings
 from .database import database
 from .lms_v3_db import METRICS as LMS_METRICS
+from .lms_v3_service import list_unknown_tasks
 from .runtime_rules import (
     compute_rules_etag,
     get_default_runtime_rules,
@@ -866,3 +867,21 @@ async def lms_v3_metrics(request: Request):
     except (TimeoutError, asyncpg.QueryCanceledError) as exc:
         raise HTTPException(503, 'LMS metrics unavailable') from exc
     return {'windowDays': 7, 'results': [dict(row) for row in rows]}
+
+
+@admin_router.get('/admin/api/v3/unknown-tasks')
+@admin_router.get('/api/admin/api/v3/unknown-tasks')
+async def lms_v3_unknown_tasks(
+    request: Request, platform: str | None = None, site_host: str | None = None,
+    qtype: str | None = None, reason: str | None = None, status: str | None = None,
+    days: int = 14, limit: int = 100,
+):
+    require_admin_session(request)
+    pool = database.pool
+    if pool is None:
+        raise HTTPException(503, 'LMS unknown tasks unavailable')
+    try:
+        return await list_unknown_tasks(pool, platform=platform, site_host=site_host, qtype=qtype,
+                                        reason=reason, status=status, days=days, limit=limit)
+    except (TimeoutError, asyncpg.QueryCanceledError) as exc:
+        raise HTTPException(503, 'LMS unknown tasks unavailable') from exc

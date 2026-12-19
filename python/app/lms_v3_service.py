@@ -2,15 +2,17 @@
 import hashlib
 import hmac
 import json
+import re
 from dataclasses import dataclass
 
 import asyncpg
 
 from . import lms_v3_db as sql
 from .config import settings
-from .lms_v3_schemas import Attempt, Batch, Question, QueryItem
+from .lms_v3_schemas import Attempt, Batch, FieldSchema, Question, QueryItem
 
-PARAMETRIC = {'calculated', 'calculatedsimple', 'calculatedmulti', 'stack'}
+CALCULATED = {'calculated', 'calculatedsimple', 'calculatedmulti'}
+PARAMETRIC = CALCULATED | {'stack'}
 GROUPS = {'multichoiceset', 'oumultiresponse', 'match', 'randomsamatch', 'gapselect',
           'ddwtos', 'ddimageortext', 'ddmarker', 'multianswer', 'ordering', 'kprime', 'matrix'}
 CHOICES = {'multichoice', 'multichoiceset', 'oumultiresponse', 'truefalse', 'calculatedmulti'}
@@ -50,6 +52,8 @@ def invalid_question(q, fingerprint, key):
         return 'unsupported'
     if q.qtype in PARAMETRIC and not q.variant:
         return 'missing_variant'
+    if q.qtype in CALCULATED and q.slots:
+        return 'unexpected_slots'
     if q.fingerprint != fingerprint or q.questionKey != key:
         return 'identity_mismatch'
     if len(set(q.slots)) != len(q.slots) or len(set(q.options)) != len(q.options):
@@ -370,14 +374,49 @@ async def record_unknown(db, batch):
             if item.qtype in MANUAL:
                 results.append(dict(ref=item.ref, status='ignored'))
                 continue
+            sample = item.fieldSchema.model_dump()
+            sample['extensionVersion'] = _diagnostic_version(batch.client.extensionVersion)
+            sample['parserVersion'] = _diagnostic_version(batch.client.parserVersion)
             row = await conn.fetchrow(sql.UNKNOWN, item.eventId, *batch.scope.params(), item.qtype,
-                                      item.reason, item.structureHash, item.fieldSchema.model_dump_json())
+                                      item.reason, item.structureHash, canonical(sample))
             if row:
                 status = 'ignored' if row['status'] == 'ignored' else 'aggregated'
                 results.append(dict(ref=item.ref, status=status, ticketId=row['id']))
             else:
                 results.append(dict(ref=item.ref, status='duplicate'))
     return results
+
+
+def _diagnostic_version(value):
+    # Version fields are client-supplied. Only expose short numeric releases.
+    return value if isinstance(value, str) and re.fullmatch(r'v?[0-9]{1,6}(?:\.[0-9]{1,6}){0,3}', value) else None
+
+
+def _unknown_item(row):
+    # Never echo arbitrary JSON, even for legacy or malformed samples.
+    sample = json.loads(row['sample'] or '{}')
+    if not isinstance(sample, dict):
+        sample = {}
+    counts = {key: value for key, value in sample.items()
+              if key in FieldSchema.model_fields and type(value) is int and 0 <= value <= 10000}
+    item = {key: row[key] for key in ('id', 'platform', 'site_host', 'qtype', 'reason', 'status',
+                                      'occurrences', 'first_seen_at', 'last_seen_at')}
+    return dict(item, sample_summary=counts,
+                extension_version=_diagnostic_version(sample.get('extensionVersion')),
+                parser_version=_diagnostic_version(sample.get('parserVersion')))
+
+
+async def list_unknown_tasks(pool, *, platform, site_host, qtype, reason, status, days, limit):
+    days = max(1, min(days, 90))
+    filters = (days, platform, site_host, qtype, reason, status)
+    async with pool.acquire(timeout=2) as conn, conn.transaction(isolation='repeatable_read', readonly=True):
+        groups = [dict(row) for row in await conn.fetch(sql.UNKNOWN_SUMMARY, *filters)]
+        rows = await conn.fetch(sql.UNKNOWN_ITEMS, *filters, max(1, min(limit, 500)))
+    total = groups[0]['total'] if groups else 0
+    for group in groups:
+        del group['total']
+    return dict(windowDays=days, total=total, summary={'by_qtype_reason': groups},
+                items=[_unknown_item(row) for row in rows])
 
 
 async def record_apply(db, batch, user_id):

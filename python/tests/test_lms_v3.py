@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 import asyncpg
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -46,7 +47,7 @@ def attempt(revision=1, selected='A', verdict='correct', **kwargs):
 
 
 def payload(*items, host=None):
-    return dict(scope=dict(SCOPE, siteHost=host or SCOPE['siteHost']), client=CLIENT, items=list(items))
+    return dict(scope=dict(SCOPE, siteHost=host or SCOPE['siteHost']), client=CLIENT.copy(), items=list(items))
 
 
 def unknown():
@@ -564,13 +565,19 @@ def test_group_requires_slots(qtype):
         svc.prepare(item, (), CLIENT['profileVersion'], 'actor')
 
 
-@pytest.mark.parametrize('qtype,multi', [
-    ('multichoiceset', False), ('multichoiceset', True),
-    ('oumultiresponse', False), ('oumultiresponse', True), ('ordering', False),
+@pytest.mark.parametrize('qtype,multi,selected', [
+    ('multichoiceset', False, ['B', 'A']), ('multichoiceset', True, ['B', 'A']),
+    ('oumultiresponse', False, ['B', 'A']), ('oumultiresponse', True, ['B', 'A']),
+    ('ordering', False, ['B', 'A']), ('calculated', False, '12.3'),
+    ('calculatedsimple', False, '42'), ('calculatedmulti', False, 'B'),
+    ('calculatedmulti', True, ['B', 'A']),
 ])
-def test_option_groups_without_slots(client, qtype, multi):
+def test_round_trip_without_slots(client, qtype, multi, selected):
     fields = dict(qtype=qtype, multi=multi, options=['A', 'B'], slots=[])
-    selected = ['B', 'A']
+    if qtype in svc.CALCULATED:
+        fields['variant'] = 'b' * 64
+        if qtype != 'calculatedmulti':
+            fields['options'] = []
     stored = {}
     answers = []
 
@@ -590,13 +597,14 @@ def test_option_groups_without_slots(client, qtype, multi):
 
     database.pool.conn._handler = handle
     observation = attempt(selected=selected, **fields)
-    saved = client.post('/api/v3/lms/attempts', json=payload(observation))
+    route = 'submit' if qtype in svc.CALCULATED else 'attempts'
+    saved = client.post(f'/api/v3/lms/{route}', json=payload(observation))
     assert saved.json()['results'][0]['status'] == 'accepted'
     response = client.post('/api/v3/lms/query', json=payload(query(**fields)))
     result, = response.json()['results']
     assert result['status'] == 'hit' and result['matchSource'] == 'exact'
     answer, = result['answers']
-    assert answer['response'] == (selected if qtype == 'ordering' else sorted(selected))
+    assert answer['response'] == (sorted(selected) if isinstance(selected, list) and qtype != 'ordering' else selected)
     exposure, = [args for stmt, args in database.pool.conn.executed if stmt == sql.EXPOSURE]
     assert exposure[8:10] == (True, True)
 
@@ -709,3 +717,111 @@ def test_http_size_boundary_and_nested_rejections(client):
 ])
 def test_host_review_cases(host, expected):
     assert canonical_host(host) == expected
+
+
+@pytest.mark.parametrize('qtype', ['calculated', 'calculatedsimple', 'calculatedmulti'])
+def test_calculated_invalid_shapes_and_unknown(client, qtype):
+    fields = dict(qtype=qtype, variant='b'*64)
+    cases = [
+        (attempt(qtype=qtype), 'missing_variant'),
+        (attempt(**fields, slots=['x'], selected={'x': 'A'}), 'unexpected_slots'),
+        (attempt(**fields, selected=['A']), 'invalid_choice' if qtype == 'calculatedmulti' else 'invalid_scalar'),
+    ]
+    if qtype == 'calculatedmulti':
+        cases.extend([(attempt(**fields, options=[]), 'missing_options'),
+                      (attempt(**fields, selected='C'), 'invalid_choice')])
+    response = client.post('/api/v3/lms/submit', json=payload(*(item for item, _ in cases)))
+    assert [(r['status'], r['reason']) for r in response.json()['results']] == [
+        ('quarantined', reason) for _, reason in cases]
+    assert not database.pool.conn.fetchrowed
+    database.pool.conn._handler = lambda op, stmt, args: dict(id=1, status='new') if stmt == sql.UNKNOWN else None
+    response = client.post('/api/v3/lms/unknown', json=payload(dict(unknown(), qtype=qtype)))
+    assert response.json()['results'][0]['status'] == 'aggregated'
+    assert database.pool.conn.fetchrowed[-1][1][5] == qtype
+
+
+@pytest.mark.parametrize('prefix', ['/admin/api/v3', '/api/admin/api/v3'])
+def test_admin_unknown_auth_filters_and_privacy(client, prefix, monkeypatch):
+    url = prefix + '/unknown-tasks'
+    for cookie in ('', 'invalid'):
+        client.cookies.set(security.ADMIN_COOKIE, cookie)
+        denied = client.get(url, follow_redirects=False)
+        metrics = client.get(prefix + '/metrics', follow_redirects=False)
+        assert denied.status_code == metrics.status_code == 401
+        assert denied.json() == metrics.json()
+    assert not database.pool.conn.fetched
+    client.cookies.set(security.ADMIN_COOKIE, security.create_admin_cookie_value())
+    assert client.get(url).json() == dict(windowDays=14, total=0, items=[], summary={'by_qtype_reason': []})
+    assert database.pool.conn.fetched[-1][1] == (14, None, None, None, None, None, 100)
+
+    filters = dict(platform='moodle', site_host='a.edu', qtype='match', reason='parse_failed', status='new')
+    group = dict(site_host='a.edu', qtype='match', reason='parse_failed', tasks_count=2, occurrences_total=11)
+    row = dict(filters, id=1, occurrences=8, first_seen_at='first', last_seen_at='last')
+
+    def handle(op, stmt, args):
+        if stmt == sql.UNKNOWN_SUMMARY:
+            return [dict(group, total=2)]
+        if stmt == sql.UNKNOWN_ITEMS:
+            sample = dict(radio=2, text='secret', slots=True, number=12345678, token='secret',
+                          user_id=789, extensionVersion='3.4.0', parserVersion='secret')
+            return [dict(row, user_id=789, actor_hash='secret', course_key='private', sample=json.dumps(sample))]
+
+    database.pool.conn._handler = handle
+    response = client.get(url, params=dict(filters, days=180, limit=0))
+    assert response.json() == dict(windowDays=90, total=2, summary={'by_qtype_reason': [group]},
+                                   items=[dict(row, sample_summary={'radio': 2},
+                                               extension_version='3.4.0', parser_version=None)])
+    assert database.pool.conn.fetched[-1][1] == (90, *filters.values(), 1)
+    client.get(url, params={'days': 0, 'limit': 501})
+    assert database.pool.conn.fetched[-1][1] == (1, None, None, None, None, None, 500)
+    monkeypatch.setattr(database, 'pool', None)
+    assert client.get(url).status_code == 503
+
+
+@pg
+@pytest.mark.asyncio
+async def test_pg_calculated_and_unknown_admin(monkeypatch):
+    monkeypatch.setattr(settings, 'api_bearer_token', 'test')
+    monkeypatch.setattr(settings, 'lms_v3_enabled', True)
+    async with pg_database() as db, httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app()), base_url='https://test',
+        headers={'Authorization': 'Bearer test'},
+        cookies={security.ADMIN_COOKIE: security.create_admin_cookie_value()},
+    ) as api:
+        monkeypatch.setattr(database, 'pool', db.pool)
+        for qtype, value in [('calculated', '12'), ('calculatedsimple', '3.2'), ('calculatedmulti', 'A')]:
+            fields = dict(qtype=qtype, variant='a'*64, options=['A', 'B'] if qtype == 'calculatedmulti' else [])
+            saved = await api.post('/api/v3/lms/submit', json=payload(attempt(**fields, selected=value)))
+            assert saved.json()['results'][0]['status'] == 'accepted'
+            hit = await api.post('/api/v3/lms/query', json=payload(query(**fields)))
+            assert hit.json()['results'][0]['answers'][0]['response'] == value
+            report = await api.post('/api/v3/lms/unknown', json=payload(dict(unknown(), qtype=qtype)))
+            assert report.json()['results'][0]['status'] == 'aggregated'
+        await api.post('/api/v3/lms/unknown-tasks', json=payload(
+            dict(unknown(), qtype='calculated'), dict(unknown(), qtype='calculated', structureHash='b'*64)))
+        await db.pool.execute("""
+            INSERT INTO lms_unknown_tasks(platform,site_host,course_key,test_key,qtype,reason,structure_hash,
+                                          last_seen,sample)
+            SELECT 'moodle','a.edu','private','private','plugin'||i,'parse_failed','hash',
+                   now() - i * interval '1 day', jsonb_build_object('token',repeat('x',4096))
+            FROM generate_series(1,32) i
+        """)
+        url = '/admin/api/v3/unknown-tasks'
+        data = (await api.get(url, params={'days': 90})).json()
+        assert data['total'] == len(data['items']) == 36
+        assert len(data['summary']['by_qtype_reason']) == 30
+        assert data['items'][0]['occurrences'] == 2
+        assert data['items'][-1]['qtype'] == 'plugin32'
+        assert data['items'][-1]['sample_summary'] == {}
+        assert 'private' not in json.dumps(data)
+        assert (await api.get(url, params={'days': 1})).json()['total'] == 4
+        filters = dict(platform='moodle', site_host='a.edu', qtype='calculated', reason='parse_failed', status='new')
+        filtered = (await api.get(url, params=dict(filters, limit=1))).json()
+        assert filtered['total'] == 2
+        assert filtered['summary']['by_qtype_reason'] == [
+            dict(site_host='a.edu', qtype='calculated', reason='parse_failed', tasks_count=2, occurrences_total=3)]
+        item, = filtered['items']
+        assert item['sample_summary']['radio'] == 2 and item['occurrences'] == 2
+        assert item['extension_version'] == '3.4.0' and item['parser_version'] == '2'
+        for key in filters:
+            assert (await api.get(url, params={key: 'nonmatching'})).json()['total'] == 0

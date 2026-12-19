@@ -213,8 +213,31 @@ UNKNOWN = """
         (platform, site_host, course_key, test_key, qtype, reason, structure_hash, sample)
     SELECT $2,$3,$4,$5,$6,$7,$8,$9::jsonb FROM fresh
     ON CONFLICT (platform, site_host, course_key, test_key, qtype, reason, structure_hash)
-    DO UPDATE SET hits=t.hits+1, last_seen=now()
+    DO UPDATE SET hits=t.hits+1, last_seen=now(), sample=EXCLUDED.sample
     RETURNING id, status
+"""
+_UNKNOWN_FILTER = """
+    FROM lms_unknown_tasks
+    WHERE last_seen >= now() - make_interval(days => $1)
+      AND ($2::text IS NULL OR platform=$2)
+      AND ($3::text IS NULL OR site_host=$3)
+      AND ($4::text IS NULL OR qtype=$4)
+      AND ($5::text IS NULL OR reason=$5)
+      AND ($6::text IS NULL OR status=$6)
+"""
+UNKNOWN_SUMMARY = f"""
+    SELECT site_host, qtype, reason, count(*) AS tasks_count, sum(hits)::bigint AS occurrences_total,
+           sum(count(*)) OVER ()::bigint AS total
+    {_UNKNOWN_FILTER}
+    GROUP BY site_host, qtype, reason
+    ORDER BY tasks_count DESC, occurrences_total DESC, site_host, qtype, reason LIMIT 30
+"""
+UNKNOWN_ITEMS = f"""
+    SELECT id, platform, site_host, qtype, reason, status, hits AS occurrences,
+           first_seen AS first_seen_at, last_seen AS last_seen_at,
+           CASE WHEN octet_length(sample::text) <= 2048 THEN sample END AS sample
+    {_UNKNOWN_FILTER}
+    ORDER BY hits DESC, last_seen DESC, id DESC LIMIT $7
 """
 APPLY = f"""
     WITH target AS (
