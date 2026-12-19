@@ -256,6 +256,32 @@
     const EXCLUDED_TEXT_ANCESTOR_SELECTOR =
         own +
         ',.info,.profile,.answernumber,.accesshide,.sr-only,.visually-hidden,.feedback,.feedbackspan,.icon,.specificfeedback,.userpicture,.fullname,.usertext,.userinitials,.username,[data-userid],a[href*="/user/"],.qtype_multichoice_clearchoice,.MathJax_Preview,.MJX_Assistive_MathML,style,textarea,button,[hidden]';
+    const EXCLUDED_MATH_NODE_SELECTOR = EXCLUDED_TEXT_ANCESTOR_SELECTOR + ',[aria-hidden=true]';
+    function hasExcludedAncestorBetween(el, stopAt) {
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+            if (cur.matches?.(EXCLUDED_MATH_NODE_SELECTOR)) return true;
+            if (cur === stopAt) break;
+            cur = cur.parentElement;
+        }
+        return false;
+    }
+    function readCleanMathSubtree(root, container) {
+        if (!root || root.nodeType !== 1 || hasExcludedAncestorBetween(root, container)) {
+            return { text: '', excluded: true };
+        }
+        let excluded = false;
+        function walkMath(el) {
+            if (el.nodeType === 3) return el.data;
+            if (el.nodeType !== 1) return '';
+            if (el.matches?.(EXCLUDED_MATH_NODE_SELECTOR)) {
+                excluded = true;
+                return '';
+            }
+            return Array.from(el.childNodes, walkMath).join('');
+        }
+        return { text: clean(walkMath(root)), excluded };
+    }
     function isExcludedTextRoot(node, boundary) {
         if (!node || node.nodeType !== 1) return true;
         const allowSelfAriaHidden = Boolean(node.matches?.('.draghome'));
@@ -302,6 +328,7 @@
             if (
                 n.nodeType !== 1 ||
                 n.matches(EXCLUDED_TEXT_ANCESTOR_SELECTOR) ||
+                (n.matches('[aria-hidden=true]') && !(allowSelfAriaHidden && n === node)) ||
                 (n !== node && n.matches('.sortablelist'))
             )
                 return '';
@@ -349,9 +376,22 @@
                 return ' [img:' + resource + '] ';
             }
             if (n.matches('.katex,.MathJax,.MathJax_Display,.MathJax_SVG,mjx-container,math,script[type^="math/tex"]')) {
-                const tex = n.matches('script')
-                    ? n
-                    : n.querySelector('annotation[encoding="application/x-tex"],script[type^="math/tex"]');
+                const texCandidates = n.matches('script')
+                    ? [n]
+                    : all(n, 'annotation[encoding="application/x-tex"],script[type^="math/tex"]');
+                let tex = null;
+                let sawExcludedTex = false;
+                for (const cand of texCandidates) {
+                    if (hasExcludedAncestorBetween(cand, n) || cand.querySelector?.(EXCLUDED_MATH_NODE_SELECTOR)) {
+                        sawExcludedTex = true;
+                        continue;
+                    }
+                    tex = cand;
+                    break;
+                }
+                if (sawExcludedTex) {
+                    failParse('parse_bad_math');
+                }
                 if (!tex) {
                     if (
                         n.nextElementSibling?.matches('script[type^="math/tex"]') ||
@@ -359,19 +399,30 @@
                     ) {
                         return '';
                     }
-                    const fallback = clean(
-                        n.getAttribute('aria-label') ||
-                            n.querySelector('mjx-assistive-mml, math')?.textContent ||
-                            '',
-                    );
+                    if (n.querySelector?.(EXCLUDED_TEXT_ANCESTOR_SELECTOR)) {
+                        failParse('parse_bad_math');
+                    }
+                    const mathTarget = n.matches('math,mjx-assistive-mml')
+                        ? n
+                        : n.querySelector('mjx-assistive-mml, math');
+                    let fallback = '';
+                    if (mathTarget) {
+                        const extracted = readCleanMathSubtree(mathTarget, n);
+                        if (extracted.excluded) {
+                            failParse('parse_bad_math');
+                        }
+                        fallback = extracted.text;
+                    }
+                    if (!fallback) {
+                        fallback = clean(n.getAttribute('aria-label') || '');
+                    }
                     ensure(valid(fallback), 'parse_bad_math');
                     return ' ' + fallback + ' ';
                 }
                 atoms.push(normalize(tex.textContent.trim()));
                 return ' \u0001' + (atoms.length - 1) + '\u0002 ';
             }
-            if (n.matches('script,input') || (n.matches('[aria-hidden=true]') && !(allowSelfAriaHidden && n === node)))
-                return '';
+            if (n.matches('script,input')) return '';
             const text = Array.from(n.childNodes, walk).join('');
             if (n.matches('sup,sub')) return (n.matches('sup') ? '^' : '_') + '{' + text + '}';
             return n.matches('p,br,div,li,tr') ? ' ' + text + ' ' : text;

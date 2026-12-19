@@ -1253,3 +1253,148 @@ test('P2-2 regression: nameless checkboxes in ordinary OpenEdu fieldset keep per
         h.dom.window.close();
     }
 });
+
+test('P0-R2 regression: excluded Moodle text inside math subtrees and TeX annotations never leaks into queryItem or attemptItem while ordinary accessible math parses', async () => {
+    const makeReviewShortAnswer = (id, qtextHtml) => `
+        <div id="question-70-${id}" class="que shortanswer deferredfeedback correct">
+            <div class="info"><h3>Вопрос ${id}</h3><div class="state">Верно</div><div class="grade">Баллов: 1,00 из 1,00</div></div>
+            <div class="content"><div class="formulation">
+                <div class="qtext">${qtextHtml}</div>
+                <div class="ablock"><span class="answer"><input type="text" name="q70:${id}_answer" value="42" readonly></span></div>
+            </div></div>
+        </div>`;
+
+    const doc = moodleDoc([
+        // 1. Excluded [data-userid] inside mjx-assistive-mml > math > mtext
+        makeReviewShortAnswer(
+            1,
+            'Evaluate <mjx-container><mjx-assistive-mml><math><mtext data-userid="12">Private Person</mtext></math></mjx-assistive-mml></mjx-container>',
+        ),
+        // 2. .profile wrapper inside mjx-container around assistive math
+        makeReviewShortAnswer(
+            2,
+            'Evaluate <mjx-container><div class="profile"><mjx-assistive-mml><math><mi>Private Profile</mi></math></mjx-assistive-mml></div></mjx-container>',
+        ),
+        // 3. .profile wrapper outside mjx-container
+        makeReviewShortAnswer(
+            3,
+            'Evaluate <span class="profile"><mjx-container><mjx-assistive-mml><math><mi>Outer Profile</mi></math></mjx-assistive-mml></mjx-container></span>',
+        ),
+        // 4. .info wrapper around TeX annotation inside katex
+        makeReviewShortAnswer(
+            4,
+            'Evaluate <span class="katex"><span class="info"><annotation encoding="application/x-tex">Private TeX</annotation></span></span>',
+        ),
+        // 5. .info wrapper around TeX annotation inside <math> (MathML namespace <mrow class="info">)
+        makeReviewShortAnswer(
+            5,
+            'Evaluate <math><semantics><mrow><mi>x</mi></mrow><mrow class="info"><annotation encoding="application/x-tex">Private Math TeX</annotation></mrow></semantics></math>',
+        ),
+        // 6. Ordinary accessible MathJax v3 MathML (with visual aria-hidden sibling)
+        makeReviewShortAnswer(
+            6,
+            'Evaluate <mjx-container><mjx-math aria-hidden="true">x+1</mjx-math><mjx-assistive-mml><math><mi>x</mi><mo>+</mo><mn>1</mn></math></mjx-assistive-mml></mjx-container>',
+        ),
+        // 7. Ordinary KaTeX TeX annotation
+        makeReviewShortAnswer(
+            7,
+            'Evaluate <span class="katex"><math><semantics><annotation encoding="application/x-tex">x^2</annotation></semantics></math><span class="katex-html" aria-hidden="true">x2</span></span>',
+        ),
+    ].join('\n'), 'review');
+
+    const boxes = Array.from(doc.querySelectorAll('.que'));
+    const parsed = [];
+    for (const box of boxes) {
+        parsed.push(await moodleParser.parseQuestion(box));
+    }
+
+    // 1. data-userid inside math must fail closed with parse_bad_math and never enter parsed questions
+    assert.ok(parsed[0].unknown, 'data-userid inside math must be rejected');
+    assert.equal(parsed[0].unknown.reason, 'parse_bad_math');
+    assert.equal(parsed[0].question, undefined);
+    assert.ok(!JSON.stringify(parsed[0]).includes('Private Person'), 'unknown report must never contain excluded math text');
+
+    // 2. .profile wrapper inside math must fail closed with parse_bad_math and never enter parsed questions
+    assert.ok(parsed[1].unknown, '.profile wrapper inside math must be rejected');
+    assert.equal(parsed[1].unknown.reason, 'parse_bad_math');
+    assert.equal(parsed[1].question, undefined);
+    assert.ok(!JSON.stringify(parsed[1]).includes('Private Profile'), 'unknown report must never contain .profile math text');
+
+    // 3. .profile wrapper outside math must strip excluded math text completely from both serialized payloads
+    if (!parsed[2].unknown) {
+        const qItem = moodleParser.queryItem(parsed[2]);
+        const aItem = await moodleParser.attemptItem(parsed[2], 'review', 'att-70');
+        assert.ok(qItem && !JSON.stringify(qItem).includes('Outer Profile'), 'queryItem must never contain .profile math text');
+        assert.ok(aItem && !JSON.stringify(aItem).includes('Outer Profile'), 'attemptItem must never contain .profile math text');
+    }
+
+    // 4 & 5. .info-wrapped TeX annotation must fail closed with parse_bad_math and never leak
+    for (const idx of [3, 4]) {
+        assert.ok(parsed[idx].unknown, '.info-wrapped TeX annotation must be rejected');
+        assert.equal(parsed[idx].unknown.reason, 'parse_bad_math');
+        assert.equal(parsed[idx].question, undefined);
+        assert.ok(!JSON.stringify(parsed[idx]).includes('Private'), 'unknown report must never contain .info TeX text');
+    }
+
+    // 6. Ordinary accessible MathML must parse cleanly in both queryItem and review attemptItem
+    assert.ok(!parsed[5].unknown, 'ordinary accessible MathML must parse cleanly');
+    const qMathMl = moodleParser.queryItem(parsed[5]);
+    const aMathMl = await moodleParser.attemptItem(parsed[5], 'review', 'att-70');
+    assert.deepEqual(qMathMl.segments, ['Evaluate x+1']);
+    assert.deepEqual(aMathMl.question.segments, ['Evaluate x+1']);
+    assert.equal(aMathMl.selected, '42');
+
+    // 7. Ordinary KaTeX TeX annotation must parse cleanly in both queryItem and review attemptItem
+    assert.ok(!parsed[6].unknown, 'ordinary KaTeX annotation must parse cleanly');
+    const qKatex = moodleParser.queryItem(parsed[6]);
+    const aKatex = await moodleParser.attemptItem(parsed[6], 'review', 'att-70');
+    assert.deepEqual(qKatex.segments, ['Evaluate \\(x^2\\)']);
+    assert.deepEqual(aKatex.question.segments, ['Evaluate \\(x^2\\)']);
+});
+
+test('P1-R2 regression: ambiguous duplicate-row matching pairs with distinct answers fail closed in BOTH orders and BOTH fingerprint/exact modes without writing', () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p_match_ambig_r2">
+            <div class="problem">
+                <div class="matching_table">
+                    <p>Сопоставьте термины</p>
+                    <table class="conf-table">
+                        <tbody>
+                            <tr><th class="conf-text conf-header">Термин</th><th class="conf-text conf-header">Определение</th></tr>
+                            <tr><td class="conf-text conf-header">Все</td><td id="a1" class="conf-answers-place conf-inputable input-place"></td></tr>
+                            <tr><td class="conf-text conf-header">Все</td><td id="a2" class="conf-answers-place conf-inputable input-place"></td></tr>
+                        </tbody>
+                    </table>
+                    <div id="conf-id" class="conf-answers-place conf-inputable conf-all-answers halfs">
+                        <div id="b1" class="conf-item conf-draggable">Количественная оценка</div>
+                        <div id="b2" class="conf-item conf-draggable">Разбор структуры</div>
+                    </div>
+                    <div id="matching_table_input">
+                        <div class="wrapper-problem-response"><div class="capa_inputtype textline"><input type="text" id="input_p1_ambig_r2" value=""></div></div>
+                    </div>
+                </div>
+            </div>
+        </div>`;
+
+    const pair1 = { answerText: 'Все / Определение: Количественная оценка' };
+    const pair2 = { answerText: 'Все / Определение: Разбор структуры' };
+
+    for (const matchSource of ['fingerprint', 'exact']) {
+        for (const [label, orderedPairs] of [['[pair1, pair2]', [pair1, pair2]], ['[pair2, pair1]', [pair2, pair1]]]) {
+            const h = loadOpeneduHarness(html);
+            try {
+                const input = h.w.document.getElementById('input_p1_ambig_r2');
+                input.value = '';
+                const [q] = h.api.parseQuestions();
+                q.matchSource = matchSource;
+                const ok = h.api.applyAnswersToQuestion(q, orderedPairs, 'set-all');
+                assert.equal(ok, false, `${matchSource} ${label} must refuse ambiguous distinct-row pairs`);
+                assert.equal(q.applyResult.failureReason, 'table_mapping_ambiguous', `${matchSource} ${label} failureReason`);
+                assert.equal(q.applyResult.applied, 0, `${matchSource} ${label} applied count`);
+                assert.equal(input.value, '', `${matchSource} ${label} must leave backing input unchanged`);
+            } finally {
+                h.dom.window.close();
+            }
+        }
+    }
+});

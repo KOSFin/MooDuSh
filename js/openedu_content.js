@@ -8495,6 +8495,41 @@
             .trim();
 
         const candidates = openeduShared.buildMatchingTablePairs(matchingData.initialData, {}, true);
+        const cellRowIndexById = new Map();
+        if (Array.isArray(matchingData.initialData?.table)) {
+            matchingData.initialData.table.forEach((row, rowIndex) => {
+                if (!Array.isArray(row)) {
+                    return;
+                }
+                row.forEach((cell) => {
+                    const cellId = String(cell?.id || '').trim();
+                    if (cell && cell.isFixed === false && cellId) {
+                        cellRowIndexById.set(cellId, rowIndex);
+                    }
+                });
+            });
+        }
+        const isInterchangeableSameRowBucket = (poolItems) => {
+            if (!Array.isArray(poolItems) || poolItems.length < 2) {
+                return false;
+            }
+            let sharedRowIndex = null;
+            for (const item of poolItems) {
+                if (!item || !item.cellId || (item.cellLabel && item.cellLabel.includes(' / '))) {
+                    return false;
+                }
+                const rowIdx = cellRowIndexById.get(item.cellId);
+                if (typeof rowIdx !== 'number') {
+                    return false;
+                }
+                if (sharedRowIndex === null) {
+                    sharedRowIndex = rowIdx;
+                } else if (sharedRowIndex !== rowIdx) {
+                    return false;
+                }
+            }
+            return true;
+        };
         const byKey = new Map();
         const byText = new Map();
         const byTextLoose = new Map();
@@ -8706,10 +8741,15 @@
 
             const unusedCellAvailable = available.filter((item) => !usedCells.has(item.cellId));
             const pool = unusedCellAvailable.length > 0 ? unusedCellAvailable : available;
-            const maxAllowedPool = Math.max(remainingLiteral, remainingForCellLabel);
-            if (pool.length > 1 && (folded || pool.length > maxAllowedPool)) {
-                ambiguousCount += 1;
-                return;
+            if (pool.length > 1) {
+                const canUseSameRowBucket = !strictTextOnly
+                    && !folded
+                    && isInterchangeableSameRowBucket(pool)
+                    && pool.length <= remainingForCellLabel;
+                if (!canUseSameRowBucket) {
+                    ambiguousCount += 1;
+                    return;
+                }
             }
 
             const match = pool[0];
