@@ -50,14 +50,19 @@ document.addEventListener('DOMContentLoaded', async () => {
         platformSearchEmpty: $('platformSearchEmpty'),
         openBadgeOpenedu: $('openBadgeOpenedu'),
         openBadgeMoodle: $('openBadgeMoodle'),
+        openBadgeStepik: $('openBadgeStepik'),
         openeduSummary: $('openeduSummary'),
         moodleSummary: $('moodleSummary'),
+        stepikSummary: $('stepikSummary'),
         openOpeneduBtn: $('openOpeneduBtn'),
         openMoodleBtn: $('openMoodleBtn'),
+        openStepikBtn: $('openStepikBtn'),
         openeduGearBtn: $('openeduGearBtn'),
         moodleGearBtn: $('moodleGearBtn'),
+        stepikGearBtn: $('stepikGearBtn'),
         toggleOpenedu: $('toggleOpenedu'),
         toggleMoodle: $('toggleMoodle'),
+        toggleStepik: $('toggleStepik'),
 
         openeduScreen: $('openeduScreen'),
         openeduBackBtn: $('openeduBackBtn'),
@@ -105,6 +110,19 @@ document.addEventListener('DOMContentLoaded', async () => {
         moodleInsertKey: $('moodleInsertKey'),
         moodleNextBtnRow: $('moodleNextBtnRow'),
         nextBtnSelector: $('nextBtnSelector'),
+
+        stepikScreen: $('stepikScreen'),
+        stepikBackBtn: $('stepikBackBtn'),
+        stepikDisabledBadge: $('stepikDisabledBadge'),
+        stepikSaveStatus: $('stepikSaveStatus'),
+        stepikSettings: $('stepikSettings'),
+        stepikDisabledHint: $('stepikDisabledHint'),
+        stepikDisplayPopover: $('stepikDisplayPopover'),
+        stepikDisplaySidebar: $('stepikDisplaySidebar'),
+        stepikDisplayModeHint: $('stepikDisplayModeHint'),
+        stepikCollectToggle: $('stepikCollectToggle'),
+        stepikHotkey: $('stepikHotkey'),
+        stepikScreenshotToggle: $('stepikScreenshotToggle'),
 
         openStatsBtn: $('openStatsBtn'),
         openSettingsBtn: $('openSettingsBtn'),
@@ -170,7 +188,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     let currentScreen = 'app'; // 'privacy' | 'setup' | 'app' | 'settings' | 'dev' | 'stats'
     let setupReturnScreen = null;
     let setupIntent = 'connect'; // 'connect' | 'replace'
-    let selectedPlatform = settings.ui?.lastTab === 'moodle' ? 'moodle' : 'openedu';
+    let selectedPlatform = settings.ui?.lastTab === 'moodle'
+        ? 'moodle'
+        : (settings.ui?.lastTab === 'stepik' ? 'stepik' : 'openedu');
     let detectedTab = { platform: 'none', host: '', tabId: null, confirmed: false, canShow: false, hidden: false, autoSolving: false };
     let activeTabMoodleAutoSolving = false;
     let saveStatusClearTimer = 0;
@@ -345,7 +365,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     function showSaveStatus(message, isError = false) {
-        const targets = [refs.saveStatus, refs.openeduSaveStatus, refs.moodleSaveStatus].filter(Boolean);
+        const targets = [refs.saveStatus, refs.openeduSaveStatus, refs.moodleSaveStatus, refs.stepikSaveStatus].filter(Boolean);
         if (!targets.length) return;
         targets.forEach((el) => {
             el.textContent = message;
@@ -429,7 +449,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         // First try live confirmation from injected content script
         if (result.tabId !== null) {
             const ping = await sendToTab(result.tabId, { type: 'MOODUSH_PING_TAB' });
-            if (ping && (ping.platform === 'openedu' || ping.platform === 'moodle')) {
+            if (ping && (ping.platform === 'openedu' || ping.platform === 'moodle' || ping.platform === 'stepik')) {
                 result.platform = ping.platform;
                 result.host = String(ping.host || '');
                 result.confirmed = true;
@@ -449,6 +469,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if (host === 'openedu.ru' || host.endsWith('.openedu.ru')) {
                     result.platform = 'openedu';
                     result.host = parsed.host;
+                } else if (parsed.origin === 'https://stepik.org') {
+                    result.platform = 'stepik';
+                    result.host = 'stepik.org';
                 } else if (/mod\/quiz\/(attempt|review|summary|view)\.php/i.test(parsed.pathname)) {
                     result.platform = 'moodle';
                     result.host = parsed.host;
@@ -472,9 +495,14 @@ document.addEventListener('DOMContentLoaded', async () => {
             refs.currentSiteCaption.textContent = 'Сейчас открыт Moodle';
             refs.currentSiteTitle.textContent = detectedTab.host || 'Moodle';
             showRestore = Boolean(detectedTab.confirmed && detectedTab.canShow && detectedTab.hidden === true && enabled);
+        } else if (detectedTab.platform === 'stepik') {
+            const enabled = settings.platforms?.stepik?.enabled === true;
+            refs.currentSiteCaption.textContent = 'Сейчас открыт Stepik';
+            refs.currentSiteTitle.textContent = detectedTab.host || 'stepik.org';
+            showRestore = Boolean(detectedTab.confirmed && detectedTab.canShow && detectedTab.hidden === true && enabled);
         } else {
             refs.currentSiteCaption.textContent = 'Текущая вкладка';
-            refs.currentSiteTitle.textContent = 'Откройте OpenEdu или Moodle';
+            refs.currentSiteTitle.textContent = 'Откройте OpenEdu, Moodle или Stepik';
             showRestore = false;
         }
         refs.hiddenStickStrip?.classList.toggle('hidden', !showRestore);
@@ -510,19 +538,34 @@ document.addEventListener('DOMContentLoaded', async () => {
         return 'Авто (MooDuSh + SyncShare)';
     }
 
+    function formatStepikSummary() {
+        const displayLabel = (settings.stepik?.displayMode || 'popover') === 'sidebar'
+            ? 'Боковая панель'
+            : 'Всплывающее';
+        if (settings.platforms?.stepik?.enabled !== true) {
+            return `Выключено · ${displayLabel}`;
+        }
+        return settings.stepik?.collectEnabled === true
+            ? `Палочка · ${displayLabel} · Сбор`
+            : `Палочка · ${displayLabel}`;
+    }
+
     function renderPlatformList() {
         const rows = Array.from(refs.platformList.querySelectorAll('.platform-row'));
         const showSearch = rows.length > 3;
         refs.platformSearchWrap.classList.toggle('hidden', !showSearch);
 
-        // Stable order (OpenEdu, Moodle) — NEVER reorder rows on open!
+        // Stable order (OpenEdu, Moodle, Stepik) — NEVER reorder rows on open!
         refs.openBadgeOpenedu?.classList.toggle('hidden', detectedTab.platform !== 'openedu');
         refs.openBadgeMoodle?.classList.toggle('hidden', detectedTab.platform !== 'moodle');
+        refs.openBadgeStepik?.classList.toggle('hidden', detectedTab.platform !== 'stepik');
 
         const openeduEnabled = settings.platforms?.openedu?.enabled !== false;
         const moodleEnabled = settings.platforms?.moodle?.enabled !== false;
+        const stepikEnabled = settings.platforms?.stepik?.enabled === true;
         refs.toggleOpenedu.setAttribute('aria-checked', String(openeduEnabled));
         refs.toggleMoodle.setAttribute('aria-checked', String(moodleEnabled));
+        refs.toggleStepik?.setAttribute('aria-checked', String(stepikEnabled));
 
         if (refs.openeduSummary) {
             refs.openeduSummary.textContent = formatOpeneduSummary();
@@ -530,10 +573,13 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (refs.moodleSummary) {
             refs.moodleSummary.textContent = formatMoodleSummary();
         }
+        if (refs.stepikSummary) {
+            refs.stepikSummary.textContent = formatStepikSummary();
+        }
 
         rows.forEach((row) => {
             const id = row.getAttribute('data-platform');
-            const enabled = id === 'moodle' ? moodleEnabled : openeduEnabled;
+            const enabled = id === 'moodle' ? moodleEnabled : (id === 'stepik' ? stepikEnabled : openeduEnabled);
             row.setAttribute('data-enabled', String(enabled));
         });
 
@@ -541,6 +587,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.openeduDisabledBadge?.classList.toggle('hidden', openeduEnabled);
         refs.moodleDisabledHint?.classList.toggle('hidden', moodleEnabled);
         refs.moodleDisabledBadge?.classList.toggle('hidden', moodleEnabled);
+        refs.stepikDisabledHint?.classList.toggle('hidden', stepikEnabled);
+        refs.stepikDisabledBadge?.classList.toggle('hidden', stepikEnabled);
     }
 
     function renderConnectionStrip() {
@@ -599,6 +647,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.appScreen.classList.toggle('hidden', screenName !== 'app');
         refs.openeduScreen?.classList.toggle('hidden', screenName !== 'platform-openedu');
         refs.moodleScreen?.classList.toggle('hidden', screenName !== 'platform-moodle');
+        refs.stepikScreen?.classList.toggle('hidden', screenName !== 'platform-stepik');
         refs.settingsScreen.classList.toggle('hidden', screenName !== 'settings');
         refs.devScreen.classList.toggle('hidden', screenName !== 'dev');
         refs.statsScreen.classList.toggle('hidden', screenName !== 'stats');
@@ -757,6 +806,18 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.moodleAutoInsertOnLoad.checked = settings.moodle.autoInsertOnLoad !== false;
         setHotkeyInputValue(refs.moodleInsertKey, settings.moodle.insertHotkey || 'Alt+KeyA');
         refs.nextBtnSelector.value = settings.moodle.nextButtonText || 'Следующая страница';
+
+        const stepikDisplayMode = settings.stepik?.displayMode === 'sidebar' ? 'sidebar' : 'popover';
+        refs.stepikDisplayPopover?.setAttribute('aria-checked', String(stepikDisplayMode === 'popover'));
+        refs.stepikDisplaySidebar?.setAttribute('aria-checked', String(stepikDisplayMode === 'sidebar'));
+        if (refs.stepikDisplayModeHint) {
+            refs.stepikDisplayModeHint.textContent = stepikDisplayMode === 'sidebar'
+                ? 'Боковая панель со списком и поиском'
+                : 'Только иконка и выпадающее меню у вопроса';
+        }
+        refs.stepikCollectToggle?.setAttribute('aria-checked', String(settings.stepik?.collectEnabled === true));
+        refs.stepikScreenshotToggle?.setAttribute('aria-checked', String(settings.stepik?.screenshotButtonEnabled === true));
+        setHotkeyInputValue(refs.stepikHotkey, settings.stepik?.wandHotkey || 'Alt+KeyS');
 
         refs.openeduDebugOverlay.checked = Boolean(settings.diagnostics?.openeduDebugOverlay);
 
@@ -1287,11 +1348,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     });
 
-    // Platform row navigation -> dedicated subscreens (OpenEdu / Moodle)
+    // Platform row navigation -> dedicated subscreens (OpenEdu / Moodle / Stepik)
     const openPlatformScreen = (platform) => {
-        if (platform !== 'openedu' && platform !== 'moodle') return;
+        if (platform !== 'openedu' && platform !== 'moodle' && platform !== 'stepik') return;
         selectedPlatform = platform;
-        showScreen(platform === 'moodle' ? 'platform-moodle' : 'platform-openedu');
+        showScreen(
+            platform === 'moodle'
+                ? 'platform-moodle'
+                : (platform === 'stepik' ? 'platform-stepik' : 'platform-openedu'),
+        );
         void patchSettings({ ui: { lastTab: platform } }, 'open-platform-screen');
     };
 
@@ -1300,6 +1365,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
     [refs.openMoodleBtn, refs.moodleGearBtn].filter(Boolean).forEach((btn) => {
         btn.addEventListener('click', () => openPlatformScreen('moodle'));
+    });
+    [refs.openStepikBtn, refs.stepikGearBtn].filter(Boolean).forEach((btn) => {
+        btn.addEventListener('click', () => openPlatformScreen('stepik'));
     });
 
     const backToMain = () => {
@@ -1313,6 +1381,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     };
     refs.openeduBackBtn?.addEventListener('click', backToMain);
     refs.moodleBackBtn?.addEventListener('click', backToMain);
+    refs.stepikBackBtn?.addEventListener('click', backToMain);
 
     function bindSegmentedDisplayMode(popoverBtn, sidebarBtn, platform) {
         const applyChoice = (val, focusBtn) => {
@@ -1347,6 +1416,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     bindSegmentedDisplayMode(refs.openeduDisplayPopover, refs.openeduDisplaySidebar, 'openedu');
     bindSegmentedDisplayMode(refs.moodleDisplayPopover, refs.moodleDisplaySidebar, 'moodle');
+    bindSegmentedDisplayMode(refs.stepikDisplayPopover, refs.stepikDisplaySidebar, 'stepik');
 
     refs.openeduScreenshotToggle?.addEventListener('click', () => {
         const nextVal = refs.openeduScreenshotToggle.getAttribute('aria-checked') !== 'true';
@@ -1368,6 +1438,16 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.moodleScreenshotToggle.setAttribute('aria-checked', String(nextVal));
         void patchSettings({ moodle: { screenshotButtonEnabled: nextVal } }, 'moodle-screenshot-toggle');
     });
+    refs.stepikCollectToggle?.addEventListener('click', () => {
+        const nextVal = refs.stepikCollectToggle.getAttribute('aria-checked') !== 'true';
+        refs.stepikCollectToggle.setAttribute('aria-checked', String(nextVal));
+        void patchSettings({ stepik: { collectEnabled: nextVal } }, 'stepik-collect-toggle');
+    });
+    refs.stepikScreenshotToggle?.addEventListener('click', () => {
+        const nextVal = refs.stepikScreenshotToggle.getAttribute('aria-checked') !== 'true';
+        refs.stepikScreenshotToggle.setAttribute('aria-checked', String(nextVal));
+        void patchSettings({ stepik: { screenshotButtonEnabled: nextVal } }, 'stepik-screenshot-toggle');
+    });
 
     refs.toggleOpenedu.addEventListener('click', () => {
         const nextEnabled = refs.toggleOpenedu.getAttribute('aria-checked') !== 'true';
@@ -1382,6 +1462,12 @@ document.addEventListener('DOMContentLoaded', async () => {
             activeTabMoodleAutoSolving = false;
         }
         void patchSettings({ platforms: { moodle: { enabled: nextEnabled } } }, 'toggle-moodle');
+    });
+
+    refs.toggleStepik?.addEventListener('click', () => {
+        const nextEnabled = refs.toggleStepik.getAttribute('aria-checked') !== 'true';
+        refs.toggleStepik.setAttribute('aria-checked', String(nextEnabled));
+        void patchSettings({ platforms: { stepik: { enabled: nextEnabled } } }, 'toggle-stepik');
     });
 
     refs.platformSearchInput?.addEventListener('input', () => {
@@ -1793,13 +1879,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     bindHotkey(refs.openeduHotkey, (code) => patchSettings({ openedu: { stickHotkey: code } }, 'openedu-hotkey'), { disallowEscape: true });
     bindHotkey(refs.wandKey, (code) => patchSettings({ moodle: { wandHotkey: code } }, 'moodle-wand-hotkey'), { disallowEscape: true });
     bindHotkey(refs.moodleInsertKey, (code) => patchSettings({ moodle: { insertHotkey: code } }, 'moodle-insert-hotkey'), { disallowEscape: false });
+    bindHotkey(refs.stepikHotkey, (code) => patchSettings({ stepik: { wandHotkey: code } }, 'stepik-hotkey'), { disallowEscape: true });
 
     // Boot
     detectedTab = await detectActiveTab();
     activeTabMoodleAutoSolving = Boolean(detectedTab.platform === 'moodle' && detectedTab.confirmed && detectedTab.autoSolving);
-    if (detectedTab.platform === 'openedu' || detectedTab.platform === 'moodle') {
+    if (detectedTab.platform === 'openedu' || detectedTab.platform === 'moodle' || detectedTab.platform === 'stepik') {
         selectedPlatform = detectedTab.platform;
-    } else if (settings.ui?.lastTab === 'moodle' || settings.ui?.lastTab === 'openedu') {
+    } else if (settings.ui?.lastTab === 'moodle' || settings.ui?.lastTab === 'openedu' || settings.ui?.lastTab === 'stepik') {
         selectedPlatform = settings.ui.lastTab;
     }
 

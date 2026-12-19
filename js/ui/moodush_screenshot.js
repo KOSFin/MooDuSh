@@ -342,7 +342,7 @@
         const opts = options && typeof options === 'object' ? options : {};
         const doc = opts.document || (typeof document !== 'undefined' ? document : null);
         const win = opts.window || doc?.defaultView || (typeof window !== 'undefined' ? window : null);
-        const platform = opts.platform === 'moodle' ? 'moodle' : 'openedu';
+        const platform = (opts.platform === 'moodle' || opts.platform === 'stepik') ? opts.platform : 'openedu';
         const frameSyncId = String(opts.frameSyncId || '');
         const rpcHandlers = opts.rpcHandlers && typeof opts.rpcHandlers === 'object' ? opts.rpcHandlers : {};
         const runtimeChrome = opts.chrome || (typeof chrome !== 'undefined' ? chrome : null);

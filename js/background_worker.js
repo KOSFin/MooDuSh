@@ -319,6 +319,12 @@ function resolveCapturePlatform(tabUrl) {
         if (host === 'openedu.ru' || host.endsWith('.openedu.ru')) {
             return 'openedu';
         }
+        if (
+            parsed.origin === 'https://stepik.org'
+            && /^\/lesson\/[1-9][0-9]*\/step\/[1-9][0-9]*\/?$/.test(parsed.pathname || '')
+        ) {
+            return 'stepik';
+        }
         if (/\/mod\/quiz\/(?:attempt|review)\.php$/i.test(parsed.pathname || '')) {
             return 'moodle';
         }
@@ -327,7 +333,7 @@ function resolveCapturePlatform(tabUrl) {
 }
 
 async function isScreenshotOptedInForPlatform(platformKey) {
-    if (platformKey !== 'openedu' && platformKey !== 'moodle') {
+    if (platformKey !== 'openedu' && platformKey !== 'moodle' && platformKey !== 'stepik') {
         return false;
     }
     const key = platformKey;
@@ -335,6 +341,13 @@ async function isScreenshotOptedInForPlatform(platformKey) {
     const stored = data?.[PARAMEXT_SETTINGS_KEY];
     if (!stored || typeof stored !== 'object') {
         return false;
+    }
+    if (key === 'stepik') {
+        return Boolean(
+            stored.onboarding?.privacyAccepted === true
+            && stored.platforms?.stepik?.enabled === true
+            && stored.stepik?.screenshotButtonEnabled === true
+        );
     }
     const platformEnabled = stored.platforms?.[key]?.enabled !== false && stored[key]?.enabled !== false;
     const optedIn = stored[key]?.screenshotButtonEnabled === true;
@@ -372,6 +385,13 @@ async function handleTrustedCaptureRequest(initiatorEntry, msg) {
     const optedIn = await isScreenshotOptedInForPlatform(platformKey);
     if (!optedIn) {
         return { ok: false, reason: 'not_opted_in', message: 'Кнопка скриншота отключена в настройках' };
+    }
+    if (
+        (initiatorEntry.platform && initiatorEntry.platform !== platformKey)
+        || (msg?.platform && msg.platform !== platformKey)
+        || (platformKey === 'stepik' && initiatorEntry.frameId !== 0)
+    ) {
+        return { ok: false, reason: 'platform_mismatch', message: 'Скриншот доступен только на странице теста' };
     }
 
     const tabPorts = Array.from(capturePortsByTab.get(tabId) || []).filter((e) => !e.disconnected);
@@ -724,7 +744,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onConnect 
                     if (!msg || typeof msg !== 'object') return;
                     if (msg.type === 'CAPTURE_REGISTER') {
                         entry.frameSyncId = String(msg.frameSyncId || '');
-                        entry.platform = msg.platform === 'moodle' ? 'moodle' : 'openedu';
+                        entry.platform = (msg.platform === 'moodle' || msg.platform === 'stepik') ? msg.platform : 'openedu';
                         return;
                     }
                     if (msg.type === 'CAPTURE_RPC_REPLY') {

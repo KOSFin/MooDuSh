@@ -1,5 +1,7 @@
 (function (root) {
     'use strict';
+    const STEPIK_ORIGIN = 'https://stepik.org';
+    const STEPIK_HOST = 'stepik.org';
     const paths = new Map(
         Object.entries({
             query: 'query',
@@ -9,6 +11,53 @@
             rules: 'rules',
         }),
     );
+    const WRITE_OPS = new Set(['attempts', 'unknown_tasks', 'apply_events']);
+    const PLATFORM_POLICIES = {
+        moodle: {
+            allowedOps: new Set(['query', 'attempts', 'unknown_tasks', 'apply_events', 'rules']),
+            validateSender(_host, senderOrigin) {
+                // Reject Moodle claims originating from Stepik.
+                return senderOrigin !== STEPIK_ORIGIN;
+            },
+            authorize(settings, op, payload) {
+                if (settings?.platforms?.moodle?.enabled === false || settings?.moodle?.enabled === false) {
+                    return { ok: false, status: 400, authError: false, code: 'disabled' };
+                }
+                const policy = settings?.moodle || {};
+                if (
+                    (policy.collectEnabled === false && WRITE_OPS.has(op)) ||
+                    (policy.providerMode === 'syncshare' &&
+                        (op !== 'attempts' ||
+                            policy.collectEnabled !== true ||
+                            !payload.items?.every((item) => item.stage === 'review')))
+                ) {
+                    return { ok: false, status: 400 };
+                }
+                return { ok: true };
+            },
+        },
+        stepik: {
+            // Skip GET rules for Stepik: pinned local selectors only.
+            allowedOps: new Set(['query', 'attempts', 'unknown_tasks', 'apply_events']),
+            validateSender(host, senderOrigin) {
+                return senderOrigin === STEPIK_ORIGIN && host === STEPIK_HOST;
+            },
+            authorize(settings, op) {
+                if (
+                    settings?.onboarding?.privacyAccepted !== true ||
+                    settings?.onboarding?.allowTechnicalDataCollection === false ||
+                    settings?.platforms?.stepik?.enabled !== true
+                ) {
+                    return { ok: false, status: 400, authError: false, code: 'disabled' };
+                }
+                const policy = settings?.stepik || {};
+                if (WRITE_OPS.has(op) && policy.collectEnabled !== true) {
+                    return { ok: false, status: 400, authError: false, code: 'disabled' };
+                }
+                return { ok: true };
+            },
+        },
+    };
     function registerLmsV3WorkerPort(deps = {}) {
         const chrome = deps.chrome || root.chrome;
         const fetcher = deps.fetch || root.fetch.bind(root);
@@ -22,14 +71,40 @@
             // Invalid build configuration must not silently authorize another origin.
             trusted = null;
         }
+        const activeConnections = new Set();
 
-        async function handle({ op, payload }, host, signal) {
-            if (!paths.has(op) || payload?.scope?.siteHost !== host || payload.scope.platform !== 'moodle')
+        function onStorageChanged(changes, area) {
+            if (area !== 'local' || !changes?.[key]) return;
+            const next = changes[key].newValue || {};
+            const hasToken = Boolean(next?.backend?.openedu?.apiToken?.trim());
+            for (const entry of activeConnections) {
+                for (const req of entry.pending.values()) {
+                    const policy = PLATFORM_POLICIES[req.platform];
+                    if (
+                        !hasToken ||
+                        !policy ||
+                        !policy.authorize(next, req.op, req.payload).ok
+                    ) {
+                        req.controller.abort();
+                    }
+                }
+            }
+        }
+        chrome.storage?.onChanged?.addListener?.(onStorageChanged);
+
+        async function handle({ op, payload }, host, senderOrigin, signal) {
+            const platform = payload?.scope?.platform;
+            const policy = Object.prototype.hasOwnProperty.call(PLATFORM_POLICIES, platform)
+                ? PLATFORM_POLICIES[platform]
+                : null;
+            if (!policy || !paths.has(op) || !policy.allowedOps.has(op) || payload?.scope?.siteHost !== host)
                 return { ok: false, status: 400 };
+            if (!policy.validateSender(host, senderOrigin))
+                return { ok: false, status: 403, authError: false };
             const settings = (await chrome.storage.local.get(key))[key];
-            if (settings?.platforms?.moodle?.enabled === false || settings?.moodle?.enabled === false)
-                return { ok: false, status: 400, authError: false, code: 'disabled' };
-            // Only the first-party credential pair. Never fall back to the legacy Moodle origin.
+            const authz = policy.authorize(settings, op, payload);
+            if (!authz.ok) return authz;
+            // Only the first-party credential pair. Never fall back to legacy Moodle or Stepik tokens.
             const backend = settings?.backend?.openedu;
             const token = backend?.apiToken?.trim();
             if (!token) return { ok: false, status: 401, authError: true };
@@ -46,16 +121,6 @@
                 base.password
             )
                 return { ok: false, status: 403, authError: true };
-            const policy = settings.moodle || {};
-            if (
-                (policy.collectEnabled === false &&
-                    ['attempts', 'unknown_tasks', 'apply_events'].includes(op)) ||
-                (policy.providerMode === 'syncshare' &&
-                    (op !== 'attempts' ||
-                        policy.collectEnabled !== true ||
-                        !payload.items?.every((item) => item.stage === 'review')))
-            )
-                return { ok: false, status: 400 };
             const url = new URL('/api/v3/lms/' + paths.get(op), base);
             const init = {
                 method: 'GET',
@@ -79,7 +144,7 @@
                     init.headers['If-None-Match'] = tag;
                 }
                 url.search = new URLSearchParams({
-                    platform: 'moodle',
+                    platform,
                     siteHost: host,
                     profileVersion: payload.profileVersion,
                 });
@@ -139,26 +204,35 @@
                 sender.frameId !== 0
             )
                 return port.disconnect();
+            const senderOrigin = url.origin;
             const host = url.hostname.replace(/\.$/, '') + (url.port ? ':' + url.port : '');
             const pending = new Map();
+            const connEntry = { pending };
+            activeConnections.add(connEntry);
             port.onDisconnect.addListener(() => {
-                for (const controller of pending.values()) controller.abort();
+                activeConnections.delete(connEntry);
+                for (const req of pending.values()) req.controller.abort();
                 pending.clear();
             });
             port.onMessage.addListener(async (msg) => {
                 const id = msg?.id;
                 if (!Number.isSafeInteger(id)) return;
                 if (msg.cancel === true) {
-                    pending.get(id)?.abort();
+                    pending.get(id)?.controller.abort();
                     return;
                 }
                 if (pending.has(id)) return;
                 const controller = new AbortController();
-                pending.set(id, controller);
+                pending.set(id, {
+                    controller,
+                    platform: msg?.payload?.scope?.platform,
+                    op: msg?.op,
+                    payload: msg?.payload,
+                });
                 const timer = setTimeout(() => controller.abort(), deps.timeoutMs ?? 15000);
                 let result;
                 try {
-                    result = await handle(msg, host, controller.signal);
+                    result = await handle(msg, host, senderOrigin, controller.signal);
                 } catch {
                     result = { ok: false, status: controller.signal.aborted ? 408 : 0 };
                 } finally {
@@ -174,7 +248,10 @@
             });
         }
         chrome.runtime.onConnect.addListener(connect);
-        return () => chrome.runtime.onConnect.removeListener(connect);
+        return () => {
+            chrome.runtime.onConnect.removeListener(connect);
+            chrome.storage?.onChanged?.removeListener?.(onStorageChanged);
+        };
     }
     const api = { registerLmsV3WorkerPort };
     if (typeof module !== 'undefined') module.exports = api;

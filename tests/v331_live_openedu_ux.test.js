@@ -563,9 +563,9 @@ test('v3.3.1 #4 & #5: 3-state visibility (Alt+S stealth toggle, Esc collapse, fo
     );
     try {
         const doc = p.w.document;
-        // 1. Fixed stable row order: OpenEdu FIRST, Moodle SECOND (never reordered even on Moodle tab!)
+        // 1. Fixed stable row order: OpenEdu FIRST, Moodle SECOND, Stepik THIRD (never reordered even on Moodle tab!)
         const rowIds = Array.from(doc.querySelectorAll('#platformList .platform-row')).map((r) => r.getAttribute('data-platform'));
-        assert.deepEqual(rowIds, ['openedu', 'moodle']);
+        assert.deepEqual(rowIds, ['openedu', 'moodle', 'stepik']);
         assert.equal(doc.getElementById('openBadgeMoodle').classList.contains('hidden'), false, 'Moodle gets открыто badge');
         assert.equal(doc.getElementById('openBadgeOpenedu').classList.contains('hidden'), true);
 
