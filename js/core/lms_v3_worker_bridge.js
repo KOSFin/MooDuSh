@@ -42,9 +42,10 @@
         stepik: {
             // Skip GET rules for Stepik: pinned local selectors only.
             allowedOps: new Set(['query', 'attempts', 'unknown_tasks', 'apply_events']),
-            validateSender(host, senderOrigin, senderUrl, tabUrl) {
+            validateSender(host, senderOrigin, _senderUrl, tabUrl) {
+                // Keep strict origin check on BOTH sender & tab, but check live lesson route on tabUrl
+                // so SPA pushState from /catalog -> /lesson/<id>/step/<n> works without page reload (P1-B).
                 if (senderOrigin !== STEPIK_ORIGIN || host !== STEPIK_HOST) return false;
-                if (!senderUrl || !STEPIK_LESSON_PATH_RE.test(senderUrl.pathname || '')) return false;
                 if (!tabUrl || tabUrl.origin !== STEPIK_ORIGIN || !STEPIK_LESSON_PATH_RE.test(tabUrl.pathname || '')) {
                     return false;
                 }

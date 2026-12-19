@@ -560,7 +560,8 @@ test('v3.5.0 Stepik UI #4: stepik_content enforces account/consent isolation, sc
     emitApi('units', [Fixtures.metadata.unit], 'GET', 999);
     assert.equal(controller.getStore().units.size, 0, 'stale generation MAIN event rejected');
 
-    // Feed valid events
+    // Feed valid events on gen 0 -> first mount MUST NOT bump consentGeneration (P1-A)!
+    const genBeforeFirstMount = controller.getGeneration();
     emitApi('units', [Fixtures.metadata.unit]);
     emitApi('sections', [Fixtures.metadata.section]);
     emitApi('lessons', [Fixtures.metadata.lesson]);
@@ -569,10 +570,11 @@ test('v3.5.0 Stepik UI #4: stepik_content enforces account/consent isolation, sc
     await new Promise((r) => setTimeout(r, 120));
 
     assert.ok(controller.getActiveRun());
+    assert.equal(controller.getGeneration(), genBeforeFirstMount, 'first UI mount on same route/consent MUST NOT bump consentGeneration (P1-A)');
     assert.equal(sentOps.filter((x) => x.op === 'query').length, 1);
 
-    // P2: Trigger submission -> first attempts response is HTTP 200 'busy', retries with EXACT same payload and settles on 'accepted'!
-    emitApi('submissions', [{ id: 801, attempt: 5001, status: 'correct', score: 1, time: '2026-12-19T12:00:00Z', reply: c.reply }], 'POST');
+    // P2 + P1-A: Trigger submission immediately on SAME generation (without re-sending steps/attempts!) -> HTTP 200 'busy' retries and settles!
+    emitApi('submissions', [{ id: 801, attempt: 5001, status: 'correct', score: 1, time: '2026-12-19T12:00:00Z', reply: c.reply }], 'POST', genBeforeFirstMount);
     await new Promise((r) => setTimeout(r, 100));
     const attemptOps = sentOps.filter((x) => x.op === 'attempts');
     assert.equal(attemptOps.length, 2, 'HTTP 200 busy retried once');
@@ -595,18 +597,46 @@ test('v3.5.0 Stepik UI #4: stepik_content enforces account/consent isolation, sc
     assert.equal(prepTooTall.ok, false);
     assert.equal(prepTooTall.reason, 'target_too_tall');
 
-    // Overlay obscuring target MUST fail closed!
+    // P1-E: Off-center opaque fixed dialog (200x80 inside 600x250 away from 5 sample points) AND central dialog INSIDE rootEl MUST BOTH fail closed!
     roots.controlsEl.getBoundingClientRect = () => ({ left: 40, top: 150, width: 600, height: 180, right: 640, bottom: 330 });
-    const modal = doc.createElement('div');
-    modal.setAttribute('role', 'dialog');
-    modal.style.position = 'fixed';
-    doc.body.appendChild(modal);
-    doc.elementFromPoint = () => modal;
-    const prepOverlay = await captureRpcHandlers.PREPARE_LOCAL_TARGET({ questionRef: { id: 'step_18269', questionKey: builtExpected.question.questionKey } });
-    assert.equal(prepOverlay.ok, false);
-    assert.equal(prepOverlay.reason, 'overlay_obscured');
-    modal.remove();
-    doc.elementFromPoint = () => roots.promptEl;
+    const offCenterModal = doc.createElement('div');
+    offCenterModal.setAttribute('role', 'dialog');
+    offCenterModal.style.position = 'fixed';
+    offCenterModal.getBoundingClientRect = () => ({ left: 100, top: 170, width: 200, height: 80, right: 300, bottom: 250 });
+    doc.body.appendChild(offCenterModal);
+    doc.elementFromPoint = () => roots.promptEl; // even if elementFromPoint misses it, geometric scan catches it!
+    const prepOffCenter = await captureRpcHandlers.PREPARE_LOCAL_TARGET({ questionRef: { id: 'step_18269', questionKey: builtExpected.question.questionKey } });
+    assert.equal(prepOffCenter.ok, false, 'off-center 200x80 fixed dialog MUST fail closed');
+    assert.equal(prepOffCenter.reason, 'overlay_obscured');
+    offCenterModal.remove();
+
+    const innerDialog = doc.createElement('div');
+    innerDialog.setAttribute('role', 'dialog');
+    innerDialog.style.position = 'fixed';
+    innerDialog.getBoundingClientRect = () => ({ left: 240, top: 160, width: 200, height: 90, right: 440, bottom: 250 });
+    roots.rootEl.appendChild(innerDialog); // nested INSIDE quiz rootEl!
+    const prepInnerDialog = await captureRpcHandlers.PREPARE_LOCAL_TARGET({ questionRef: { id: 'step_18269', questionKey: builtExpected.question.questionKey } });
+    assert.equal(prepInnerDialog.ok, false, 'dialog nested INSIDE rootEl MUST fail closed');
+    assert.equal(prepInnerDialog.reason, 'overlay_obscured');
+    innerDialog.remove();
+
+    // P1-C: With screenshotButtonEnabled=false, losing unique active attempt (completed OR 2nd active) tears down Apply & ALL UI hosts!
+    const noCamSettings = JSON.parse(JSON.stringify(store[SettingsFacade.STORAGE_KEY]));
+    noCamSettings.stepik.screenshotButtonEnabled = false;
+    store[SettingsFacade.STORAGE_KEY] = noCamSettings;
+    changeListeners.forEach((fn) => fn({ [SettingsFacade.STORAGE_KEY]: { newValue: noCamSettings } }, 'local'));
+    await new Promise((r) => setTimeout(r, 150));
+    assert.ok(controller.getActiveRun(), 'run still active after disabling only screenshot button');
+    emitApi('attempts', [{ id: 5001, step: 18269, status: 'completed', dataset: c.dataset }], 'GET');
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(controller.getActiveRun(), null, 'completed attempt tore down active run when camera is off (P1-C)');
+    assert.equal(doc.querySelectorAll('[data-moodush-host], [data-moodush-inline-host]').length, 0, '0 UI hosts left after attempt completed');
+    // Re-enable screenshot for subsequent tests
+    const reCamSettings = JSON.parse(JSON.stringify(noCamSettings));
+    reCamSettings.stepik.screenshotButtonEnabled = true;
+    store[SettingsFacade.STORAGE_KEY] = reCamSettings;
+    changeListeners.forEach((fn) => fn({ [SettingsFacade.STORAGE_KEY]: { newValue: reCamSettings } }, 'local'));
+    await new Promise((r) => setTimeout(r, 150));
 
     // P1-1: Token + connectionRevision change clears cached store & does NOT re-query stale question!
     const prevQueryCount = sentOps.filter((x) => x.op === 'query').length;

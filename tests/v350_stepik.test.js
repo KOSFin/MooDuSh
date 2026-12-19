@@ -184,6 +184,15 @@ test('v3.5.0 Stepik #3: All 7 Phase 1 types decode cleanly; grading, strict vari
     assert.equal(missingVariation.ok, false);
     assert.equal(missingVariation.reason, 'missing_variation');
 
+    // P1-D: String variation "1" MUST be rejected (strict integer only!)
+    const stringVariation = await Parser.buildStepikQuestion({
+        step: { ...baseStep, variation: '1', variationsCount: 1 },
+        dataset: baseDs,
+        segments: ['Prompt'],
+    });
+    assert.equal(stringVariation.ok, false);
+    assert.equal(stringVariation.reason, 'missing_variation');
+
     // P1-2: Unique active attempt only — completed-only or >1 active fails closed!
     const store = Parser.createMetadataStore();
     store.ingest('attempts', [{ id: 1001, step: 18269, status: 'completed', dataset: baseDs }]);
@@ -193,12 +202,19 @@ test('v3.5.0 Stepik #3: All 7 Phase 1 types decode cleanly; grading, strict vari
     store.ingest('attempts', [{ id: 1003, step: 18269, status: 'active', dataset: baseDs }]);
     assert.equal(Parser.resolveActiveAttempt(18269, store), null, 'ambiguous multiple active attempts fail closed');
 
-    // P1-3: Unbounded item lists and malformed datasets rejected at store.ingest!
+    // P1-3 & P1-D: Unbounded item lists, {components:[null]}, unknown kind with 5000-char option, and string variation rejected!
     const hugeList = Array.from({ length: 51 }, (_, i) => ({ id: i + 1, steps: [] }));
     assert.equal(store.ingest('lessons', hugeList), false, 'lessons > 50 rejected');
     const hugeAttempts = Array.from({ length: 21 }, (_, i) => ({ id: i + 1, step: 1, status: 'active', dataset: '' }));
     assert.equal(store.ingest('attempts', hugeAttempts), false, 'attempts > 20 rejected');
-    assert.equal(store.ingest('attempts', [{ id: 9999, step: 1, status: 'active', dataset: { arbitrary: 'malformed' } }]), false, 'arbitrary dataset rejected');
+    assert.equal(Parser.validateProjectedDataset({ components: [null] }), false, '{components:[null]} rejected');
+    assert.equal(Parser.validateProjectedDataset({ kind: 'fill-blanks', components: [null] }), false, 'fill-blanks null component rejected');
+    assert.equal(Parser.validateProjectedDataset({ kind: 'unknown-kind', options: ['a'.repeat(5000)] }), false, 'unknown kind + 5000-char option rejected');
+    assert.equal(Parser.validateProjectedDataset({ kind: 'choice', is_multiple_choice: false, options: ['a'.repeat(5000)] }), false, 'choice 5000-char option rejected');
+    assert.equal(store.ingest('attempts', [{ id: 9998, step: 1, status: 'active', dataset: { components: [null] } }]), false);
+    assert.equal(store.ingest('attempts', [{ id: 9999, step: 1, status: 'active', dataset: { kind: 'custom', options: ['x'.repeat(5000)] } }]), false);
+    store.ingest('steps', [{ id: 77777, lesson: 9171, position: 9, blockName: 'choice', updateDate: '2020-05-15T11:52:09Z', worth: 1, variation: '1', variationsCount: 1 }]);
+    assert.equal(store.steps.get(77777)?.variation, null, 'string variation "1" rejected in store.ingest');
 
     // Empty checkbox row in matrix table MUST be skipped
     const tableBuilt = await Parser.buildStepikQuestion({
@@ -495,18 +511,46 @@ test('v3.5.0 Stepik #5: MAIN probe enforces start-to-end consent generation, rou
     await new Promise((r) => setTimeout(r, 25));
     assert.equal(streamCancelled, true, 'oversize streaming fetch clone cancelled reader');
 
-    // P2: Missing Content-Type application/json rejected
+    // P2: Missing Content-Type & application/problem+json (+json suffix) both rejected!
+    assert.equal(Probe.isJsonContentType('application/json'), true);
+    assert.equal(Probe.isJsonContentType('application/json; charset=utf-8'), true);
+    assert.equal(Probe.isJsonContentType('application/problem+json'), false, '+json suffix MUST be rejected');
+    assert.equal(Probe.isJsonContentType(null), false);
     const beforeNoCt = posted.length;
     await win.fetch('https://stepik.org/api/steps/18269?noct=1');
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(posted.length, beforeNoCt, 'response missing application/json Content-Type rejected');
+
+    // P1-C: MAIN drops eligibleAttempts & boundSubmissions when attempt becomes completed OR 2nd active arrives!
+    const mainSteps = new Map();
+    const mainStepAttempts = new Map();
+    const mainEligAtt = new Map();
+    const mainBound = new Map();
+    const routeCtx = { lessonId: 9171, position: 2, key: '9171:2' };
+    Probe.projectResource('steps', { steps: [{ id: 18269, lesson: 9171, position: 2, worth: 1, variation: 1, block: { name: 'choice' } }] }, { route: routeCtx, eligibleSteps: mainSteps });
+    Probe.projectResource('attempts', { attempts: [{ id: 5001, step: 18269, status: 'active', dataset: { is_multiple_choice: false, options: ['pink', 'blue'] } }] }, { route: routeCtx, eligibleSteps: mainSteps, stepAttempts: mainStepAttempts, eligibleAttempts: mainEligAtt, boundSubmissions: mainBound });
+    assert.equal(mainEligAtt.has(5001), true);
+    // Bind an evaluation POST
+    Probe.projectResource('submissions', { submissions: [{ id: 601, attempt: 5001, status: 'evaluation', score: null, reply: { choices: [false, true] } }] }, { route: routeCtx, method: 'POST', generation: 1, eligibleAttempts: mainEligAtt, boundSubmissions: mainBound });
+    assert.equal(mainBound.has(601), true);
+    // Transition 5001 to completed -> MUST clear eligibleAttempts & boundSubmissions!
+    Probe.projectResource('attempts', { attempts: [{ id: 5001, step: 18269, status: 'completed', dataset: { is_multiple_choice: false, options: ['pink', 'blue'] } }] }, { route: routeCtx, eligibleSteps: mainSteps, stepAttempts: mainStepAttempts, eligibleAttempts: mainEligAtt, boundSubmissions: mainBound });
+    assert.equal(mainEligAtt.has(5001), false, 'completed attempt evicted from MAIN eligibleAttempts');
+    assert.equal(mainBound.has(601), false, 'completed attempt invalidated MAIN boundSubmissions');
+    // Subsequent GET correct for 601 MUST be dropped in MAIN!
+    assert.equal(Probe.projectResource('submissions', { submissions: [{ id: 601, attempt: 5001, status: 'correct', score: 1, time: '2026-12-19T12:00:00Z', reply: null }] }, { route: routeCtx, method: 'GET', generation: 1, eligibleAttempts: mainEligAtt, boundSubmissions: mainBound }), null);
+    // Two active attempts for same step -> BOTH evicted!
+    Probe.projectResource('attempts', { attempts: [{ id: 5002, step: 18269, status: 'active', dataset: { is_multiple_choice: false, options: ['pink', 'blue'] } }] }, { route: routeCtx, eligibleSteps: mainSteps, stepAttempts: mainStepAttempts, eligibleAttempts: mainEligAtt, boundSubmissions: mainBound });
+    assert.equal(mainEligAtt.has(5002), true);
+    Probe.projectResource('attempts', { attempts: [{ id: 5003, step: 18269, status: 'active', dataset: { is_multiple_choice: false, options: ['pink', 'blue'] } }] }, { route: routeCtx, eligibleSteps: mainSteps, stepAttempts: mainStepAttempts, eligibleAttempts: mainEligAtt, boundSubmissions: mainBound });
+    assert.equal(mainEligAtt.size, 0, '2 active attempts for same step evicted ALL eligibleAttempts in MAIN');
 
     // P0-2: Block-strict reply projection never accepts reply.text for non-string blocks
     assert.equal(Probe.projectReplyForBlock('choice', { text: 'short text' }), null);
     assert.equal(Probe.projectReplyForBlock('code', { text: 'short text' }), null);
     assert.deepEqual(Probe.projectReplyForBlock('string', { text: 'Paris' }), { text: 'Paris' });
 
-    // P2: XHR redirect rejection & missing JSON Content-Type rejection
+    // P2: XHR same-path query redirect rejection & application/problem+json rejection
     const xhrDom = new JSDOM('<!doctype html><html><body></body></html>', {
         url: 'https://stepik.org/lesson/9171/step/2?unit=1716',
     });
@@ -527,19 +571,20 @@ test('v3.5.0 Stepik #5: MAIN probe enforces start-to-end consent generation, rou
         origin: 'https://stepik.org',
         data: { type: Probe.CONTROL_EVENT, v: 1, enabled: true, collectEnabled: false, generation: 1 },
     }));
-    const redirectedXhr = new xWin.XMLHttpRequest();
-    redirectedXhr.open('GET', 'https://stepik.org/api/steps/18269');
-    redirectedXhr.responseURL = 'https://stepik.org/api/lessons/9171'; // redirected pathname!
-    redirectedXhr.responseText = JSON.stringify({ lessons: [{ id: 9171, steps: [18269] }] });
-    redirectedXhr.send();
+    // Same-path query redirect (/api/lessons?a=1 -> /api/lessons?b=2) MUST be rejected!
+    const samePathRedirectXhr = new xWin.XMLHttpRequest();
+    samePathRedirectXhr.open('GET', 'https://stepik.org/api/lessons?a=1');
+    samePathRedirectXhr.responseURL = 'https://stepik.org/api/lessons?b=2';
+    samePathRedirectXhr.responseText = JSON.stringify({ lessons: [{ id: 9171, steps: [18269] }] });
+    samePathRedirectXhr.send();
 
-    const textHtmlXhr = new xWin.XMLHttpRequest();
-    textHtmlXhr.open('GET', 'https://stepik.org/api/steps/18269');
-    textHtmlXhr.responseURL = 'https://stepik.org/api/steps/18269';
-    textHtmlXhr._ct = 'text/html';
-    textHtmlXhr.responseText = JSON.stringify({ steps: [{ id: 18269, lesson: 9171, position: 2, worth: 1, variation: 1, block: { name: 'choice' } }] });
-    textHtmlXhr.send();
-    assert.equal(xPosted.filter((m) => m.type === Probe.API_EVENT).length, 0, 'redirected XHR and non-JSON XHR both rejected');
+    const problemJsonXhr = new xWin.XMLHttpRequest();
+    problemJsonXhr.open('GET', 'https://stepik.org/api/steps/18269');
+    problemJsonXhr.responseURL = 'https://stepik.org/api/steps/18269';
+    problemJsonXhr._ct = 'application/problem+json';
+    problemJsonXhr.responseText = JSON.stringify({ steps: [{ id: 18269, lesson: 9171, position: 2, worth: 1, variation: 1, block: { name: 'choice' } }] });
+    problemJsonXhr.send();
+    assert.equal(xPosted.filter((m) => m.type === Probe.API_EVENT).length, 0, 'same-path XHR redirect and application/problem+json both rejected');
 
     xHandle.dispose();
     xhrDom.window.close();
@@ -648,7 +693,16 @@ test('v3.5.0 Stepik #6: lms_v3_worker_bridge enforces affirmative technical cons
     assert.equal(noTabUrlDenied.ok, false);
     assert.equal(noTabUrlDenied.status, 403);
 
-    // 2. Valid Stepik lesson port succeeds
+    // 2. P1-B: SPA pushState from /catalog -> /lesson/9171/step/2 leaves sender.url=/catalog while tab.url=/lesson/9171/step/2 -> MUST succeed!
+    const spaStepikPort = openPort('https://stepik.org/catalog', 'https://stepik.org/lesson/9171/step/2?unit=1716');
+    const spaRes = await call(spaStepikPort, 1, 'query', {
+        scope: Fixtures.metadata.scope,
+        client: { extensionVersion: '3.4.0', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
+        items: [],
+    });
+    assert.equal(spaRes.ok, true, 'SPA pushState from /catalog to lesson allowed when tab.url is lesson route');
+
+    // 3. Valid Stepik lesson port succeeds
     const stepikPort = openPort('https://stepik.org/lesson/9171/step/2?unit=1716');
     const qRes = await call(stepikPort, 1, 'query', {
         scope: Fixtures.metadata.scope,

@@ -207,6 +207,10 @@
         );
     }
 
+    function isStrictPosInt(raw) {
+        return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 1;
+    }
+
     function parseSafePosInt(raw) {
         if (typeof raw === 'number') {
             return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
@@ -249,17 +253,34 @@
         };
     }
 
+    function isPlainObject(v) {
+        return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+    }
+
+    function isBoundedStringArray(arr) {
+        return (
+            Array.isArray(arr) &&
+            arr.length > 0 &&
+            arr.length <= MAX_ITEMS &&
+            arr.every((s) => typeof s === 'string' && s.length <= MAX_TEXT_LEN && !s.includes('\0'))
+        );
+    }
+
+    /**
+     * Strict validation of projected MAIN-world datasets (P1-D):
+     * - Accepts ONLY '' (for number/empty datasets) OR a plain object with an allowlisted `kind`.
+     * - Rejects unknown `kind`, null/non-object nested items, >128 items, and strings >4096 chars at all depths.
+     */
     function validateProjectedDataset(dataset) {
         if (dataset === '') return true;
-        if (!dataset || typeof dataset !== 'object' || Array.isArray(dataset)) return false;
+        if (!isPlainObject(dataset)) return false;
         const kind = dataset.kind;
+        if (typeof kind !== 'string' || !SUPPORTED_BLOCKS.has(kind)) return false;
+
         if (kind === 'choice') {
             return (
                 typeof dataset.is_multiple_choice === 'boolean' &&
-                Array.isArray(dataset.options) &&
-                dataset.options.length > 0 &&
-                dataset.options.length <= MAX_ITEMS &&
-                dataset.options.every((o) => typeof o === 'string' && o.length <= MAX_TEXT_LEN)
+                isBoundedStringArray(dataset.options)
             );
         }
         if (kind === 'string') {
@@ -268,6 +289,9 @@
                 typeof dataset.is_file_disabled === 'boolean'
             );
         }
+        if (kind === 'number') {
+            return Object.keys(dataset).every((k) => k === 'kind');
+        }
         if (kind === 'matching') {
             return (
                 Array.isArray(dataset.pairs) &&
@@ -275,36 +299,27 @@
                 dataset.pairs.length <= MAX_ITEMS &&
                 dataset.pairs.every(
                     (p) =>
-                        p &&
-                        typeof p === 'object' &&
+                        isPlainObject(p) &&
                         typeof p.first === 'string' &&
                         typeof p.second === 'string' &&
                         p.first.length <= MAX_TEXT_LEN &&
-                        p.second.length <= MAX_TEXT_LEN,
+                        p.second.length <= MAX_TEXT_LEN &&
+                        !p.first.includes('\0') &&
+                        !p.second.includes('\0'),
                 )
             );
         }
         if (kind === 'sorting') {
-            return (
-                Array.isArray(dataset.options) &&
-                dataset.options.length > 0 &&
-                dataset.options.length <= MAX_ITEMS &&
-                dataset.options.every((o) => typeof o === 'string' && o.length <= MAX_TEXT_LEN)
-            );
+            return isBoundedStringArray(dataset.options);
         }
         if (kind === 'table') {
             return (
                 typeof dataset.is_checkbox === 'boolean' &&
                 typeof dataset.description === 'string' &&
                 dataset.description.length <= MAX_TEXT_LEN &&
-                Array.isArray(dataset.rows) &&
-                Array.isArray(dataset.columns) &&
-                dataset.rows.length > 0 &&
-                dataset.rows.length <= MAX_ITEMS &&
-                dataset.columns.length > 0 &&
-                dataset.columns.length <= MAX_ITEMS &&
-                dataset.rows.every((r) => typeof r === 'string' && r.length <= MAX_TEXT_LEN) &&
-                dataset.columns.every((c) => typeof c === 'string' && c.length <= MAX_TEXT_LEN)
+                !dataset.description.includes('\0') &&
+                isBoundedStringArray(dataset.rows) &&
+                isBoundedStringArray(dataset.columns)
             );
         }
         if (kind === 'fill-blanks') {
@@ -313,41 +328,17 @@
                 dataset.components.length > 0 &&
                 dataset.components.length <= MAX_ITEMS &&
                 dataset.components.every((c) => {
-                    if (!c || typeof c !== 'object') return false;
-                    if (c.type === 'text') return typeof c.text === 'string' && c.text.length <= MAX_TEXT_LEN;
-                    if (c.type === 'input') return true;
-                    if (c.type === 'select') {
-                        return (
-                            Array.isArray(c.options) &&
-                            c.options.length > 0 &&
-                            c.options.length <= MAX_ITEMS &&
-                            c.options.every((o) => typeof o === 'string' && o.length <= MAX_TEXT_LEN)
-                        );
+                    if (!isPlainObject(c)) return false;
+                    if (c.type === 'text') {
+                        return typeof c.text === 'string' && c.text.length <= MAX_TEXT_LEN && !c.text.includes('\0');
                     }
+                    if (c.type === 'input') return true;
+                    if (c.type === 'select') return isBoundedStringArray(c.options);
                     return false;
                 })
             );
         }
-        // Also support raw normalized datasets without explicit .kind in direct unit calls
-        if (typeof dataset.is_multiple_choice === 'boolean' && Array.isArray(dataset.options)) {
-            return dataset.options.length > 0 && dataset.options.length <= MAX_ITEMS && dataset.options.every((o) => typeof o === 'string');
-        }
-        if (Array.isArray(dataset.pairs)) {
-            return dataset.pairs.length > 0 && dataset.pairs.length <= MAX_ITEMS && dataset.pairs.every((p) => p && typeof p.first === 'string' && typeof p.second === 'string');
-        }
-        if (Array.isArray(dataset.rows) && Array.isArray(dataset.columns) && typeof dataset.is_checkbox === 'boolean') {
-            return dataset.rows.length > 0 && dataset.columns.length > 0 && dataset.rows.length <= MAX_ITEMS && dataset.columns.length <= MAX_ITEMS;
-        }
-        if (Array.isArray(dataset.components)) {
-            return dataset.components.length > 0 && dataset.components.length <= MAX_ITEMS;
-        }
-        if (Array.isArray(dataset.options)) {
-            return dataset.options.length > 0 && dataset.options.length <= MAX_ITEMS && dataset.options.every((o) => typeof o === 'string');
-        }
-        if (typeof dataset.is_text_disabled === 'boolean' || typeof dataset.is_file_disabled === 'boolean') {
-            return true;
-        }
-        return Object.keys(dataset).length === 0;
+        return false;
     }
 
     function isStepPositivelyGraded(step) {
@@ -424,9 +415,9 @@
                     const lesson = parseSafePosInt(item?.lesson);
                     const position = parseSafePosInt(item?.position);
                     if (!id || !lesson || !position) continue;
-                    // Strict variation: never silently default missing variation to 1!
-                    const variation = parseSafePosInt(item.variation);
-                    const variationsCount = parseSafePosInt(item.variationsCount);
+                    // Strict integer variation: never coerce strings like "1" or substitute 1 (P1-D)
+                    const variation = isStrictPosInt(item.variation) ? item.variation : null;
+                    const variationsCount = isStrictPosInt(item.variationsCount) ? item.variationsCount : null;
                     const worth = typeof item.worth === 'number' && Number.isFinite(item.worth) ? item.worth : null;
                     const cost = typeof item.cost === 'number' && Number.isFinite(item.cost) ? item.cost : null;
                     const isGraded = typeof item.isGraded === 'boolean' ? item.isGraded : null;
@@ -455,15 +446,24 @@
                     const id = parseSafePosInt(item?.id);
                     const step = parseSafePosInt(item?.step);
                     if (!id || !step) continue;
-                    if (!validateProjectedDataset(item.dataset)) continue;
+                    const status = typeof item.status === 'string' ? item.status : '';
                     const existing = attempts.get(id);
+                    // Allow status-only invalidation (e.g. completed) for an existing attempt without requiring dataset (P1-C)
+                    if (item.statusOnly === true && status !== 'active') {
+                        if (existing) {
+                            attempts.set(id, { ...existing, status, seenAt: Date.now() });
+                            changed = true;
+                        }
+                        continue;
+                    }
+                    if (!validateProjectedDataset(item.dataset)) continue;
                     // Freeze original dataset shuffle order once seen for an attempt ID!
                     const frozenDataset = existing ? existing.dataset : cloneDataset(item.dataset);
                     if (frozenDataset === null) continue;
                     attempts.set(id, {
                         id,
                         step,
-                        status: typeof item.status === 'string' ? item.status : (existing?.status || ''),
+                        status: status || (existing?.status || ''),
                         dataset: frozenDataset,
                         seenAt: Date.now(),
                     });
@@ -1025,8 +1025,9 @@
         }
         const updateDate = typeof step.updateDate === 'string' ? step.updateDate.trim() : '';
         if (!updateDate) return { ok: false, reason: 'missing_update_date' };
-        const variation = parseSafePosInt(step.variation);
-        const variationsCount = parseSafePosInt(step.variationsCount);
+        // Strict integer variation — reject strings like "1" (P1-D)
+        const variation = isStrictPosInt(step.variation) ? step.variation : null;
+        const variationsCount = isStrictPosInt(step.variationsCount) ? step.variationsCount : null;
         if (!variation || (variationsCount !== null && variation > variationsCount)) {
             return { ok: false, reason: 'missing_variation' };
         }

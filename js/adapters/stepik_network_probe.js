@@ -57,6 +57,10 @@
         'math',
     ]);
 
+    function isStrictPosInt(value) {
+        return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+    }
+
     function toSafePosInt(value) {
         if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return value;
         if (typeof value === 'string' && /^[1-9][0-9]{0,14}$/.test(value)) {
@@ -76,9 +80,10 @@
     }
 
     function isJsonContentType(contentType) {
+        // Strict base MIME 'application/json' only (no +json suffixes) on both fetch & XHR (P2)
         if (typeof contentType !== 'string') return false;
         const mime = contentType.split(';')[0].trim().toLowerCase();
-        return mime === 'application/json' || mime.endsWith('+json');
+        return mime === 'application/json';
     }
 
     function sanitizeText(value, maxLen = MAX_TEXT_LEN) {
@@ -398,9 +403,9 @@
                 const updateDate = typeof item.update_date === 'string' && item.update_date.length <= 64
                     ? item.update_date.trim()
                     : '';
-                // Strict variation: never silently substitute 1 when missing or invalid
-                const variation = toSafePosInt(item.variation);
-                const variationsCount = toSafePosInt(item.variations_count);
+                // Strict integer variation: never coerce strings like "1" or substitute 1 (P1-D)
+                const variation = isStrictPosInt(item.variation) ? item.variation : null;
+                const variationsCount = isStrictPosInt(item.variations_count) ? item.variations_count : null;
                 const isMultiple = typeof item.block?.options?.is_multiple_choice === 'boolean'
                     ? item.block.options.is_multiple_choice
                     : null;
@@ -446,6 +451,8 @@
             return out.length ? out : null;
         }
         if (resource === 'attempts') {
+            const touchedSteps = new Set();
+            const validDatasets = new Map();
             for (const item of list) {
                 if (!item || typeof item !== 'object') continue;
                 const id = toSafePosInt(item.id);
@@ -454,14 +461,56 @@
                 const status = typeof item.status === 'string' && item.status.length <= 32
                     ? item.status.trim()
                     : '';
+                // Track ALL observed attempt statuses for this step so completed / 2nd active invalidates immediately (P1-C)
+                if (context.stepAttempts) {
+                    let perStep = context.stepAttempts.get(step);
+                    if (!perStep) {
+                        perStep = new Map();
+                        context.stepAttempts.set(step, perStep);
+                    }
+                    perStep.set(id, status);
+                    while (perStep.size > 32) {
+                        perStep.delete(perStep.keys().next().value);
+                    }
+                    touchedSteps.add(step);
+                }
                 const stepInfo = context.eligibleSteps?.get(step) || null;
                 const dataset = projectDataset(item.dataset, stepInfo?.blockName || null);
-                if (dataset === null) continue;
-                out.push({ id, step, status, dataset });
-                if (context.eligibleAttempts && stepInfo && status === 'active') {
-                    context.eligibleAttempts.set(id, { stepId: step, blockName: stepInfo.blockName });
-                    while (context.eligibleAttempts.size > 32) {
-                        context.eligibleAttempts.delete(context.eligibleAttempts.keys().next().value);
+                if (dataset !== null) {
+                    validDatasets.set(id, true);
+                    out.push({ id, step, status, dataset });
+                } else if (status !== 'active') {
+                    // Forward status-only invalidation (e.g. completed) safely with empty dataset marker so ISOLATED tears down too
+                    out.push({ id, step, status, dataset: null, statusOnly: true });
+                }
+            }
+            if (context.stepAttempts && context.eligibleAttempts && context.boundSubmissions) {
+                for (const stepId of touchedSteps) {
+                    const perStep = context.stepAttempts.get(stepId);
+                    const stepInfo = context.eligibleSteps?.get(stepId) || null;
+                    const activeIds = [];
+                    if (perStep) {
+                        for (const [attId, st] of perStep.entries()) {
+                            if (st === 'active') activeIds.push(attId);
+                        }
+                    }
+                    const uniqueActiveId = (activeIds.length === 1 && stepInfo) ? activeIds[0] : null;
+                    // Remove ANY stale/completed/ambiguous eligibleAttempts & boundSubmissions for this step!
+                    for (const [attId, info] of context.eligibleAttempts.entries()) {
+                        if (info.stepId === stepId && attId !== uniqueActiveId) {
+                            context.eligibleAttempts.delete(attId);
+                        }
+                    }
+                    for (const [subId, bInfo] of context.boundSubmissions.entries()) {
+                        if (bInfo.stepId === stepId && bInfo.attemptId !== uniqueActiveId) {
+                            context.boundSubmissions.delete(subId);
+                        }
+                    }
+                    if (uniqueActiveId !== null && (validDatasets.has(uniqueActiveId) || context.eligibleAttempts.has(uniqueActiveId))) {
+                        context.eligibleAttempts.set(uniqueActiveId, { stepId, blockName: stepInfo.blockName });
+                        while (context.eligibleAttempts.size > 32) {
+                            context.eligibleAttempts.delete(context.eligibleAttempts.keys().next().value);
+                        }
                     }
                 }
             }
@@ -495,6 +544,7 @@
             if (context.method === 'POST') {
                 context.boundSubmissions.set(id, {
                     attemptId: attempt,
+                    stepId: attemptInfo.stepId,
                     blockName: attemptInfo.blockName,
                     generation: context.generation,
                 });
@@ -503,7 +553,7 @@
                 }
             } else if (context.method === 'GET') {
                 const bound = context.boundSubmissions.get(id);
-                if (!bound || bound.attemptId !== attempt || bound.generation !== context.generation) {
+                if (!bound || bound.attemptId !== attempt || bound.stepId !== attemptInfo.stepId || bound.generation !== context.generation) {
                     return null;
                 }
             } else {
@@ -613,8 +663,9 @@
         let generation = 0;
         let currentRouteKey = parseLessonRoute(targetWin.location.pathname)?.key || null;
 
-        // Route-scoped MAIN caches for strict submission gating (P0-2)
+        // Route-scoped MAIN caches for strict submission gating (P0-2 & P1-C)
         const eligibleSteps = new Map();
+        const stepAttempts = new Map();
         const eligibleAttempts = new Map();
         const boundSubmissions = new Map();
 
@@ -624,6 +675,7 @@
 
         function clearRouteState() {
             eligibleSteps.clear();
+            stepAttempts.clear();
             eligibleAttempts.clear();
             boundSubmissions.clear();
         }
@@ -698,6 +750,7 @@
                 method: meta.method,
                 generation: captured.generation,
                 eligibleSteps,
+                stepAttempts,
                 eligibleAttempts,
                 boundSubmissions,
             });
@@ -819,37 +872,55 @@
             const NativeXHR = targetWin.XMLHttpRequest;
             const origOpen = NativeXHR.prototype.open;
             const origSend = NativeXHR.prototype.send;
+            const xhrMeta = new WeakMap();
             NativeXHR.prototype.open = function moodushStepikXhrOpen(method, url) {
-                this.__moodushStepikMethod = String(method || 'GET').toUpperCase();
-                this.__moodushStepikUrl = String(url || '');
+                const rawMethod = String(method || 'GET').toUpperCase();
+                const rawUrl = String(url || '');
+                let expectedHref = null;
+                try {
+                    expectedHref = new URL(rawUrl, targetWin.location.href).href;
+                } catch (_) {
+                    expectedHref = null;
+                }
+                xhrMeta.set(this, { method: rawMethod, url: rawUrl, expectedHref });
                 return origOpen.apply(this, arguments);
             };
             NativeXHR.prototype.send = function moodushStepikXhrSend() {
+                const info = xhrMeta.get(this) || { method: 'GET', url: '', expectedHref: null };
                 // Bind consent, generation & route BEFORE calling origSend (P0-1 & P0-2)!
                 syncRouteIfChanged();
                 const enabledAtStart = probeEnabled;
                 const collectAtStart = collectEnabled;
                 const genAtStart = generation;
                 const routeAtStart = parseLessonRoute(targetWin.location.pathname);
-                const reqMeta = enabledAtStart
-                    ? parseAllowlistedApi(this.__moodushStepikUrl, this.__moodushStepikMethod)
+                const reqMeta = enabledAtStart && info.expectedHref
+                    ? parseAllowlistedApi(info.expectedHref, info.method)
                     : null;
                 const shouldObserve = Boolean(
                     enabledAtStart &&
                     reqMeta &&
+                    info.expectedHref &&
                     (reqMeta.resource !== 'submissions' || (collectAtStart && routeAtStart !== null)),
                 );
 
                 if (shouldObserve) {
-                    const captured = { generation: genAtStart, route: routeAtStart };
+                    const captured = { generation: genAtStart, route: routeAtStart, expectedHref: info.expectedHref };
                     this.addEventListener('loadend', function onLoadEnd() {
                         if (!probeEnabled || generation !== captured.generation) return;
                         const status = Number(this.status || 0);
                         if (status < 200 || status >= 300) return;
 
-                        // Reject XHR redirects by verifying responseURL matches requested origin & pathname (P2)
-                        const finalUrl = String(this.responseURL || this.__moodushStepikUrl || '');
-                        const finalMeta = parseAllowlistedApi(finalUrl, this.__moodushStepikMethod);
+                        // Reject ANY XHR redirect (including same-path query redirects!) without logging/parsing query params (P2)
+                        let finalHref = null;
+                        try {
+                            finalHref = this.responseURL ? new URL(String(this.responseURL), targetWin.location.href).href : null;
+                        } catch (_) {
+                            finalHref = null;
+                        }
+                        if (!finalHref || finalHref !== captured.expectedHref) {
+                            return;
+                        }
+                        const finalMeta = parseAllowlistedApi(finalHref, info.method);
                         if (!finalMeta || finalMeta.resource !== reqMeta.resource || finalMeta.pathname !== reqMeta.pathname) {
                             return;
                         }

@@ -102,50 +102,140 @@
         };
     }
 
-    function isElementOverlayOutsideRoot(el, rootEl, win) {
+    function rectsIntersect(a, b) {
+        if (!a || !b) return false;
+        const aRight = a.right !== undefined ? a.right : (a.left + a.width);
+        const aBottom = a.bottom !== undefined ? a.bottom : (a.top + a.height);
+        const bRight = b.right !== undefined ? b.right : (b.left + b.width);
+        const bBottom = b.bottom !== undefined ? b.bottom : (b.top + b.height);
+        return (
+            a.left + 0.5 < bRight &&
+            aRight - 0.5 > b.left &&
+            a.top + 0.5 < bBottom &&
+            aBottom - 0.5 > b.top
+        );
+    }
+
+    function isDialogOrModalNode(el) {
         if (!el || el.nodeType !== 1) return false;
-        if (rootEl && (el === rootEl || rootEl.contains(el))) return false;
+        const tag = String(el.tagName || '').toLowerCase();
+        if (tag === 'dialog' && el.open) return true;
+        const role = String(el.getAttribute?.('role') || '').toLowerCase();
+        if (role === 'dialog' || role === 'alertdialog') return true;
+        if (el.getAttribute?.('aria-modal') === 'true') return true;
+        if (el.classList?.contains('modal') || el.classList?.contains('dialog')) return true;
+        return false;
+    }
+
+    function isVisibleElement(el, win) {
+        if (!el || el.nodeType !== 1 || !el.isConnected) return false;
+        if (el.hidden || el.getAttribute?.('aria-hidden') === 'true') return false;
         if (el.closest?.(OWN_HOST_SELECTOR)) return false;
-        let cur = el;
-        while (cur && cur.nodeType === 1 && cur !== rootEl) {
-            if (cur.getAttribute?.('role') === 'dialog' || cur.getAttribute?.('aria-modal') === 'true') {
-                return true;
-            }
-            if (win && typeof win.getComputedStyle === 'function') {
-                try {
-                    const cs = win.getComputedStyle(cur);
-                    if (cs && (cs.position === 'fixed' || cs.position === 'sticky')) {
-                        if (cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) !== 0) {
-                            return true;
-                        }
+        if (win && typeof win.getComputedStyle === 'function') {
+            try {
+                const cs = win.getComputedStyle(el);
+                if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) {
+                    return false;
+                }
+            } catch (_) {}
+        }
+        return true;
+    }
+
+    function isOverlayElement(el, promptEl, controlsEl, win) {
+        if (!isVisibleElement(el, win)) return false;
+        const tag = String(el.tagName || '').toLowerCase();
+        if (tag === 'html' || tag === 'body') return false;
+        // Ancestors that wrap promptEl or controlsEl are containers, not overlays — UNLESS they themselves are dialogs!
+        const wrapsTarget = Boolean(
+            (promptEl && (el === promptEl || el.contains(promptEl))) ||
+            (controlsEl && (el === controlsEl || el.contains(controlsEl))),
+        );
+        if (isDialogOrModalNode(el)) {
+            return !wrapsTarget;
+        }
+        if (wrapsTarget) return false;
+
+        if (win && typeof win.getComputedStyle === 'function') {
+            try {
+                const cs = win.getComputedStyle(el);
+                if (!cs) return false;
+                const pos = cs.position;
+                // Any visible fixed/sticky element intersecting P ∪ C (even inside rootEl!) is an overlay!
+                if (pos === 'fixed' || pos === 'sticky') return true;
+                // Positioned absolute overlay with explicit positive z-index intersecting P ∪ C
+                if (pos === 'absolute') {
+                    const insideSafeControls = Boolean(
+                        (promptEl && promptEl.contains(el)) ||
+                        (controlsEl && controlsEl.contains(el)),
+                    );
+                    const z = Number(cs.zIndex);
+                    if (!insideSafeControls && Number.isFinite(z) && z > 0) {
+                        return true;
                     }
-                } catch (_) {}
+                }
+            } catch (_) {}
+        }
+        return false;
+    }
+
+    function isHitNodeObscuring(hit, promptEl, controlsEl, win) {
+        if (!hit || hit.nodeType !== 1) return false;
+        if (hit.closest?.(OWN_HOST_SELECTOR)) return false;
+        let cur = hit;
+        while (cur && cur.nodeType === 1) {
+            if (isOverlayElement(cur, promptEl, controlsEl, win)) {
+                return true;
             }
             cur = cur.parentElement;
         }
         return false;
     }
 
-    function isRectObscuredByOverlay(doc, win, rect, rootEl) {
-        if (!doc || typeof doc.elementFromPoint !== 'function' || !rect) return false;
-        const insetX = Math.min(8, Math.max(1, rect.width / 4));
-        const insetY = Math.min(8, Math.max(1, rect.height / 4));
-        const points = [
-            [rect.left + rect.width / 2, rect.top + rect.height / 2],
-            [rect.left + insetX, rect.top + insetY],
-            [rect.right - insetX, rect.top + insetY],
-            [rect.left + insetX, rect.bottom - insetY],
-            [rect.right - insetX, rect.bottom - insetY],
-        ];
-        for (const [x, y] of points) {
-            let hit = null;
-            try {
-                hit = doc.elementFromPoint(x, y);
-            } catch (_) {
-                continue;
+    /**
+     * Full geometric + dense-grid overlay check across the entire target rect (P ∪ C) (P1-E).
+     * Never blindly excludes descendants of rootEl: catches off-center fixed dialogs AND dialogs inside rootEl!
+     */
+    function isRectObscuredByOverlay(doc, win, rect, promptOrRootEl, controlsEl = null) {
+        if (!doc || !rect || rect.width <= 0 || rect.height <= 0) return false;
+        const promptEl = controlsEl ? promptOrRootEl : null;
+
+        // Layer 1: Geometric bounding-box intersection scan across ALL visible overlay/dialog elements
+        if (typeof doc.querySelectorAll === 'function') {
+            const allEls = doc.querySelectorAll('*');
+            for (const el of allEls) {
+                if (!isOverlayElement(el, promptEl, controlsEl, win)) continue;
+                if (typeof el.getBoundingClientRect !== 'function') continue;
+                const r = el.getBoundingClientRect();
+                if (!r || r.width < 1 || r.height < 1) continue;
+                if (rectsIntersect(rect, r)) {
+                    return true;
+                }
             }
-            if (hit && isElementOverlayOutsideRoot(hit, rootEl, win)) {
-                return true;
+        }
+
+        // Layer 2: Dense 5x5 elementFromPoint grid across the entire target rect
+        if (typeof doc.elementFromPoint === 'function') {
+            const cols = 5;
+            const rows = 5;
+            const padX = Math.min(6, rect.width / 10);
+            const padY = Math.min(6, rect.height / 10);
+            const innerW = Math.max(0, rect.width - padX * 2);
+            const innerH = Math.max(0, rect.height - padY * 2);
+            for (let r = 0; r < rows; r += 1) {
+                const y = rect.top + padY + (rows > 1 ? (innerH * r) / (rows - 1) : innerH / 2);
+                for (let c = 0; c < cols; c += 1) {
+                    const x = rect.left + padX + (cols > 1 ? (innerW * c) / (cols - 1) : innerW / 2);
+                    let hit = null;
+                    try {
+                        hit = doc.elementFromPoint(x, y);
+                    } catch (_) {
+                        continue;
+                    }
+                    if (hit && isHitNodeObscuring(hit, promptEl, controlsEl, win)) {
+                        return true;
+                    }
+                }
             }
         }
         return false;
@@ -237,7 +327,7 @@
         let initialized = false;
         let opts = readStepikOptions({}, facade);
         let deniedRevision = -1;
-        let generation = 0;
+        let consentGeneration = 0;
         let activeRun = null;
         const staleRouteRoots = new WeakMap(); // rootEl -> routePath that owned it before navigation
         let evalTimer = null;
@@ -252,7 +342,7 @@
                     enabled: !disposed && opts.observeAllowed,
                     collectEnabled: !disposed && opts.collectAllowed,
                     routeWatchEnabled: !disposed && (opts.observeAllowed || opts.screenshotAllowed),
-                    generation,
+                    generation: consentGeneration,
                 }, STEPIK_ORIGIN);
             } catch (_) {}
         }
@@ -263,8 +353,21 @@
             } catch (_) {}
         }
 
-        function teardownActiveRun(markStaleForRouteChange = false, resetAllJoinerState = false) {
-            generation += 1;
+        /**
+         * Tear down the currently mounted run.
+         * Only bump `consentGeneration` (and notify MAIN to clear its caches) on real consent,
+         * account, route, or pagehide changes — NEVER when mounting the first UI run on the
+         * same route & consent (P1-A)!
+         */
+        function teardownActiveRun(options = {}) {
+            const {
+                bumpConsentGeneration = false,
+                markStaleForRouteChange = false,
+                resetAllJoinerState = false,
+            } = options;
+            if (bumpConsentGeneration) {
+                consentGeneration += 1;
+            }
             const run = activeRun;
             activeRun = null;
             if (resetAllJoinerState) {
@@ -285,7 +388,9 @@
                     doc.removeEventListener('keydown', run.keydownHandler, true);
                 }
             }
-            sendProbeControl();
+            if (bumpConsentGeneration) {
+                sendProbeControl();
+            }
         }
 
         function ensureMutationObserver() {
@@ -344,7 +449,14 @@
             const limit = parser.MAX_INGEST_ITEMS?.[resource];
             if (!limit || items.length > limit) return false;
             if (resource === 'attempts') {
-                return items.every((it) => it && typeof it === 'object' && parser.validateProjectedDataset(it.dataset));
+                return items.every((it) =>
+                    it &&
+                    typeof it === 'object' &&
+                    (
+                        (it.statusOnly === true && it.status !== 'active' && it.dataset === null) ||
+                        parser.validateProjectedDataset(it.dataset)
+                    ),
+                );
             }
             return true;
         }
@@ -366,7 +478,7 @@
                 if (isRateLimitedMainMessage()) return;
                 const nextRoute = parser.parseRoute(win.location.href);
                 if (!nextRoute || (activeRun && activeRun.url !== win.location.href)) {
-                    teardownActiveRun(true, false);
+                    teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: true, resetAllJoinerState: false });
                 }
                 scheduleEvaluate(60);
                 return;
@@ -377,7 +489,7 @@
             if (data.type !== API_EVENT) return;
 
             // Strict generation match closes consent-transition race (P0-1)!
-            if (data.generation !== generation) return;
+            if (data.generation !== consentGeneration) return;
 
             const resource = data.resource;
             const method = data.method;
@@ -398,6 +510,11 @@
 
         async function reverifyLiveRunDom(run) {
             if (!run || !run.built?.ok) return null;
+            // Re-verify unique active attempt still matches this run before ANY write or apply (P1-C)!
+            const liveAttempt = parser.resolveActiveAttempt(run.step.id, store);
+            if (!liveAttempt || liveAttempt.id !== run.attemptId) {
+                return null;
+            }
             const freshRoots = parser.findStepRoots(doc);
             if (!freshRoots) return null;
             if (parser.hasExcludedDomMarkers(freshRoots.rootEl, freshRoots.controlsEl)) return null;
@@ -430,7 +547,7 @@
                     !opts.collectAllowed ||
                     run !== activeRun ||
                     run.controller.signal.aborted ||
-                    generation !== capturedGen ||
+                    consentGeneration !== capturedGen ||
                     win.location.href !== run.url
                 ) {
                     return;
@@ -445,7 +562,7 @@
                     disposed ||
                     run !== activeRun ||
                     run.controller.signal.aborted ||
-                    generation !== capturedGen
+                    consentGeneration !== capturedGen
                 ) {
                     return;
                 }
@@ -473,14 +590,14 @@
             if (disposed || !opts.collectAllowed) return;
             const run = activeRun;
             if (!run || !run.built?.ok || !run.scope || !run.client) return;
-            if (eventGen !== generation || run.generation !== generation) return;
+            if (eventGen !== consentGeneration || run.generation !== consentGeneration) return;
             if (win.location.href !== run.url || run.controller.signal.aborted) {
-                teardownActiveRun(true, false);
+                teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: true, resetAllJoinerState: false });
                 return;
             }
-            // Re-resolve live DOM roots & identity before accepting submission (P1-3)
+            // Re-resolve live DOM roots, unique active attempt & identity before accepting submission (P1-C & P1-3)
             const freshRoots = await reverifyLiveRunDom(run);
-            if (!freshRoots || run !== activeRun || run.controller.signal.aborted || generation !== eventGen) {
+            if (!freshRoots || run !== activeRun || run.controller.signal.aborted || consentGeneration !== eventGen) {
                 return;
             }
             run.roots = freshRoots;
@@ -491,11 +608,11 @@
                 activeRun: run,
                 deferSettle: true,
             });
-            if (!emitted.length || run !== activeRun || run.controller.signal.aborted || generation !== eventGen) {
+            if (!emitted.length || run !== activeRun || run.controller.signal.aborted || consentGeneration !== eventGen) {
                 return;
             }
             if (win.location.href !== run.url) {
-                teardownActiveRun(true, false);
+                teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: true, resetAllJoinerState: false });
                 return;
             }
             for (const entry of emitted) {
@@ -533,7 +650,7 @@
                             win.location.href !== run.url ||
                             !parser.parseRoute(win.location.href)
                         ) {
-                            teardownActiveRun(true, false);
+                            teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: true, resetAllJoinerState: false });
                             return {
                                 ok: false,
                                 reason: 'url_changed',
@@ -600,7 +717,7 @@
                                 run.controller.signal.aborted ||
                                 win.location.href !== run.url
                             ) {
-                                teardownActiveRun(true, false);
+                                teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: true, resetAllJoinerState: false });
                                 return { ok: false, reason: 'url_changed', message: 'Адрес страницы изменился' };
                             }
                             union = computeUnionRect(
@@ -631,8 +748,8 @@
                                 message: 'Вопрос обрезан краем экрана и не может быть снят целиком',
                             };
                         }
-                        // Overlay / modal obstruction check
-                        if (isRectObscuredByOverlay(doc, win, union, freshRoots.rootEl)) {
+                        // Full geometric + dense-grid overlay / modal obstruction check (P1-E)
+                        if (isRectObscuredByOverlay(doc, win, union, freshRoots.promptEl, freshRoots.controlsEl)) {
                             return {
                                 ok: false,
                                 reason: 'overlay_obscured',
@@ -679,7 +796,7 @@
                             win.location.href !== run.url ||
                             !parser.parseRoute(win.location.href)
                         ) {
-                            teardownActiveRun(true, false);
+                            teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: true, resetAllJoinerState: false });
                             return { ok: false, reason: 'unsupported_url', message: 'Скриншот доступен только на странице теста' };
                         }
                         if (qEvent?.isTrusted !== true) {
@@ -708,7 +825,7 @@
                             res?.reason === 'unsupported_url' ||
                             win.location.href !== run.url
                         ) {
-                            teardownActiveRun(true, false);
+                            teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: true, resetAllJoinerState: false });
                         }
                         return res;
                     },
@@ -862,10 +979,17 @@
 
         function maybeMountScreenshotOnlyFallback(url, route, roots) {
             if (!opts.screenshotAllowed || !hasClearlyEligibleDomWidget(roots.controlsEl)) {
+                // When screenshot is disabled and the run lost eligibility/unique active attempt, tear down completely (P1-C)!
+                if (activeRun) {
+                    teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: true });
+                }
                 return;
             }
             const staleOwnerPath = staleRouteRoots.get(roots.rootEl);
             if (staleOwnerPath && staleOwnerPath !== route.canonicalPath) {
+                if (activeRun) {
+                    teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: true });
+                }
                 return;
             }
             if (activeRun && activeRun.url === url && activeRun.screenshotOnly === true) {
@@ -873,10 +997,10 @@
                 return;
             }
             const promptRes = parser.extractPromptSegments(roots.promptEl);
-            teardownActiveRun(false, false);
+            teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: true });
             const controller = new AbortController();
             const run = {
-                generation,
+                generation: consentGeneration,
                 url,
                 route,
                 scope: null,
@@ -901,7 +1025,7 @@
 
         async function evaluateCurrentPage() {
             if (disposed || (!opts.observeAllowed && !opts.screenshotAllowed)) {
-                if (activeRun) teardownActiveRun(false, false);
+                if (activeRun) teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: false });
                 return;
             }
             if (!doc.documentElement || !doc.body) return;
@@ -910,17 +1034,17 @@
             const url = win.location.href;
             const route = parser.parseRoute(url);
             if (!route) {
-                if (activeRun) teardownActiveRun(true, false);
+                if (activeRun) teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: true, resetAllJoinerState: false });
                 return;
             }
 
             const roots = parser.findStepRoots(doc);
             if (!roots) {
-                if (activeRun) teardownActiveRun(false, false);
+                if (activeRun) teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: false });
                 return;
             }
             if (parser.hasExcludedDomMarkers(roots.rootEl, roots.controlsEl)) {
-                if (activeRun) teardownActiveRun(false, false);
+                if (activeRun) teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: true });
                 return;
             }
 
@@ -933,7 +1057,7 @@
             const scopeRes = parser.resolveScope(route, store);
             if (!scopeRes.ready) {
                 if (scopeRes.suspended || scopeRes.excluded) {
-                    if (activeRun) teardownActiveRun(false, false);
+                    if (activeRun) teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: true });
                     return;
                 }
                 maybeMountScreenshotOnlyFallback(url, route, roots);
@@ -943,7 +1067,7 @@
             const stepRes = parser.resolveCurrentStep(route, store);
             if (!stepRes.ready) {
                 if (stepRes.suspended) {
-                    if (activeRun) teardownActiveRun(false, false);
+                    if (activeRun) teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: true });
                     return;
                 }
                 maybeMountScreenshotOnlyFallback(url, route, roots);
@@ -951,7 +1075,7 @@
             }
             const step = stepRes.step;
             if (!parser.SUPPORTED_BLOCKS.has(step.blockName) || !parser.isStepPositivelyGraded(step)) {
-                if (activeRun) teardownActiveRun(false, false);
+                if (activeRun) teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: true });
                 return;
             }
 
@@ -968,13 +1092,13 @@
                 roots.attemptEl,
             );
             if (!domCheck.ok) {
-                if (activeRun) teardownActiveRun(false, false);
+                if (activeRun) teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: true });
                 return;
             }
 
             const promptRes = parser.extractPromptSegments(roots.promptEl);
             if (!promptRes.ok) {
-                if (activeRun) teardownActiveRun(false, false);
+                if (activeRun) teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: true });
                 return;
             }
 
@@ -985,7 +1109,7 @@
             });
             if (disposed || win.location.href !== url) return;
             if (!built.ok) {
-                if (activeRun) teardownActiveRun(false, false);
+                if (activeRun) teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: true });
                 return;
             }
 
@@ -1001,12 +1125,12 @@
                 return;
             }
 
-            // Start fresh run
-            teardownActiveRun(false, false);
+            // Start fresh run on the SAME route & consent: DO NOT bump consentGeneration (P1-A)!
+            teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: false });
             const controller = new AbortController();
             const signal = controller.signal;
             const run = {
-                generation,
+                generation: consentGeneration,
                 url,
                 route,
                 scope: scopeRes.scope,
@@ -1113,14 +1237,14 @@
             // On disabled profile: stay strictly dormant and NEVER touch shared v3 cache (P1-1)!
             if (!next.observeAllowed && !next.screenshotAllowed) {
                 stopMutationObserver();
-                teardownActiveRun(false, true);
+                teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: false, resetAllJoinerState: true });
                 store.clear();
                 return;
             }
 
             if (accountChanged) {
                 // Clear account-specific cached metadata, pending/settled joins, and UI; do NOT re-query stale data!
-                teardownActiveRun(false, true);
+                teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: false, resetAllJoinerState: true });
                 store.clear();
                 ensureMutationObserver();
                 scheduleEvaluate(30);
@@ -1129,7 +1253,7 @@
 
             if (consentChanged) {
                 // Any consent or collectEnabled transition bumps generation, aborts pending work, and wipes joiner state (P0-1)!
-                teardownActiveRun(false, true);
+                teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: false, resetAllJoinerState: true });
                 if (!next.observeAllowed) {
                     store.clear();
                 }
@@ -1142,7 +1266,7 @@
             ensureMutationObserver();
 
             if (uiChanged && activeRun) {
-                teardownActiveRun(false, false);
+                teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: false });
                 scheduleEvaluate(30);
                 return;
             }
@@ -1194,7 +1318,7 @@
         function onPopState() {
             if (!opts.observeAllowed && !opts.screenshotAllowed) return;
             if (activeRun && win.location.href !== activeRun.url) {
-                teardownActiveRun(true, false);
+                teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: true, resetAllJoinerState: false });
             }
             scheduleEvaluate(50);
         }
@@ -1207,7 +1331,7 @@
         }
 
         function onPageHide() {
-            teardownActiveRun(true, true);
+            teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: true, resetAllJoinerState: true });
         }
 
         function onDomReady() {
@@ -1223,7 +1347,7 @@
             clearTimeout(evalTimer);
             evalTimer = null;
             stopMutationObserver();
-            teardownActiveRun(false, true);
+            teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: false, resetAllJoinerState: true });
             store.clear();
             win.removeEventListener('message', onWindowMessage);
             win.removeEventListener('popstate', onPopState);
@@ -1256,7 +1380,7 @@
             dispose,
             getActiveRun: () => activeRun,
             getStore: () => store,
-            getGeneration: () => generation,
+            getGeneration: () => consentGeneration,
             evaluateNow: () => evaluateCurrentPage(),
         };
     }
