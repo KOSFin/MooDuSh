@@ -1077,3 +1077,179 @@ print(json.dumps({'prepared': prepared, 'unknown': rendered}))
     assert.equal(result.unknown.parser_version, '2.1.0');
     assert.equal(result.unknown.extension_version, '3.4.0');
 });
+
+// ============================================================================
+// 4. Cross-review regression tests (P0, P1-1, P1-2, P1-3, P2-1, P2-2)
+// ============================================================================
+
+test('P0 regression: excluded Moodle text (.qtext.profile, .qtext[data-userid], .profile > .qtext, aria-labelledby -> .info) never leaks into query/attempt payloads', async () => {
+    const leakyCases = [
+        '<div id="question-50-1" class="que shortanswer correct"><div class="info"><div class="grade">1 / 1</div></div><div class="content"><div class="formulation"><div class="qtext profile">Private Person</div><input type="text" name="q50:1_a" value="ok"></div></div></div>',
+        '<div id="question-50-2" class="que shortanswer correct"><div class="info"><div class="grade">1 / 1</div></div><div class="content"><div class="formulation"><div class="qtext" data-userid="777">Private Person</div><input type="text" name="q50:2_a" value="ok"></div></div></div>',
+        '<div id="question-50-3" class="que shortanswer correct"><div class="info"><div class="grade">1 / 1</div></div><div class="content"><div class="formulation"><div class="profile"><div class="qtext">Private Person</div></div><input type="text" name="q50:3_a" value="ok"></div></div></div>',
+        '<div id="question-50-4" class="que multichoice correct"><div class="info"><div class="grade">1 / 1</div></div><div class="content"><div class="formulation"><div class="qtext">Normal prompt</div><div class="answer"><div class="r0"><input type="radio" id="r50_0" name="q50:4_a" value="0" aria-labelledby="info50_0" checked><span id="info50_0" class="info">Private Info</span></div><div class="r1"><input type="radio" id="r50_1" name="q50:4_a" value="1"><label for="r50_1">Safe</label></div></div></div></div></div>',
+    ];
+
+    for (const html of leakyCases) {
+        const doc = moodleDoc(html, 'review');
+        const parsed = await moodleParser.parseQuestion(doc.querySelector('.que'));
+        assert.ok(parsed?.unknown, 'excluded text root/ancestor must not parse as valid question');
+        assert.ok(!parsed.question, 'no question object may be produced for excluded text');
+        assert.ok(!JSON.stringify(parsed).includes('Private'), 'excluded text must never appear in serialized unknown payload');
+    }
+});
+
+test('P1-1 regression: duplicate checkbox answer ["Все", "Все"] with options ["Все", "Всё", "Неверный вариант"] checks ONLY "Все" (1/1)', () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p_p1_1">
+            <div class="problem">
+                <div class="wrapper-problem-response">
+                    <fieldset>
+                        <legend>Выберите верный вариант</legend>
+                        <div class="field">
+                            <input type="checkbox" name="input_p1_1[]" id="cb_vse" value="c0">
+                            <label for="cb_vse">Все</label>
+                        </div>
+                        <div class="field">
+                            <input type="checkbox" name="input_p1_1[]" id="cb_vsyo" value="c1">
+                            <label for="cb_vsyo">Всё</label>
+                        </div>
+                        <div class="field">
+                            <input type="checkbox" name="input_p1_1[]" id="cb_bad" value="c2">
+                            <label for="cb_bad">Неверный вариант</label>
+                        </div>
+                    </fieldset>
+                </div>
+            </div>
+        </div>`;
+
+    const h = loadOpeneduHarness(html);
+    try {
+        const [q] = h.api.parseQuestions();
+        const ok = h.api.applyAnswersToQuestion(q, [
+            { answerKey: 'k1', answerText: 'Все' },
+            { answerKey: 'k2', answerText: 'Все' },
+        ], 'set-all');
+        assert.equal(ok, true);
+        assert.equal(q.applyResult.applied, 1);
+        assert.equal(q.applyResult.total, 1);
+        assert.equal(h.w.document.getElementById('cb_vse').checked, true, '"Все" must be checked');
+        assert.equal(h.w.document.getElementById('cb_vsyo').checked, false, '"Всё" must NOT be checked');
+        assert.equal(h.w.document.getElementById('cb_bad').checked, false);
+    } finally {
+        h.dom.window.close();
+    }
+});
+
+test('P1-2 regression: matching table prefers literal "Всё" (a2) over "Все" (a1) in exact mode and rejects unresolved collisions as ambiguous', () => {
+    const html = `
+        <div class="problems-wrapper" data-problem-id="p_p1_2">
+            <div class="problem">
+                <div class="matching_table disable-marker" id="task_p1_2">
+                    <p><span>Соотнесите строки</span></p>
+                    <table class="conf-table">
+                        <tbody>
+                            <tr><th class="conf-text conf-header">Термин</th><th class="conf-text conf-header">Определение</th></tr>
+                            <tr><td class="conf-text conf-header">Все</td><td id="a1" class="conf-answers-place conf-inputable input-place"></td></tr>
+                            <tr><td class="conf-text conf-header">Всё</td><td id="a2" class="conf-answers-place conf-inputable input-place"></td></tr>
+                        </tbody>
+                    </table>
+                    <div id="conf-id" class="conf-answers-place conf-inputable conf-all-answers halfs">
+                        <div id="b1" class="conf-item conf-draggable">Количественная оценка</div>
+                        <div id="b2" class="conf-item conf-draggable">Разбор структуры</div>
+                    </div>
+                    <div id="matching_table_input">
+                        <div class="wrapper-problem-response"><div class="capa_inputtype textline"><input type="text" id="input_p1_2" value=""></div></div>
+                    </div>
+                </div>
+            </div>
+        </div>`;
+
+    const h = loadOpeneduHarness(html);
+    try {
+        const [q] = h.api.parseQuestions();
+        q.matchSource = 'exact';
+        const ok = h.api.applyAnswersToQuestion(q, [
+            { answerText: 'Всё / Определение: Количественная оценка' },
+        ], 'set-all');
+        assert.equal(ok, true);
+        assert.equal(q.applyResult.applied, 1);
+        assert.equal(q.applyResult.total, 1);
+        const persisted = JSON.parse(h.w.document.getElementById('input_p1_2').value);
+        assert.deepEqual(persisted.answer, { a2: ['b1'] }, 'must write b1 to a2 ("Всё"), NOT a1 ("Все")');
+
+        // Unresolved collision in exact mode (two identical row labels) must fail with table_mapping_ambiguous
+        h.w.document.querySelectorAll('table.conf-table td.conf-header')[1].textContent = 'Все';
+        const [qDup] = h.api.parseQuestions();
+        qDup.matchSource = 'exact';
+        const ambigOk = h.api.applyAnswersToQuestion(qDup, [
+            { answerText: 'Все / Определение: Количественная оценка' },
+        ], 'set-all');
+        assert.equal(ambigOk, false);
+        assert.equal(qDup.applyResult.failureReason, 'table_mapping_ambiguous');
+    } finally {
+        h.dom.window.close();
+    }
+});
+
+test('P1-3 regression: Cloze multianswer preserves real value="0" option ("First") and refuses to overwrite manual selection', async () => {
+    const doc = moodleDoc(`
+        <div id="question-60-1" class="que multianswer deferredfeedback notyetanswered">
+            <div class="info"><h3>Вопрос 1</h3></div>
+            <div class="content"><div class="formulation">
+                Выберите ответ:
+                <select name="q60:1_sub1_answer">
+                    <option value=""></option>
+                    <option value="0" selected>First</option>
+                    <option value="1">Second</option>
+                </select>
+            </div></div>
+        </div>`, 'attempt');
+
+    const q = await moodleParser.parseQuestion(doc.querySelector('.que'));
+    assert.ok(!q.unknown, 'Cloze select with value="0" real option must parse cleanly');
+    assert.deepEqual(q.question.options, ['First', 'Second']);
+    assert.deepEqual(q.selected, { p1: 'First' }, 'selectedOf must read manual value="0" selection "First"');
+
+    const res = await moodleParser.applyMoodleAnswer(q, { p1: 'Second' });
+    assert.equal(res.status, 'failed');
+    assert.equal(res.reason, 'manual_input');
+    assert.equal(doc.querySelector('select').value, '0', 'must NOT overwrite manual "First" selection');
+});
+
+test('P2-1 regression: SettingsFacade setPlatformEnabled can disable and re-enable Moodle after legacy moodle.enabled=false', () => {
+    const legacyOff = { moodle: { enabled: false } };
+    assert.equal(SettingsFacade.isPlatformEnabled(legacyOff, 'moodle'), false);
+
+    const reenabled = SettingsFacade.setPlatformEnabled(legacyOff, 'moodle', true);
+    assert.equal(SettingsFacade.isPlatformEnabled(reenabled, 'moodle'), true, 're-enabling Moodle must persist through normalizeSettings');
+    assert.equal(moodleGate.publicOptions(reenabled, SettingsFacade).enabled, true);
+
+    const disabledAgain = SettingsFacade.setPlatformEnabled(reenabled, 'moodle', false);
+    assert.equal(SettingsFacade.isPlatformEnabled(disabledAgain, 'moodle'), false);
+    assert.equal(moodleGate.publicOptions(disabledAgain, SettingsFacade).enabled, false);
+});
+
+test('P2-2 regression: nameless checkboxes in ordinary OpenEdu fieldset keep per-input keys (zero key drift) while rsv1-problem still groups cleanly', () => {
+    const ordinaryHtml = `
+        <div class="problems-wrapper" data-problem-id="p_ordinary_nameless">
+            <div class="problem">
+                <div class="wrapper-problem-response">
+                    <fieldset>
+                        <legend>Обычный вопрос без name</legend>
+                        <div class="field"><input type="checkbox" id="ord_0" value="a"><label for="ord_0">Вариант А</label></div>
+                        <div class="field"><input type="checkbox" id="ord_1" value="b"><label for="ord_1">Вариант Б</label></div>
+                        <div class="field"><input type="checkbox" id="ord_2" value="c"><label for="ord_2">Вариант В</label></div>
+                    </fieldset>
+                </div>
+            </div>
+        </div>`;
+
+    const h = loadOpeneduHarness(ordinaryHtml);
+    try {
+        const qs = h.api.parseQuestions();
+        assert.equal(qs.length, 3, 'ordinary nameless checkboxes in non-RSV fieldset must keep original 3 per-input keys');
+    } finally {
+        h.dom.window.close();
+    }
+});

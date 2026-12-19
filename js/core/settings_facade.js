@@ -475,8 +475,9 @@
             // P1-5: autoSolving is strictly per-tab runtime state, never persisted as active across tabs/reloads.
             next.moodle.autoSolving = false;
             next.moodle.hideWidgetByDefault = Boolean(moodle.hideWidgetByDefault);
+            // Migrate legacy moodle.enabled=false once into canonical platforms.moodle.enabled
+            // without leaving stale moodle.enabled=false that would block future re-enable.
             if (moodle.enabled === false) {
-                next.moodle.enabled = false;
                 next.platforms.moodle.enabled = false;
             }
         }
@@ -1240,6 +1241,9 @@
         const normalized = normalizeSettings(settings);
         const key = platform === 'moodle' ? 'moodle' : 'openedu';
         normalized.platforms[key].enabled = Boolean(enabled);
+        if (key === 'moodle' && normalized.moodle && Object.prototype.hasOwnProperty.call(normalized.moodle, 'enabled')) {
+            delete normalized.moodle.enabled;
+        }
         return normalized;
     }
 

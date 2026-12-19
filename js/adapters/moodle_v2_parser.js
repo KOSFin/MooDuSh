@@ -253,7 +253,29 @@
         if (PII_SECRET_RE.test(text)) return role === 'option' ? 'parse_pii_option' : 'parse_pii_stem';
         return 'parse_failed';
     }
-    function readText(node, clozeFields = null, role = 'stem') {
+    const EXCLUDED_TEXT_ANCESTOR_SELECTOR =
+        own +
+        ',.info,.profile,.answernumber,.accesshide,.sr-only,.visually-hidden,.feedback,.feedbackspan,.icon,.specificfeedback,.userpicture,.fullname,.usertext,.userinitials,.username,[data-userid],a[href*="/user/"],.qtype_multichoice_clearchoice,.MathJax_Preview,.MJX_Assistive_MathML,style,textarea,button,[hidden]';
+    function isExcludedTextRoot(node, boundary) {
+        if (!node || node.nodeType !== 1) return true;
+        const allowSelfAriaHidden = Boolean(node.matches?.('.draghome'));
+        if (node.matches?.(EXCLUDED_TEXT_ANCESTOR_SELECTOR)) return true;
+        if (!allowSelfAriaHidden && node.matches?.('[aria-hidden=true]')) return true;
+        if (!boundary || node === boundary) return false;
+        let cur = node.parentElement;
+        while (cur && cur !== boundary) {
+            if (cur.matches?.(EXCLUDED_TEXT_ANCESTOR_SELECTOR) || cur.matches?.('[aria-hidden=true]')) {
+                return true;
+            }
+            cur = cur.parentElement;
+        }
+        return false;
+    }
+    function readText(node, clozeFields = null, role = 'stem', boundary = null) {
+        if (isExcludedTextRoot(node, boundary)) {
+            failParse(role === 'option' ? 'parse_no_options' : 'parse_no_stem');
+        }
+        const allowSelfAriaHidden = Boolean(node.matches?.('.draghome'));
         // Inline Cloze can contain the entire choice group inside the stem.
         // Its labels already belong to the sorted option schema, not the prompt.
         const groupByNode = new Map(),
@@ -279,11 +301,8 @@
             if (n.nodeType === 3) return n.data;
             if (
                 n.nodeType !== 1 ||
-                (n !== node &&
-                    n.matches(
-                        own +
-                            ',.info,.profile,.answernumber,.accesshide,.sr-only,.visually-hidden,.feedback,.feedbackspan,.icon,.specificfeedback,.userpicture,.fullname,.usertext,.userinitials,.username,[data-userid],a[href*="/user/"],.qtype_multichoice_clearchoice,.MathJax_Preview,.MJX_Assistive_MathML,style,textarea,button,[hidden],.sortablelist',
-                    ))
+                n.matches(EXCLUDED_TEXT_ANCESTOR_SELECTOR) ||
+                (n !== node && n.matches('.sortablelist'))
             )
                 return '';
             const group = groupByNode.get(n);
@@ -351,7 +370,8 @@
                 atoms.push(normalize(tex.textContent.trim()));
                 return ' \u0001' + (atoms.length - 1) + '\u0002 ';
             }
-            if (n.matches('script,input') || (n !== node && n.matches('[aria-hidden=true]'))) return '';
+            if (n.matches('script,input') || (n.matches('[aria-hidden=true]') && !(allowSelfAriaHidden && n === node)))
+                return '';
             const text = Array.from(n.childNodes, walk).join('');
             if (n.matches('sup,sub')) return (n.matches('sup') ? '^' : '_') + '{' + text + '}';
             return n.matches('p,br,div,li,tr') ? ' ' + text + ' ' : text;
@@ -368,10 +388,10 @@
             )
         );
     }
-    function tryReadLabelText(node) {
+    function tryReadLabelText(node, boundary) {
         if (!node) return '';
         try {
-            const text = readText(node, null, 'option').replace(/^□\s*/, '').replace(/\s*□$/, '').trim();
+            const text = readText(node, null, 'option', boundary).replace(/^□\s*/, '').replace(/\s*□$/, '').trim();
             return valid(text) ? text : '';
         } catch (err) {
             if (isHardMediaOrPiiError(err)) throw err;
@@ -379,16 +399,15 @@
         }
     }
     function labelOf(el, box) {
-        const hiddenSel = '.accesshide,.sr-only,.visually-hidden';
         const ids = (el.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean);
         if (ids.length) {
             const ariaNodes = ids
                 .map((k) => el.ownerDocument.getElementById(k))
-                .filter((n) => n && box.contains(n) && !n.matches(hiddenSel + ',.answernumber'));
+                .filter((n) => n && box.contains(n) && !isExcludedTextRoot(n, box));
             const parts = [];
             for (const node of ariaNodes) {
                 if (ariaNodes.some((other) => other !== node && other.contains(node))) continue;
-                const text = tryReadLabelText(node);
+                const text = tryReadLabelText(node, box);
                 if (text && !parts.includes(text)) parts.push(text);
             }
             if (parts.length) return clean(parts.join(' '));
@@ -396,7 +415,7 @@
 
         const candidates = [];
         const addCandidate = (n) => {
-            if (n && box.contains(n) && !n.matches(hiddenSel) && !candidates.includes(n)) {
+            if (n && box.contains(n) && !isExcludedTextRoot(n, box) && !candidates.includes(n)) {
                 candidates.push(n);
             }
         };
@@ -431,7 +450,7 @@
         }
 
         for (const cand of candidates) {
-            const text = tryReadLabelText(cand);
+            const text = tryReadLabelText(cand, box);
             if (text) return text;
         }
         failParse('parse_no_options');
@@ -454,13 +473,14 @@
                 if (
                     !o.value ||
                     o.disabled ||
+                    o.hidden ||
                     ((o.value === '0' || o.value === '-1') &&
-                        (['match', 'randomsamatch', 'gapselect', 'multianswer'].includes(type) ||
+                        (['match', 'randomsamatch', 'gapselect'].includes(type) ||
                             !rawText ||
                             /^(?:choose|выбер|выбор|…+|\.{2,}|[-—–]{2,})/i.test(rawText)))
                 )
                     continue;
-                entries.push([readText(o, null, 'option'), o]);
+                entries.push([readText(o, null, 'option', box), o]);
             }
         } else if (['radio', 'checkbox'].includes(kind)) {
             for (const input of elements) {
@@ -560,7 +580,7 @@
                     Array.from(tr.cells || []).find((td) => !td.contains(sel));
                 if (!cell) continue;
                 const f = field([sel], box, type);
-                f.context = readText(cell, null, 'stem');
+                f.context = readText(cell, null, 'stem', box);
                 fields.push(f);
             }
             fields.sort((a, b) => compare(a.context, b.context));
@@ -574,7 +594,7 @@
                     if (group && !home.classList.contains(group)) continue;
                     const id = home.className.match(/\bchoice(\d+)\b/)?.[1];
                     ensure(id, 'parse_no_slot');
-                    const word = readText(home, null, 'option');
+                    const word = readText(home, null, 'option', box);
                     ensure(!options.has(id) || options.get(id) === word, 'parse_dup_options');
                     options.set(id, word);
                 }
@@ -584,8 +604,8 @@
             }
         } else if (type === 'ordering') {
             const el = box.querySelector('.sortablelist');
-            ensure(el, 'parse_no_controls');
-            const entries = all(el, ':scope > li').map((li) => [readText(li, null, 'option'), li]);
+            ensure(el && !hasExcludedAncestorInsideBox(el, box, EXCLUDED_TEXT_ANCESTOR_SELECTOR), 'parse_no_controls');
+            const entries = all(el, ':scope > li').map((li) => [readText(li, null, 'option', box), li]);
             ensure(entries.length > 1, 'parse_no_options');
             ensure(new Map(entries).size === entries.length, 'parse_dup_options');
             fields.push({ kind: 'order', el, elements: [el], options: new Map(entries) });
@@ -643,17 +663,17 @@
     function readStemText(box, qtype, fields) {
         const qtext = box.querySelector('.qtext');
         if (qtype === 'gapselect' && qtext && !qtext.querySelector('select') && box.querySelector('.ablock select, .answer select')) {
-            return readText(box, null, 'stem');
+            return readText(box, null, 'stem', box);
         }
         if (qtext) {
             try {
-                return readText(qtext, qtype === 'multianswer' ? fields : null, 'stem');
+                return readText(qtext, qtype === 'multianswer' ? fields : null, 'stem', box);
             } catch (err) {
                 if (isHardMediaOrPiiError(err)) throw err;
             }
         }
         if (slotTypes.includes(qtype)) {
-            return readText(box, qtype === 'multianswer' ? fields : null, 'stem');
+            return readText(box, qtype === 'multianswer' ? fields : null, 'stem', box);
         }
         const clone = box.cloneNode(true);
         all(
@@ -661,12 +681,12 @@
             '.answer, .qtype_multichoice_clearchoice, .prompt, .im-controls, .validationerror, h4.accesshide, input, select, textarea',
         ).forEach((el) => el.remove());
         try {
-            return readText(clone, null, 'stem');
+            return readText(clone, null, 'stem', clone);
         } catch (err) {
             if (isHardMediaOrPiiError(err)) throw err;
             const promptEl = box.querySelector('.ablock .prompt, .prompt');
             ensure(promptEl, 'parse_no_stem');
-            return readText(promptEl, null, 'stem');
+            return readText(promptEl, null, 'stem', box);
         }
     }
     async function parseQuestion(node, index = 0) {

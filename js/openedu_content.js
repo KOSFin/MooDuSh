@@ -5312,7 +5312,11 @@
             }
         }
         const fieldsetHost = input.closest('fieldset');
-        if (fieldsetHost instanceof HTMLElement && root.contains(fieldsetHost)) {
+        if (
+            fieldsetHost instanceof HTMLElement
+            && root.contains(fieldsetHost)
+            && Boolean(fieldsetHost.closest('.rsv1-field, .rsw-field, .rsv1-stage, .rsw-stage, .rsv1-problem, .rsw-problem'))
+        ) {
             const siblingFieldsetCheckboxes = Array.from(fieldsetHost.querySelectorAll('input[type="checkbox"]'))
                 .filter((cb) => !String(cb.name || '').trim());
             if (siblingFieldsetCheckboxes.length >= 2) {
@@ -7925,6 +7929,7 @@
         const targets = Array.isArray(targetAnswers) ? targetAnswers : [];
         const resolved = [];
         const seen = new Set();
+        let duplicateCount = 0;
 
         function optionMatchesText(option, expectedText) {
             if (!expectedText) {
@@ -7949,7 +7954,10 @@
             }
             if (!matched && expectedText) {
                 const pairText = target?.cellLabel && target?.answerTitle ? clean(target.cellLabel + ': ' + target.answerTitle) : expectedText;
-                matched = options.find(option => !seen.has(option.answerKey + '|' + clean(option.answerText)) && optionMatchesText(option, pairText)) || null;
+                const exactMatches = options.filter((option) => optionMatchesText(option, pairText));
+                matched = exactMatches.find((option) => !seen.has(option.answerKey + '|' + clean(option.answerText)))
+                    || exactMatches[0]
+                    || null;
             }
             if (!matched) {
                 const expected = canonicalChoiceText(target?.answerText || target || '');
@@ -7964,10 +7972,7 @@
                         .some((alias) => canonicalChoiceText(alias) === expected);
                 };
                 const candidates = options.filter(matchesCanonical);
-                const unseenCandidates = candidates.filter((option) => !seen.has(option.answerKey + '|' + clean(option.answerText)));
-                if (unseenCandidates.length === 1) {
-                    matched = unseenCandidates[0];
-                } else if (candidates.length === 1) {
+                if (candidates.length === 1) {
                     matched = candidates[0];
                 }
             }
@@ -7977,6 +7982,7 @@
 
             const key = matched.answerKey + '|' + clean(matched.answerText);
             if (seen.has(key)) {
+                duplicateCount += 1;
                 return;
             }
             seen.add(key);
@@ -7984,6 +7990,7 @@
             resolved.push(uiAnswerId ? Object.assign({}, matched, { _uiAnswerId: uiAnswerId }) : matched);
         });
 
+        resolved.duplicateCount = duplicateCount;
         return resolved;
     }
 
@@ -8073,7 +8080,6 @@
             : normalizeText(decoded);
         return normalizeText(
             String(normalized || '')
-                .replace(/ё/gi, 'е')
                 .replace(/[«»“”„"']/g, '')
                 .replace(/\s*[:/|]\s*/g, ': ')
                 .replace(/(?::\s*){2,}/g, ': ')
@@ -8481,6 +8487,7 @@
         const strictTextOnly = Boolean(options?.strictTextOnly)
             || matchSource === 'fingerprint'
             || matchSource === 'course_fallback';
+        const foldYo = (val) => String(val || '').replace(/ё/gi, 'е');
         const normLoose = (val) => String(normalizeMatchingTargetKey(val) || '')
             .replace(/[.,;!?…—–-]+/g, ' ')
             .replace(/(?::\s*){2,}/g, ': ')
@@ -8492,6 +8499,9 @@
         const byText = new Map();
         const byTextLoose = new Map();
         const byRowLoose = new Map();
+        const byTextFolded = new Map();
+        const byTextLooseFolded = new Map();
+        const byRowLooseFolded = new Map();
         const byAnswerTitle = new Map();
         const duplicateAnswerTitles = new Set();
         const uniqueCellIds = new Set();
@@ -8536,13 +8546,19 @@
             ].filter(Boolean);
 
             textVariants.forEach((variant) => {
-                addToIndex(byText, normalizeMatchingTargetKey(variant), item);
-                addToIndex(byTextLoose, normLoose(variant), item);
+                const exactKey = normalizeMatchingTargetKey(variant);
+                const looseKey = normLoose(variant);
+                addToIndex(byText, exactKey, item);
+                addToIndex(byTextLoose, looseKey, item);
+                addToIndex(byTextFolded, foldYo(exactKey), item);
+                addToIndex(byTextLooseFolded, foldYo(looseKey), item);
             });
 
             if (item.cellLabel && item.cellLabel.includes(' / ') && item.answerTitle) {
                 const rowOnly = item.cellLabel.split(' / ')[0].trim();
-                addToIndex(byRowLoose, normLoose(rowOnly + ': ' + item.answerTitle), item);
+                const rowKey = normLoose(rowOnly + ': ' + item.answerTitle);
+                addToIndex(byRowLoose, rowKey, item);
+                addToIndex(byRowLooseFolded, foldYo(rowKey), item);
             }
 
             const answerTitleKey = normalizeMatchingTargetKey(item.answerTitle);
@@ -8557,7 +8573,19 @@
         duplicateAnswerTitles.forEach((key) => byAnswerTitle.delete(key));
 
         const answerList = Array.isArray(answers) ? answers : [];
-        const requestedPairCounts = new Map();
+        const extractRequestCellLabelKey = (answer) => {
+            if (answer && typeof answer === 'object' && answer.cellLabel) {
+                return normLoose(String(answer.cellLabel).trim());
+            }
+            const rawText = String(answer?.answerText || (typeof answer === 'string' ? answer : '') || '').trim();
+            const colonIdx = rawText.indexOf(':');
+            if (colonIdx > 0) {
+                return normLoose(rawText.slice(0, colonIdx));
+            }
+            return '';
+        };
+        const requestedLiteralCounts = new Map();
+        const requestedCellLabelCounts = new Map();
         answerList.forEach((answer) => {
             const rawText = String(answer?.answerText || (typeof answer === 'string' ? answer : '') || '').trim();
             const explicitPair = answer?.cellLabel && answer?.answerTitle
@@ -8565,15 +8593,47 @@
                 : rawText;
             const looseKey = normLoose(explicitPair);
             if (looseKey) {
-                requestedPairCounts.set(looseKey, (requestedPairCounts.get(looseKey) || 0) + 1);
+                requestedLiteralCounts.set(looseKey, (requestedLiteralCounts.get(looseKey) || 0) + 1);
+            }
+            const cellLabelKey = extractRequestCellLabelKey(answer);
+            if (cellLabelKey) {
+                requestedCellLabelCounts.set(cellLabelKey, (requestedCellLabelCounts.get(cellLabelKey) || 0) + 1);
             }
         });
-        const remainingPairCounts = new Map(requestedPairCounts);
+        const remainingLiteralCounts = new Map(requestedLiteralCounts);
+        const remainingCellLabelCounts = new Map(requestedCellLabelCounts);
 
         const resolved = [];
         const seenTargets = new Set();
         const usedCells = new Set();
         let ambiguousCount = 0;
+        let duplicateCount = 0;
+
+        const lookupPairCandidates = (pairKey, loosePairKey) => {
+            const literalTiers = [
+                byText.get(pairKey),
+                byTextLoose.get(loosePairKey),
+                byRowLoose.get(loosePairKey)
+            ];
+            for (const tier of literalTiers) {
+                if (tier && tier.length > 0) {
+                    return { candidates: tier, folded: false };
+                }
+            }
+            const foldedPairKey = foldYo(pairKey);
+            const foldedLooseKey = foldYo(loosePairKey);
+            const foldedTiers = [
+                byTextFolded.get(foldedPairKey),
+                byTextLooseFolded.get(foldedLooseKey),
+                byRowLooseFolded.get(foldedLooseKey)
+            ];
+            for (const tier of foldedTiers) {
+                if (tier && tier.length > 0) {
+                    return { candidates: tier, folded: true };
+                }
+            }
+            return { candidates: [], folded: false };
+        };
 
         answerList.forEach((answer) => {
             const rawKey = String(answer?.answerKey || '').trim();
@@ -8585,23 +8645,43 @@
             const textKey = normalizeMatchingTargetKey(rawText);
             const pairKey = normalizeMatchingTargetKey(pairSource);
             const loosePairKey = normLoose(pairSource);
-            const remainingForPair = loosePairKey ? (remainingPairCounts.get(loosePairKey) || 1) : 1;
-            if (loosePairKey && remainingPairCounts.has(loosePairKey)) {
-                remainingPairCounts.set(loosePairKey, Math.max(0, remainingForPair - 1));
+            const cellLabelKey = extractRequestCellLabelKey(answer);
+            const remainingLiteral = loosePairKey ? (remainingLiteralCounts.get(loosePairKey) || 1) : 1;
+            const remainingForCellLabel = cellLabelKey ? (remainingCellLabelCounts.get(cellLabelKey) || 1) : remainingLiteral;
+            if (loosePairKey && remainingLiteralCounts.has(loosePairKey)) {
+                remainingLiteralCounts.set(loosePairKey, Math.max(0, remainingLiteral - 1));
+            }
+            if (cellLabelKey && remainingCellLabelCounts.has(cellLabelKey)) {
+                remainingCellLabelCounts.set(cellLabelKey, Math.max(0, remainingForCellLabel - 1));
             }
 
-            if (strictTextOnly) {
-                if (!pairKey && !loosePairKey) {
+            if (!strictTextOnly) {
+                const keyedMatch = byKey.get(rawKey);
+                if (keyedMatch && (!rawText || matchingTargetMatchesImportedText(keyedMatch, rawText))) {
+                    const targetKey = keyedMatch.cellId + '|' + keyedMatch.answerId;
+                    if (seenTargets.has(targetKey)) {
+                        duplicateCount += 1;
+                        return;
+                    }
+                    seenTargets.add(targetKey);
+                    usedCells.add(keyedMatch.cellId);
+                    resolved.push(keyedMatch);
                     return;
                 }
-                const rawCandidates = (byText.get(pairKey) || []).length > 0
-                    ? (byText.get(pairKey) || [])
-                    : ((byTextLoose.get(loosePairKey) || []).length > 0
-                        ? (byTextLoose.get(loosePairKey) || [])
-                        : (byRowLoose.get(loosePairKey) || []));
-                const available = rawCandidates.filter((item) => !seenTargets.has(item.cellId + '|' + item.answerId));
+            }
 
-                if (available.length === 0) {
+            if (!pairKey && !loosePairKey) {
+                return;
+            }
+            const { candidates: rawCandidates, folded } = lookupPairCandidates(pairKey, loosePairKey);
+            if (rawCandidates.length === 1 && seenTargets.has(rawCandidates[0].cellId + '|' + rawCandidates[0].answerId)) {
+                duplicateCount += 1;
+                return;
+            }
+            const available = rawCandidates.filter((item) => !seenTargets.has(item.cellId + '|' + item.answerId));
+
+            if (available.length === 0) {
+                if (strictTextOnly) {
                     // If only answerTitle matches without cellLabel on a multi-cell table, treat as ambiguous instead of guessing.
                     const titleOnlyKey = normalizeMatchingTargetKey(answer?.answerTitle || rawText);
                     if (titleOnlyKey && uniqueCellIds.size > 1 && (byAnswerTitle.has(titleOnlyKey) || duplicateAnswerTitles.has(titleOnlyKey))) {
@@ -8609,47 +8689,38 @@
                     }
                     return;
                 }
-
-                const unusedCellAvailable = available.filter((item) => !usedCells.has(item.cellId));
-                const pool = unusedCellAvailable.length > 0 ? unusedCellAvailable : available;
-                if (pool.length > 1 && pool.length > remainingForPair) {
-                    ambiguousCount += 1;
+                const titleFallback = byAnswerTitle.get(textKey);
+                if (!titleFallback) {
                     return;
                 }
-
-                const match = pool[0];
-                const targetKey = match.cellId + '|' + match.answerId;
+                const targetKey = titleFallback.cellId + '|' + titleFallback.answerId;
+                if (seenTargets.has(targetKey)) {
+                    duplicateCount += 1;
+                    return;
+                }
                 seenTargets.add(targetKey);
-                usedCells.add(match.cellId);
-                resolved.push(match);
+                usedCells.add(titleFallback.cellId);
+                resolved.push(titleFallback);
                 return;
             }
 
-            const keyedMatch = byKey.get(rawKey);
-            const textCandidates = (byText.get(pairKey) || []).length > 0
-                ? (byText.get(pairKey) || [])
-                : ((byTextLoose.get(loosePairKey) || []).length > 0
-                    ? (byTextLoose.get(loosePairKey) || [])
-                    : (byRowLoose.get(loosePairKey) || []));
-            const textMatch = textCandidates.find(item => !seenTargets.has(item.cellId + '|' + item.answerId) && !usedCells.has(item.cellId))
-                || textCandidates.find(item => !seenTargets.has(item.cellId + '|' + item.answerId))
-                || byAnswerTitle.get(textKey);
-            const match = keyedMatch && (!rawText || matchingTargetMatchesImportedText(keyedMatch, rawText))
-                ? keyedMatch
-                : textMatch;
-            if (!match) {
+            const unusedCellAvailable = available.filter((item) => !usedCells.has(item.cellId));
+            const pool = unusedCellAvailable.length > 0 ? unusedCellAvailable : available;
+            const maxAllowedPool = Math.max(remainingLiteral, remainingForCellLabel);
+            if (pool.length > 1 && (folded || pool.length > maxAllowedPool)) {
+                ambiguousCount += 1;
                 return;
             }
+
+            const match = pool[0];
             const targetKey = match.cellId + '|' + match.answerId;
-            if (seenTargets.has(targetKey)) {
-                return;
-            }
             seenTargets.add(targetKey);
             usedCells.add(match.cellId);
             resolved.push(match);
         });
 
         resolved.ambiguousCount = ambiguousCount;
+        resolved.duplicateCount = duplicateCount;
         resolved.failureReason = ambiguousCount > 0
             ? 'table_mapping_ambiguous'
             : (resolved.length === 0 ? 'no_targets_matched' : '');
@@ -8666,41 +8737,6 @@
             }).length;
     }
 
-    function countUniqueChoiceTargets(answers) {
-        const seen = new Set();
-        (Array.isArray(answers) ? answers : []).forEach((answer) => {
-            const rawText = (answer && typeof answer === 'object')
-                ? String(answer.answerText || answer.text || answer.value || '').trim()
-                : String(answer || '').trim();
-            const canonical = rawText ? canonicalChoiceText(rawText) : '';
-            const key = canonical || (answer && typeof answer === 'object' ? String(answer.answerKey || '').trim() : '');
-            if (key) {
-                seen.add(key);
-            }
-        });
-        return seen.size;
-    }
-
-    function countUniqueMatchingTargets(answers) {
-        const seen = new Set();
-        (Array.isArray(answers) ? answers : []).forEach((answer) => {
-            const hasPair = Boolean(answer && typeof answer === 'object' && answer.cellLabel && answer.answerTitle);
-            const rawText = hasPair
-                ? (String(answer.cellLabel).trim() + ': ' + String(answer.answerTitle).trim())
-                : ((answer && typeof answer === 'object')
-                    ? String(answer.answerText || answer.text || answer.value || '').trim()
-                    : String(answer || '').trim());
-            const norm = rawText
-                ? String(normalizeMatchingTargetKey(rawText) || '').replace(/[.,;!?…—–-]+/g, ' ').replace(/\s+/g, ' ').trim()
-                : '';
-            const key = norm || (answer && typeof answer === 'object' ? String(answer.answerKey || '').trim() : '');
-            if (key) {
-                seen.add(key);
-            }
-        });
-        return seen.size;
-    }
-
     function applyMatchingTableAnswers(block, question, answers, mode) {
         const matchingData = getMatchingTableData(block);
         if (!matchingData || !matchingData.input) {
@@ -8712,9 +8748,9 @@
             return false;
         }
 
-        const requestedTargetCount = (typeof countUniqueMatchingTargets === 'function' ? countUniqueMatchingTargets(answers) : 0)
-            || countImportedAnswerTargets(answers);
         const targets = resolveMatchingTargets(block, answers, { matchSource: question?.matchSource || '' });
+        const rawRequestedCount = countImportedAnswerTargets(answers);
+        const requestedTargetCount = Math.max(targets.length, rawRequestedCount - (targets.duplicateCount || 0));
         if (targets.failureReason === 'table_mapping_ambiguous') {
             question.applyResult = {
                 applied: 0,
@@ -9759,9 +9795,11 @@
 
         const checkedTargetInputs = [...selectedInputs].filter((i) => i.checked);
         const checkboxApplied = checkedTargetInputs.length;
-        const uniqueRequestedCheckboxes = (typeof countUniqueChoiceTargets === 'function' ? countUniqueChoiceTargets(answers) : 0)
-            || countImportedAnswerTargets(answers);
-        const checkboxTotal = Math.max(targets.length, uniqueRequestedCheckboxes);
+        const effectiveRequestedCheckboxes = Math.max(
+            targets.length,
+            countImportedAnswerTargets(answers) - (targets.duplicateCount || 0)
+        );
+        const checkboxTotal = Math.max(targets.length, effectiveRequestedCheckboxes);
         const extraStillChecked = modeName === 'set-all'
             ? allCheckboxes.filter((i) => !selectedInputs.has(i) && i.checked)
             : [];
