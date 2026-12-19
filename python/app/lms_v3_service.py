@@ -88,7 +88,8 @@ def response_for(q, value):
         return None
     if q.qtype in CHOICES:
         if whole_group(q):
-            if not isinstance(value, list) or len(set(value)) != len(value) or not set(value) <= set(q.options):
+            if (not isinstance(value, list) or not value or len(set(value)) != len(value)
+                    or not set(value) <= set(q.options)):
                 raise ValueError('invalid_combination')
             return sorted(value)
         if not isinstance(value, str) or value not in q.options:

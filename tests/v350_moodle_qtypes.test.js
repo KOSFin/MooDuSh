@@ -18,7 +18,7 @@ const types = ['multichoice', 'truefalse', 'shortanswer', 'numerical', 'match', 
     'ddwtos', 'ordering', 'calculated', 'calculatedsimple', 'calculatedmulti',
     'ddmatch', 'wordselect', 'ddimageortext', 'stack', 'stack'];
 const expected = ['Blue', 'true', 'sky', '42', { p1: 'Blue' }, { p1: 'Blue' }, { p1: 'sky' },
-    { p1: 'Blue' }, ['Blue', 'Red'], '42', '42', 'Blue', { s1: 'Blue', s2: 'Red' },
+    { p1: 'Blue' }, ['Blue', 'Red'], '42', '42', 'Blue', { s1: 'Red', s2: 'Blue' },
     ['1: the', '3: the'], { p1: 'Blue', p2: '[img:/pluginfile.php/33/question/dragimage/56/red.svg]' },
     'x^2', { ans1: 'x^2', ans2: 'Blue', ans3: 'x+1' }];
 const manual = new Set(['ordering', 'ddwtos', 'ddimageortext', 'ddmatch']);
@@ -44,10 +44,12 @@ function markup(i, filled = false, graded = filled) {
             case 'multianswer': return `<input type="text" value="${value('sky')}">`;
             case 'ddwtos': return `<span class="draghome choice1">Blue</span><input type="hidden" class="placeinput" value="${value(1)}">`;
             case 'ordering': return '<ul class="sortablelist"><li>Blue</li><li>Red</li></ul>';
-            case 'ddmatch': return `<table class="ddmatch-table">
-                <tr><td class="c0">Sky</td><td class="c1"><input type="hidden" name="q2:13_sub1" value="${value(1)}"></td></tr>
-                <tr><td class="text">Rose</td><td class="control">${value('<div class="matchdrag">Red</div>')}</td></tr></table>
-                <ul class="matchorigin"><li data-id="1">Blue</li><li data-id="2">Red</li></ul>`;
+            case 'ddmatch': {
+                const sky = `<tr><td class="c0">Sky</td><td class="c1"><input type="hidden" name="q2:13_sub1" value="${value(1)}"></td></tr>`;
+                const rose = `<tr><td class="text">Rose</td><td class="control">${value('<div class="matchdrag">Red</div>')}</td></tr>`;
+                return `<table class="ddmatch-table">${graded ? rose + sky : sky + rose}</table>
+                    <ul class="matchorigin"><li data-id="1">Blue</li><li data-id="2">Red</li></ul>`;
+            }
             case 'wordselect': return `<span class="selectable" data-name="word1">the<input type="checkbox" ${checked}></span>
                 <span class="selectable">sky<input type="checkbox"></span>
                 <span class="selectable ${value('selected')}" role="checkbox" aria-checked="${filled}">the</span>`;
@@ -106,6 +108,46 @@ test('16 types, stable identities, interactive grades, review, apply, readback a
         assert.deepEqual((await parser.parseQuestion(q.node)).initial, q.initial);
     }
 });
+test('ddmatch preserves slot bindings and identity across shuffled rows', async () => {
+    const [attempt] = await parser.parseQuestions(doc('attempt', markup(12, true, false)));
+    const [review] = await parser.parseQuestions(doc('review', markup(12, true)));
+    assert.deepEqual(attempt.fields.map((f) => [f.slot, f.context]), [['s1', 'Rose'], ['s2', 'Sky']]);
+    assert.deepEqual(attempt.question, review.question);
+    assert.deepEqual(attempt.selected, expected[12]);
+    assert.deepEqual(review.selected, expected[12]);
+});
+test('ddimageortext scopes repeated choice IDs to each group and rejects ambiguous bindings', async () => {
+    const d = doc('review', markup(14, true));
+    d.querySelector('.place1').classList.add('group1');
+    d.querySelector('.place2').classList.add('group2');
+    d.querySelectorAll('.draghome').forEach((el) => el.classList.add('group1'));
+    d.querySelector('.draghomes').insertAdjacentHTML('beforeend', `
+        <div class="draghome group2 choice1" aria-hidden="true">Oak</div>
+        <div class="draghome group2 choice2" aria-hidden="true">Pine</div>`);
+    const [q] = await parser.parseQuestions(d);
+    assert.deepEqual(q.selected, { p1: 'Blue', p2: 'Pine' });
+    assert.deepEqual([...q.fields[1].options.values()], ['Oak', 'Pine']);
+    assert.equal(parser.extractReviewEvidence(q)[0].grade, 1);
+    d.querySelector('.place2').classList.remove('group2');
+    assert.equal((await parser.parseQuestions(d))[0].unknown.reason, 'parse_dup_options');
+    d.querySelector('.place2').classList.add('group2');
+    d.querySelector('.group2.choice2').classList.replace('choice2', 'choice1');
+    assert.equal((await parser.parseQuestions(d))[0].unknown.reason, 'parse_dup_options');
+});
+test('drag origins ignore hidden templates without exposing private labels', async () => {
+    for (const i of [12, 14]) {
+        const d = doc('review', markup(i, true));
+        const [before] = await parser.parseQuestions(d);
+        d.querySelector('.matchorigin,.draghomes').insertAdjacentHTML('beforeend', `
+            <div class="draghome choice1 d-none">PRIVATE</div>
+            <div class="d-none"><div class="draghome choice2">PRIVATE</div></div>
+            <div class="profile"><div class="draghome choice1">PRIVATE</div></div>
+            <div class="draghome choice2" data-userid="12" aria-hidden="true">PRIVATE</div>`);
+        const [after] = await parser.parseQuestions(d);
+        assert.deepEqual(after.question, before.question);
+        assert.deepEqual(after.selected, expected[i]);
+    }
+});
 test('Auto ownership, ambiguous bindings, private math and foreign images fail closed', async () => {
     for (let i = 12; i < types.length; i++) {
         const d = doc('attempt', markup(i));
@@ -121,7 +163,7 @@ test('Auto ownership, ambiguous bindings, private math and foreign images fail c
     const parse = async (s) => (await parser.parseQuestions(doc('review', s)))[0];
     const select = await parse(markup(4, true).replace('que match', 'que ddmatch'));
     assert.deepEqual(select.selected, { s1: 'Blue' });
-    const q = await parse(markup(12, false, true).replace(/<\/div>$/, '<div class="rightanswer"><li data-slot="s1">Blue</li><li data-slot="s2">Red</li></div></div>'));
+    const q = await parse(markup(12, false, true).replace(/<\/div>$/, '<div class="rightanswer"><li data-slot="s1">Red</li><li data-slot="s2">Blue</li></div></div>'));
     assert.deepEqual(parser.extractReviewEvidence(q)[0].response, expected[12]);
     q.node.querySelector('li[data-slot]').dataset.slot = 's2';
     assert.deepEqual(parser.extractReviewEvidence(q), []);

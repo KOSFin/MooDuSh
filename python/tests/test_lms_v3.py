@@ -837,6 +837,14 @@ async def test_pg_calculated_and_unknown_admin(monkeypatch):
             assert (await api.get(url, params={key: 'nonmatching'})).json()['total'] == 0
 
 
+@pytest.mark.parametrize('qtype', sorted(svc.CHOICES - {'truefalse'}))
+def test_empty_stored_choice_combination_is_invalid(qtype):
+    item = QueryItem(**query(qtype=qtype, multi=True, options=['1: the', '2: the'], variant='a' * 64))
+    # Lookup reads stored JSON directly, without the Attempt schema's minimum length.
+    with pytest.raises(ValueError, match='invalid_combination'):
+        svc.response_for(item, [])
+
+
 def test_wordselect_position_identity_and_whole_set():
     fields = dict(qtype='wordselect', multi=True, options=['1: the', '2: the'])
     item = Attempt(**attempt(**fields, selected=['2: the', '1: the']))
@@ -844,7 +852,7 @@ def test_wordselect_position_identity_and_whole_set():
     assert svc.whole_group(item.question)
     assert list(obs.votes.values())[0]['response'] == '["1: the","2: the"]'
     for overrides in [dict(multi=False), dict(slots=['s1']), dict(options=['1: a', '1: b']),
-                      dict(options=[]), dict(selected=['1: the'] * 2), dict(selected='1: the'),
+                      dict(options=[]), dict(selected=[]), dict(selected=['1: the'] * 2), dict(selected='1: the'),
                       dict(selected=['3: the'])]:
         with pytest.raises(ValueError):
             svc.prepare(Attempt(**attempt(**(fields | overrides))), (), 'moodle-v2', 'actor')

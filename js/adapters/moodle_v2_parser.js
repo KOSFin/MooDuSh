@@ -262,6 +262,7 @@
         own +
         ',.info,.profile,.answernumber,.accesshide,.sr-only,.visually-hidden,.feedback,.feedbackspan,.icon,.specificfeedback,.userpicture,.fullname,.usertext,.userinitials,.username,[data-userid],a[href*="/user/"],.qtype_multichoice_clearchoice,.MathJax_Preview,.MJX_Assistive_MathML,style,textarea,button,[hidden]';
     const EXCLUDED_MATH_NODE_SELECTOR = EXCLUDED_TEXT_ANCESTOR_SELECTOR + ',[aria-hidden=true]';
+    const EXCLUDED_DRAG_HOME_SELECTOR = EXCLUDED_TEXT_ANCESTOR_SELECTOR + ',.d-none';
     function hasExcludedAncestorBetween(el, stopAt) {
         let cur = el;
         while (cur && cur.nodeType === 1) {
@@ -768,7 +769,7 @@
         const rows = visible('table.answer tr,.answer table tr,.ddmatch-table tr').filter((tr) =>
             tr.querySelector('td'),
         );
-        const homes = visible('.matchorigin .matchdrag,.matchorigin > li,.matchorigin > div,.draghome', EXCLUDED_TEXT_ANCESTOR_SELECTOR)
+        const homes = visible('.matchorigin .matchdrag,.matchorigin > li,.matchorigin > div,.draghome', EXCLUDED_DRAG_HOME_SELECTOR)
             .filter((el) => !el.closest('td.control,td.c1') && !el.querySelector('.matchdrag,.draghome'));
         const pool = dragChoices(homes, box, true);
         const fields = [];
@@ -797,13 +798,15 @@
             }
             fields.push({ kind: 'drag', el, elements: [el], options, context, placed: label });
         }
+        fields.sort((a, b) => compare(a.context, b.context));
         ensure(new Set(fields.map((f) => f.context)).size === fields.length, 'parse_dup_rows');
         return fields;
     }
     function imageFields(box, visible) {
-        const homes = visible('.draghomes .draghome:not(.dragplaceholder)', EXCLUDED_TEXT_ANCESTOR_SELECTOR);
-        const pool = dragChoices(homes, box);
-        ensure(pool.size, 'parse_no_options');
+        const homes = visible('.draghomes .draghome:not(.dragplaceholder)', EXCLUDED_DRAG_HOME_SELECTOR);
+        ensure(homes.length, 'parse_no_options');
+        // Moodle restarts numeric choice IDs in each group.
+        let pool;
         const fields = [];
         for (const el of visible('input.placeinput,input[type=hidden][name*="_p"]')) {
             const place = el.className.match(/\bplace([1-9]\d*)\b/)?.[1];
@@ -813,7 +816,7 @@
             const group = el.className.match(/\bgroup\d+\b/)?.[0];
             const options = group
                 ? dragChoices(homes.filter((home) => home.classList.contains(group)), box)
-                : pool;
+                : (pool ||= dragChoices(homes, box));
             ensure(options.size, 'parse_no_options');
             fields.push({ kind: 'drag', slot: 'p' + (place || name), el, elements: [el], options });
         }
