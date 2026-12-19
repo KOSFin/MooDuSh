@@ -1,0 +1,43 @@
+{% extends 'admin_base.html' %}
+{% from 'admin_macros.jinja' import period,kpi,number,percent,portals,types as breakdown %}
+{% block title %}Moodle и Stepik{% endblock %}
+{% block page_title %}Moodle и Stepik{% endblock %}
+{% block actions %}{{ period(days,platform,site_host) }}{% endblock %}
+{% block content %}
+<div class="section-head">
+<div class="tabs">
+{% for key,label in [('', 'Все'), ('moodle','Moodle'), ('stepik','Stepik')] %}
+<a href="?platform={{ key }}&amp;days={{ days }}" {% if platform==key and not site_host %}aria-current="true"{% endif %}>{{ label }}</a>
+{% endfor %}
+{% if site_host %}<a aria-current="true" href="?platform={{ platform|urlencode }}&amp;days={{ days }}" title="Снять фильтр">{{ site_host }} ×</a>{% endif %}
+</div>
+<div class="header-actions">
+{% set params={'platform':platform,'site_host':site_host}|urlencode %}
+<a class="btn btn-secondary" href="/admin/unknown-tasks?tab=lms&amp;{{ params }}">Неизвестные задания</a>
+<a class="btn" href="/admin/lms/questions?{{ params }}">Каталог вопросов</a>
+</div>
+</div>
+{% set s=summary %}
+<section class="cards">
+{{ kpi('Порталы',number(s.portals)) }}
+{{ kpi('Курсы / тесты',number(s.courses) ~ ' / ' ~ number(s.tests)) }}
+{{ kpi('Вопросы',number(s.questions)) }}
+{{ kpi('Проверено',number(s.answers),'','good') }}
+{{ kpi('Показы',number(s.exposures)) }}
+{{ kpi('Попадания',number(s.hits)) }}
+{{ kpi('Покрытие',percent(s.hits,s.eligible)) }}
+{{ kpi('Применение',percent(s.successes,s.applies),'Полностью') }}
+{{ kpi('Неизвестные',number(s.unknowns),'','warn' if s.unknowns else '') }}
+{{ kpi('Карантин',number(quarantine|sum(attribute='n')) if quarantine is not none else '—') }}
+</section>
+{{ portals(hosts,days) }}
+{{ breakdown(types,true,platform,site_host) }}
+<section class="panel">
+<div class="panel-head"><h2>Карантин</h2></div>
+{% if quarantine %}
+<table><thead><tr><th>Платформа</th><th>Хост</th><th>Причина</th><th>Записи</th><th>Последняя запись</th></tr></thead><tbody>
+{% for r in quarantine %}<tr><td>{{ r.platform|capitalize }}</td><td>{{ r.site_host }}</td><td>{{ r.reason }}</td><td>{{ r.n }}</td><td>{{ r.latest.strftime('%d.%m %H:%M') }}</td></tr>{% endfor %}
+</tbody></table>
+{% else %}<div class="empty">{{ 'Источник карантина не подключён' if quarantine is none else 'За этот период записей нет' }}</div>{% endif %}
+</section>
+{% endblock %}

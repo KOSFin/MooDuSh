@@ -1,4 +1,5 @@
 import json
+import re
 from jinja2 import StrictUndefined
 from pathlib import Path
 import time
@@ -11,8 +12,9 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 
+from . import admin_lms_queries as reports
 from .config import settings
-from .database import database
+from .database import database, redact_unknown_task_text
 from .lms_v3_db import METRICS as LMS_METRICS
 from .lms_v3_service import list_unknown_tasks
 from .runtime_rules import (
@@ -206,11 +208,49 @@ async def admin_overview(request: Request):
     return templates.TemplateResponse(
         request=request,
         name='admin_overview.html',
-        context=_admin_context(request, 'overview', data=data),
+        context=_admin_context(request, 'overview', data=data,
+                               **(await reports.dashboard(section='overview') if database.pool else {})),
     )
 
 
 # ── Logs & Quarantine ─────────────────────────────────────────────
+
+def _period(days):
+    return days if days in (1, 7, 14, 30) else 7
+
+
+@admin_router.get('/admin/lms', response_class=HTMLResponse)
+@admin_router.get('/api/admin/lms', response_class=HTMLResponse)
+async def admin_lms(request: Request, platform: str = '', site_host: str = '', days: int = 7):
+    _require_admin_or_login(request)
+    days = _period(days)
+    report = await reports.dashboard(days, platform, site_host)
+    return templates.TemplateResponse(
+        request=request, name='admin_lms.html.jinja',
+        context=_admin_context(request, 'lms', platform=platform, site_host=site_host, days=days, **report),
+    )
+
+
+async def _catalog(request, page, tasks=False):
+    keys = ['platform', 'site_host', 'qtype'] + (['reason', 'sort'] if tasks else ['q', 'status'])
+    filters = {key: request.query_params.get(key, '').strip() for key in keys}
+    if tasks and filters['sort'] != 'last_seen_at':
+        filters['sort'] = 'occurrences'
+    page = max(1, min(page, 10**9))
+    data = await reports.listing(filters, page, PAGE_SIZE, tasks)
+    return templates.TemplateResponse(
+        request=request, name='admin_catalog.html.jinja',
+        context=_admin_context(request, 'unknown_tasks' if tasks else 'lms', tasks=tasks,
+                               page=page, size=PAGE_SIZE, filters=filters, **data),
+    )
+
+
+@admin_router.get('/admin/lms/questions', response_class=HTMLResponse)
+@admin_router.get('/api/admin/lms/questions', response_class=HTMLResponse)
+async def admin_lms_questions(request: Request, page: int = 1):
+    _require_admin_or_login(request)
+    return await _catalog(request, page)
+
 
 def _parse_bool_flag(value: str | bool | None, *, default: bool = True) -> bool:
     if isinstance(value, bool):
@@ -227,6 +267,13 @@ def _parse_bool_flag(value: str | bool | None, *, default: bool = True) -> bool:
 
 def _split_csv_list(value: str) -> list[str]:
     return [part.strip() for part in str(value or '').split(',') if part.strip()]
+
+
+def _diagnostic_text(value):
+    # Also handle JSON-shaped summaries that may have been truncated by SQL.
+    text = re.sub(r'(?i)("(?:[\w-]*token|password|secret|cookie|authorization|api[_-]?key)"\s*:\s*)'
+                  r'(?:"(?:[^"\\]|\\.)*(?:"|$)|[^,}]+)', r'\1"[скрыто]"', str(value or ''))
+    return redact_unknown_task_text(text)
 
 
 @admin_router.get('/admin/logs', response_class=HTMLResponse)
@@ -258,6 +305,13 @@ async def admin_logs(
         limit=PAGE_SIZE,
         offset=offset,
     )
+    for log in data.get('client_logs', []):
+        for key in ('summary', 'url', 'api_path', 'scope'):
+            if log.get(key):
+                log[key] = _diagnostic_text(log[key])
+    for report in data.get('parse_reports', []):
+        if report.get('payload_pretty'):
+            report['payload_pretty'] = _diagnostic_text(report['payload_pretty'])
     safe_next_cursor = max(0, int(recover_next_cursor or next_cursor or 0))
     return templates.TemplateResponse(
         request=request,
@@ -658,7 +712,11 @@ async def admin_unknown_tasks(
     page: int = 1,
 ):
     _require_admin_or_login(request)
+    if request.query_params.get('tab') == 'lms':
+        return await _catalog(request, page, tasks=True)
     effective_status = (status or status_filter).strip().lower()
+    if effective_status == 'resolved':
+        effective_status = 'supported'
     current_page = max(1, page)
     offset = (current_page - 1) * PAGE_SIZE
     data = await database.get_admin_unknown_tasks_page(
@@ -742,12 +800,24 @@ async def admin_unknown_task_status_update(
     _require_admin_or_login(request)
     verify_admin_csrf(request, csrf_token)
     clean_status = str(status or '').strip().lower()
+    if clean_status == 'resolved':
+        clean_status = 'supported'
     if clean_status not in UNKNOWN_TASK_STATUSES:
         raise HTTPException(
             status_code=http_status.HTTP_400_BAD_REQUEST,
             detail='Недопустимый статус (разрешены: new, triaged, supported, ignored)',
         )
-    updated = await database.update_unknown_task_status(structure_hash, clean_status)
+    hashes = (await request.form()).getlist('structure_hash')
+    if len(hashes) > 1:
+        async with database.pool.acquire(timeout=2) as conn:
+            updated = await conn.fetchval('''
+                WITH changed AS (
+                    UPDATE openedu_v2_unknown_tasks SET status=$2
+                    WHERE structure_hash=ANY($1::text[]) RETURNING 1
+                ) SELECT count(*) FROM changed
+            ''', hashes, clean_status)
+    else:
+        updated = await database.update_unknown_task_status(structure_hash, clean_status)
     if _wants_json(request):
         return JSONResponse({'ok': True, 'updated': updated, 'status': clean_status})
     return RedirectResponse(url=_safe_admin_redirect(return_to, '/admin/unknown-tasks'), status_code=303)
@@ -849,9 +919,21 @@ async def admin_data(request: Request):
 
 @admin_router.get('/admin/metrics')
 @admin_router.get('/api/admin/metrics')
-async def admin_metrics(request: Request):
+async def admin_metrics(request: Request, days: int = 7):
     require_admin_session(request)
-    return await database.get_admin_metrics()
+    # Keep the original JSON contract for programmatic clients and explicit exports.
+    output = request.query_params.get('format')
+    if output == 'json' or (output != 'html' and 'text/html' not in request.headers.get('accept', '')):
+        return await database.get_admin_metrics()
+    days = _period(days)
+    metrics = await database.get_admin_metrics()
+    report = await reports.dashboard(days, section='metrics')
+    return templates.TemplateResponse(
+        request=request, name='admin_metrics.html.jinja',
+        context=_admin_context(request, 'metrics', days=days, conflicts=metrics['contradictions'],
+                               public=await database.get_public_stats(), **report),
+        headers={'Vary': 'Accept'},
+    )
 
 
 @admin_router.get('/admin/api/v3/metrics')

@@ -1,100 +1,69 @@
-{% extends "admin_base.html" %}
+{% extends 'admin_base.html' %}
+{% from 'admin_macros.jinja' import number, kpi, percent, rate, versions as releases, portal %}
 {% block title %}Обзор{% endblock %}
 {% block page_title %}Обзор{% endblock %}
+{% block actions %}<a class="btn btn-secondary" href="/admin/metrics">Все метрики</a>{% endblock %}
 {% block content %}
-<section class="cards">
-    <article class="card"><p>Пользователи</p><h3>{{ data.counters.users_count }}</h3></article>
-    <article class="card"><p>Активные за 24ч</p><h3>{{ data.counters.active_users_24h }}</h3></article>
-    <article class="card"><p>Активные за 7 дней</p><h3>{{ data.counters.active_users_7d }}</h3></article>
-    <article class="card"><p>Попытки V2 за 24ч</p><h3>{{ data.counters.v2_attempts_24h }}</h3></article>
-    <article class="card"><p>Попытки V2 за 7 дней</p><h3>{{ data.counters.v2_attempts_7d }}</h3></article>
-    <article class="card"><p>Курсы V2</p><h3>{{ data.counters.v2_courses_count }}</h3></article>
-    <article class="card"><p>Тесты V2</p><h3>{{ data.counters.v2_tests_count }}</h3></article>
-    <article class="card"><p>Вопросы V2</p><h3>{{ data.counters.v2_questions_count }}</h3></article>
-    <article class="card"><p>Подтверждённые V2</p><h3>{{ data.counters.v2_verified_answers_count }}</h3></article>
-    <article class="card"><p>Неверные V2</p><h3>{{ data.counters.v2_incorrect_answers_count }}</h3></article>
-    <article class="card"><p>Выбранные V2</p><h3>{{ data.counters.v2_fallback_answers_count }}</h3></article>
-    <article class="card"><p>Карантин V2</p><h3>{{ data.counters.v2_parse_reports_count }}</h3></article>
-    <article class="card"><p>Неизвестные (new)</p><h3>{{ data.counters.get('unknown_tasks_new_count', 0) }}</h3></article>
-    <article class="card"><p>Установки расширения</p><h3>{{ data.counters.extension_installs_count }}</h3></article>
-    <article class="card"><p>Анонимные установки</p><h3>{{ data.counters.anonymous_extension_installs_count }}</h3></article>
-    <article class="card"><p>Moodle-only</p><h3>{{ data.counters.moodle_only_count }}</h3></article>
-    <article class="card"><p>Открытия сегодня</p><h3>{{ data.counters.popup_opens_today }}</h3></article>
+{% set c=data.counters %}
+{% set l=summary|default({}) %}
+{% set daily=daily|default([]) %}
+{% set hits=daily|sum(attribute='hits') %}
+{% set queries=daily|sum(attribute='queries') %}
+{% set new=c.get('unknown_tasks_new_count',0)+l.get('fresh',0) %}
+{% set failures=errors|default([])|sum(attribute='n') %}
+{% set platforms=platforms|default({}) %}
+{% set courses=courses|default({}) %}
+<section class="cards overview">
+{{ kpi('Проверенные ответы',number(c.v2_verified_answers_count+l.get('answers',0)),number(c.v2_verified_answers_count) ~ ' + ' ~ number(platforms.get('moodle',{}).get('answers',0)) ~ ' + ' ~ number(platforms.get('stepik',{}).get('answers',0)), 'good') }}
+{{ kpi('Вопросы в базе',number(c.v2_questions_count+l.get('questions',0)),'Все платформы') }}
+{{ kpi('Курсы и порталы',number(c.v2_courses_count+l.get('portals',0)),c.v2_courses_count ~ ' + ' ~ l.get('portals',0)) }}
+{{ kpi('Покрытие OpenEdu',percent(hits,queries),'За 7 дней') }}
+{{ kpi('Активность',number(c.active_users_24h) ~ ' / ' ~ number(c.active_users_7d),'DAU / WAU') }}
+{{ kpi('Неизвестные',number(new),'Новые задания','warn' if new else '') }}
+{{ kpi('Ошибки / карантин',number(failures) ~ ' / ' ~ number(c.v2_parse_reports_count+(quarantine|default([],true)|sum(attribute='n'))),'API за 7 дн. / записи') }}
 </section>
+
+<section class="panel">
+<div class="panel-head"><h2>Платформы</h2><small>Активность за 7 дней</small></div>
+<table class="stats"><thead><tr><th class="label">Платформа</th><th>Вопросы</th><th>Проверенные ответы</th><th>Попадания</th><th>Покрытие</th><th>Неизвестные</th><th>Статус</th></tr></thead>
+<tbody>
+{% for name,url,row in [
+('OpenEdu','/admin/v2/courses',dict(questions=c.v2_questions_count,answers=c.v2_verified_answers_count,hits=hits,eligible=queries,unknowns=c.get('unknown_tasks_total_count',0),exposures=queries)),
+('Moodle','/admin/lms?platform=moodle',platforms.get('moodle',{})),
+('Stepik','/admin/lms?platform=stepik',platforms.get('stepik',{}))] %}
+<tr><td class="label"><a href="{{ url }}">{{ name }}</a></td>
+<td>{{ number(row.get('questions',0)) }}</td><td>{{ number(row.get('answers',0)) }}</td><td>{{ number(row.get('hits',0)) }}</td>
+<td>{{ rate(row.get('hits',0),row.get('eligible',0)) }}</td><td>{{ number(row.get('unknowns',0)) }}</td>
+<td><span class="{{ 'good' if row.get('exposures') else 'text-muted' }}">{{ 'Есть запросы' if row.get('exposures') else 'Нет запросов' }}</span></td></tr>
+{% endfor %}</tbody></table></section>
 
 <div class="grid-2">
-    <section class="panel">
-        <div class="panel-head"><h2>Топ курсов V2</h2><a class="btn btn-secondary" href="/admin/v2/courses">Все курсы</a></div>
-        <table>
-            <thead><tr><th>Курс</th><th>Попыток</th><th>Вопросов</th></tr></thead>
-            <tbody>
-            {% for c in data.top_v2_courses %}
-                <tr class="row-link">
-                    <td class="cell-wrap"><a href="/admin/v2/courses/{{ c.course_id }}">{{ c.title or c.course_id }}</a><div class="text-muted">{{ c.course_id }}</div></td>
-                    <td>{{ c.attempts_count }}</td>
-                    <td>{{ c.question_count }}</td>
-                </tr>
-            {% else %}
-                <tr><td colspan="3" class="empty">Данных V2 пока нет.</td></tr>
-            {% endfor %}
-            </tbody>
-        </table>
-    </section>
-
-    <section class="panel">
-        <div class="panel-head"><h2>Свежие пользователи</h2><a class="btn btn-secondary" href="/admin/users">Открыть</a></div>
-        <table>
-            <thead><tr><th>Пользователь</th><th>Версия</th><th>Активность</th></tr></thead>
-            <tbody>
-            {% for u in data.latest_users %}
-                <tr class="row-link">
-                    <td><a href="/admin/users/{{ u.id }}">{% if u.telegram_username %}@{{ u.telegram_username }}{% else %}{{ u.telegram_id }}{% endif %}</a><div class="text-muted">{{ u.telegram_first_name or 'Без имени' }}</div></td>
-                    <td class="text-muted">{{ u.latest_extension_version or '-' }}</td>
-                    <td class="text-muted">{{ u.last_active_at.strftime('%d.%m.%Y %H:%M') if u.last_active_at else '-' }}</td>
-                </tr>
-            {% else %}
-                <tr><td colspan="3" class="empty">Пользователей пока нет.</td></tr>
-            {% endfor %}
-            </tbody>
-        </table>
-    </section>
+<section class="panel">
+<div class="panel-head"><h2>Курсы OpenEdu</h2><a href="/admin/v2/courses">Все курсы</a></div>
+<table class="stats compact"><thead><tr><th class="label">Курс</th><th>Вопросы</th><th>Попытки</th><th>Покрытие</th></tr></thead><tbody>
+{% for r in data.top_v2_courses[:6] %}
+{% set m=courses.get(r.course_id,{}) %}
+<tr><td class="label"><a title="{{ r.course_id }}" href="/admin/v2/courses/{{ r.course_id|urlencode }}">{{ r.title or r.course_id }}</a></td><td>{{ number(r.question_count) }}</td><td>{{ number(r.attempts_count) }}</td><td>{{ rate(m.get('hits',0),m.get('queries',0)) }}</td></tr>
+{% else %}<tr><td colspan="4" class="empty">Курсы ещё не добавлены</td></tr>{% endfor %}
+</tbody></table>
+</section>
+<section class="panel">
+<div class="panel-head"><h2>Порталы Moodle и Stepik</h2><a href="/admin/lms">Все порталы</a></div>
+<table class="stats compact"><thead><tr><th class="label">Хост</th><th>Вопросы</th><th>Проверено</th><th>Показы</th><th>Попадания</th></tr></thead><tbody>
+{% for h in (hosts|default([]))[:6] %}
+<tr><td class="label">{{ portal(h) }}</td>{% for n in [h.questions,h.answers,h.exposures,h.hits] %}<td>{{ number(n) }}</td>{% endfor %}</tr>
+{% else %}<tr><td colspan="5" class="empty">Нет данных с порталов</td></tr>{% endfor %}
+</tbody></table>
+</section>
 </div>
-
+<div class="grid-2">
+{{ releases(versions|default([])) }}
 <section class="panel">
-    <div class="panel-head"><h2>Топ тестов V2</h2></div>
-    <table>
-        <thead><tr><th>Тест</th><th>Вопросов</th><th>Завершений</th></tr></thead>
-        <tbody>
-        {% for t in data.top_v2_tests %}
-            <tr class="row-link">
-                <td class="cell-wrap">{% if t.course_id %}<a href="/admin/v2/courses/{{ t.course_id }}">{{ t.title or t.path or t.test_key }}</a>{% else %}{{ t.title or t.path or t.test_key }}{% endif %}<div class="text-muted">{{ t.host }}{{ t.path }}</div></td>
-                <td>{{ t.question_count }}</td>
-                <td>{{ t.completed_count }}</td>
-            </tr>
-        {% else %}
-            <tr><td colspan="3" class="empty">Данных пока нет.</td></tr>
-        {% endfor %}
-        </tbody>
-    </table>
+<div class="panel-head"><h2>Последняя активность</h2><a href="/admin/users">Пользователи</a></div>
+{% for u in data.latest_users %}<div class="bar"><a href="/admin/users/{{ u.id }}">{{ u.telegram_username or u.telegram_first_name or u.id }}</a><small>{{ u.latest_extension_version or '—' }}</small><small>{{ u.last_active_at.strftime('%d.%m %H:%M') }}</small></div>
+{% else %}<div class="empty">Нет активных пользователей</div>{% endfor %}
 </section>
-
-<section class="panel">
-    <div class="panel-head"><h2>Последние попытки V2</h2><a class="btn btn-secondary" href="/admin/logs">Логи и карантин</a></div>
-    <table>
-        <thead><tr><th>Время</th><th>Пользователь</th><th>Тест</th><th>Версия</th><th>Статус</th></tr></thead>
-        <tbody>
-        {% for a in data.latest_v2_attempts %}
-            <tr>
-                <td class="text-muted">{{ a.created_at.strftime('%d.%m.%Y %H:%M') if a.created_at else '-' }}</td>
-                <td>{% if a.user_id %}<a href="/admin/users/{{ a.user_id }}">{% if a.telegram_username %}@{{ a.telegram_username }}{% else %}{{ a.telegram_id }}{% endif %}</a>{% else %}<span class="text-muted">анонимно</span>{% endif %}</td>
-                <td class="cell-wrap">{% if a.course_id %}<a href="/admin/v2/courses/{{ a.course_id }}">{{ a.title or a.path or a.test_key }}</a>{% else %}{{ a.title or a.path or a.test_key }}{% endif %}<div class="text-muted">{{ a.host }}{{ a.path }}</div></td>
-                <td class="text-muted">{{ a.extension_version or '-' }}</td>
-                <td>{% if a.completed %}<span class="badge badge-green">завершено</span>{% else %}<span class="badge badge-amber">в процессе</span>{% endif %}</td>
-            </tr>
-        {% else %}
-            <tr><td colspan="5" class="empty">Попыток V2 пока нет.</td></tr>
-        {% endfor %}
-        </tbody>
-    </table>
-</section>
+</div>
+<div class="section-head"><span>Попытки OpenEdu за 24 ч · {{ c.v2_attempts_24h }}</span>
+<div class="header-actions"><a class="btn" href="/admin/unknown-tasks">Неизвестные задания</a><a class="btn btn-secondary" href="/admin/logs">Логи</a><a class="btn btn-secondary" href="/admin/rules">Правила</a></div></div>
 {% endblock %}

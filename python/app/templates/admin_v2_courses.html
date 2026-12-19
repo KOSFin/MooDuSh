@@ -1,17 +1,17 @@
 {% extends "admin_base.html" %}
-{% block title %}Курсы V2{% endblock %}
-{% block page_title %}Курсы V2{% endblock %}
+{% block title %}Курсы OpenEdu{% endblock %}
+{% block page_title %}Курсы OpenEdu{% endblock %}
 {% block content %}
 <div class="section-head">
-    <h2>Курсы OpenEdu V2 <span class="text-muted">({{ data.total }})</span></h2>
-    <form method="post" action="/admin/v2/purge" class="inline-form" onsubmit="return confirm('Удалить все данные OpenEdu V2?');">
+    <h2>Курсы OpenEdu <span class="text-muted">({{ data.total }})</span></h2>
+    <form method="post" action="/admin/v2/purge" class="inline-form" onsubmit="return confirm('Удалить все данные OpenEdu?');">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button type="submit" class="btn btn-danger">Очистить V2</button>
+        <button type="submit" class="btn btn-danger">Очистить OpenEdu</button>
     </form>
 </div>
 
 <form method="get" action="/admin/v2/courses" class="search-row">
-    <input type="text" name="q" value="{{ search }}" class="search-input" placeholder="course_id, название или host">
+    <input type="text" name="q" aria-label="Поиск" value="{{ search }}" class="search-input" placeholder="Название, код курса или хост…">
     <button type="submit" class="btn">Найти</button>
     {% if search %}<a class="btn btn-secondary" href="/admin/v2/courses">Сбросить</a>{% endif %}
 </form>
@@ -34,7 +34,7 @@
         {% for c in data.courses %}
             <tr class="row-link">
                 <td class="cell-wrap">
-                    <a href="/admin/v2/courses/{{ c.course_id }}">{{ c.title or c.course_id }}</a>
+                    <a href="/admin/v2/courses/{{ c.course_id|urlencode }}">{{ c.title or c.course_id }}</a>
                     <div class="text-muted">{{ c.host }} · {{ c.course_id }}</div>
                 </td>
                 <td>{{ c.chapter_count }}</td>
@@ -44,7 +44,7 @@
                 <td>{{ c.attempt_count }}</td>
                 <td class="text-muted">{{ c.updated_at.strftime('%d.%m.%Y %H:%M') if c.updated_at else '-' }}</td>
                 <td>
-                    <form method="post" action="/admin/v2/courses/delete" class="inline-form" onsubmit="return confirm('Удалить этот курс V2 вместе с вопросами, ответами и попытками?');">
+                    <form method="post" action="/admin/v2/courses/delete" class="inline-form" onsubmit="return confirm('Удалить этот курс вместе с вопросами, ответами и попытками?');">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                         <input type="hidden" name="course_id" value="{{ c.course_id }}">
                         <button type="submit" class="btn btn-danger btn-small">Удалить</button>
@@ -52,7 +52,7 @@
                 </td>
             </tr>
         {% else %}
-            <tr><td colspan="8" class="empty">Курсов V2 пока нет.</td></tr>
+            <tr><td colspan="8" class="empty">Курсов пока нет.</td></tr>
         {% endfor %}
         </tbody>
     </table>

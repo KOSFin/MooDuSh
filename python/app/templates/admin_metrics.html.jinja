@@ -1,0 +1,62 @@
+{% extends 'admin_base.html' %}
+{% from 'admin_macros.jinja' import period,kpi,rate,percent,number,versions as releases,types as breakdown,portals %}
+{% block title %}Метрики{% endblock %}
+{% block page_title %}Метрики{% endblock %}
+{% block actions %}{{ period(days) }}{% endblock %}
+{% macro trend(rows,lms=false) %}
+{% set peak=([rows|map(attribute='queries')|max,1]|max) %}
+<section class="panel">
+<div class="panel-head"><h2>{{ 'Moodle и Stepik' if lms else 'OpenEdu' }}</h2>
+<div class="header-actions"><span class="text-muted">Запросы {{ number(rows|sum(attribute='queries')) }}</span>
+<span class="good">Попадания {{ number(rows|sum(attribute='hits')) }}</span>
+</div></div>
+<svg class="chart" role="img" aria-label="Запросы и попадания по дням" viewBox="0 0 600 130" preserveAspectRatio="none">
+{% for r in rows %}
+{% set idx=loop.index0 %}{% set step=600/rows|length %}
+<g><title>{{ r.day }} · {{ r.hits }} из {{ r.queries }}</title>
+{% for key,color in [('queries','--control'),('hits','--green')] %}
+{% set height=120*r[key]/peak %}
+<rect x="{{ step*(idx+0.22) }}" y="{{ 130-height }}" width="{{ step*0.56 }}" height="{{ height }}" fill="var({{ color }})" rx="2"/>
+{% endfor %}</g>
+{% endfor %}</svg>
+<table class="stats"><thead><tr><th class="label">Дата</th><th>Запросы</th><th>Попадания</th><th>Покрытие</th></tr></thead><tbody>
+{% for r in rows|reverse %}<tr><td class="label">{{ r.day.strftime('%d.%m') }}</td><td>{{ number(r.queries) }}</td><td>{{ number(r.hits) }}</td>
+<td>{{ rate(r.hits,r.eligible if lms else r.queries) }}</td></tr>{% endfor %}
+</tbody></table></section>
+{% endmacro %}
+{% block content %}
+<div class="section-head"><h2>Динамика по дням</h2><small>OpenEdu учитывает запасные ответы. Moodle и Stepik учитывают только проверенные.</small></div>
+<div class="grid-2">{{ trend(daily) }}{{ trend(lms_daily,true) }}</div>
+<div class="section-head"><h2>OpenEdu</h2><a href="/admin/v2/courses">Открыть курсы</a></div>
+{{ breakdown(apply,false) }}
+<section class="panel">
+<div class="panel-head"><h2>Противоречия в базе</h2>
+<form class="header-actions" method="post" action="/admin/v2/contradictions/cleanup-mc">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button class="btn btn-secondary" name="dry_run" value="true">Проверить</button>
+<button class="btn btn-danger" name="dry_run" value="false" onclick="return confirm('Удалить ложные отметки об ошибке у групповых ответов?')">Очистить ложные отметки</button>
+</form></div>
+<div class="bar">Ответов с противоречиями <strong>{{ conflicts.contradictory_answers }}</strong>
+Из них групповых <strong>{{ conflicts.group_graded_artifact_answers }}</strong>
+Требуют проверки <strong class="danger">{{ conflicts.real_contradictory_answers }}</strong></div>
+</section>
+<div class="section-head"><h2>Moodle и Stepik</h2><a href="/admin/lms?days={{ days }}">Открыть сводку</a></div>
+{{ portals(hosts,days) }}
+{{ breakdown(types) }}
+<h2>Здоровье сервиса</h2>
+<div class="grid-2">
+{{ releases(versions) }}
+<section class="panel"><div class="panel-head"><h2>Ошибки API</h2><a href="/admin/logs">Логи и карантин</a></div>
+{% for r in errors %}<div class="bar">HTTP {{ r.status_code }} <strong class="danger">{{ number(r.n) }}</strong></div>
+{% else %}<div class="empty">Ошибок за период нет</div>{% endfor %}
+</section>
+</div>
+<h2>Публичные счётчики</h2>
+<section class="cards">
+{{ kpi('Проверенные ответы',number(public.verified_answers)) }}
+{{ kpi('Вопросы',number(public.questions)) }}
+{{ kpi('Курсы',number(public.courses)) }}
+{{ kpi('Тесты',number(public.tests)) }}
+{{ kpi('Покрытие за 7 дней',percent(public.coverage_rate_7d,1) if public.coverage_rate_7d is not none else '—') }}
+</section>
+{% endblock %}

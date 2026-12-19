@@ -1,41 +1,44 @@
 {% extends "admin_base.html" %}
 {% block title %}Неизвестные задания{% endblock %}
-{% block page_title %}Неизвестные и сломанные задания{% endblock %}
+{% block page_title %}Неизвестные задания{% endblock %}
 {% block content %}
+{% from 'admin_macros.jinja' import task_tabs %}
+{{ task_tabs(false) }}
+{% set labels={'new':'Новые','triaged':'На разборе','supported':'Решены','ignored':'Игнорируются'} %}
 <div class="section-head">
     <div>
         <h2>Собранные проблемные структуры DOM</h2>
-        <p class="text-muted">Найдено по фильтру: {{ data.total }} · Новых: {{ data.status_counts.get('new', 0) }} · В работе: {{ data.status_counts.get('triaged', 0) }} · Поддержано: {{ data.status_counts.get('supported', 0) }} · Игнор: {{ data.status_counts.get('ignored', 0) }}</p>
+        <p class="text-muted">Найдено по фильтру: {{ data.total }} · Новых: {{ data.status_counts.get('new', 0) }} · В работе: {{ data.status_counts.get('triaged', 0) }} · Решено: {{ data.status_counts.get('supported', 0) }} · Игнор: {{ data.status_counts.get('ignored', 0) }}</p>
     </div>
     <div class="header-actions">
         <a class="btn btn-secondary" href="/admin/unknown-tasks.json{% if filter_query %}?{{ filter_query }}{% endif %}" target="_blank">Экспорт JSON</a>
-        <a class="btn btn-secondary" href="/admin/metrics" target="_blank">JSON метрики</a>
+        <a class="btn btn-secondary" href="/admin/metrics?format=json" target="_blank">JSON метрики</a>
     </div>
 </div>
 
 <section class="cards">
-    <article class="card"><p>Новые (new)</p><h3>{{ data.status_counts.get('new', 0) }}</h3></article>
-    <article class="card"><p>На разборе (triaged)</p><h3>{{ data.status_counts.get('triaged', 0) }}</h3></article>
-    <article class="card"><p>Поддержаны (supported)</p><h3>{{ data.status_counts.get('supported', 0) }}</h3></article>
-    <article class="card"><p>Игнорируются (ignored)</p><h3>{{ data.status_counts.get('ignored', 0) }}</h3></article>
+    <article class="card"><p>Новые</p><h3>{{ data.status_counts.get('new', 0) }}</h3></article>
+    <article class="card"><p>На разборе</p><h3>{{ data.status_counts.get('triaged', 0) }}</h3></article>
+    <article class="card"><p>Решены</p><h3>{{ data.status_counts.get('supported', 0) }}</h3></article>
+    <article class="card"><p>Игнорируются</p><h3>{{ data.status_counts.get('ignored', 0) }}</h3></article>
 </section>
 
 <form method="get" action="/admin/unknown-tasks" class="search-row" style="flex-wrap: wrap;">
-    <select name="status" class="search-input" style="max-width: 170px;">
+    <select aria-label="Статус" name="status" class="search-input" style="max-width: 170px;">
         <option value="" {% if not data.status_filter %}selected{% endif %}>Все статусы</option>
         {% for st in statuses %}
-        <option value="{{ st }}" {% if data.status_filter == st %}selected{% endif %}>{{ st }}</option>
+        <option value="{{ st }}" {% if data.status_filter == st %}selected{% endif %}>{{ labels[st] }}</option>
         {% endfor %}
     </select>
-    <input type="text" name="reason" value="{{ data.reason }}" class="search-input" style="max-width: 210px;" placeholder="reason (unsupported_xblock...)" list="unknown-reasons">
+    <input type="text" name="reason" aria-label="Причина" value="{{ data.reason }}" class="search-input" style="max-width: 210px;" placeholder="Причина…" list="unknown-reasons">
     <datalist id="unknown-reasons">
         {% for r in data.available_reasons %}<option value="{{ r }}">{% endfor %}
     </datalist>
-    <input type="text" name="course_id" value="{{ data.course_id }}" class="search-input" style="max-width: 230px;" placeholder="course_id" list="unknown-courses">
+    <input type="text" name="course_id" aria-label="Курс" value="{{ data.course_id }}" class="search-input" style="max-width: 230px;" placeholder="Курс…" list="unknown-courses">
     <datalist id="unknown-courses">
         {% for c in data.available_courses %}<option value="{{ c }}">{% endfor %}
     </datalist>
-    <input type="text" name="block_type" value="{{ data.block_type }}" class="search-input" style="max-width: 200px;" placeholder="block_type" list="unknown-block-types">
+    <input type="text" name="block_type" aria-label="Тип блока" value="{{ data.block_type }}" class="search-input" style="max-width: 200px;" placeholder="Тип блока…" list="unknown-block-types">
     <datalist id="unknown-block-types">
         {% for b in data.available_block_types %}<option value="{{ b }}">{% endfor %}
     </datalist>
@@ -45,6 +48,15 @@
     {% endif %}
 </form>
 
+{% if data['items'] %}
+<form class="search-row" id="bulk" action="/admin/unknown-tasks/status" method="post" onsubmit="if (!document.querySelector('[form=bulk]:checked')) {alert('Выберите задания');return false}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="return_to" value="/admin/unknown-tasks?page={{ page }}&amp;{{ filter_query }}">
+    <label><input type="checkbox" onchange="document.querySelectorAll('[form=bulk]').forEach(box=>box.checked=this.checked)"> Все на странице</label>
+    <select name="status" aria-label="Общий статус">{% for st in statuses %}<option value="{{ st }}">{{ labels[st] }}</option>{% endfor %}</select>
+    <button class="btn btn-secondary">Изменить выбранные</button>
+</form>
+{% endif %}
 <section class="panel">
     <div class="panel-head">
         <h2>Список структур <span class="text-muted">({{ data.total }})</span></h2>
@@ -63,6 +75,7 @@
         {% for item in data['items'] %}
             <tr>
                 <td>
+                    <input type="checkbox" form="bulk" name="structure_hash" value="{{ item.structure_hash }}" aria-label="Выбрать задание">
                     <div class="text-muted">{{ item.last_seen_at.strftime('%d.%m.%Y %H:%M') if item.last_seen_at else '-' }}</div>
                     <span class="badge badge-blue">×{{ item.occurrence_count }}</span>
                     <div class="text-muted" style="margin-top: 4px; font-family: monospace; font-size: 11px;">{{ item.structure_hash[:16] }}</div>
@@ -74,7 +87,7 @@
                 </td>
                 <td class="cell-wrap">
                     {% if item.course_id %}
-                        <div><a href="/admin/v2/courses/{{ item.course_id }}">{{ item.course_id }}</a></div>
+                        <div><a href="/admin/v2/courses/{{ item.course_id|urlencode }}">{{ item.course_id }}</a></div>
                     {% else %}
                         <div class="text-muted">без course_id</div>
                     {% endif %}
@@ -110,15 +123,15 @@
                 </td>
                 <td>
                     <div style="margin-bottom: 8px;">
-                        <span class="badge {% if item.status == 'new' %}badge-amber{% elif item.status == 'supported' %}badge-green{% elif item.status == 'triaged' %}badge-blue{% else %}badge-gray{% endif %}">{{ item.status }}</span>
+                        <span class="badge {% if item.status == 'new' %}badge-amber{% elif item.status == 'supported' %}badge-green{% elif item.status == 'triaged' %}badge-blue{% else %}badge-gray{% endif %}">{{ labels.get(item.status,item.status) }}</span>
                     </div>
                     <form method="post" action="/admin/unknown-tasks/status" style="display: grid; gap: 6px;">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                         <input type="hidden" name="structure_hash" value="{{ item.structure_hash }}">
                         <input type="hidden" name="return_to" value="/admin/unknown-tasks{% if filter_query %}?{{ filter_query }}{% endif %}">
-                        <select name="status" class="search-input" style="padding: 5px 7px; font-size: 12px;">
+                        <select aria-label="Статус" name="status" class="search-input" style="padding: 5px 7px; font-size: 12px;">
                             {% for st in statuses %}
-                            <option value="{{ st }}" {% if item.status == st %}selected{% endif %}>{{ st }}</option>
+                            <option value="{{ st }}" {% if item.status == st %}selected{% endif %}>{{ labels[st] }}</option>
                             {% endfor %}
                         </select>
                         <button type="submit" class="btn btn-secondary btn-small">Обновить</button>

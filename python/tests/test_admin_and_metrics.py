@@ -191,7 +191,7 @@ def test_admin_overview_and_data_expose_v2_metrics(monkeypatch):
 
     html_resp = client.get('/admin')
     assert html_resp.status_code == 200
-    assert 'Попытки V2 за 24ч' in html_resp.text
+    assert 'Попытки OpenEdu за 24 ч' in html_resp.text
     assert '1850' in html_resp.text
     assert 'urfu+ITS+fall_2026' in html_resp.text
 

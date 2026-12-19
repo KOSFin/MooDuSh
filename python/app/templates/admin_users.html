@@ -7,7 +7,7 @@
 </div>
 
 <form method="get" action="/admin/users" class="search-row">
-    <input type="text" name="q" value="{{ search }}" class="search-input" placeholder="ID, Telegram ID, username, имя или версия">
+    <input type="text" name="q" aria-label="Поиск" value="{{ search }}" class="search-input" placeholder="ID, Telegram ID, username, имя или версия">
     <button type="submit" class="btn">Найти</button>
     {% if search %}<a class="btn btn-secondary" href="/admin/users">Сбросить</a>{% endif %}
 </form>
@@ -21,10 +21,10 @@
                 <th>Имя</th>
                 <th>Статус</th>
                 <th>Версия</th>
-                <th>Тестов V2</th>
-                <th>Вопросов V2</th>
-                <th>Правильных V2</th>
-                <th>Попыток V2</th>
+                <th>Тестов</th>
+                <th>Вопросов</th>
+                <th>Правильных</th>
+                <th>Попыток</th>
                 <th>Последняя активность</th>
                 <th>Регистрация</th>
             </tr>
