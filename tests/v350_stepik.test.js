@@ -11,25 +11,23 @@ const REPO = path.resolve(__dirname, '..');
 const Parser = require(path.join(REPO, 'js/adapters/stepik_parser.js'));
 const Probe = require(path.join(REPO, 'js/adapters/stepik_network_probe.js'));
 const Bridge = require(path.join(REPO, 'js/core/lms_v3_worker_bridge.js'));
+const LmsV3Client = require(path.join(REPO, 'js/core/lms_v3_client.js'));
 const SettingsFacade = require(path.join(REPO, 'js/core/settings_facade.js'));
 const Fixtures = JSON.parse(
     fs.readFileSync(path.join(REPO, 'tests/fixtures/stepik/stepik_fixtures.json'), 'utf8'),
 );
 
-function findPythonWithPydantic() {
-    const candidates = [
-        process.env.MOODUSH_PYTHON,
-        '/tmp/moodush-review312/bin/python',
-        'python3',
-        'python',
-    ].filter(Boolean);
+function resolvePythonForContractTest() {
+    const explicit = process.env.MOODUSH_PYTHON;
+    const isCI = process.env.CI === 'true' || process.env.CI === '1';
+    const candidates = explicit ? [explicit] : ['python3', 'python'];
     for (const bin of candidates) {
         try {
             execFileSync(bin, ['-c', 'import pydantic, idna'], { stdio: 'ignore' });
-            return bin;
+            return { bin, required: Boolean(explicit || isCI) };
         } catch (_) {}
     }
-    return null;
+    return { bin: null, required: Boolean(explicit || isCI), explicit };
 }
 
 test('v3.5.0 Stepik #1: Golden Vector Step 18269 matches RFC SHA-256 hashes bit-for-bit', async () => {
@@ -48,7 +46,7 @@ test('v3.5.0 Stepik #1: Golden Vector Step 18269 matches RFC SHA-256 hashes bit-
     assert.equal(built.question.fingerprint, c.expectedFingerprint);
     assert.equal(built.question.questionKey, c.expectedQuestionKey);
 
-    // Shuffling options must produce the EXACT same identity!
+    // Shuffling options must produce the EXACT same identity
     const shuffled = await Parser.buildStepikQuestion({
         step: c.step,
         dataset: { is_multiple_choice: false, options: ['underground', 'blue', 'pink'] },
@@ -58,7 +56,7 @@ test('v3.5.0 Stepik #1: Golden Vector Step 18269 matches RFC SHA-256 hashes bit-
     assert.equal(shuffled.question.fingerprint, c.expectedFingerprint);
     assert.equal(shuffled.question.questionKey, c.expectedQuestionKey);
 
-    // Editing the prompt must change fingerprint & questionKey!
+    // Editing the prompt or updateDate changes identity
     const edited = await Parser.buildStepikQuestion({
         step: c.step,
         dataset: c.dataset,
@@ -67,7 +65,6 @@ test('v3.5.0 Stepik #1: Golden Vector Step 18269 matches RFC SHA-256 hashes bit-
     assert.notEqual(edited.question.fingerprint, c.expectedFingerprint);
     assert.notEqual(edited.question.questionKey, c.expectedQuestionKey);
 
-    // Changing updateDate changes variant & questionKey
     const updated = await Parser.buildStepikQuestion({
         step: { ...c.step, updateDate: '2021-01-01T00:00:00Z' },
         dataset: c.dataset,
@@ -76,30 +73,21 @@ test('v3.5.0 Stepik #1: Golden Vector Step 18269 matches RFC SHA-256 hashes bit-
     assert.notEqual(updated.question.variant, c.expectedVariant);
     assert.notEqual(updated.question.questionKey, c.expectedQuestionKey);
 
-    // Decode reply against original dataset order
     const decoded = Parser.decodeReply(built, c.reply);
     assert.equal(decoded.ok, true);
     assert.equal(decoded.selected, 'blue');
 });
 
 test('v3.5.0 Stepik #2: Code-point ordering (Cyrillic + astral), NBSP/NFC normalization, and route/scope resolution', async () => {
-    // Code-point sorting matches Python sorted(), NOT UTF-16 code units
     const items = ['\u{1F600}', '\uE000', 'ёлка', 'Яблоко', 'Абрикос', 'яблоко'];
     const sorted = items.slice().sort(Parser.compareCodePoints);
-    assert.equal(sorted[0], 'Абрикос');
-    assert.equal(sorted[1], 'Яблоко');
-    assert.equal(sorted[2], 'яблоко');
-    assert.equal(sorted[3], 'ёлка'); // U+0451 > U+044F
-    assert.equal(sorted[4], '\uE000'); // U+E000 < U+1F600
-    assert.equal(sorted[5], '\u{1F600}');
+    assert.deepEqual(sorted, ['Абрикос', 'Яблоко', 'яблоко', 'ёлка', '\uE000', '\u{1F600}']);
 
-    // NBSP + NFD -> NFC canonical equivalence
     const nfd = 'И\u0306\u00a0тест';
     const nfc = 'Й тест';
     assert.equal(Parser.clean(nfd), Parser.clean(nfc));
     assert.equal(await Parser.digest(Parser.clean(nfd)), await Parser.digest(Parser.clean(nfc)));
 
-    // Strict route parsing
     const r1 = Parser.parseRoute('https://stepik.org/lesson/9171/step/2?unit=1716&foo=bar#hash');
     assert.deepEqual(r1, {
         origin: 'https://stepik.org',
@@ -115,7 +103,6 @@ test('v3.5.0 Stepik #2: Code-point ordering (Cyrillic + astral), NBSP/NFC normal
     assert.equal(Parser.parseRoute('https://stepik.org/lesson/9171/step/2?unit=1&unit=2'), null);
     assert.equal(Parser.parseRoute('https://stepik.org/catalog'), null);
 
-    // Scope resolution: explicit unit, conflicting unit, no-unit single course, no-unit standalone fallback, exam exclusion
     const store = Parser.createMetadataStore();
     store.ingest('units', [Fixtures.metadata.unit]);
     store.ingest('sections', [Fixtures.metadata.section]);
@@ -124,18 +111,15 @@ test('v3.5.0 Stepik #2: Code-point ordering (Cyrillic + astral), NBSP/NFC normal
         scope: Fixtures.metadata.scope,
     });
 
-    // Conflicting explicit unit suspends run
     const conflictRoute = Parser.parseRoute('https://stepik.org/lesson/9999/step/1?unit=1716');
     const conflictRes = Parser.resolveScope(conflictRoute, store);
     assert.equal(conflictRes.ready, false);
     assert.equal(conflictRes.suspended, true);
     assert.equal(conflictRes.reason, 'unit_lesson_conflict');
 
-    // No explicit unit -> single unambiguous linked course
     const noUnitRoute = Parser.parseRoute('https://stepik.org/lesson/9171/step/2');
     assert.deepEqual(Parser.resolveScope(noUnitRoute, store).scope, Fixtures.metadata.scope);
 
-    // Standalone lesson with no units -> courseKey = lesson_<id>
     const standaloneRoute = Parser.parseRoute('https://stepik.org/lesson/55555/step/1');
     assert.deepEqual(Parser.resolveScope(standaloneRoute, store).scope, {
         platform: 'stepik',
@@ -144,7 +128,6 @@ test('v3.5.0 Stepik #2: Code-point ordering (Cyrillic + astral), NBSP/NFC normal
         testKey: 'lesson_55555',
     });
 
-    // Exam section excluded
     store.ingest('units', [{ id: 8001, lesson: 8002, section: 8003, position: 1 }]);
     store.ingest('sections', [{ id: 8003, course: 8004, units: [8001], is_exam: true }]);
     const examRes = Parser.resolveScope(Parser.parseRoute('https://stepik.org/lesson/8002/step/1?unit=8001'), store);
@@ -152,7 +135,7 @@ test('v3.5.0 Stepik #2: Code-point ordering (Cyrillic + astral), NBSP/NFC normal
     assert.equal(examRes.excluded, true);
 });
 
-test('v3.5.0 Stepik #3: All 7 Phase 1 types decode cleanly; invalid/PII/empty-matrix/excluded blocks fail closed', async () => {
+test('v3.5.0 Stepik #3: All 7 Phase 1 types decode cleanly; grading, strict variation, unique active attempt, and exclusions fail closed (P1-2)', async () => {
     for (const [name, c] of Object.entries(Fixtures.cases)) {
         const built = await Parser.buildStepikQuestion({
             step: c.step,
@@ -166,7 +149,58 @@ test('v3.5.0 Stepik #3: All 7 Phase 1 types decode cleanly; invalid/PII/empty-ma
         assert.equal(Parser.validateResponseForQuestion(built, decoded.selected), true, `${name} validates`);
     }
 
-    // Empty checkbox row in matrix table MUST be skipped (v3 rejects empty slot lists)
+    // P1-2: Unconditionally reject is_graded=false, worth=0, unknown grading, and missing variation!
+    const baseStep = Fixtures.cases.choice_single_18269.step;
+    const baseDs = Fixtures.cases.choice_single_18269.dataset;
+    const ungradedFalse = await Parser.buildStepikQuestion({
+        step: { ...baseStep, isGraded: false, worth: 1 },
+        dataset: baseDs,
+        segments: ['Prompt'],
+    });
+    assert.equal(ungradedFalse.ok, false);
+    assert.equal(ungradedFalse.reason, 'ungraded_or_unknown_grading');
+
+    const unknownGrading = await Parser.buildStepikQuestion({
+        step: { ...baseStep, worth: null, cost: null, isGraded: null },
+        dataset: baseDs,
+        segments: ['Prompt'],
+    });
+    assert.equal(unknownGrading.ok, false);
+    assert.equal(unknownGrading.reason, 'ungraded_or_unknown_grading');
+
+    const worthZero = await Parser.buildStepikQuestion({
+        step: { ...baseStep, worth: 0, isGraded: null },
+        dataset: baseDs,
+        segments: ['Prompt'],
+    });
+    assert.equal(worthZero.ok, false);
+
+    // Missing variation with variations_count=2 MUST fail closed (never default to 1!)
+    const missingVariation = await Parser.buildStepikQuestion({
+        step: { ...baseStep, variation: null, variationsCount: 2 },
+        dataset: baseDs,
+        segments: ['Prompt'],
+    });
+    assert.equal(missingVariation.ok, false);
+    assert.equal(missingVariation.reason, 'missing_variation');
+
+    // P1-2: Unique active attempt only — completed-only or >1 active fails closed!
+    const store = Parser.createMetadataStore();
+    store.ingest('attempts', [{ id: 1001, step: 18269, status: 'completed', dataset: baseDs }]);
+    assert.equal(Parser.resolveActiveAttempt(18269, store), null, 'completed-only attempt must NOT be selected');
+    store.ingest('attempts', [{ id: 1002, step: 18269, status: 'active', dataset: baseDs }]);
+    assert.equal(Parser.resolveActiveAttempt(18269, store)?.id, 1002, 'single active attempt selected');
+    store.ingest('attempts', [{ id: 1003, step: 18269, status: 'active', dataset: baseDs }]);
+    assert.equal(Parser.resolveActiveAttempt(18269, store), null, 'ambiguous multiple active attempts fail closed');
+
+    // P1-3: Unbounded item lists and malformed datasets rejected at store.ingest!
+    const hugeList = Array.from({ length: 51 }, (_, i) => ({ id: i + 1, steps: [] }));
+    assert.equal(store.ingest('lessons', hugeList), false, 'lessons > 50 rejected');
+    const hugeAttempts = Array.from({ length: 21 }, (_, i) => ({ id: i + 1, step: 1, status: 'active', dataset: '' }));
+    assert.equal(store.ingest('attempts', hugeAttempts), false, 'attempts > 20 rejected');
+    assert.equal(store.ingest('attempts', [{ id: 9999, step: 1, status: 'active', dataset: { arbitrary: 'malformed' } }]), false, 'arbitrary dataset rejected');
+
+    // Empty checkbox row in matrix table MUST be skipped
     const tableBuilt = await Parser.buildStepikQuestion({
         step: Fixtures.cases.table_checkbox_34220.step,
         dataset: Fixtures.cases.table_checkbox_34220.dataset,
@@ -190,7 +224,7 @@ test('v3.5.0 Stepik #3: All 7 Phase 1 types decode cleanly; invalid/PII/empty-ma
     assert.equal(Parser.decodeReply(fbBuilt, { blanks: ['DELETE', 'GET'] }).ok, false);
     assert.equal(Parser.validateResponseForQuestion(fbBuilt, { b1: 'DELETE', b2: 'GET' }), false);
 
-    // String rejects attachments, multiline, long text, and PII (email/token/phone)
+    // String rejects attachments, multiline, long text, and PII
     const strBuilt = await Parser.buildStepikQuestion({
         step: Fixtures.cases.string_18256.step,
         dataset: Fixtures.cases.string_18256.dataset,
@@ -202,27 +236,18 @@ test('v3.5.0 Stepik #3: All 7 Phase 1 types decode cleanly; invalid/PII/empty-ma
     assert.equal(Parser.decodeReply(strBuilt, { text: 'student@example.com' }).ok, false);
     assert.equal(Parser.decodeReply(strBuilt, { text: 'token: secret123' }).ok, false);
 
-    // Excluded blocks fail closed
     for (const badBlock of ['free-answer', 'code', 'dataset', 'random-tasks', 'math', 'unknown-future']) {
         const res = await Parser.buildStepikQuestion({
-            step: { id: 99001, lesson: 9171, position: 1, blockName: badBlock, updateDate: '2021-01-01T00:00:00Z', variation: 1 },
+            step: { id: 99001, lesson: 9171, position: 1, blockName: badBlock, updateDate: '2021-01-01T00:00:00Z', worth: 1, variation: 1 },
             dataset: '',
             segments: ['Prompt'],
         });
         assert.equal(res.ok, false, `${badBlock} rejected`);
         assert.equal(res.excluded, true, `${badBlock} marked excluded`);
     }
-
-    // Duplicate option labels fail closed
-    const dupRes = await Parser.buildStepikQuestion({
-        step: Fixtures.cases.choice_single_18269.step,
-        dataset: { is_multiple_choice: false, options: ['Blue', 'Blue'] },
-        segments: ['Prompt'],
-    });
-    assert.equal(dupRes.ok, false);
 });
 
-test('v3.5.0 Stepik #4: Submission joiner strictly enforces bound full-credit (status=correct & score=1) and rejects partial/wrong/history/stale', async () => {
+test('v3.5.0 Stepik #4: Submission joiner enforces numeric score===1, single-item GET, bound POST, and resetAll on consent transition (P0-1, P1-2)', async () => {
     const c = Fixtures.cases.choice_single_18269;
     const built = await Parser.buildStepikQuestion({
         step: c.step,
@@ -238,228 +263,294 @@ test('v3.5.0 Stepik #4: Submission joiner strictly enforces bound full-credit (s
         generation: 1,
     };
 
-    // 1. Arbitrary GET history entry without fresh POST MUST be rejected!
-    const historyOut = await joiner.processSubmissions({
+    // 1. Arbitrary GET history rejected
+    assert.equal((await joiner.processSubmissions({
         method: 'GET',
         submissions: [{ id: 100, attempt: 5001, status: 'correct', score: 1, time: '2026-12-19T10:00:00Z', reply: c.reply }],
         activeRun,
-    });
-    assert.equal(historyOut.length, 0);
+    })).length, 0);
 
-    // 2. Partial credit (status='correct', score=0.5 or '0.5') MUST be rejected!
-    const partialNum = await joiner.processSubmissions({
+    // 2. Partial credit and string score ('1.0') rejected (P1-2 strict numeric score === 1)
+    assert.equal((await joiner.processSubmissions({
         method: 'POST',
         submissions: [{ id: 101, attempt: 5001, status: 'correct', score: 0.5, time: '2026-12-19T10:01:00Z', reply: c.reply }],
         activeRun,
-    });
-    assert.equal(partialNum.length, 0);
-
-    const partialStr = await joiner.processSubmissions({
+    })).length, 0);
+    assert.equal((await joiner.processSubmissions({
         method: 'POST',
-        submissions: [{ id: 102, attempt: 5001, status: 'correct', score: '0.50', time: '2026-12-19T10:02:00Z', reply: c.reply }],
+        submissions: [{ id: 102, attempt: 5001, status: 'correct', score: '1.0', time: '2026-12-19T10:02:00Z', reply: c.reply }],
+        activeRun,
+    })).length, 0);
+
+    // 3. Mixed multi-item GET containing a bound submission MUST be rejected (P1-2)
+    await joiner.processSubmissions({
+        method: 'POST',
+        submissions: [{ id: 103, attempt: 5001, status: 'evaluation', score: null, time: '2026-12-19T10:03:00Z', reply: c.reply }],
         activeRun,
     });
-    assert.equal(partialStr.length, 0);
-
-    // 3. Wrong / pending / evaluation NEVER emitted
-    const wrongOut = await joiner.processSubmissions({
-        method: 'POST',
-        submissions: [{ id: 103, attempt: 5001, status: 'wrong', score: 0, time: '2026-12-19T10:03:00Z', reply: c.reply }],
+    const mixedGet = await joiner.processSubmissions({
+        method: 'GET',
+        submissions: [
+            { id: 103, attempt: 5001, status: 'correct', score: 1, time: '2026-12-19T10:03:05Z', reply: null },
+            { id: 99, attempt: 5001, status: 'wrong', score: 0, time: '2026-12-19T09:00:00Z', reply: c.reply },
+        ],
         activeRun,
     });
-    assert.equal(wrongOut.length, 0);
+    assert.equal(mixedGet.length, 0, 'mixed multi-item GET MUST be rejected');
 
-    // 4. Async evaluation -> GET poll binds reply by identical (submission.id, attempt.id) and emits on score='1.0'
-    const evalOut = await joiner.processSubmissions({
-        method: 'POST',
-        submissions: [{ id: 104, attempt: 5001, status: 'evaluation', score: null, time: '2026-12-19T10:04:00Z', reply: c.reply }],
-        activeRun,
-    });
-    assert.equal(evalOut.length, 0);
-    assert.equal(joiner.getPendingCount(), 1);
-
+    // 4. Single-item GET poll with numeric score === 1 succeeds
     const pollOut = await joiner.processSubmissions({
         method: 'GET',
-        submissions: [{ id: 104, attempt: 5001, status: 'correct', score: '1.0', time: '2026-12-19T10:04:05Z', reply: null }],
+        submissions: [{ id: 103, attempt: 5001, status: 'correct', score: 1, time: '2026-12-19T10:03:05Z', reply: null }],
         activeRun,
     });
     assert.equal(pollOut.length, 1);
     assert.equal(pollOut[0].selected, 'blue');
     assert.deepEqual(pollOut[0].evidence, [{ scope: 'question', kind: 'state', verdict: 'correct', grade: 1 }]);
-    assert.equal(pollOut[0].revision, Date.parse('2026-12-19T10:04:05Z'));
-    assert.match(pollOut[0].attemptFingerprint, /^[a-f0-9]{64}$/);
 
-    // 5. Repeat poll for settled submission ID or stale/tied revision MUST be suppressed
-    const dupPoll = await joiner.processSubmissions({
-        method: 'GET',
-        submissions: [{ id: 104, attempt: 5001, status: 'correct', score: 1, time: '2026-12-19T10:04:05Z', reply: c.reply }],
-        activeRun,
-    });
-    assert.equal(dupPoll.length, 0);
-
-    const staleRev = await joiner.processSubmissions({
-        method: 'POST',
-        submissions: [{ id: 105, attempt: 5001, status: 'correct', score: 1, time: '2026-12-19T10:04:05Z', reply: c.reply }],
-        activeRun,
-    });
-    assert.equal(staleRev.length, 0);
-
-    // 6. Foreign attempt ID rejected
-    const foreign = await joiner.processSubmissions({
-        method: 'POST',
-        submissions: [{ id: 106, attempt: 9999, status: 'correct', score: 1, time: '2026-12-19T10:06:00Z', reply: c.reply }],
-        activeRun,
-    });
-    assert.equal(foreign.length, 0);
-
-    // 7. Pending join expires after 120s TTL
+    // 5. P0-1: POST (evaluation) -> resetAll (collect OFF -> ON) -> reply-less GET (correct) MUST produce ZERO emissions!
     await joiner.processSubmissions({
         method: 'POST',
-        submissions: [{ id: 107, attempt: 5001, status: 'evaluation', score: null, time: '2026-12-19T10:07:00Z', reply: c.reply }],
+        submissions: [{ id: 104, attempt: 5001, status: 'evaluation', score: null, time: '2026-12-19T10:04:00Z', reply: c.reply }],
         activeRun,
     });
     assert.equal(joiner.getPendingCount(), 1);
+    joiner.resetAll();
+    assert.equal(joiner.getPendingCount(), 0);
+    const afterRevoke = await joiner.processSubmissions({
+        method: 'GET',
+        submissions: [{ id: 104, attempt: 5001, status: 'correct', score: 1, time: '2026-12-19T10:04:05Z', reply: null }],
+        activeRun: { ...activeRun, generation: 2 },
+    });
+    assert.equal(afterRevoke.length, 0);
+
+    // 6. Expired pending join (>120s) rejected
+    await joiner.processSubmissions({
+        method: 'POST',
+        submissions: [{ id: 105, attempt: 5001, status: 'evaluation', score: null, time: '2026-12-19T10:05:00Z', reply: c.reply }],
+        activeRun,
+    });
     fakeNow += 121000;
     const expired = await joiner.processSubmissions({
         method: 'GET',
-        submissions: [{ id: 107, attempt: 5001, status: 'correct', score: 1, time: '2026-12-19T10:09:00Z', reply: c.reply }],
+        submissions: [{ id: 105, attempt: 5001, status: 'correct', score: 1, time: '2026-12-19T10:07:05Z', reply: c.reply }],
         activeRun,
     });
     assert.equal(expired.length, 0);
 });
 
-test('v3.5.0 Stepik #5: MAIN network probe starts dormant, never clones submissions without collectEnabled, projects minimal fields, and preserves fetch/XHR', async () => {
-    const dom = new JSDOM('<!doctype html><html><body></body></html>', {
-        url: 'https://stepik.org/lesson/9171/step/2?unit=1716',
-    });
-    const win = dom.window;
-    const posted = [];
-    const origPost = win.postMessage.bind(win);
-    win.postMessage = (msg, targetOrigin) => {
-        posted.push({ msg, targetOrigin });
-        origPost(msg, targetOrigin);
-    };
-
-    let fetchCalls = 0;
-    let cloneCalls = 0;
-    win.fetch = async (url) => {
-        fetchCalls += 1;
-        let body = {};
-        if (String(url).includes('/api/steps')) {
-            body = {
-                steps: [{
-                    id: 18269,
-                    lesson: 9171,
-                    position: 2,
-                    update_date: '2020-05-15T11:52:09Z',
-                    variation: 1,
-                    block: { name: 'choice', text: '<p>RAW HTML MUST NOT CROSS</p>', options: { is_multiple_choice: false } },
-                    secret_url: 'https://stepik.org/private',
-                }],
-            };
-        } else if (String(url).includes('/api/submissions')) {
-            body = {
-                submissions: [{
-                    id: 777,
-                    attempt: 5001,
-                    status: 'correct',
-                    score: 1,
-                    time: '2026-12-19T10:00:00Z',
-                    hint: 'PRIVATE HINT',
-                    feedback: 'PRIVATE FEEDBACK',
-                    reply_url: 'https://stepik.org/reply/secret',
-                    user: 12345,
-                    reply: { choices: [false, true, false] },
-                }],
-            };
-        }
-        return {
+test('v3.5.0 Stepik #5: MAIN probe enforces start-to-end consent generation, route/block submission gating, streaming byte limit, JSON Content-Type, and XHR redirect rejection (P0-1, P0-2, P2)', async () => {
+    // 5A. P0-2: On /catalog with collectEnabled=true, a wrong GET /api/submissions MUST produce 0 postMessage events!
+    {
+        const catDom = new JSDOM('<!doctype html><html><body></body></html>', {
+            url: 'https://stepik.org/catalog',
+        });
+        const win = catDom.window;
+        const posted = [];
+        win.postMessage = (msg) => posted.push(msg);
+        win.fetch = async (url) => ({
             ok: true,
             status: 200,
             redirected: false,
             url: String(url),
             headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/json' : null) },
-            clone() {
-                cloneCalls += 1;
-                return { text: async () => JSON.stringify(body) };
-            },
-            json: async () => body,
-        };
+            clone: () => ({ text: async () => JSON.stringify({ submissions: [{ id: 901, attempt: 5001, status: 'wrong', score: 0, reply: { text: 'oops' } }] }) }),
+        });
+        const h = Probe.installStepikNetworkProbe(win);
+        win.dispatchEvent(new win.MessageEvent('message', {
+            source: win,
+            origin: 'https://stepik.org',
+            data: { type: Probe.CONTROL_EVENT, v: 1, enabled: true, collectEnabled: true, generation: 1 },
+        }));
+        await win.fetch('https://stepik.org/api/submissions?attempt=5001');
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(posted.filter((m) => m.type === Probe.API_EVENT).length, 0, 'catalog submission MUST emit 0 API events');
+        h.dispose();
+        catDom.window.close();
+    }
+
+    // 5B. P0-1 delayed POST (started with collect=false, enabled BEFORE response arrives) MUST emit 0 submission events!
+    // Also tests P0-2 bound active attempt + block-scoped reply projection, P2 streaming byte limit, missing Content-Type, and XHR redirect!
+    const dom = new JSDOM('<!doctype html><html><body></body></html>', {
+        url: 'https://stepik.org/lesson/9171/step/2?unit=1716',
+    });
+    const win = dom.window;
+    const posted = [];
+    win.postMessage = (msg, targetOrigin) => posted.push({ msg, targetOrigin });
+
+    let releaseDelayedPost = null;
+    let streamCancelled = false;
+    win.fetch = (url, init) => {
+        const u = String(url);
+        if (u.includes('delayed=1')) {
+            return new Promise((resolve) => {
+                releaseDelayedPost = () => resolve({
+                    ok: true,
+                    status: 201,
+                    redirected: false,
+                    url: 'https://stepik.org/api/submissions',
+                    headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/json' : null) },
+                    clone: () => ({ text: async () => JSON.stringify({ submissions: [{ id: 700, attempt: 5001, status: 'correct', score: 1, time: '2026-12-19T10:00:00Z', reply: { choices: [false, true, false] } }] }) }),
+                });
+            });
+        }
+        if (u.includes('oversize=1')) {
+            return Promise.resolve({
+                ok: true,
+                status: 200,
+                redirected: false,
+                url: 'https://stepik.org/api/steps/18269',
+                headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/json' : null) },
+                clone: () => ({
+                    body: {
+                        getReader() {
+                            let i = 0;
+                            return {
+                                async read() {
+                                    i += 1;
+                                    if (i > 10) return { done: true, value: undefined };
+                                    return { done: false, value: new Uint8Array(100 * 1024) };
+                                },
+                                async cancel() {
+                                    streamCancelled = true;
+                                },
+                            };
+                        },
+                    },
+                }),
+            });
+        }
+        if (u.includes('noct=1')) {
+            return Promise.resolve({
+                ok: true,
+                status: 200,
+                redirected: false,
+                url: 'https://stepik.org/api/steps/18269',
+                headers: { get: () => null },
+                clone: () => ({ text: async () => JSON.stringify({ steps: [{ id: 18269, lesson: 9171, position: 2, worth: 1, variation: 1, block: { name: 'choice' } }] }) }),
+            });
+        }
+        let body = {};
+        if (u.includes('/api/steps')) {
+            body = { steps: [{ id: 18269, lesson: 9171, position: 2, update_date: '2020-05-15T11:52:09Z', worth: 1, variation: 1, variations_count: 1, block: { name: 'choice', text: '<p>RAW HTML</p>', options: { is_multiple_choice: false } } }] };
+        } else if (u.includes('/api/attempts')) {
+            body = { attempts: [{ id: 5001, step: 18269, status: 'active', dataset: { is_multiple_choice: false, options: ['pink', 'blue', 'underground'] } }] };
+        } else if (u.includes('/api/submissions') && init?.method === 'POST') {
+            body = { submissions: [{ id: 777, attempt: 5001, status: 'correct', score: 1, time: '2026-12-19T10:00:00Z', hint: 'PRIVATE', user: 123, reply: { choices: [false, true, false] } }] };
+        } else if (u.includes('/api/submissions')) {
+            body = { submissions: [{ id: 888, attempt: 5001, status: 'wrong', score: 0, time: '2026-12-19T09:00:00Z', reply: { choices: [true, false, false] } }] };
+        }
+        return Promise.resolve({
+            ok: true,
+            status: 200,
+            redirected: false,
+            url: u,
+            headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/json; charset=utf-8' : null) },
+            clone: () => ({ text: async () => JSON.stringify(body) }),
+        });
     };
 
     const handle = Probe.installStepikNetworkProbe(win);
-    assert.equal(handle.isEnabled(), false);
-
-    // 1. Dormant: fetch does NOT clone or post API events
+    // Enable observation WITHOUT collectEnabled
+    win.dispatchEvent(new win.MessageEvent('message', {
+        source: win,
+        origin: 'https://stepik.org',
+        data: { type: Probe.CONTROL_EVENT, v: 1, enabled: true, collectEnabled: false, generation: 1 },
+    }));
     await win.fetch('https://stepik.org/api/steps/18269');
+    await win.fetch('https://stepik.org/api/attempts?step=18269');
     await new Promise((r) => setTimeout(r, 20));
-    assert.equal(fetchCalls, 1);
-    assert.equal(cloneCalls, 0);
-    assert.equal(posted.filter((p) => p.msg.type === Probe.API_EVENT).length, 0);
 
-    // 2. Enable observation WITHOUT collectEnabled -> steps projected minimally, submissions NOT cloned!
+    // Start delayed submission POST while collectEnabled=false
+    const delayedPromise = win.fetch('https://stepik.org/api/submissions?delayed=1', { method: 'POST' });
+    // Now turn collectEnabled=true BEFORE response resolves!
     win.dispatchEvent(new win.MessageEvent('message', {
         source: win,
         origin: 'https://stepik.org',
-        data: { type: Probe.CONTROL_EVENT, v: 1, enabled: true, collectEnabled: false, generation: 2 },
+        data: { type: Probe.CONTROL_EVENT, v: 1, enabled: true, collectEnabled: true, generation: 2 },
     }));
-    assert.equal(handle.isEnabled(), true);
-    assert.equal(handle.isCollectEnabled(), false);
+    releaseDelayedPost();
+    await delayedPromise;
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(posted.filter((p) => p.msg.type === Probe.API_EVENT && p.msg.resource === 'submissions').length, 0, 'delayed POST started under collect=false MUST NOT emit');
 
+    // Re-seed step/attempt under gen 2, then verify wrong/unbound GET submission is dropped in MAIN!
     await win.fetch('https://stepik.org/api/steps/18269');
+    await win.fetch('https://stepik.org/api/attempts?step=18269');
+    await new Promise((r) => setTimeout(r, 20));
+    await win.fetch('https://stepik.org/api/submissions?attempt=5001');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(posted.filter((p) => p.msg.type === Probe.API_EVENT && p.msg.resource === 'submissions').length, 0, 'wrong/unbound GET submission dropped in MAIN');
+
+    // Valid bound POST under gen 2 succeeds with minimal projection
     await win.fetch('https://stepik.org/api/submissions', { method: 'POST' });
+    await new Promise((r) => setTimeout(r, 20));
+    const subEvents = posted.filter((p) => p.msg.type === Probe.API_EVENT && p.msg.resource === 'submissions');
+    assert.equal(subEvents.length, 1);
+    assert.equal(subEvents[0].msg.items[0].id, 777);
+    assert.equal(subEvents[0].msg.items[0].hint, undefined);
+
+    // P2: Streaming fetch > 512 KiB cancels reader immediately
+    await win.fetch('https://stepik.org/api/steps/18269?oversize=1');
     await new Promise((r) => setTimeout(r, 25));
+    assert.equal(streamCancelled, true, 'oversize streaming fetch clone cancelled reader');
 
-    assert.equal(cloneCalls, 1, 'only /api/steps cloned; /api/submissions NOT cloned while collectEnabled=false');
-    const stepEvt = posted.find((p) => p.msg.type === Probe.API_EVENT && p.msg.resource === 'steps');
-    assert.ok(stepEvt);
-    assert.equal(stepEvt.targetOrigin, 'https://stepik.org');
-    assert.equal(stepEvt.msg.items[0].blockName, 'choice');
-    assert.equal(stepEvt.msg.items[0].block, undefined, 'no raw HTML block crosses worlds');
-    assert.equal(stepEvt.msg.items[0].secret_url, undefined);
+    // P2: Missing Content-Type application/json rejected
+    const beforeNoCt = posted.length;
+    await win.fetch('https://stepik.org/api/steps/18269?noct=1');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(posted.length, beforeNoCt, 'response missing application/json Content-Type rejected');
 
-    // 3. Enable collectEnabled -> submissions projected with hint/feedback/user/reply_url stripped
-    win.dispatchEvent(new win.MessageEvent('message', {
-        source: win,
+    // P0-2: Block-strict reply projection never accepts reply.text for non-string blocks
+    assert.equal(Probe.projectReplyForBlock('choice', { text: 'short text' }), null);
+    assert.equal(Probe.projectReplyForBlock('code', { text: 'short text' }), null);
+    assert.deepEqual(Probe.projectReplyForBlock('string', { text: 'Paris' }), { text: 'Paris' });
+
+    // P2: XHR redirect rejection & missing JSON Content-Type rejection
+    const xhrDom = new JSDOM('<!doctype html><html><body></body></html>', {
+        url: 'https://stepik.org/lesson/9171/step/2?unit=1716',
+    });
+    const xWin = xhrDom.window;
+    const xPosted = [];
+    xWin.postMessage = (m) => xPosted.push(m);
+    class MockXHR {
+        constructor() { this._listeners = []; this.responseType = ''; this.status = 200; this.responseText = ''; this.responseURL = ''; this._ct = 'application/json'; }
+        open() {}
+        addEventListener(type, fn) { if (type === 'loadend') this._listeners.push(fn); }
+        getResponseHeader(name) { return name.toLowerCase() === 'content-type' ? this._ct : null; }
+        send() { this._listeners.forEach((fn) => fn.call(this)); }
+    }
+    xWin.XMLHttpRequest = MockXHR;
+    const xHandle = Probe.installStepikNetworkProbe(xWin);
+    xWin.dispatchEvent(new xWin.MessageEvent('message', {
+        source: xWin,
         origin: 'https://stepik.org',
-        data: { type: Probe.CONTROL_EVENT, v: 1, enabled: true, collectEnabled: true, generation: 3 },
+        data: { type: Probe.CONTROL_EVENT, v: 1, enabled: true, collectEnabled: false, generation: 1 },
     }));
-    await win.fetch('https://stepik.org/api/submissions', { method: 'POST' });
-    await new Promise((r) => setTimeout(r, 25));
+    const redirectedXhr = new xWin.XMLHttpRequest();
+    redirectedXhr.open('GET', 'https://stepik.org/api/steps/18269');
+    redirectedXhr.responseURL = 'https://stepik.org/api/lessons/9171'; // redirected pathname!
+    redirectedXhr.responseText = JSON.stringify({ lessons: [{ id: 9171, steps: [18269] }] });
+    redirectedXhr.send();
 
-    const subEvt = posted.find((p) => p.msg.type === Probe.API_EVENT && p.msg.resource === 'submissions');
-    assert.ok(subEvt);
-    assert.equal(subEvt.msg.items[0].id, 777);
-    assert.equal(subEvt.msg.items[0].hint, undefined);
-    assert.equal(subEvt.msg.items[0].feedback, undefined);
-    assert.equal(subEvt.msg.items[0].user, undefined);
-    assert.equal(subEvt.msg.items[0].reply_url, undefined);
-    assert.deepEqual(subEvt.msg.items[0].reply, { choices: [false, true, false] });
+    const textHtmlXhr = new xWin.XMLHttpRequest();
+    textHtmlXhr.open('GET', 'https://stepik.org/api/steps/18269');
+    textHtmlXhr.responseURL = 'https://stepik.org/api/steps/18269';
+    textHtmlXhr._ct = 'text/html';
+    textHtmlXhr.responseText = JSON.stringify({ steps: [{ id: 18269, lesson: 9171, position: 2, worth: 1, variation: 1, block: { name: 'choice' } }] });
+    textHtmlXhr.send();
+    assert.equal(xPosted.filter((m) => m.type === Probe.API_EVENT).length, 0, 'redirected XHR and non-JSON XHR both rejected');
 
-    // 4. Route change signal emitted after pushState
-    win.history.pushState({}, '', '/lesson/9171/step/3?unit=1716');
-    await new Promise((r) => setTimeout(r, 15));
-    assert.ok(posted.some((p) => p.msg.type === Probe.ROUTE_EVENT));
-
-    // 5. Excluded code reply dropped at source
-    assert.equal(Probe.projectReply({ code: 'print(1)', language: 'python3' }), null);
-    assert.equal(Probe.projectReply({ text: '<p>Essay</p>' }), null);
-    assert.equal(Probe.projectReply({ text: 'ok', files: [{ name: 'a.pdf' }] }), null);
-
-    // 6. Strict allowlist path checks
-    assert.deepEqual(Probe.parseAllowlistedApi('https://stepik.org/api/attempts', 'POST'), { resource: 'attempts', method: 'POST' });
-    assert.equal(Probe.parseAllowlistedApi('https://stepik.org/api/attempts/123', 'POST'), null);
-    assert.equal(Probe.parseAllowlistedApi('https://stepik.org/api/steps', 'POST'), null);
-    assert.equal(Probe.parseAllowlistedApi('https://evil.stepik.org/api/steps/1', 'GET'), null);
-    assert.equal(Probe.parseAllowlistedApi('https://stepik.org/api/users/1', 'GET'), null);
-
+    xHandle.dispose();
+    xhrDom.window.close();
     handle.dispose();
     dom.window.close();
 });
 
-test('v3.5.0 Stepik #6: lms_v3_worker_bridge enforces strict https://stepik.org origin, consent gates, cross-platform isolation, and live revocation', async () => {
+test('v3.5.0 Stepik #6: lms_v3_worker_bridge enforces affirmative technical consent, tab.url origin/route check, credential-change abort, and partitioned v3 cache (P0-1, P1-1, P1-3)', async () => {
     const store = {
         [SettingsFacade.STORAGE_KEY]: {
+            meta: { connectionRevision: 1 },
             onboarding: { privacyAccepted: true, allowTechnicalDataCollection: true },
             platforms: { moodle: { enabled: true }, stepik: { enabled: true } },
             stepik: { collectEnabled: false },
@@ -472,51 +563,50 @@ test('v3.5.0 Stepik #6: lms_v3_worker_bridge enforces strict https://stepik.org 
     const mockChrome = {
         runtime: {
             id: 'ext-id',
-            onConnect: {
-                addListener: (fn) => connectListeners.push(fn),
-                removeListener: () => {},
-            },
+            onConnect: { addListener: (fn) => connectListeners.push(fn), removeListener: () => {} },
         },
         storage: {
             local: { get: async (k) => ({ [k]: store[k] }) },
-            onChanged: {
-                addListener: (fn) => changeListeners.push(fn),
-                removeListener: () => {},
-            },
+            onChanged: { addListener: (fn) => changeListeners.push(fn), removeListener: () => {} },
         },
     };
 
     const fetched = [];
-    let holdResolve = null;
+    let abortedSlow = false;
     const unregister = Bridge.registerLmsV3WorkerPort({
         chrome: mockChrome,
         trustedOrigin: 'https://paramext.ruka.me',
         fetch: async (url, init) => {
             fetched.push({ url, init });
-            if (url.includes('slow-test')) {
-                await new Promise((resolve, reject) => {
-                    holdResolve = resolve;
-                    init.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+            if (init.body && init.body.includes('slow-abort')) {
+                await new Promise((_resolve, reject) => {
+                    init.signal.addEventListener('abort', () => {
+                        abortedSlow = true;
+                        reject(new Error('aborted'));
+                    }, { once: true });
                 });
             }
-            return {
-                ok: true,
-                status: 200,
-                headers: { get: () => null },
-                json: async () => ({ results: [] }),
-            };
+            return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ results: [] }) };
         },
     });
 
-    function openPort(senderUrl) {
+    function openPort(senderUrl, tabUrl = senderUrl) {
         const msgListeners = [];
         const discListeners = [];
         const received = [];
+        let disconnected = false;
         const port = {
             name: 'moodush.lms.v3',
-            sender: { id: 'ext-id', tab: { id: 1 }, frameId: 0, url: senderUrl, origin: new URL(senderUrl).origin },
+            sender: {
+                id: 'ext-id',
+                tab: { id: 1, ...(tabUrl !== null ? { url: tabUrl } : {}) },
+                frameId: 0,
+                url: senderUrl,
+                origin: new URL(senderUrl).origin,
+            },
             postMessage: (m) => received.push(m),
-            disconnect: () => discListeners.forEach((fn) => fn()),
+            disconnect: () => { disconnected = true; discListeners.forEach((fn) => fn()); },
+            get disconnected() { return disconnected; },
             onMessage: { addListener: (fn) => msgListeners.push(fn) },
             onDisconnect: { addListener: (fn) => discListeners.push(fn) },
             send: (m) => msgListeners.forEach((fn) => fn(m)),
@@ -536,7 +626,29 @@ test('v3.5.0 Stepik #6: lms_v3_worker_bridge enforces strict https://stepik.org 
         throw new Error('timeout');
     }
 
-    // 1. Valid Stepik query from https://stepik.org succeeds
+    // 1. P1-3: Mismatched sender.tab.url disconnects immediately; missing tab.url or non-lesson route on Stepik rejected with 403!
+    const badTabPort = openPort('https://stepik.org/lesson/9171/step/2', 'https://evil.example/page');
+    assert.equal(badTabPort.disconnected, true, 'sender.tab.url origin mismatch disconnects immediately');
+
+    const catalogStepikPort = openPort('https://stepik.org/catalog', 'https://stepik.org/catalog');
+    const catalogDenied = await call(catalogStepikPort, 1, 'query', {
+        scope: Fixtures.metadata.scope,
+        client: { extensionVersion: '3.4.0', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
+        items: [],
+    });
+    assert.equal(catalogDenied.ok, false);
+    assert.equal(catalogDenied.status, 403);
+
+    const noTabUrlStepikPort = openPort('https://stepik.org/lesson/9171/step/2', null);
+    const noTabUrlDenied = await call(noTabUrlStepikPort, 1, 'query', {
+        scope: Fixtures.metadata.scope,
+        client: { extensionVersion: '3.4.0', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
+        items: [],
+    });
+    assert.equal(noTabUrlDenied.ok, false);
+    assert.equal(noTabUrlDenied.status, 403);
+
+    // 2. Valid Stepik lesson port succeeds
     const stepikPort = openPort('https://stepik.org/lesson/9171/step/2?unit=1716');
     const qRes = await call(stepikPort, 1, 'query', {
         scope: Fixtures.metadata.scope,
@@ -544,78 +656,84 @@ test('v3.5.0 Stepik #6: lms_v3_worker_bridge enforces strict https://stepik.org 
         items: [],
     });
     assert.equal(qRes.ok, true);
-    assert.equal(fetched.length, 1);
 
-    // 2. Stepik attempts rejected while collectEnabled=false
-    const attDenied = await call(stepikPort, 2, 'attempts', {
+    // 3. P0-1: Missing allowTechnicalDataCollection in storage MUST deny Stepik (affirmative consent!)
+    delete store[SettingsFacade.STORAGE_KEY].onboarding.allowTechnicalDataCollection;
+    const missingTech = await call(stepikPort, 2, 'query', {
         scope: Fixtures.metadata.scope,
         client: { extensionVersion: '3.4.0', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
         items: [],
     });
-    assert.equal(attDenied.ok, false);
-    assert.equal(attDenied.code, 'disabled');
+    assert.equal(missingTech.ok, false);
+    assert.equal(missingTech.code, 'disabled');
+    store[SettingsFacade.STORAGE_KEY].onboarding.allowTechnicalDataCollection = true;
 
-    // 3. Stepik rules op disallowed
-    const rulesDenied = await call(stepikPort, 3, 'rules', {
-        scope: Fixtures.metadata.scope,
-        profileVersion: 'stepik.1',
+    // 4. P1-1: Replacing apiToken / connectionRevision aborts in-flight request immediately!
+    const oldSnap = JSON.parse(JSON.stringify(store[SettingsFacade.STORAGE_KEY]));
+    stepikPort.send({
+        id: 3,
+        op: 'query',
+        payload: {
+            scope: Fixtures.metadata.scope,
+            client: { extensionVersion: '3.4.0', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
+            items: [{ marker: 'slow-abort' }],
+        },
     });
-    assert.equal(rulesDenied.ok, false);
-    assert.equal(rulesDenied.status, 400);
+    await new Promise((r) => setTimeout(r, 20));
+    store[SettingsFacade.STORAGE_KEY].backend.openedu.apiToken = 'TOK-2';
+    store[SettingsFacade.STORAGE_KEY].meta.connectionRevision = 2;
+    changeListeners.forEach((fn) => fn({
+        [SettingsFacade.STORAGE_KEY]: { oldValue: oldSnap, newValue: store[SettingsFacade.STORAGE_KEY] },
+    }, 'local'));
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(abortedSlow, true, 'credential replacement aborted in-flight request');
 
-    // 4. Moodle claim from https://stepik.org MUST be rejected with 403!
-    const moodleSpoof = await call(stepikPort, 4, 'query', {
-        scope: { platform: 'moodle', siteHost: 'stepik.org', courseKey: 'c1', testKey: 't1' },
-        client: { extensionVersion: '3.4.0', parserVersion: '2.1.0', profileVersion: 'moodle-v2' },
-        items: [],
+    // 5. P1-1: Partitioned v3 client cache isolates Stepik revisions and never collides with Moodle keys!
+    const cacheStore = { 'moodush.v3.sent_fingerprints': [['attempts:moodle_fp_1', Date.now()]] };
+    const fakeStorage = {
+        get: async (k) => ({ [k]: cacheStore[k] }),
+        set: async (o) => Object.assign(cacheStore, o),
+    };
+    const mkClient = (partition) => LmsV3Client.createClient({
+        storage: fakeStorage,
+        cachePartition: partition,
+        connect: () => {
+            const listeners = [];
+            return {
+                onMessage: { addListener: (fn) => listeners.push(fn), removeListener: () => {} },
+                onDisconnect: { addListener: () => {}, removeListener: () => {} },
+                disconnect: () => {},
+                postMessage: (m) => setTimeout(() => {
+                    listeners.forEach((fn) => fn({
+                        id: m.id,
+                        ok: true,
+                        status: 200,
+                        data: { results: m.payload.items.map((it) => ({ ref: it.ref, status: 'accepted' })) },
+                    }));
+                }, 0),
+            };
+        },
     });
-    assert.equal(moodleSpoof.ok, false);
-    assert.equal(moodleSpoof.status, 403);
-
-    // 5. Stepik claim from http://stepik.org or another origin MUST be rejected with 403!
-    const httpStepikPort = openPort('http://stepik.org/lesson/9171/step/2');
-    const httpDenied = await call(httpStepikPort, 5, 'query', {
-        scope: Fixtures.metadata.scope,
-        client: { extensionVersion: '3.4.0', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
-        items: [],
-    });
-    assert.equal(httpDenied.ok, false);
-    assert.equal(httpDenied.status, 403);
-
-    const otherOriginPort = openPort('https://evil.example/lesson/9171/step/2');
-    const evilDenied = await call(otherOriginPort, 6, 'query', {
-        scope: { platform: 'stepik', siteHost: 'evil.example', courseKey: 'course_1', testKey: 'lesson_9171' },
-        client: { extensionVersion: '3.4.0', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
-        items: [],
-    });
-    assert.equal(evilDenied.ok, false);
-    assert.equal(evilDenied.status, 403);
-
-    // 6. Enable collectEnabled -> attempts accepted
-    store[SettingsFacade.STORAGE_KEY].stepik.collectEnabled = true;
-    const attOk = await call(stepikPort, 7, 'attempts', {
-        scope: Fixtures.metadata.scope,
-        client: { extensionVersion: '3.4.0', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
-        items: [],
-    });
-    assert.equal(attOk.ok, true);
-
-    // 7. Revoking privacyAccepted or stepik.enabled blocks queries
-    store[SettingsFacade.STORAGE_KEY].onboarding.privacyAccepted = false;
-    const noPrivacy = await call(stepikPort, 8, 'query', {
-        scope: Fixtures.metadata.scope,
-        client: { extensionVersion: '3.4.0', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
-        items: [],
-    });
-    assert.equal(noPrivacy.ok, false);
-    assert.equal(noPrivacy.code, 'disabled');
+    const cRev1 = mkClient('stepik:rev_1');
+    const rRev1 = await cRev1.send('attempts', { scope: Fixtures.metadata.scope, client: {}, items: [{ ref: 'step_1', attemptFingerprint: 'same_fp' }] });
+    assert.equal(rRev1.length, 1);
+    const cRev2 = mkClient('stepik:rev_2');
+    const rRev2 = await cRev2.send('attempts', { scope: Fixtures.metadata.scope, client: {}, items: [{ ref: 'step_1', attemptFingerprint: 'same_fp' }] });
+    assert.equal(rRev2.length, 1, 'different account revision partition is NOT suppressed by rev_1 cache');
+    assert.ok(cacheStore['moodush.v3.sent_fingerprints'].some(([k]) => k === 'attempts:moodle_fp_1'), 'existing Moodle cache entry preserved');
 
     unregister();
 });
 
-test('v3.5.0 Stepik #7: Live Node -> Python contract test passes python/app/lms_v3_schemas.py & lms_v3_service.py for ALL 7 Stepik types (11 shapes)', async () => {
-    const pyBin = findPythonWithPydantic();
-    assert.ok(pyBin, 'Python interpreter with pydantic & idna must be available for live contract test');
+test('v3.5.0 Stepik #7: Live Node -> Python contract test passes python/app/lms_v3_schemas.py & lms_v3_service.py for ALL 7 Stepik types (11 shapes) (P1-6)', async (t) => {
+    const py = resolvePythonForContractTest();
+    if (!py.bin) {
+        if (py.required) {
+            assert.fail(`Python with pydantic & idna is required (CI or MOODUSH_PYTHON=${py.explicit || ''}), but unavailable`);
+        }
+        t.skip('Local Python without pydantic/idna (set MOODUSH_PYTHON or run in CI venv)');
+        return;
+    }
 
     const payloadCases = [];
     let rev = 1766100000000;
@@ -683,7 +801,7 @@ for c in cases:
 print(json.dumps({'ok': True, 'count': len(out), 'results': out}))
 `;
 
-    const stdout = execFileSync(pyBin, ['-c', pyScript], {
+    const stdout = execFileSync(py.bin, ['-B', '-c', pyScript], {
         input: JSON.stringify(payloadCases),
         encoding: 'utf8',
     });

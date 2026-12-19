@@ -1,14 +1,17 @@
 /**
  * MooDuSh Stepik ISOLATED-World Lifecycle Controller (v3.5.0)
  *
- * Responsibilities:
+ * Hardened Responsibilities:
  * - Strict runtime origin & top-frame guard (https://stepik.org only).
- * - SettingsFacade subscription + consent gates (privacyAccepted, platforms.stepik.enabled,
- *   allowTechnicalDataCollection; separate stepik.collectEnabled; separate stepik.screenshotButtonEnabled).
- * - Handshake & control signals with dormant MAIN-world stepik_network_probe.js.
- * - SPA navigation handling (pushState/replaceState route signals, popstate, pageshow/pagehide,
- *   debounced MutationObserver for Ember remounts) with strict generation cancellation.
- * - LMS v3 client integration (`moodush.lms.v3` port) + MoodushStickUI + local clipboard screenshot (`moodush.capture.v1`).
+ * - Affirmative technical consent (rawSettings.onboarding.allowTechnicalDataCollection === true).
+ * - Monotonic generation synced with MAIN probe; rejects stale-generation events and immediately
+ *   resets joiner + aborts in-flight requests on ANY consent, collection, account, or route change.
+ * - Account isolation: clears cached metadata/state on apiToken or connectionRevision change and
+ *   partitions LMS v3 client dedup keys without wiping shared caches of other platforms/accounts.
+ * - Tracks SPA pushState/replaceState/popstate independently of observation (including screenshot-only mode).
+ * - Re-resolves live DOM roots and re-verifies identity before every write and apply.
+ * - Bounded HTTP 200 'busy' retry with unchanged payload and immediate cancellation on generation change.
+ * - Safe Prompt (P) ∪ Controls (C) screenshot crop with strict full-viewport fit and overlay checks.
  */
 (function (root) {
     'use strict';
@@ -28,17 +31,22 @@
     const OWN_HOST_SELECTOR = '[data-moodush-host],[data-moodush-inline-host]';
     const MAX_MAIN_MSG_WINDOW_MS = 5000;
     const MAX_MAIN_MSG_PER_WINDOW = 160;
-    const MAX_CAPTURE_HEIGHT_RATIO = 3.5;
+    const MAX_BUSY_RETRIES = 2;
 
     function readStepikOptions(rawSettings, facade) {
+        const raw = rawSettings && typeof rawSettings === 'object' ? rawSettings : {};
         const normalized = facade && typeof facade.normalizeSettings === 'function'
-            ? facade.normalizeSettings(rawSettings || {})
-            : (rawSettings || {});
-        const privacyAccepted = normalized?.onboarding?.privacyAccepted === true;
-        const allowTechnical = normalized?.onboarding?.allowTechnicalDataCollection !== false;
+            ? facade.normalizeSettings(raw)
+            : raw;
+        // Affirmative consent checks directly against raw storage for Stepik (missing flag = DENIAL!)
+        const privacyAccepted = raw?.onboarding?.privacyAccepted === true;
+        const allowTechnical = raw?.onboarding?.allowTechnicalDataCollection === true;
         const stepikEnabled = normalized?.platforms?.stepik?.enabled === true;
         const stepikCfg = normalized?.stepik || {};
-        const hasToken = Boolean(normalized?.backend?.openedu?.apiToken?.trim() || normalized?.backend?.openedu?.hasToken);
+        const apiToken = typeof normalized?.backend?.openedu?.apiToken === 'string'
+            ? normalized.backend.openedu.apiToken.trim()
+            : '';
+        const hasToken = Boolean(apiToken || normalized?.backend?.openedu?.hasToken);
         return {
             privacyAccepted,
             allowTechnical,
@@ -47,9 +55,10 @@
             observeAllowed: Boolean(privacyAccepted && stepikEnabled && allowTechnical),
             // Separate write gate for submission observation, attempts, apply-events
             collectAllowed: Boolean(privacyAccepted && stepikEnabled && allowTechnical && stepikCfg.collectEnabled === true),
-            // Separate opt-in gate for local screenshot button
+            // Separate opt-in gate for local clipboard screenshot (matches background_worker.js!)
             screenshotAllowed: Boolean(privacyAccepted && stepikEnabled && stepikCfg.screenshotButtonEnabled === true),
             connected: hasToken,
+            apiToken,
             connectionRevision: Number(normalized?.meta?.connectionRevision || 0),
             displayMode: stepikCfg.displayMode === 'sidebar' ? 'sidebar' : 'popover',
             hotkey: stepikCfg.wandHotkey || 'Alt+KeyS',
@@ -59,8 +68,26 @@
 
     function computeUnionRect(a, b) {
         if (!a && !b) return null;
-        if (!a) return { left: b.left, top: b.top, width: b.width, height: b.height };
-        if (!b) return { left: a.left, top: a.top, width: a.width, height: a.height };
+        if (!a) {
+            return {
+                left: a ? a.left : b.left,
+                top: b.top,
+                right: b.left + b.width,
+                bottom: b.top + b.height,
+                width: Math.max(0, b.width),
+                height: Math.max(0, b.height),
+            };
+        }
+        if (!b) {
+            return {
+                left: a.left,
+                top: a.top,
+                right: a.left + a.width,
+                bottom: a.top + a.height,
+                width: Math.max(0, a.width),
+                height: Math.max(0, a.height),
+            };
+        }
         const left = Math.min(a.left, b.left);
         const top = Math.min(a.top, b.top);
         const right = Math.max(a.left + a.width, b.left + b.width);
@@ -68,9 +95,60 @@
         return {
             left,
             top,
+            right,
+            bottom,
             width: Math.max(0, right - left),
             height: Math.max(0, bottom - top),
         };
+    }
+
+    function isElementOverlayOutsideRoot(el, rootEl, win) {
+        if (!el || el.nodeType !== 1) return false;
+        if (rootEl && (el === rootEl || rootEl.contains(el))) return false;
+        if (el.closest?.(OWN_HOST_SELECTOR)) return false;
+        let cur = el;
+        while (cur && cur.nodeType === 1 && cur !== rootEl) {
+            if (cur.getAttribute?.('role') === 'dialog' || cur.getAttribute?.('aria-modal') === 'true') {
+                return true;
+            }
+            if (win && typeof win.getComputedStyle === 'function') {
+                try {
+                    const cs = win.getComputedStyle(cur);
+                    if (cs && (cs.position === 'fixed' || cs.position === 'sticky')) {
+                        if (cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) !== 0) {
+                            return true;
+                        }
+                    }
+                } catch (_) {}
+            }
+            cur = cur.parentElement;
+        }
+        return false;
+    }
+
+    function isRectObscuredByOverlay(doc, win, rect, rootEl) {
+        if (!doc || typeof doc.elementFromPoint !== 'function' || !rect) return false;
+        const insetX = Math.min(8, Math.max(1, rect.width / 4));
+        const insetY = Math.min(8, Math.max(1, rect.height / 4));
+        const points = [
+            [rect.left + rect.width / 2, rect.top + rect.height / 2],
+            [rect.left + insetX, rect.top + insetY],
+            [rect.right - insetX, rect.top + insetY],
+            [rect.left + insetX, rect.bottom - insetY],
+            [rect.right - insetX, rect.bottom - insetY],
+        ];
+        for (const [x, y] of points) {
+            let hit = null;
+            try {
+                hit = doc.elementFromPoint(x, y);
+            } catch (_) {
+                continue;
+            }
+            if (hit && isElementOverlayOutsideRoot(hit, rootEl, win)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     function readStorageKey(storage, key) {
@@ -110,6 +188,24 @@
         );
     }
 
+    function sleepAbortable(ms, signal) {
+        return new Promise((resolve, reject) => {
+            if (signal?.aborted) {
+                reject(signal.reason || new Error('aborted'));
+                return;
+            }
+            const onAbort = () => {
+                clearTimeout(timer);
+                reject(signal.reason || new Error('aborted'));
+            };
+            const timer = setTimeout(() => {
+                signal?.removeEventListener('abort', onAbort);
+                resolve();
+            }, ms);
+            signal?.addEventListener('abort', onAbort, { once: true });
+        });
+    }
+
     function openSidebar(ui) {
         if (typeof ui.setOpen === 'function') ui.setOpen(true);
         else if (typeof ui.openPanel === 'function') ui.openPanel();
@@ -131,15 +227,18 @@
         const storage = chrome?.storage?.local;
         const facade = deps.facade || root.MoodushSettingsFacade;
         const key = facade?.STORAGE_KEY || 'paramExtPlatformSettingsV2';
+        const sleepFn = deps.sleep || sleepAbortable;
+        const busyBaseDelayMs = Number.isFinite(deps.busyBaseDelayMs) ? deps.busyBaseDelayMs : 250;
 
         const store = parser.createMetadataStore();
         const joiner = parser.createSubmissionJoiner({ now: deps.now });
 
         let disposed = false;
+        let initialized = false;
         let opts = readStepikOptions({}, facade);
         let deniedRevision = -1;
         let generation = 0;
-        let activeRun = null; // { generation, url, route, scope, step, attemptId, built, roots, hit, controller, ui, undos, captureClient, client, queriedKey }
+        let activeRun = null;
         const staleRouteRoots = new WeakMap(); // rootEl -> routePath that owned it before navigation
         let evalTimer = null;
         let mutationObserver = null;
@@ -152,6 +251,7 @@
                     v: PROTOCOL_VERSION,
                     enabled: !disposed && opts.observeAllowed,
                     collectEnabled: !disposed && opts.collectAllowed,
+                    routeWatchEnabled: !disposed && (opts.observeAllowed || opts.screenshotAllowed),
                     generation,
                 }, STEPIK_ORIGIN);
             } catch (_) {}
@@ -163,11 +263,15 @@
             } catch (_) {}
         }
 
-        function teardownActiveRun(markStaleForRouteChange = false) {
+        function teardownActiveRun(markStaleForRouteChange = false, resetAllJoinerState = false) {
             generation += 1;
             const run = activeRun;
             activeRun = null;
-            joiner.reset();
+            if (resetAllJoinerState) {
+                joiner.resetAll();
+            } else {
+                joiner.reset();
+            }
             if (run) {
                 if (markStaleForRouteChange && run.roots?.rootEl && run.route?.canonicalPath) {
                     staleRouteRoots.set(run.roots.rootEl, run.route.canonicalPath);
@@ -230,6 +334,21 @@
             return false;
         }
 
+        function isAllowedApiEnvelope(resource, method, items) {
+            if (!Array.isArray(items) || items.length === 0) return false;
+            if (method !== 'GET' && method !== 'POST') return false;
+            if (method === 'POST' && resource !== 'attempts' && resource !== 'submissions') return false;
+            if (resource === 'submissions') {
+                return items.length === 1;
+            }
+            const limit = parser.MAX_INGEST_ITEMS?.[resource];
+            if (!limit || items.length > limit) return false;
+            if (resource === 'attempts') {
+                return items.every((it) => it && typeof it === 'object' && parser.validateProjectedDataset(it.dataset));
+            }
+            return true;
+        }
+
         function onWindowMessage(event) {
             if (disposed) return;
             if (event.source !== win || event.origin !== STEPIK_ORIGIN) return;
@@ -241,28 +360,33 @@
                 return;
             }
 
-            if (!opts.observeAllowed) return;
-            if (isRateLimitedMainMessage()) return;
-
+            // Track SPA route changes even in screenshot-only mode (P1-1)!
             if (data.type === ROUTE_EVENT) {
-                // Always re-read location in isolation — never trust MAIN payload for URL!
+                if (!opts.observeAllowed && !opts.screenshotAllowed) return;
+                if (isRateLimitedMainMessage()) return;
                 const nextRoute = parser.parseRoute(win.location.href);
                 if (!nextRoute || (activeRun && activeRun.url !== win.location.href)) {
-                    teardownActiveRun(true);
+                    teardownActiveRun(true, false);
                 }
                 scheduleEvaluate(60);
                 return;
             }
 
+            if (!opts.observeAllowed) return;
+            if (isRateLimitedMainMessage()) return;
             if (data.type !== API_EVENT) return;
+
+            // Strict generation match closes consent-transition race (P0-1)!
+            if (data.generation !== generation) return;
+
             const resource = data.resource;
             const method = data.method;
             const items = data.items;
-            if (!Array.isArray(items) || items.length === 0) return;
+            if (!isAllowedApiEnvelope(resource, method, items)) return;
 
             if (resource === 'submissions') {
                 if (!opts.collectAllowed) return;
-                void handleSubmissionsEvent(method, items);
+                void handleSubmissionsEvent(method, items, data.generation);
                 return;
             }
 
@@ -272,35 +396,111 @@
             }
         }
 
-        async function handleSubmissionsEvent(method, submissions) {
+        async function reverifyLiveRunDom(run) {
+            if (!run || !run.built?.ok) return null;
+            const freshRoots = parser.findStepRoots(doc);
+            if (!freshRoots) return null;
+            if (parser.hasExcludedDomMarkers(freshRoots.rootEl, freshRoots.controlsEl)) return null;
+            if (parser.hasExcludedGradingDomStatus(freshRoots.attemptEl)) return null;
+            const domCheck = parser.verifyDomMatchesDataset(
+                run.built.blockName,
+                freshRoots.controlsEl,
+                run.dataset,
+                freshRoots.attemptEl,
+            );
+            if (!domCheck.ok) return null;
+            const promptRes = parser.extractPromptSegments(freshRoots.promptEl);
+            if (!promptRes.ok) return null;
+            const rebuilt = await parser.buildStepikQuestion({
+                step: run.step,
+                dataset: run.dataset,
+                segments: promptRes.segments,
+            });
+            if (!rebuilt.ok || rebuilt.question.questionKey !== run.built.question.questionKey) {
+                return null;
+            }
+            return freshRoots;
+        }
+
+        async function sendAttemptWithBusyRetry(run, capturedGen, entry) {
+            const payload = parser.batch(run.scope, [entry.item]);
+            for (let attempt = 0; attempt <= MAX_BUSY_RETRIES; attempt += 1) {
+                if (
+                    disposed ||
+                    !opts.collectAllowed ||
+                    run !== activeRun ||
+                    run.controller.signal.aborted ||
+                    generation !== capturedGen ||
+                    win.location.href !== run.url
+                ) {
+                    return;
+                }
+                let results;
+                try {
+                    results = await run.client.send('attempts', payload, { signal: run.controller.signal });
+                } catch (_) {
+                    return;
+                }
+                if (
+                    disposed ||
+                    run !== activeRun ||
+                    run.controller.signal.aborted ||
+                    generation !== capturedGen
+                ) {
+                    return;
+                }
+                const first = Array.isArray(results) ? results[0] : null;
+                if (!first) return;
+                if (first.status === 'accepted' || first.status === 'duplicate') {
+                    joiner.markSettled(entry.submissionId, entry.questionKey, entry.revisionMs);
+                    return;
+                }
+                if (first.status === 'busy' && attempt < MAX_BUSY_RETRIES) {
+                    const jitter = Math.floor(Math.random() * Math.max(10, Math.round(busyBaseDelayMs * 0.4)));
+                    const waitMs = busyBaseDelayMs * (2 ** attempt) + jitter;
+                    try {
+                        await sleepFn(waitMs, run.controller.signal);
+                    } catch (_) {
+                        return;
+                    }
+                    continue;
+                }
+                return;
+            }
+        }
+
+        async function handleSubmissionsEvent(method, submissions, eventGen) {
             if (disposed || !opts.collectAllowed) return;
             const run = activeRun;
             if (!run || !run.built?.ok || !run.scope || !run.client) return;
+            if (eventGen !== generation || run.generation !== generation) return;
             if (win.location.href !== run.url || run.controller.signal.aborted) {
-                teardownActiveRun();
+                teardownActiveRun(true, false);
                 return;
             }
-            // Verify DOM still agrees with current eligible block before accepting submission!
-            const domCheck = parser.verifyDomMatchesDataset(
-                run.built.blockName,
-                run.roots.controlsEl,
-                run.dataset,
-            );
-            if (!domCheck.ok) return;
+            // Re-resolve live DOM roots & identity before accepting submission (P1-3)
+            const freshRoots = await reverifyLiveRunDom(run);
+            if (!freshRoots || run !== activeRun || run.controller.signal.aborted || generation !== eventGen) {
+                return;
+            }
+            run.roots = freshRoots;
 
             const emitted = await joiner.processSubmissions({
                 method,
                 submissions,
                 activeRun: run,
+                deferSettle: true,
             });
-            if (!emitted.length || run !== activeRun || run.controller.signal.aborted) return;
-            if (win.location.href !== run.url) {
-                teardownActiveRun();
+            if (!emitted.length || run !== activeRun || run.controller.signal.aborted || generation !== eventGen) {
                 return;
             }
-            run.client
-                .send('attempts', parser.batch(run.scope, emitted), { signal: run.controller.signal })
-                .catch(() => {});
+            if (win.location.href !== run.url) {
+                teardownActiveRun(true, false);
+                return;
+            }
+            for (const entry of emitted) {
+                void sendAttemptWithBusyRetry(run, eventGen, entry);
+            }
         }
 
         function ensureCaptureClient(run) {
@@ -327,12 +527,13 @@
                     async PREPARE_LOCAL_TARGET(payload) {
                         if (
                             disposed ||
+                            !opts.screenshotAllowed ||
                             run !== activeRun ||
                             run.controller.signal.aborted ||
                             win.location.href !== run.url ||
                             !parser.parseRoute(win.location.href)
                         ) {
-                            teardownActiveRun();
+                            teardownActiveRun(true, false);
                             return {
                                 ok: false,
                                 reason: 'url_changed',
@@ -365,18 +566,20 @@
                             : 0;
                         const vh = Math.max(200, Number(win.innerHeight) || 768);
                         const vw = Math.max(200, Number(win.innerWidth) || 1280);
+
+                        // Safe crop strictly Prompt (P) ∪ Controls (C) — NEVER .attempt-wrapper (P1-5)!
                         let union = computeUnionRect(
                             freshRoots.promptEl.getBoundingClientRect(),
-                            freshRoots.attemptEl.getBoundingClientRect(),
+                            freshRoots.controlsEl.getBoundingClientRect(),
                         );
                         if (!union || union.width < 16 || union.height < 16) {
                             return { ok: false, reason: 'not_visible', message: 'Вопрос вне видимой области' };
                         }
-                        if (union.height > vh * MAX_CAPTURE_HEIGHT_RATIO) {
-                            return { ok: false, reason: 'target_too_tall', message: 'Блок вопроса слишком высокий для безопасного снимка' };
+                        if (union.height > Math.max(0, vh - stickyTop)) {
+                            return { ok: false, reason: 'target_too_tall', message: 'Блок вопроса не помещается целиком на экране' };
                         }
                         if (union.top < stickyTop + 8 || union.bottom > vh - 12) {
-                            const topMargin = Math.max(stickyTop + 12, Math.min(96, Math.round(vh * 0.16)));
+                            const topMargin = Math.max(stickyTop + 8, Math.min(48, Math.round((vh - stickyTop - union.height) / 2)));
                             const curY = Number(win.scrollY ?? win.pageYOffset ?? doc.documentElement?.scrollTop ?? 0) || 0;
                             const nextY = Math.max(0, Math.round(curY + union.top - topMargin));
                             try {
@@ -392,16 +595,17 @@
                             }
                             if (
                                 disposed ||
+                                !opts.screenshotAllowed ||
                                 run !== activeRun ||
                                 run.controller.signal.aborted ||
                                 win.location.href !== run.url
                             ) {
-                                teardownActiveRun();
+                                teardownActiveRun(true, false);
                                 return { ok: false, reason: 'url_changed', message: 'Адрес страницы изменился' };
                             }
                             union = computeUnionRect(
                                 freshRoots.promptEl.getBoundingClientRect(),
-                                freshRoots.attemptEl.getBoundingClientRect(),
+                                freshRoots.controlsEl.getBoundingClientRect(),
                             );
                         }
                         if (
@@ -411,6 +615,29 @@
                             win.location.href !== run.url
                         ) {
                             return { ok: false, reason: 'url_changed', message: 'Адрес страницы изменился' };
+                        }
+                        // Strict full-viewport fit check (zero clipping!)
+                        if (
+                            union.left < 0 ||
+                            union.top < stickyTop ||
+                            union.right > vw ||
+                            union.bottom > vh ||
+                            union.width < 16 ||
+                            union.height < 16
+                        ) {
+                            return {
+                                ok: false,
+                                reason: 'clipped_or_out_of_viewport',
+                                message: 'Вопрос обрезан краем экрана и не может быть снят целиком',
+                            };
+                        }
+                        // Overlay / modal obstruction check
+                        if (isRectObscuredByOverlay(doc, win, union, freshRoots.rootEl)) {
+                            return {
+                                ok: false,
+                                reason: 'overlay_obscured',
+                                message: 'Поверх вопроса открыто перекрывающее окно',
+                            };
                         }
                         return {
                             ok: true,
@@ -452,7 +679,7 @@
                             win.location.href !== run.url ||
                             !parser.parseRoute(win.location.href)
                         ) {
-                            teardownActiveRun();
+                            teardownActiveRun(true, false);
                             return { ok: false, reason: 'unsupported_url', message: 'Скриншот доступен только на странице теста' };
                         }
                         if (qEvent?.isTrusted !== true) {
@@ -481,7 +708,7 @@
                             res?.reason === 'unsupported_url' ||
                             win.location.href !== run.url
                         ) {
-                            teardownActiveRun();
+                            teardownActiveRun(true, false);
                         }
                         return res;
                     },
@@ -501,6 +728,8 @@
                     onApplyAnswer: async ({ answer }) => {
                         if (
                             disposed ||
+                            !opts.observeAllowed ||
+                            run.screenshotOnly === true ||
                             run !== activeRun ||
                             run.controller.signal.aborted ||
                             win.location.href !== run.url
@@ -510,16 +739,11 @@
                         const hit = run.hit;
                         const a = hit?.answers?.[0];
                         if (!hit || !a || a.answerKey !== answer?.answerKey) return false;
-                        const freshRoots = parser.findStepRoots(doc);
-                        if (!freshRoots || parser.hasExcludedDomMarkers(freshRoots.rootEl, freshRoots.controlsEl)) {
+                        const freshRoots = await reverifyLiveRunDom(run);
+                        if (!freshRoots || run !== activeRun || run.controller.signal.aborted) {
                             return false;
                         }
-                        const domCheck = parser.verifyDomMatchesDataset(
-                            run.built.blockName,
-                            freshRoots.controlsEl,
-                            run.dataset,
-                        );
-                        if (!domCheck.ok) return false;
+                        run.roots = freshRoots;
                         const started = Date.now();
                         const result = await applier.applyStepikAnswer({
                             built: run.built,
@@ -528,6 +752,7 @@
                             signal: run.controller.signal,
                             isRunAlive: () =>
                                 !disposed &&
+                                opts.observeAllowed &&
                                 run === activeRun &&
                                 !run.controller.signal.aborted &&
                                 win.location.href === run.url,
@@ -535,7 +760,7 @@
                         if (run !== activeRun || run.controller.signal.aborted) return false;
                         const undoToken = result.undo ? parser.uuid() : '';
                         if (result.undo) run.undos.set(undoToken, result.undo);
-                        if (opts.collectAllowed && run.client) {
+                        if (opts.collectAllowed && run.client && result.reason !== 'manual_only') {
                             run.client
                                 .send(
                                     'apply_events',
@@ -551,9 +776,11 @@
                             undoToken,
                             message: result.status === 'full'
                                 ? 'Вставлено'
-                                : (result.status === 'partial'
-                                    ? `Вставлено ${result.applied} из ${result.total}`
-                                    : 'Проверьте поля и введите ответ вручную'),
+                                : (result.reason === 'manual_only'
+                                    ? 'Введите ответ вручную'
+                                    : (result.status === 'partial'
+                                        ? `Вставлено ${result.applied} из ${result.total}`
+                                        : 'Проверьте поля и введите ответ вручную')),
                         };
                     },
                     onUndo: async ({ undoToken }) => {
@@ -596,12 +823,18 @@
                 doc.addEventListener('keydown', run.keydownHandler, true);
             }
 
-            const hit = run.hit;
+            const hit = run.screenshotOnly ? null : run.hit;
             const qId = run.built ? run.built.ref : 'stepik_local';
             const qKey = run.built ? run.built.question.questionKey : '';
             const promptText = run.built
                 ? run.built.question.segments.join(' · ')
                 : (run.localPrompt || 'Stepik');
+            const isManualOnly = Boolean(
+                run.built &&
+                run.roots?.controlsEl &&
+                typeof applier.isStepikAnswerAutoApplySupported === 'function' &&
+                !applier.isStepikAnswerAutoApplySupported(run.built, run.roots.controlsEl),
+            );
             run.ui.setQuestions([
                 {
                     id: qId,
@@ -613,6 +846,7 @@
                         text: parser.formatResponseForDisplay(run.built, a.response),
                         source: 'verified',
                         count: a.verified,
+                        note: isManualOnly ? 'Введите вручную' : '',
                     })),
                 },
             ]);
@@ -639,7 +873,7 @@
                 return;
             }
             const promptRes = parser.extractPromptSegments(roots.promptEl);
-            teardownActiveRun();
+            teardownActiveRun(false, false);
             const controller = new AbortController();
             const run = {
                 generation,
@@ -667,7 +901,7 @@
 
         async function evaluateCurrentPage() {
             if (disposed || (!opts.observeAllowed && !opts.screenshotAllowed)) {
-                if (activeRun) teardownActiveRun();
+                if (activeRun) teardownActiveRun(false, false);
                 return;
             }
             if (!doc.documentElement || !doc.body) return;
@@ -676,21 +910,22 @@
             const url = win.location.href;
             const route = parser.parseRoute(url);
             if (!route) {
-                if (activeRun) teardownActiveRun();
+                if (activeRun) teardownActiveRun(true, false);
                 return;
             }
 
             const roots = parser.findStepRoots(doc);
             if (!roots) {
-                if (activeRun) teardownActiveRun();
+                if (activeRun) teardownActiveRun(false, false);
                 return;
             }
             if (parser.hasExcludedDomMarkers(roots.rootEl, roots.controlsEl)) {
-                if (activeRun) teardownActiveRun();
+                if (activeRun) teardownActiveRun(false, false);
                 return;
             }
 
             if (!opts.observeAllowed) {
+                // Technical consent revoked while screenshot is enabled: strip Apply/answers and show local screenshot only!
                 maybeMountScreenshotOnlyFallback(url, route, roots);
                 return;
             }
@@ -698,7 +933,7 @@
             const scopeRes = parser.resolveScope(route, store);
             if (!scopeRes.ready) {
                 if (scopeRes.suspended || scopeRes.excluded) {
-                    if (activeRun) teardownActiveRun();
+                    if (activeRun) teardownActiveRun(false, false);
                     return;
                 }
                 maybeMountScreenshotOnlyFallback(url, route, roots);
@@ -708,15 +943,15 @@
             const stepRes = parser.resolveCurrentStep(route, store);
             if (!stepRes.ready) {
                 if (stepRes.suspended) {
-                    if (activeRun) teardownActiveRun();
+                    if (activeRun) teardownActiveRun(false, false);
                     return;
                 }
                 maybeMountScreenshotOnlyFallback(url, route, roots);
                 return;
             }
             const step = stepRes.step;
-            if (!parser.SUPPORTED_BLOCKS.has(step.blockName) || step.hasReview || step.isExam) {
-                if (activeRun) teardownActiveRun();
+            if (!parser.SUPPORTED_BLOCKS.has(step.blockName) || !parser.isStepPositivelyGraded(step)) {
+                if (activeRun) teardownActiveRun(false, false);
                 return;
             }
 
@@ -726,15 +961,20 @@
                 return;
             }
 
-            const domCheck = parser.verifyDomMatchesDataset(step.blockName, roots.controlsEl, attempt.dataset);
+            const domCheck = parser.verifyDomMatchesDataset(
+                step.blockName,
+                roots.controlsEl,
+                attempt.dataset,
+                roots.attemptEl,
+            );
             if (!domCheck.ok) {
-                if (activeRun) teardownActiveRun();
+                if (activeRun) teardownActiveRun(false, false);
                 return;
             }
 
             const promptRes = parser.extractPromptSegments(roots.promptEl);
             if (!promptRes.ok) {
-                if (activeRun) teardownActiveRun();
+                if (activeRun) teardownActiveRun(false, false);
                 return;
             }
 
@@ -745,11 +985,10 @@
             });
             if (disposed || win.location.href !== url) return;
             if (!built.ok) {
-                if (activeRun) teardownActiveRun();
+                if (activeRun) teardownActiveRun(false, false);
                 return;
             }
 
-            // If the exact same run (URL, scope, step, attempt, questionKey) is already active, keep it!
             if (
                 activeRun &&
                 !activeRun.screenshotOnly &&
@@ -763,7 +1002,7 @@
             }
 
             // Start fresh run
-            teardownActiveRun();
+            teardownActiveRun(false, false);
             const controller = new AbortController();
             const signal = controller.signal;
             const run = {
@@ -794,6 +1033,7 @@
 
             run.client = (deps.createClient || transport.createClient)({
                 storage,
+                cachePartition: `stepik:rev_${opts.connectionRevision}`,
                 onAuthError: () => {
                     if (signal.aborted || run !== activeRun) return;
                     deniedRevision = opts.connectionRevision;
@@ -842,45 +1082,72 @@
         }
 
         function applySettings(raw) {
-            const prevObserve = opts.observeAllowed;
-            const prevRev = opts.connectionRevision;
-            const prevDisplay = opts.displayMode;
-            const prevTheme = opts.theme;
-            const prevScreenshot = opts.screenshotAllowed;
-            opts = readStepikOptions(raw, facade);
+            const prev = opts;
+            const next = readStepikOptions(raw, facade);
+            const isFirstLoad = !initialized;
+            initialized = true;
+            opts = next;
 
-            if (opts.connectionRevision !== prevRev) {
+            const accountChanged = !isFirstLoad && (
+                next.connectionRevision !== prev.connectionRevision ||
+                next.apiToken !== prev.apiToken
+            );
+            const consentChanged = !isFirstLoad && (
+                next.observeAllowed !== prev.observeAllowed ||
+                next.collectAllowed !== prev.collectAllowed ||
+                next.screenshotAllowed !== prev.screenshotAllowed ||
+                next.privacyAccepted !== prev.privacyAccepted ||
+                next.allowTechnical !== prev.allowTechnical ||
+                next.stepikEnabled !== prev.stepikEnabled
+            );
+            const uiChanged = !isFirstLoad && (
+                next.displayMode !== prev.displayMode ||
+                next.theme !== prev.theme ||
+                next.hotkey !== prev.hotkey
+            );
+
+            if (accountChanged) {
                 deniedRevision = -1;
-                if (storage && typeof storage.remove === 'function') {
-                    try {
-                        Promise.resolve(storage.remove('moodush.v3.sent_fingerprints')).catch(() => {});
-                    } catch (_) {}
-                }
             }
 
-            if (!opts.observeAllowed && !opts.screenshotAllowed) {
+            // On disabled profile: stay strictly dormant and NEVER touch shared v3 cache (P1-1)!
+            if (!next.observeAllowed && !next.screenshotAllowed) {
                 stopMutationObserver();
-                teardownActiveRun();
+                teardownActiveRun(false, true);
                 store.clear();
                 return;
             }
 
-            sendProbeControl();
-            if (!opts.observeAllowed) {
+            if (accountChanged) {
+                // Clear account-specific cached metadata, pending/settled joins, and UI; do NOT re-query stale data!
+                teardownActiveRun(false, true);
                 store.clear();
+                ensureMutationObserver();
+                scheduleEvaluate(30);
+                return;
             }
+
+            if (consentChanged) {
+                // Any consent or collectEnabled transition bumps generation, aborts pending work, and wipes joiner state (P0-1)!
+                teardownActiveRun(false, true);
+                if (!next.observeAllowed) {
+                    store.clear();
+                }
+                ensureMutationObserver();
+                scheduleEvaluate(30);
+                return;
+            }
+
+            sendProbeControl();
             ensureMutationObserver();
 
-            if (
-                activeRun &&
-                (prevDisplay !== opts.displayMode ||
-                    prevTheme !== opts.theme ||
-                    prevScreenshot !== opts.screenshotAllowed ||
-                    prevRev !== opts.connectionRevision)
-            ) {
-                teardownActiveRun();
+            if (uiChanged && activeRun) {
+                teardownActiveRun(false, false);
+                scheduleEvaluate(30);
+                return;
             }
-            if (!prevObserve || !activeRun) {
+
+            if (isFirstLoad || !activeRun) {
                 scheduleEvaluate(30);
             }
         }
@@ -925,25 +1192,26 @@
         }
 
         function onPopState() {
+            if (!opts.observeAllowed && !opts.screenshotAllowed) return;
             if (activeRun && win.location.href !== activeRun.url) {
-                teardownActiveRun(true);
+                teardownActiveRun(true, false);
             }
             scheduleEvaluate(50);
         }
 
         function onPageShow() {
-            if (opts.observeAllowed) {
+            if (opts.observeAllowed || opts.screenshotAllowed) {
                 sendProbeControl();
                 scheduleEvaluate(50);
             }
         }
 
         function onPageHide() {
-            teardownActiveRun();
+            teardownActiveRun(true, true);
         }
 
         function onDomReady() {
-            if (opts.observeAllowed) {
+            if (opts.observeAllowed || opts.screenshotAllowed) {
                 ensureMutationObserver();
                 scheduleEvaluate(40);
             }
@@ -955,7 +1223,7 @@
             clearTimeout(evalTimer);
             evalTimer = null;
             stopMutationObserver();
-            teardownActiveRun();
+            teardownActiveRun(false, true);
             store.clear();
             win.removeEventListener('message', onWindowMessage);
             win.removeEventListener('popstate', onPopState);
@@ -988,6 +1256,7 @@
             dispose,
             getActiveRun: () => activeRun,
             getStore: () => store,
+            getGeneration: () => generation,
             evaluateNow: () => evaluateCurrentPage(),
         };
     }
@@ -996,6 +1265,7 @@
         start,
         readStepikOptions,
         computeUnionRect,
+        isRectObscuredByOverlay,
     };
 
     if (common) {

@@ -546,6 +546,20 @@ async function handleTrustedCaptureRequest(initiatorEntry, msg) {
         };
     }
 
+    // Post-capture verification BEFORE cropping or returning PNG to content script (P1-5):
+    // Discard frame immediately if active tab, window, URL, platform, or opt-in consent changed during capture!
+    const tabAfterShot = await getTabById(tabId);
+    if (!tabAfterShot || tabAfterShot.active !== true || tabAfterShot.windowId !== windowId) {
+        return { ok: false, reason: 'tab_changed', message: 'Вкладка изменилась во время снимка' };
+    }
+    if (String(tabAfterShot.url || '') !== initialTabUrl || resolveCapturePlatform(tabAfterShot.url) !== platformKey) {
+        return { ok: false, reason: 'url_changed', message: 'Адрес страницы изменился' };
+    }
+    const stillOptedIn = await isScreenshotOptedInForPlatform(platformKey);
+    if (!stillOptedIn) {
+        return { ok: false, reason: 'opt_in_revoked', message: 'Кнопка скриншота отключена в настройках' };
+    }
+
     // Crop strictly inside Service Worker — full-tab PNG NEVER leaves background_worker.js!
     try {
         const cropped = await cropPngDataUrlInWorker(

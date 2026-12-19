@@ -248,6 +248,60 @@
         return blanks;
     }
 
+    function getClickableCustomOptions(blank) {
+        if (!blank?.selectBox) return [];
+        return Array.from(blank.selectBox.querySelectorAll('li.select-box__option button')).filter((btn) => {
+            const li = btn.closest('li.select-box__option');
+            if (li && (li.hidden || li.getAttribute('aria-hidden') === 'true' || li.classList.contains('is-disabled'))) {
+                return false;
+            }
+            return isEditableControl(btn);
+        });
+    }
+
+    function isBlankReversible(blank, beforeVal) {
+        if (!blank) return false;
+        if (blank.type === 'input') {
+            return isEditableControl(blank.input);
+        }
+        if (blank.type === 'select') {
+            if (blank.nativeSelect) {
+                if (!isEditableControl(blank.nativeSelect)) return false;
+                if (!beforeVal) {
+                    return Array.from(blank.nativeSelect.options).some(
+                        (o) => !o.disabled && !o.hidden && (o.value === '' || parser.clean(o.textContent || '') === ''),
+                    );
+                }
+                return Array.from(blank.nativeSelect.options).some(
+                    (o) => !o.disabled && !o.hidden && parser.clean(o.textContent || '') === beforeVal,
+                );
+            }
+            if (!blank.toggleBtn || !isEditableControl(blank.toggleBtn)) return false;
+            const clickable = getClickableCustomOptions(blank);
+            if (!beforeVal) {
+                // Custom Stepik select boxes with hidden/disabled placeholder cannot be reset to empty state
+                return clickable.some((btn) => btn.getAttribute('data-reset') === 'true' || parser.readElementText(btn) === '');
+            }
+            return clickable.some((btn) => parser.readElementText(btn) === beforeVal);
+        }
+        return false;
+    }
+
+    function isStepikAnswerAutoApplySupported(built, controlsEl) {
+        if (!built?.ok || !controlsEl?.isConnected) return false;
+        if (built.blockName !== 'fill-blanks') return true;
+        const blanks = readFillBlankControls(controlsEl);
+        const specs = built.meta?.blankSpecs || [];
+        if (!blanks || blanks.length !== specs.length) return false;
+        for (let i = 0; i < blanks.length; i += 1) {
+            if (blanks[i].type !== specs[i].type) return false;
+            if (!isBlankReversible(blanks[i], blanks[i].readValue())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     async function selectStepikCustomOption(blank, targetValue, isAlive, settleMs = 0) {
         if (blank.nativeSelect) {
             if (!isEditableControl(blank.nativeSelect)) return false;
@@ -263,13 +317,7 @@
         blank.toggleBtn.click();
         await tick(settleMs);
         if (!isAlive()) return false;
-        const optionButtons = Array.from(blank.selectBox.querySelectorAll('li.select-box__option button')).filter((btn) => {
-            const li = btn.closest('li.select-box__option');
-            if (li && (li.hidden || li.getAttribute('aria-hidden') === 'true' || li.classList.contains('is-disabled'))) {
-                return false;
-            }
-            return isEditableControl(btn);
-        });
+        const optionButtons = getClickableCustomOptions(blank);
         const matchBtn = optionButtons.find((btn) => parser.readElementText(btn) === targetValue);
         if (!matchBtn) {
             // Close menu if still open
@@ -617,6 +665,12 @@
                 }
             }
             const beforeValues = blanks.map((b) => b.readValue());
+            // Preflight reversibility for ALL controls BEFORE mutating any DOM element (P1-4)
+            for (let i = 0; i < total; i += 1) {
+                if (!isBlankReversible(blanks[i], beforeValues[i])) {
+                    return fail('manual_only', total, 0);
+                }
+            }
             const targetValues = specs.map((s) => response[s.slot]);
             let appliedCount = 0;
 
@@ -683,6 +737,7 @@
 
     const api = {
         applyStepikAnswer,
+        isStepikAnswerAutoApplySupported,
         readChoiceState,
         readMatchingRightOrder,
         readSortingItems,

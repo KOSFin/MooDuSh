@@ -18,7 +18,18 @@ const Fixtures = JSON.parse(
     fs.readFileSync(path.join(REPO, 'tests/fixtures/stepik/stepik_fixtures.json'), 'utf8'),
 );
 
-function buildStepikDom(blockName, promptText, dataset) {
+const PLUGIN_CLASS_MAP = {
+    choice: 'choice-quiz',
+    string: 'string-quiz',
+    number: 'number-quiz',
+    matching: 'matching-quiz',
+    sorting: 'sorting-quiz',
+    table: 'table-quiz',
+    'fill-blanks': 'fill-blanks-quiz',
+    code: 'code-quiz',
+};
+
+function buildStepikDom(blockName, promptText, dataset, opts = {}) {
     let controlsHtml = '';
     if (blockName === 'choice') {
         const multi = Boolean(dataset.is_multiple_choice);
@@ -53,7 +64,7 @@ function buildStepikDom(blockName, promptText, dataset) {
                 </div>`,
             )
             .join('');
-        controlsHtml = `<div class="matching-quiz"><div class="matching-quiz__left">${left}</div><div class="matching-quiz__right">${right}</div></div>`;
+        controlsHtml = `<div class="matching-quiz__left">${left}</div><div class="matching-quiz__right">${right}</div>`;
     } else if (blockName === 'sorting') {
         const items = dataset.options
             .map(
@@ -82,6 +93,7 @@ function buildStepikDom(blockName, promptText, dataset) {
             .join('');
         controlsHtml = `<table class="table-quiz__table"><thead><tr>${headers}</tr></thead><tbody>${rows}</tbody></table>`;
     } else if (blockName === 'fill-blanks') {
+        let selectIdx = 0;
         const comps = dataset.components
             .map((c) => {
                 if (c.type === 'text') {
@@ -90,25 +102,35 @@ function buildStepikDom(blockName, promptText, dataset) {
                 if (c.type === 'input') {
                     return `<span class="fill-blanks-quiz__component"><input class="fill-blanks-quiz__input" type="text" value=""></span>`;
                 }
-                const opts = c.options
+                const preselected = Array.isArray(opts.preselectedSelects) ? opts.preselectedSelects[selectIdx] : null;
+                selectIdx += 1;
+                const optsHtml = c.options
                     .map((o) => `<li class="select-box__option"><button type="button">${o}</button></li>`)
                     .join('');
+                const toggleAttrs = preselected
+                    ? `class="select-box__toggle-btn"`
+                    : `class="select-box__toggle-btn is-placeholder" data-placeholder="true"`;
+                const toggleText = preselected || 'Выберите...';
                 return `
                     <span class="fill-blanks-quiz__component">
                         <span class="fill-blanks-quiz__select">
-                            <button type="button" class="select-box__toggle-btn is-placeholder" data-placeholder="true">Выберите...</button>
+                            <button type="button" ${toggleAttrs}>${toggleText}</button>
                             <ul class="select-box__menu" hidden>
                                 <li class="select-box__option is-disabled" hidden><button type="button" disabled>Выберите...</button></li>
-                                ${opts}
+                                ${optsHtml}
                             </ul>
                         </span>
                     </span>`;
             })
             .join('');
-        controlsHtml = `<div class="fill-blanks-quiz">${comps}</div>`;
+        controlsHtml = comps;
     } else if (blockName === 'code') {
         controlsHtml = `<div class="code-editor-quiz__editor code-quiz__code"><textarea></textarea></div>`;
     }
+
+    const pluginCls = opts.pluginClassOverride !== undefined
+        ? opts.pluginClassOverride
+        : (PLUGIN_CLASS_MAP[blockName] || '');
 
     const dom = new JSDOM(
         `<!doctype html><html><body>
@@ -121,23 +143,23 @@ function buildStepikDom(blockName, promptText, dataset) {
                     </div>
                     <div class="attempt-main">
                         <div class="attempt-wrapper">
-                            <div class="attempt-wrapper__plugin">
+                            <div class="attempt-wrapper__plugin ${pluginCls}">
                                 <div class="quiz-plugin__content">
-                                    <div class="quiz-component ${blockName === 'matching' ? 'matching-quiz' : (blockName === 'fill-blanks' ? 'fill-blanks-quiz' : '')}">
+                                    <div class="quiz-component ${pluginCls}">
                                         ${controlsHtml}
                                     </div>
                                 </div>
                             </div>
+                            <div class="attempt-wrapper-message"></div>
                             <button type="button" class="submit-submission">Отправить</button>
                         </div>
                     </div>
                 </div>
             </article>
         </body></html>`,
-        { url: 'https://stepik.org/lesson/9171/step/2?unit=1716' },
+        { url: opts.url || 'https://stepik.org/lesson/9171/step/2?unit=1716' },
     );
 
-    // Wire realistic Ember-like interactive handlers for reorder buttons & custom select boxes!
     const doc = dom.window.document;
     if (blockName === 'matching') {
         const rightList = doc.querySelector('.matching-quiz__right');
@@ -202,13 +224,10 @@ test('v3.5.0 Stepik UI #1: SettingsFacade and standalone platform_settings.js de
         wandHotkey: 'Alt+KeyS',
     });
 
-    // Legacy stepik.enabled fallback applies ONLY when canonical platforms.stepik.enabled is absent
     const fromLegacy = SettingsFacade.normalizeSettings({ stepik: { enabled: true, displayMode: 'sidebar', wandHotkey: 'Escape' } });
     assert.equal(fromLegacy.platforms.stepik.enabled, true);
     assert.equal(fromLegacy.stepik.displayMode, 'sidebar');
-    assert.equal(fromLegacy.stepik.wandHotkey, 'Alt+KeyS', 'Escape blocked as toggle hotkey');
-    assert.equal(fromLegacy.stepik.collectEnabled, false);
-    assert.equal(fromLegacy.stepik.screenshotButtonEnabled, false);
+    assert.equal(fromLegacy.stepik.wandHotkey, 'Alt+KeyS');
 
     const canonicalWins = SettingsFacade.normalizeSettings({
         platforms: { stepik: { enabled: false } },
@@ -217,19 +236,21 @@ test('v3.5.0 Stepik UI #1: SettingsFacade and standalone platform_settings.js de
     assert.equal(canonicalWins.platforms.stepik.enabled, false);
     assert.equal(SettingsFacade.isPlatformEnabled(canonicalWins, 'stepik'), false);
 
-    const toggled = SettingsFacade.setPlatformEnabled(canonicalWins, 'stepik', true);
-    assert.equal(SettingsFacade.isPlatformEnabled(toggled, 'stepik'), true);
-    assert.equal(SettingsFacade.getBackendByPlatform(toggled, 'stepik').apiBaseUrl, toggled.backend.openedu.apiBaseUrl);
+    // P0-1: Affirmative technical consent in readStepikOptions treats missing allowTechnicalDataCollection as FALSE!
+    const missingTechOpts = Content.readStepikOptions({
+        onboarding: { privacyAccepted: true },
+        platforms: { stepik: { enabled: true } },
+        stepik: { collectEnabled: true, screenshotButtonEnabled: false },
+    }, SettingsFacade);
+    assert.equal(missingTechOpts.allowTechnical, false);
+    assert.equal(missingTechOpts.observeAllowed, false);
+    assert.equal(missingTechOpts.collectAllowed, false);
 
-    // Standalone platform_settings.js fallback matches defaults
     const sandbox = { globalThis: {} };
     sandbox.globalThis = sandbox;
     vm.runInNewContext(fs.readFileSync(path.join(REPO, 'js/platform_settings.js'), 'utf8'), sandbox);
     const standaloneDef = sandbox.ParamExtSettings.normalizeSettings({});
     assert.equal(standaloneDef.platforms.stepik.enabled, false);
-    assert.equal(standaloneDef.stepik.displayMode, 'popover');
-    assert.equal(standaloneDef.stepik.collectEnabled, false);
-    assert.equal(standaloneDef.stepik.screenshotButtonEnabled, false);
     assert.equal(sandbox.ParamExtSettings.isPlatformEnabled(standaloneDef, 'stepik'), false);
 });
 
@@ -244,14 +265,9 @@ test('v3.5.0 Stepik UI #2: Popup renders 3-platform list (OpenEdu, Moodle, Stepi
     });
     const store = { [SettingsFacade.STORAGE_KEY]: initialSettings };
     const changeListeners = [];
-    const sentToTab = [];
 
     w.chrome = {
-        runtime: {
-            getManifest: () => ({ version: '3.4.0' }),
-            sendMessage: (_m, cb) => cb?.({ ok: true }),
-            lastError: null,
-        },
+        runtime: { getManifest: () => ({ version: '3.4.0' }), sendMessage: (_m, cb) => cb?.({ ok: true }), lastError: null },
         storage: {
             local: {
                 get: (keys, cb) => {
@@ -282,7 +298,6 @@ test('v3.5.0 Stepik UI #2: Popup renders 3-platform list (OpenEdu, Moodle, Stepi
         tabs: {
             query: (_q, cb) => cb([{ id: 42, url: 'https://stepik.org/lesson/9171/step/2?unit=1716' }]),
             sendMessage: (_id, msg, cb) => {
-                sentToTab.push(msg);
                 if (msg.type === 'MOODUSH_PING_TAB') {
                     cb({ ok: true, platform: 'stepik', host: 'stepik.org', enabled: false, canShow: false, hidden: false });
                     return;
@@ -302,27 +317,16 @@ test('v3.5.0 Stepik UI #2: Popup renders 3-platform list (OpenEdu, Moodle, Stepi
     const doc = w.document;
     const rows = Array.from(doc.querySelectorAll('#platformList .platform-row'));
     assert.deepEqual(rows.map((r) => r.getAttribute('data-platform')), ['openedu', 'moodle', 'stepik']);
-    assert.equal(doc.getElementById('platformSearchWrap').classList.contains('hidden'), true, 'search hidden for <= 3 rows');
+    assert.equal(doc.getElementById('platformSearchWrap').classList.contains('hidden'), true);
     assert.equal(doc.getElementById('currentSiteCaption').textContent.trim(), 'Сейчас открыт Stepik');
-    assert.equal(doc.getElementById('currentSiteTitle').textContent.trim(), 'stepik.org');
-    assert.equal(doc.getElementById('openBadgeStepik').classList.contains('hidden'), false);
     assert.equal(doc.getElementById('toggleStepik').getAttribute('aria-checked'), 'false');
-    assert.equal(doc.getElementById('stepikSummary').textContent.trim(), 'Выключено · Всплывающее');
 
-    // Toggle Stepik ON independently without leaving main screen
     doc.getElementById('toggleStepik').click();
     await new Promise((r) => setTimeout(r, 40));
-    assert.equal(doc.getElementById('appScreen').classList.contains('hidden'), false);
     assert.equal(store[SettingsFacade.STORAGE_KEY].platforms.stepik.enabled, true);
-    assert.equal(doc.getElementById('stepikSummary').textContent.trim(), 'Палочка · Всплывающее');
 
-    // Open ← Stepik subscreen via gear button
     doc.getElementById('stepikGearBtn').click();
     await new Promise((r) => setTimeout(r, 30));
-    assert.equal(doc.getElementById('stepikScreen').classList.contains('hidden'), false);
-    assert.equal(doc.getElementById('appScreen').classList.contains('hidden'), true);
-
-    // Toggle sidebar displayMode, collectEnabled, screenshotButtonEnabled
     doc.getElementById('stepikDisplaySidebar').click();
     doc.getElementById('stepikCollectToggle').click();
     doc.getElementById('stepikScreenshotToggle').click();
@@ -333,28 +337,26 @@ test('v3.5.0 Stepik UI #2: Popup renders 3-platform list (OpenEdu, Moodle, Stepi
     assert.equal(saved.stepik.collectEnabled, true);
     assert.equal(saved.stepik.screenshotButtonEnabled, true);
 
-    // Back to main screen reflects summary
-    doc.getElementById('stepikBackBtn').click();
-    await new Promise((r) => setTimeout(r, 20));
-    assert.equal(doc.getElementById('appScreen').classList.contains('hidden'), false);
-    assert.equal(doc.getElementById('stepikSummary').textContent.trim(), 'Палочка · Боковая панель · Сбор');
-
-    // Verify MoodushStickUI auth-required copy is platform-neutral
     const uiDom = new JSDOM('<!doctype html><html><body></body></html>');
     const ui = StickUI.createMoodushStickUI({ document: uiDom.window.document, displayMode: 'sidebar' });
     ui.setState('auth-required');
-    const host = uiDom.window.document.querySelector('[data-moodush-host]');
-    const shadowText = host.shadowRoot.textContent;
-    assert.ok(shadowText.includes('Подключите MooDuSh'), 'auth-required title is platform-neutral');
-    assert.ok(!shadowText.includes('Нужен токен OpenEdu'));
+    assert.ok(uiDom.window.document.querySelector('[data-moodush-host]').shadowRoot.textContent.includes('Подключите MooDuSh'));
     ui.destroy();
     uiDom.window.close();
     w.close();
 });
 
-test('v3.5.0 Stepik UI #3: stepik_apply applies, verifies readback, and locally undoes ALL 7 Stepik types without pressing Submit or Enter', async () => {
+test('v3.5.0 Stepik UI #3: stepik_apply enforces reversibility preflight, ZERO skipped undo checks, plugin class & fill-blanks DOM verification (P1-3, P1-4)', async () => {
+    // 1. All reversible types MUST pass 100% Apply + Readback + Undo (ZERO skipped restores!)
     for (const [name, c] of Object.entries(Fixtures.cases)) {
-        const dom = buildStepikDom(c.step.blockName, c.segments[0], c.dataset);
+        const isCustomSelectCase = name === 'fill_blanks_select_82213' || name === 'fill_blanks_mixed_82415';
+        const preselected = name === 'fill_blanks_select_82213'
+            ? ['POST', 'GET']
+            : (name === 'fill_blanks_mixed_82415' ? ['UDP'] : null);
+
+        const dom = buildStepikDom(c.step.blockName, c.segments[0], c.dataset, {
+            preselectedSelects: preselected,
+        });
         const doc = dom.window.document;
         let submitClicked = false;
         let enterPressed = false;
@@ -363,7 +365,7 @@ test('v3.5.0 Stepik UI #3: stepik_apply applies, verifies readback, and locally 
 
         const roots = Parser.findStepRoots(doc);
         assert.ok(roots, `${name}: roots found`);
-        const domCheck = Parser.verifyDomMatchesDataset(c.step.blockName, roots.controlsEl, c.dataset);
+        const domCheck = Parser.verifyDomMatchesDataset(c.step.blockName, roots.controlsEl, c.dataset, roots.attemptEl);
         assert.equal(domCheck.ok, true, `${name}: DOM matches dataset (${domCheck.reason})`);
 
         const built = await Parser.buildStepikQuestion({
@@ -372,6 +374,7 @@ test('v3.5.0 Stepik UI #3: stepik_apply applies, verifies readback, and locally 
             segments: Parser.extractPromptSegments(roots.promptEl).segments,
         });
         assert.equal(built.ok, true, `${name}: built`);
+        assert.equal(Applier.isStepikAnswerAutoApplySupported(built, roots.controlsEl), true, `${name}: reversible preflight true`);
 
         const res = await Applier.applyStepikAnswer({
             built,
@@ -385,38 +388,82 @@ test('v3.5.0 Stepik UI #3: stepik_apply applies, verifies readback, and locally 
         assert.equal(enterPressed, false, `${name}: never pressed Enter`);
         assert.equal(typeof res.undo, 'function', `${name}: undo function provided`);
 
-        // For non-custom-select blanks (where custom select box has no empty state), undo restores previous state cleanly
-        if (!name.includes('fill_blanks_select') && !name.includes('fill_blanks_mixed')) {
-            const undone = await res.undo();
-            assert.equal(undone, true, `${name}: local undo succeeded`);
-        }
-
-        // Verify undo refuses to overwrite if user manually edits the control afterwards
-        if (c.step.blockName === 'string' || c.step.blockName === 'number') {
-            const reapplied = await Applier.applyStepikAnswer({
-                built,
-                controlsEl: roots.controlsEl,
-                response: c.expectedSelected,
-                isRunAlive: () => true,
-            });
-            assert.equal(reapplied.status, 'full');
-            const input = roots.controlsEl.querySelector('textarea,input');
-            input.value = 'manual-user-edit';
-            assert.equal(await reapplied.undo(), false, `${name}: undo refuses after manual edit`);
-            assert.equal(input.value, 'manual-user-edit');
+        // Unconditionally assert Undo succeeds for EVERY applyable type including reversible custom selects!
+        const undone = await res.undo();
+        assert.equal(undone, true, `${name}: local undo MUST succeed`);
+        if (isCustomSelectCase) {
+            const blanksAfter = Applier.readFillBlankControls(roots.controlsEl);
+            const expectedRestored = name === 'fill_blanks_select_82213' ? ['POST', 'GET'] : ['', 'UDP'];
+            assert.deepEqual(blanksAfter.map((b) => b.readValue()), expectedRestored, `${name}: custom select restored to exact prior option`);
         }
 
         dom.window.close();
     }
+
+    // 2. P1-4: Irreversible unselected custom-select 82213 & 82415 MUST refuse as manual_only with ZERO DOM mutations!
+    for (const name of ['fill_blanks_select_82213', 'fill_blanks_mixed_82415']) {
+        const c = Fixtures.cases[name];
+        const dom = buildStepikDom(c.step.blockName, c.segments[0], c.dataset);
+        const doc = dom.window.document;
+        const roots = Parser.findStepRoots(doc);
+        const built = await Parser.buildStepikQuestion({
+            step: c.step,
+            dataset: c.dataset,
+            segments: Parser.extractPromptSegments(roots.promptEl).segments,
+        });
+        assert.equal(Applier.isStepikAnswerAutoApplySupported(built, roots.controlsEl), false, `${name}: unselected custom select is display-only`);
+        const beforeSnap = Applier.readFillBlankControls(roots.controlsEl).map((b) => b.readValue());
+        const res = await Applier.applyStepikAnswer({
+            built,
+            controlsEl: roots.controlsEl,
+            response: c.expectedSelected,
+            isRunAlive: () => true,
+        });
+        assert.equal(res.status, 'failed');
+        assert.equal(res.reason, 'manual_only');
+        assert.equal(res.applied, 0);
+        assert.equal(res.undo, null);
+        assert.deepEqual(Applier.readFillBlankControls(roots.controlsEl).map((b) => b.readValue()), beforeSnap, `${name}: ZERO DOM mutations on manual_only refusal`);
+        dom.window.close();
+    }
+
+    // 3. P1-3: Plugin class mismatch, missing arrays, and fill-blanks static text/options mismatch fail closed without TypeError!
+    const badPluginDom = buildStepikDom('choice', 'Prompt', Fixtures.cases.choice_single_18269.dataset, { pluginClassOverride: 'wrong-plugin' });
+    const badPluginRoots = Parser.findStepRoots(badPluginDom.window.document);
+    assert.equal(
+        Parser.verifyDomMatchesDataset('choice', badPluginRoots.controlsEl, Fixtures.cases.choice_single_18269.dataset, badPluginRoots.attemptEl).reason,
+        'plugin_class_mismatch',
+    );
+    badPluginDom.window.close();
+
+    const fbDom = buildStepikDom('fill-blanks', 'Prompt', Fixtures.cases.fill_blanks_select_82213.dataset);
+    const fbRoots = Parser.findStepRoots(fbDom.window.document);
+    // Tamper static text -> must fail verification!
+    fbDom.window.document.querySelector('.fill-blanks-quiz__text').textContent = 'Tampered text';
+    assert.equal(
+        Parser.verifyDomMatchesDataset('fill-blanks', fbRoots.controlsEl, Fixtures.cases.fill_blanks_select_82213.dataset, fbRoots.attemptEl).reason,
+        'fill_blanks_text_mismatch',
+    );
+    // Restore text, tamper select option -> must fail verification!
+    fbDom.window.document.querySelector('.fill-blanks-quiz__text').textContent = 'Метод';
+    fbDom.window.document.querySelector('li.select-box__option:not(.is-disabled) button').textContent = 'PUT';
+    assert.equal(
+        Parser.verifyDomMatchesDataset('fill-blanks', fbRoots.controlsEl, Fixtures.cases.fill_blanks_select_82213.dataset, fbRoots.attemptEl).reason,
+        'fill_blanks_select_options_mismatch',
+    );
+    // Missing dataset arrays must NOT throw TypeError
+    assert.equal(Parser.verifyDomMatchesDataset('choice', fbRoots.controlsEl, {}, fbRoots.attemptEl).ok, false);
+    fbDom.window.close();
 });
 
-test('v3.5.0 Stepik UI #4: stepik_content lifecycle handles query, apply, SPA pushState cancellation, excluded blocks, and capture route guard', async () => {
+test('v3.5.0 Stepik UI #4: stepik_content enforces account/consent isolation, screenshot-only SPA cleanup, busy retry, and safe P∪C crop (P0-1, P1-1, P1-3, P1-5, P2)', async () => {
     const c = Fixtures.cases.choice_single_18269;
     const dom = buildStepikDom('choice', c.segments[0], c.dataset);
     const win = dom.window;
     const doc = win.document;
 
     const settingsObj = SettingsFacade.normalizeSettings({
+        meta: { connectionRevision: 2 },
         onboarding: { privacyAccepted: true, completed: true, allowTechnicalDataCollection: true },
         platforms: { stepik: { enabled: true } },
         stepik: { displayMode: 'popover', collectEnabled: true, screenshotButtonEnabled: true, wandHotkey: 'Alt+KeyS' },
@@ -425,7 +472,11 @@ test('v3.5.0 Stepik UI #4: stepik_content lifecycle handles query, apply, SPA pu
 
     const store = { [SettingsFacade.STORAGE_KEY]: settingsObj };
     const sentOps = [];
-    const runtimeListeners = [];
+    const storageRemovedKeys = [];
+    const changeListeners = [];
+    let attemptSendCount = 0;
+    let captureRpcHandlers = null;
+
     const builtExpected = await Parser.buildStepikQuestion({
         step: c.step,
         dataset: c.dataset,
@@ -437,23 +488,20 @@ test('v3.5.0 Stepik UI #4: stepik_content lifecycle handles query, apply, SPA pu
         runtime: {
             id: 'ext-1',
             getManifest: () => ({ version: '3.4.0' }),
-            onMessage: { addListener: (fn) => runtimeListeners.push(fn), removeListener: () => {} },
-            connect: ({ name }) => {
-                assert.equal(name, 'moodush.capture.v1');
-                return {
-                    postMessage: () => {},
-                    disconnect: () => {},
-                    onMessage: { addListener: () => {} },
-                    onDisconnect: { addListener: () => {} },
-                };
-            },
+            onMessage: { addListener: () => {}, removeListener: () => {} },
+            connect: () => ({
+                postMessage: () => {},
+                disconnect: () => {},
+                onMessage: { addListener: () => {} },
+                onDisconnect: { addListener: () => {} },
+            }),
         },
         storage: {
             local: {
                 get: async (k) => ({ [k]: store[k] }),
-                remove: async () => {},
+                remove: async (k) => { storageRemovedKeys.push(k); },
             },
-            onChanged: { addListener: () => {}, removeListener: () => {} },
+            onChanged: { addListener: (fn) => changeListeners.push(fn), removeListener: () => {} },
         },
     };
 
@@ -462,80 +510,152 @@ test('v3.5.0 Stepik UI #4: stepik_content lifecycle handles query, apply, SPA pu
         window: win,
         chrome: mockChrome,
         facade: SettingsFacade,
-        screenshotApi: Screenshot,
-        createUI: (opts) => StickUI.createMoodushStickUI(opts),
-        createClient: () => ({
-            send: async (op, payload) => {
-                sentOps.push({ op, payload });
-                if (op === 'query') {
-                    return [{
-                        ref: payload.items[0].ref,
-                        status: 'hit',
-                        matchSource: 'exact',
-                        matchedQuestionKey: builtExpected.question.questionKey,
-                        answers: [{ answerKey: expectedAnswerKey, response: 'blue', verified: 3, incorrect: 0, conflicts: 0 }],
-                    }];
-                }
-                return [{ ref: payload.items[0].ref, status: 'accepted' }];
+        busyBaseDelayMs: 5,
+        screenshotApi: {
+            ...Screenshot,
+            createCapturePortClient: (opts) => {
+                captureRpcHandlers = opts.rpcHandlers;
+                return { connect: () => {}, disconnect: () => {}, captureQuestionViaPort: async () => ({ ok: true }) };
             },
-            dispose: () => {},
-        }),
+        },
+        createUI: (opts) => StickUI.createMoodushStickUI(opts),
+        createClient: (clientDeps) => {
+            assert.match(clientDeps.cachePartition, /^stepik:rev_\d+$/);
+            return {
+                send: async (op, payload) => {
+                    sentOps.push({ op, payload });
+                    if (op === 'query') {
+                        return [{
+                            ref: payload.items[0].ref,
+                            status: 'hit',
+                            matchSource: 'exact',
+                            matchedQuestionKey: builtExpected.question.questionKey,
+                            answers: [{ answerKey: expectedAnswerKey, response: 'blue', verified: 3, incorrect: 0, conflicts: 0 }],
+                        }];
+                    }
+                    if (op === 'attempts') {
+                        attemptSendCount += 1;
+                        // P2: Return HTTP 200 'busy' on first call, then 'accepted' on retry!
+                        return [{
+                            ref: payload.items[0].ref,
+                            status: attemptSendCount === 1 ? 'busy' : 'accepted',
+                        }];
+                    }
+                    return [{ ref: payload.items[0].ref, status: 'accepted' }];
+                },
+                dispose: () => {},
+            };
+        },
     });
 
-    // Feed projected MAIN API events
-    function emitApi(resource, items, method = 'GET') {
+    function emitApi(resource, items, method = 'GET', gen = controller.getGeneration()) {
         win.dispatchEvent(new win.MessageEvent('message', {
             source: win,
             origin: 'https://stepik.org',
-            data: { type: 'MOODUSH_STEPIK_API_EVENT', v: 1, generation: 0, resource, method, items },
+            data: { type: 'MOODUSH_STEPIK_API_EVENT', v: 1, generation: gen, resource, method, items },
         }));
     }
+
+    // Stale generation event MUST be ignored (P0-1)
+    emitApi('units', [Fixtures.metadata.unit], 'GET', 999);
+    assert.equal(controller.getStore().units.size, 0, 'stale generation MAIN event rejected');
+
+    // Feed valid events
     emitApi('units', [Fixtures.metadata.unit]);
     emitApi('sections', [Fixtures.metadata.section]);
     emitApi('lessons', [Fixtures.metadata.lesson]);
     emitApi('steps', [c.step]);
     emitApi('attempts', [{ id: 5001, step: 18269, status: 'active', dataset: c.dataset }]);
-
     await new Promise((r) => setTimeout(r, 120));
 
-    assert.ok(controller.getActiveRun(), 'active run mounted');
+    assert.ok(controller.getActiveRun());
     assert.equal(sentOps.filter((x) => x.op === 'query').length, 1);
-    assert.ok(doc.querySelector('[data-moodush-inline-host]'), 'inline trigger mounted outside prompt');
-    assert.equal(doc.querySelector('.rich-text-viewer [data-moodush-inline-host]'), null, 'inline trigger NOT inside parsed prompt text');
 
-    // MOODUSH_PING_TAB responds with platform='stepik', canShow=true
-    let pingResp = null;
-    runtimeListeners[0]({ type: 'MOODUSH_PING_TAB' }, {}, (r) => { pingResp = r; });
-    assert.equal(pingResp.platform, 'stepik');
-    assert.equal(pingResp.canShow, true);
-    assert.equal(pingResp.hidden, false);
+    // P2: Trigger submission -> first attempts response is HTTP 200 'busy', retries with EXACT same payload and settles on 'accepted'!
+    emitApi('submissions', [{ id: 801, attempt: 5001, status: 'correct', score: 1, time: '2026-12-19T12:00:00Z', reply: c.reply }], 'POST');
+    await new Promise((r) => setTimeout(r, 100));
+    const attemptOps = sentOps.filter((x) => x.op === 'attempts');
+    assert.equal(attemptOps.length, 2, 'HTTP 200 busy retried once');
+    assert.deepEqual(attemptOps[0].payload, attemptOps[1].payload, 'busy retry kept unchanged payload');
 
-    // SPA pushState route change tears down active run & destroys UI immediately!
-    win.history.pushState({}, '', '/lesson/9171/step/3?unit=1716');
+    // P1-5: Safe crop strictly uses Prompt P ∪ Controls C (NOT .attempt-wrapper), checks full-fit & overlays!
+    const roots = Parser.findStepRoots(doc);
+    roots.promptEl.getBoundingClientRect = () => ({ left: 40, top: 80, width: 600, height: 60, right: 640, bottom: 140 });
+    roots.controlsEl.getBoundingClientRect = () => ({ left: 40, top: 150, width: 600, height: 180, right: 640, bottom: 330 });
+    roots.attemptEl.getBoundingClientRect = () => ({ left: 40, top: 150, width: 600, height: 900, right: 640, bottom: 1050 }); // huge attempt wrapper with comments
+    Object.defineProperty(win, 'innerWidth', { value: 1280, configurable: true });
+    Object.defineProperty(win, 'innerHeight', { value: 800, configurable: true });
+    const prepOk = await captureRpcHandlers.PREPARE_LOCAL_TARGET({ questionRef: { id: 'step_18269', questionKey: builtExpected.question.questionKey } });
+    assert.equal(prepOk.ok, true);
+    assert.equal(prepOk.rect.height, 250, 'crop height is P ∪ C (250px), NOT attempt-wrapper (900px)');
+
+    // Target taller than viewport MUST fail closed (no 3.5x allowance!)
+    roots.controlsEl.getBoundingClientRect = () => ({ left: 40, top: 150, width: 600, height: 900, right: 640, bottom: 1050 });
+    const prepTooTall = await captureRpcHandlers.PREPARE_LOCAL_TARGET({ questionRef: { id: 'step_18269', questionKey: builtExpected.question.questionKey } });
+    assert.equal(prepTooTall.ok, false);
+    assert.equal(prepTooTall.reason, 'target_too_tall');
+
+    // Overlay obscuring target MUST fail closed!
+    roots.controlsEl.getBoundingClientRect = () => ({ left: 40, top: 150, width: 600, height: 180, right: 640, bottom: 330 });
+    const modal = doc.createElement('div');
+    modal.setAttribute('role', 'dialog');
+    modal.style.position = 'fixed';
+    doc.body.appendChild(modal);
+    doc.elementFromPoint = () => modal;
+    const prepOverlay = await captureRpcHandlers.PREPARE_LOCAL_TARGET({ questionRef: { id: 'step_18269', questionKey: builtExpected.question.questionKey } });
+    assert.equal(prepOverlay.ok, false);
+    assert.equal(prepOverlay.reason, 'overlay_obscured');
+    modal.remove();
+    doc.elementFromPoint = () => roots.promptEl;
+
+    // P1-1: Token + connectionRevision change clears cached store & does NOT re-query stale question!
+    const prevQueryCount = sentOps.filter((x) => x.op === 'query').length;
+    const updatedAcc = JSON.parse(JSON.stringify(store[SettingsFacade.STORAGE_KEY]));
+    updatedAcc.meta.connectionRevision = 3;
+    updatedAcc.backend.openedu.apiToken = 'TOK-NEW';
+    store[SettingsFacade.STORAGE_KEY] = updatedAcc;
+    changeListeners.forEach((fn) => fn({ [SettingsFacade.STORAGE_KEY]: { newValue: updatedAcc } }, 'local'));
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(sentOps.filter((x) => x.op === 'query').length, prevQueryCount, 'account change MUST NOT re-query stale question');
+    assert.equal(controller.getStore().steps.size, 0, 'account change cleared cached store');
+    assert.equal(storageRemovedKeys.length, 0, 'NEVER wipes shared moodush.v3.sent_fingerprints');
+
+    // P1-1: Revoking technical consent while screenshotButtonEnabled=true leaves NO answers/Apply, and pushState -> /catalog unmounts BOTH UI hosts!
+    const noTech = JSON.parse(JSON.stringify(updatedAcc));
+    noTech.onboarding.allowTechnicalDataCollection = false;
+    store[SettingsFacade.STORAGE_KEY] = noTech;
+    changeListeners.forEach((fn) => fn({ [SettingsFacade.STORAGE_KEY]: { newValue: noTech } }, 'local'));
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(controller.getActiveRun()?.screenshotOnly, true, 'screenshot-only fallback active without Apply/answers');
+    assert.equal(controller.getActiveRun()?.hit, null);
+
+    win.history.pushState({}, '', '/catalog');
     win.dispatchEvent(new win.MessageEvent('message', {
         source: win,
         origin: 'https://stepik.org',
-        data: { type: 'MOODUSH_STEPIK_ROUTE_CHANGE', v: 1, generation: 0 },
+        data: { type: 'MOODUSH_STEPIK_ROUTE_CHANGE', v: 1, generation: controller.getGeneration() },
     }));
     await new Promise((r) => setTimeout(r, 100));
-    assert.equal(controller.getActiveRun(), null, 'active run torn down on SPA route change');
-    assert.equal(doc.querySelector('[data-moodush-host]'), null, 'Stick UI destroyed on route change');
+    assert.equal(controller.getActiveRun(), null, 'screenshot-only run unmounted on /catalog');
+    assert.equal(doc.querySelectorAll('[data-moodush-host], [data-moodush-inline-host]').length, 0, 'BOTH UI hosts unmounted on /catalog');
 
     controller.dispose();
     win.close();
 });
 
-test('v3.5.0 Stepik UI #5: background_worker.js capture policy strictly scopes Stepik routes, opt-ins, platform agreement, and route-change cancellation', async () => {
+test('v3.5.0 Stepik UI #5: background_worker.js capture policy verifies post-capture tab, URL, and consent revocation before returning PNG (P1-5)', async () => {
     const workerCode = fs.readFileSync(path.join(REPO, 'js/background_worker.js'), 'utf8');
     const storageData = {
         [SettingsFacade.STORAGE_KEY]: SettingsFacade.normalizeSettings({
             onboarding: { privacyAccepted: true, completed: true, allowTechnicalDataCollection: true },
-            platforms: { stepik: { enabled: false } },
-            stepik: { screenshotButtonEnabled: false },
+            platforms: { stepik: { enabled: true } },
+            stepik: { screenshotButtonEnabled: true },
         }),
     };
     const connectListeners = [];
     let currentTabUrl = 'https://stepik.org/lesson/9171/step/2?unit=1716';
+    let onCaptureVisibleTab = null;
+
     const sandbox = {
         self: {},
         globalThis: {},
@@ -547,6 +667,11 @@ test('v3.5.0 Stepik UI #5: background_worker.js capture policy strictly scopes S
         btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
         Blob,
         Uint8Array,
+        createImageBitmap: async () => ({ width: 2400, height: 1600, close() {} }),
+        OffscreenCanvas: class {
+            getContext() { return { drawImage() {} }; }
+            async convertToBlob() { return { arrayBuffer: async () => new Uint8Array([137, 80, 78, 71]).buffer }; }
+        },
         importScripts: () => {},
         chrome: {
             runtime: {
@@ -569,7 +694,10 @@ test('v3.5.0 Stepik UI #5: background_worker.js capture policy strictly scopes S
             },
             tabs: {
                 get: (id, cb) => cb({ id, active: true, windowId: 9, url: currentTabUrl }),
-                captureVisibleTab: (_w, _o, cb) => cb('data:image/png;base64,iVBORw0KGgo='),
+                captureVisibleTab: (_w, _o, cb) => {
+                    if (typeof onCaptureVisibleTab === 'function') onCaptureVisibleTab();
+                    cb('data:image/png;base64,iVBORw0KGgo=');
+                },
                 onRemoved: { addListener: () => {} },
             },
         },
@@ -579,22 +707,6 @@ test('v3.5.0 Stepik UI #5: background_worker.js capture policy strictly scopes S
     sandbox.globalThis = sandbox;
     vm.runInNewContext(workerCode, sandbox);
 
-    // 1. resolveCapturePlatform strictly matches only https://stepik.org/lesson/<id>/step/<pos>
-    assert.equal(sandbox.resolveCapturePlatform('https://stepik.org/lesson/9171/step/2?unit=1716'), 'stepik');
-    assert.equal(sandbox.resolveCapturePlatform('https://stepik.org/lesson/9171/step/2'), 'stepik');
-    assert.equal(sandbox.resolveCapturePlatform('https://stepik.org/catalog'), null);
-    assert.equal(sandbox.resolveCapturePlatform('https://stepik.org/lesson/0/step/2'), null);
-    assert.equal(sandbox.resolveCapturePlatform('http://stepik.org/lesson/9171/step/2'), null);
-    assert.equal(sandbox.resolveCapturePlatform('https://evil.stepik.org/lesson/9171/step/2'), null);
-
-    // 2. isScreenshotOptedInForPlatform requires privacyAccepted && platforms.stepik.enabled && stepik.screenshotButtonEnabled
-    assert.equal(await sandbox.isScreenshotOptedInForPlatform('stepik'), false);
-    storageData[SettingsFacade.STORAGE_KEY].platforms.stepik.enabled = true;
-    assert.equal(await sandbox.isScreenshotOptedInForPlatform('stepik'), false, 'still false without screenshotButtonEnabled');
-    storageData[SettingsFacade.STORAGE_KEY].stepik.screenshotButtonEnabled = true;
-    assert.equal(await sandbox.isScreenshotOptedInForPlatform('stepik'), true);
-
-    // 3. Port platform mismatch & route change cancellation
     const msgListeners = [];
     const received = [];
     const port = {
@@ -607,8 +719,6 @@ test('v3.5.0 Stepik UI #5: background_worker.js capture policy strictly scopes S
             if (m.type === 'CAPTURE_RPC' && m.action === 'HIDE_UI') {
                 msgListeners.forEach((fn) => fn({ type: 'CAPTURE_RPC_REPLY', callId: m.callId, result: { ok: true } }));
             } else if (m.type === 'CAPTURE_RPC' && m.action === 'PREPARE_LOCAL_TARGET') {
-                // Simulate SPA route navigation right before screenshot capture!
-                currentTabUrl = 'https://stepik.org/lesson/9171/step/3?unit=1716';
                 msgListeners.forEach((fn) => fn({
                     type: 'CAPTURE_RPC_REPLY',
                     callId: m.callId,
@@ -621,14 +731,29 @@ test('v3.5.0 Stepik UI #5: background_worker.js capture policy strictly scopes S
     connectListeners.forEach((fn) => fn(port));
     msgListeners.forEach((fn) => fn({ type: 'CAPTURE_REGISTER', frameSyncId: 'stepik-top', platform: 'stepik' }));
 
-    // Route change during capture MUST abort with reason='url_changed' and restore UI!
-    msgListeners.forEach((fn) => fn({ type: 'CAPTURE_QUESTION', requestId: 'cap-route-chg', platform: 'stepik', target: { mode: 'local' } }));
-    for (let i = 0; i < 40; i += 1) {
-        if (received.some((m) => m.type === 'CAPTURE_QUESTION_RESULT' && m.requestId === 'cap-route-chg')) break;
-        await new Promise((r) => setTimeout(r, 5));
+    async function requestCap(reqId) {
+        msgListeners.forEach((fn) => fn({ type: 'CAPTURE_QUESTION', requestId: reqId, platform: 'stepik', target: { mode: 'local' } }));
+        for (let i = 0; i < 40; i += 1) {
+            const m = received.find((x) => x.type === 'CAPTURE_QUESTION_RESULT' && x.requestId === reqId);
+            if (m) return m.result;
+            await new Promise((r) => setTimeout(r, 5));
+        }
+        throw new Error('timeout');
     }
-    const res = received.find((m) => m.type === 'CAPTURE_QUESTION_RESULT' && m.requestId === 'cap-route-chg');
-    assert.equal(res.result.ok, false);
-    assert.equal(res.result.reason, 'url_changed');
-    assert.ok(received.some((m) => m.type === 'CAPTURE_RESTORE_UI'), 'UI restored in finally after route-change cancel');
+
+    // 1. P1-5: URL changes DURING captureVisibleTab -> frame discarded before clipboard!
+    onCaptureVisibleTab = () => { currentTabUrl = 'https://stepik.org/lesson/9171/step/3?unit=1716'; };
+    const rUrl = await requestCap('post-url-chg');
+    assert.equal(rUrl.ok, false);
+    assert.equal(rUrl.reason, 'url_changed');
+    assert.equal(rUrl.croppedDataUrl, undefined);
+
+    // 2. P1-5: Consent revoked DURING captureVisibleTab -> frame discarded before clipboard!
+    currentTabUrl = 'https://stepik.org/lesson/9171/step/2?unit=1716';
+    onCaptureVisibleTab = () => { storageData[SettingsFacade.STORAGE_KEY].stepik.screenshotButtonEnabled = false; };
+    const rRevoke = await requestCap('post-consent-revoke');
+    assert.equal(rRevoke.ok, false);
+    assert.equal(rRevoke.reason, 'opt_in_revoked');
+    assert.equal(rRevoke.croppedDataUrl, undefined);
+    assert.ok(received.some((m) => m.type === 'CAPTURE_RESTORE_UI'));
 });

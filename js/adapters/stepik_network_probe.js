@@ -5,10 +5,13 @@
  * - Installed dormant at document_start strictly on top-frame https://stepik.org.
  * - Makes ZERO extra requests to Stepik; never replays, retries, submits, or creates attempts.
  * - Never reads Authorization headers, cookies, storage, query user values, or request bodies.
- * - Only inspects allowlisted same-origin JSON responses while enabled.
- * - Never clones/parses /api/submissions responses unless write collection is explicitly enabled.
- * - Projects minimal normalized fields at source: no raw objects, HTML, URLs, hint, feedback,
- *   user/session data, files, attachments, code, or free-answer replies cross worlds.
+ * - Binds every fetch/XHR observation to a single uninterrupted consent period (enabledAtStart,
+ *   collectAtStart, generationAtStart, routeAtStart) verified BEFORE start and AFTER completion.
+ * - Never observes or projects /api/submissions outside an active /lesson/<id>/step/<n> route,
+ *   nor for excluded/unknown/ungraded blocks, nor multi-item history arrays, nor wrong/partial/unbound results.
+ * - Projects reply strictly by known blockName of the bound active attempt (no heuristic reply.text).
+ * - Enforces streaming byte limits on fetch clones, rejects missing application/json Content-Type
+ *   and XHR redirects, and tracks SPA pushState/replaceState whenever observation OR screenshot mode is active.
  */
 (function (root) {
     'use strict';
@@ -22,11 +25,19 @@
     const API_EVENT = 'MOODUSH_STEPIK_API_EVENT';
 
     const API_PATH_RE = /^\/api\/(lessons|units|sections|steps|attempts|submissions)(?:\/([1-9][0-9]*))?\/?$/;
-    const MAX_BODY_BYTES = 1024 * 1024;
-    const MAX_ITEMS = 64;
+    const LESSON_ROUTE_RE = /^\/lesson\/([1-9][0-9]*)\/step\/([1-9][0-9]*)\/?$/;
+    const MAX_BODY_BYTES = 512 * 1024;
+    const MAX_ITEMS_BY_RESOURCE = {
+        lessons: 50,
+        units: 50,
+        sections: 50,
+        steps: 50,
+        attempts: 20,
+        submissions: 1,
+    };
     const MAX_OPTIONS = 128;
     const MAX_TEXT_LEN = 4096;
-    const MAX_SHORT_TEXT_LEN = 256;
+    const MAX_SHORT_TEXT_LEN = 200;
     const MAX_NUMBER_LEN = 64;
 
     const ALLOWED_BLOCK_NAMES = new Set([
@@ -46,10 +57,6 @@
         'math',
     ]);
 
-    function isSafePosInt(value) {
-        return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
-    }
-
     function toSafePosInt(value) {
         if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return value;
         if (typeof value === 'string' && /^[1-9][0-9]{0,14}$/.test(value)) {
@@ -57,6 +64,21 @@
             if (Number.isSafeInteger(n) && n > 0) return n;
         }
         return null;
+    }
+
+    function parseLessonRoute(pathname) {
+        const m = String(pathname || '').match(LESSON_ROUTE_RE);
+        if (!m) return null;
+        const lessonId = toSafePosInt(m[1]);
+        const position = toSafePosInt(m[2]);
+        if (!lessonId || !position) return null;
+        return { lessonId, position, key: `${lessonId}:${position}` };
+    }
+
+    function isJsonContentType(contentType) {
+        if (typeof contentType !== 'string') return false;
+        const mime = contentType.split(';')[0].trim().toLowerCase();
+        return mime === 'application/json' || mime.endsWith('+json');
     }
 
     function sanitizeText(value, maxLen = MAX_TEXT_LEN) {
@@ -83,14 +105,32 @@
         const out = [];
         for (const item of arr) {
             if (typeof item !== 'string') return null;
-            const clean = sanitizeText(item, maxLen);
-            out.push(clean);
+            out.push(sanitizeText(item, maxLen));
         }
         return out;
     }
 
-    function projectDataset(dataset) {
+    function isStepPositivelyGradedRaw(item) {
+        if (!item || typeof item !== 'object') return false;
+        if (item.is_exam === true || item.has_review === true || item.instruction_type === 'peer' || item.review_session != null) {
+            return false;
+        }
+        if (item.is_graded === false || item.block?.options?.is_graded === false) {
+            return false;
+        }
+        const worth = typeof item.worth === 'number' && Number.isFinite(item.worth) ? item.worth : null;
+        const cost = typeof item.cost === 'number' && Number.isFinite(item.cost) ? item.cost : null;
+        if (worth === 0 || cost === 0) return false;
+        if (item.is_graded === true || item.block?.options?.is_graded === true) return true;
+        if (item.is_graded == null && ((worth !== null && worth > 0) || (cost !== null && cost > 0))) {
+            return true;
+        }
+        return false;
+    }
+
+    function projectDataset(dataset, expectedBlockName = null) {
         if (dataset === '' || dataset === null || dataset === undefined) {
+            if (expectedBlockName && expectedBlockName !== 'number' && expectedBlockName !== 'string') return null;
             return '';
         }
         if (typeof dataset !== 'object' || Array.isArray(dataset)) {
@@ -98,6 +138,7 @@
         }
         // choice: { is_multiple_choice, options: string[] }
         if (typeof dataset.is_multiple_choice === 'boolean' && Array.isArray(dataset.options)) {
+            if (expectedBlockName && expectedBlockName !== 'choice') return null;
             const options = sanitizeStringArray(dataset.options);
             if (!options || options.length === 0) return null;
             return {
@@ -112,6 +153,7 @@
             Array.isArray(dataset.columns) &&
             typeof dataset.is_checkbox === 'boolean'
         ) {
+            if (expectedBlockName && expectedBlockName !== 'table') return null;
             const rows = sanitizeStringArray(dataset.rows);
             const columns = sanitizeStringArray(dataset.columns);
             if (!rows || !columns || rows.length === 0 || columns.length === 0) return null;
@@ -128,6 +170,7 @@
         }
         // matching: { pairs: [{ first, second }] }
         if (Array.isArray(dataset.pairs)) {
+            if (expectedBlockName && expectedBlockName !== 'matching') return null;
             if (dataset.pairs.length === 0 || dataset.pairs.length > MAX_OPTIONS) return null;
             const pairs = [];
             for (const pair of dataset.pairs) {
@@ -142,6 +185,7 @@
         }
         // fill-blanks: { components: [{ type, text, options }] }
         if (Array.isArray(dataset.components)) {
+            if (expectedBlockName && expectedBlockName !== 'fill-blanks') return null;
             if (dataset.components.length === 0 || dataset.components.length > MAX_OPTIONS) return null;
             const components = [];
             for (const comp of dataset.components) {
@@ -169,6 +213,7 @@
             typeof dataset.is_text_disabled === 'boolean' ||
             typeof dataset.is_file_disabled === 'boolean'
         ) {
+            if (expectedBlockName && expectedBlockName !== 'string') return null;
             return {
                 kind: 'string',
                 is_text_disabled: Boolean(dataset.is_text_disabled),
@@ -177,22 +222,29 @@
         }
         // sorting: { options: string[] } (without is_multiple_choice)
         if (Array.isArray(dataset.options) && !Object.prototype.hasOwnProperty.call(dataset, 'is_multiple_choice')) {
+            if (expectedBlockName && expectedBlockName !== 'sorting') return null;
             const options = sanitizeStringArray(dataset.options);
             if (!options || options.length === 0) return null;
             return { kind: 'sorting', options };
         }
         // Empty object (e.g., number)
         if (Object.keys(dataset).length === 0) {
+            if (expectedBlockName && expectedBlockName !== 'number' && expectedBlockName !== 'string') return null;
             return '';
         }
         return null;
     }
 
-    function projectReply(reply) {
+    /**
+     * Strictly project a submission reply ONLY for a known, allowlisted Stepik blockName.
+     * Never heuristically projects reply.text without knowing the block is 'string'.
+     */
+    function projectReplyForBlock(blockName, reply) {
+        if (!ALLOWED_BLOCK_NAMES.has(blockName)) return null;
         if (!reply || typeof reply !== 'object' || Array.isArray(reply)) {
             return null;
         }
-        // Immediately drop excluded / unsafe reply types (code, files, attachments, formula, free-answer HTML)
+        // Unconditionally reject excluded/unsafe fields regardless of block
         if (
             Object.prototype.hasOwnProperty.call(reply, 'code') ||
             Object.prototype.hasOwnProperty.call(reply, 'language') ||
@@ -203,46 +255,57 @@
         ) {
             return null;
         }
-        // choice: { choices: boolean[] } or table: { choices: [{ name_row, columns: [{ name, answer }] }] }
-        if (Array.isArray(reply.choices)) {
-            if (reply.choices.length === 0 || reply.choices.length > MAX_OPTIONS) return null;
-            if (reply.choices.every((c) => typeof c === 'boolean')) {
-                return { choices: reply.choices.slice() };
+
+        if (blockName === 'choice') {
+            if (!Array.isArray(reply.choices) || reply.choices.length === 0 || reply.choices.length > MAX_OPTIONS) {
+                return null;
             }
-            if (reply.choices.every((c) => c && typeof c === 'object' && typeof c.name_row === 'string' && Array.isArray(c.columns))) {
-                const tableChoices = [];
-                for (const row of reply.choices) {
-                    if (row.columns.length === 0 || row.columns.length > MAX_OPTIONS) return null;
-                    const cols = [];
-                    for (const col of row.columns) {
-                        if (!col || typeof col !== 'object' || typeof col.name !== 'string' || typeof col.answer !== 'boolean') {
-                            return null;
-                        }
-                        cols.push({
-                            name: sanitizeText(col.name),
-                            answer: col.answer,
-                        });
+            if (!reply.choices.every((c) => typeof c === 'boolean')) return null;
+            return { choices: reply.choices.slice() };
+        }
+
+        if (blockName === 'table') {
+            if (!Array.isArray(reply.choices) || reply.choices.length === 0 || reply.choices.length > MAX_OPTIONS) {
+                return null;
+            }
+            const tableChoices = [];
+            for (const row of reply.choices) {
+                if (!row || typeof row !== 'object' || typeof row.name_row !== 'string' || !Array.isArray(row.columns)) {
+                    return null;
+                }
+                if (row.columns.length === 0 || row.columns.length > MAX_OPTIONS) return null;
+                const cols = [];
+                for (const col of row.columns) {
+                    if (!col || typeof col !== 'object' || typeof col.name !== 'string' || typeof col.answer !== 'boolean') {
+                        return null;
                     }
-                    tableChoices.push({
-                        name_row: sanitizeText(row.name_row),
-                        columns: cols,
+                    cols.push({
+                        name: sanitizeText(col.name),
+                        answer: col.answer,
                     });
                 }
-                return { choices: tableChoices };
+                tableChoices.push({
+                    name_row: sanitizeText(row.name_row),
+                    columns: cols,
+                });
             }
-            return null;
+            return { choices: tableChoices };
         }
-        // matching / sorting: { ordering: int[] }
-        if (Array.isArray(reply.ordering)) {
-            if (reply.ordering.length === 0 || reply.ordering.length > MAX_OPTIONS) return null;
+
+        if (blockName === 'matching' || blockName === 'sorting') {
+            if (!Array.isArray(reply.ordering) || reply.ordering.length === 0 || reply.ordering.length > MAX_OPTIONS) {
+                return null;
+            }
             if (!reply.ordering.every((n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 && n < MAX_OPTIONS)) {
                 return null;
             }
             return { ordering: reply.ordering.slice() };
         }
-        // fill-blanks: { blanks: string[] }
-        if (Array.isArray(reply.blanks)) {
-            if (reply.blanks.length === 0 || reply.blanks.length > MAX_OPTIONS) return null;
+
+        if (blockName === 'fill-blanks') {
+            if (!Array.isArray(reply.blanks) || reply.blanks.length === 0 || reply.blanks.length > MAX_OPTIONS) {
+                return null;
+            }
             const blanks = [];
             for (const b of reply.blanks) {
                 if (typeof b !== 'string' || /[\r\n\0]/.test(b)) return null;
@@ -251,28 +314,32 @@
             }
             return { blanks };
         }
-        // number: { number: string | number }
-        if (Object.prototype.hasOwnProperty.call(reply, 'number')) {
+
+        if (blockName === 'number') {
+            if (!Object.prototype.hasOwnProperty.call(reply, 'number')) return null;
             const raw = typeof reply.number === 'number' ? String(reply.number) : reply.number;
             if (typeof raw !== 'string') return null;
             const trimmed = raw.trim();
             if (!trimmed || trimmed.length > MAX_NUMBER_LEN || /[\r\n\0]/.test(trimmed)) return null;
             return { number: trimmed };
         }
-        // string: { text: string, files?: [] } — short single-line plain text only, never HTML/free-answer
-        if (typeof reply.text === 'string') {
+
+        if (blockName === 'string') {
+            if (typeof reply.text !== 'string') return null;
             if (/[\r\n\0<>]/.test(reply.text)) return null;
             const clean = reply.text.replace(/\u00a0/g, ' ').normalize('NFC').replace(/\s+/gu, ' ').trim();
             if (!clean || clean.length > MAX_SHORT_TEXT_LEN) return null;
             return { text: clean };
         }
+
         return null;
     }
 
-    function projectResource(resource, body) {
+    function projectResource(resource, body, context = {}) {
         if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
         const list = body[resource];
-        if (!Array.isArray(list) || list.length === 0 || list.length > MAX_ITEMS) return null;
+        const maxItems = MAX_ITEMS_BY_RESOURCE[resource] || 50;
+        if (!Array.isArray(list) || list.length === 0 || list.length > maxItems) return null;
 
         const out = [];
         if (resource === 'lessons') {
@@ -331,12 +398,19 @@
                 const updateDate = typeof item.update_date === 'string' && item.update_date.length <= 64
                     ? item.update_date.trim()
                     : '';
-                const variation = toSafePosInt(item.variation) || 1;
-                const variationsCount = toSafePosInt(item.variations_count) || 1;
+                // Strict variation: never silently substitute 1 when missing or invalid
+                const variation = toSafePosInt(item.variation);
+                const variationsCount = toSafePosInt(item.variations_count);
                 const isMultiple = typeof item.block?.options?.is_multiple_choice === 'boolean'
                     ? item.block.options.is_multiple_choice
                     : null;
-                out.push({
+                const worth = typeof item.worth === 'number' && Number.isFinite(item.worth) ? item.worth : null;
+                const cost = typeof item.cost === 'number' && Number.isFinite(item.cost) ? item.cost : null;
+                const isGraded = typeof item.is_graded === 'boolean' ? item.is_graded : null;
+                const blockIsGraded = typeof item.block?.options?.is_graded === 'boolean'
+                    ? item.block.options.is_graded
+                    : null;
+                const projected = {
                     id,
                     lesson,
                     position,
@@ -344,10 +418,30 @@
                     updateDate,
                     variation,
                     variationsCount,
-                    hasReview: Boolean(item.has_review || item.instruction_type === 'peer' || item.review_session),
+                    worth,
+                    cost,
+                    isGraded,
+                    blockIsGraded,
+                    hasReview: Boolean(item.has_review || item.instruction_type === 'peer' || item.review_session != null),
                     isExam: Boolean(item.is_exam),
                     isMultipleChoice: isMultiple,
-                });
+                };
+                out.push(projected);
+
+                if (
+                    context.eligibleSteps &&
+                    context.route &&
+                    lesson === context.route.lessonId &&
+                    position === context.route.position &&
+                    ALLOWED_BLOCK_NAMES.has(blockName) &&
+                    variation !== null &&
+                    isStepPositivelyGradedRaw(item)
+                ) {
+                    context.eligibleSteps.set(id, { blockName, lesson, position });
+                    while (context.eligibleSteps.size > 32) {
+                        context.eligibleSteps.delete(context.eligibleSteps.keys().next().value);
+                    }
+                }
             }
             return out.length ? out : null;
         }
@@ -360,37 +454,80 @@
                 const status = typeof item.status === 'string' && item.status.length <= 32
                     ? item.status.trim()
                     : '';
-                const dataset = projectDataset(item.dataset);
+                const stepInfo = context.eligibleSteps?.get(step) || null;
+                const dataset = projectDataset(item.dataset, stepInfo?.blockName || null);
                 if (dataset === null) continue;
                 out.push({ id, step, status, dataset });
+                if (context.eligibleAttempts && stepInfo && status === 'active') {
+                    context.eligibleAttempts.set(id, { stepId: step, blockName: stepInfo.blockName });
+                    while (context.eligibleAttempts.size > 32) {
+                        context.eligibleAttempts.delete(context.eligibleAttempts.keys().next().value);
+                    }
+                }
             }
             return out.length ? out : null;
         }
         if (resource === 'submissions') {
-            for (const item of list) {
-                if (!item || typeof item !== 'object') continue;
-                const id = toSafePosInt(item.id);
-                const attempt = toSafePosInt(item.attempt);
-                if (!id || !attempt) continue;
-                const status = typeof item.status === 'string' && item.status.length <= 32
-                    ? item.status.trim()
-                    : '';
-                const rawScore = item.score;
-                let score = null;
-                if (typeof rawScore === 'number' && Number.isFinite(rawScore)) {
-                    score = rawScore;
-                } else if (typeof rawScore === 'string' && rawScore.trim().length <= 24) {
-                    score = rawScore.trim();
-                }
-                const time = typeof item.time === 'string' && item.time.length <= 64
-                    ? item.time.trim()
-                    : '';
-                const reply = item.reply ? projectReply(item.reply) : null;
-                // Drop replies from excluded types if reply was present and rejected
-                if (item.reply && reply === null) continue;
-                out.push({ id, attempt, status, score, time, reply });
+            // Strictly single-item only; never project history or mixed GET arrays
+            if (list.length !== 1) return null;
+            if (!context.route || !context.eligibleAttempts || !context.boundSubmissions) return null;
+            const item = list[0];
+            if (!item || typeof item !== 'object') return null;
+            const id = toSafePosInt(item.id);
+            const attempt = toSafePosInt(item.attempt);
+            if (!id || !attempt) return null;
+
+            const attemptInfo = context.eligibleAttempts.get(attempt);
+            if (!attemptInfo || !ALLOWED_BLOCK_NAMES.has(attemptInfo.blockName)) return null;
+
+            const status = typeof item.status === 'string' && item.status.length <= 32
+                ? item.status.trim()
+                : '';
+
+            // Drop wrong/error/partial/non-eligible statuses directly in MAIN before postMessage!
+            const isPendingStatus = status === 'evaluation' || status === 'pending' || status === '';
+            const isFullCorrectStatus = status === 'correct' && typeof item.score === 'number' && Number.isFinite(item.score) && item.score === 1;
+            if (!isPendingStatus && !isFullCorrectStatus) {
+                context.boundSubmissions.delete(id);
+                return null;
             }
-            return out.length ? out : null;
+
+            if (context.method === 'POST') {
+                context.boundSubmissions.set(id, {
+                    attemptId: attempt,
+                    blockName: attemptInfo.blockName,
+                    generation: context.generation,
+                });
+                while (context.boundSubmissions.size > 16) {
+                    context.boundSubmissions.delete(context.boundSubmissions.keys().next().value);
+                }
+            } else if (context.method === 'GET') {
+                const bound = context.boundSubmissions.get(id);
+                if (!bound || bound.attemptId !== attempt || bound.generation !== context.generation) {
+                    return null;
+                }
+            } else {
+                return null;
+            }
+
+            const score = typeof item.score === 'number' && Number.isFinite(item.score) ? item.score : null;
+            const time = typeof item.time === 'string' && item.time.length <= 64
+                ? item.time.trim()
+                : '';
+
+            let reply = null;
+            if (item.reply !== undefined && item.reply !== null) {
+                reply = projectReplyForBlock(attemptInfo.blockName, item.reply);
+                if (reply === null) {
+                    context.boundSubmissions.delete(id);
+                    return null;
+                }
+            }
+
+            if (isFullCorrectStatus) {
+                context.boundSubmissions.delete(id);
+            }
+            return [{ id, attempt, status, score, time, reply }];
         }
         return null;
     }
@@ -414,7 +551,47 @@
                 return null;
             }
         }
-        return { resource, method };
+        return { resource, method, pathname: parsed.pathname };
+    }
+
+    async function readBoundedResponseText(response, maxBytes = MAX_BODY_BYTES) {
+        // Streaming reader enforces byte limit DURING read without buffering arbitrary bodies
+        if (response?.body && typeof response.body.getReader === 'function') {
+            const reader = response.body.getReader();
+            const chunks = [];
+            let total = 0;
+            try {
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    if (!value) continue;
+                    total += value.byteLength;
+                    if (total > maxBytes) {
+                        try { await reader.cancel(); } catch (_) {}
+                        return null;
+                    }
+                    chunks.push(value);
+                }
+            } catch (_) {
+                try { await reader.cancel(); } catch (__) {}
+                return null;
+            }
+            const merged = new Uint8Array(total);
+            let offset = 0;
+            for (const c of chunks) {
+                merged.set(c, offset);
+                offset += c.byteLength;
+            }
+            return new TextDecoder('utf-8').decode(merged);
+        }
+        if (typeof response?.text === 'function') {
+            const text = await response.text();
+            if (typeof text !== 'string') return null;
+            const byteLen = new TextEncoder().encode(text).byteLength;
+            if (byteLen === 0 || byteLen > maxBytes) return null;
+            return text;
+        }
+        return null;
     }
 
     function installStepikNetworkProbe(win) {
@@ -432,7 +609,34 @@
 
         let probeEnabled = false;
         let collectEnabled = false;
+        let routeWatchEnabled = false;
         let generation = 0;
+        let currentRouteKey = parseLessonRoute(targetWin.location.pathname)?.key || null;
+
+        // Route-scoped MAIN caches for strict submission gating (P0-2)
+        const eligibleSteps = new Map();
+        const eligibleAttempts = new Map();
+        const boundSubmissions = new Map();
+
+        function clearSubmissionBindings() {
+            boundSubmissions.clear();
+        }
+
+        function clearRouteState() {
+            eligibleSteps.clear();
+            eligibleAttempts.clear();
+            boundSubmissions.clear();
+        }
+
+        function syncRouteIfChanged() {
+            const nextKey = parseLessonRoute(targetWin.location.pathname)?.key || null;
+            if (nextKey !== currentRouteKey) {
+                currentRouteKey = nextKey;
+                clearRouteState();
+                return true;
+            }
+            return false;
+        }
 
         function post(msg) {
             try {
@@ -449,67 +653,98 @@
                 return;
             }
             if (data.type !== CONTROL_EVENT) return;
-            probeEnabled = data.enabled === true;
-            collectEnabled = probeEnabled && data.collectEnabled === true;
-            if (typeof data.generation === 'number' && Number.isSafeInteger(data.generation) && data.generation >= 0) {
-                generation = data.generation;
+
+            const nextEnabled = data.enabled === true;
+            const nextCollect = nextEnabled && data.collectEnabled === true;
+            const nextRouteWatch = nextEnabled || data.routeWatchEnabled === true;
+            const nextGen = (typeof data.generation === 'number' && Number.isSafeInteger(data.generation) && data.generation >= 0)
+                ? data.generation
+                : generation;
+
+            const genChanged = nextGen !== generation;
+            const collectChanged = nextCollect !== collectEnabled;
+            const enabledChanged = nextEnabled !== probeEnabled;
+
+            probeEnabled = nextEnabled;
+            collectEnabled = nextCollect;
+            routeWatchEnabled = nextRouteWatch;
+            generation = nextGen;
+
+            if (!probeEnabled || genChanged || enabledChanged) {
+                clearRouteState();
+            } else if (collectChanged) {
+                clearSubmissionBindings();
             }
+            syncRouteIfChanged();
+        }
+
+        function onPopState() {
+            syncRouteIfChanged();
         }
 
         targetWin.addEventListener('message', onControlMessage);
+        targetWin.addEventListener('popstate', onPopState);
 
-        function handleTextPayload(meta, text, capturedGen) {
-            if (!probeEnabled) return;
+        function emitIfValid(meta, body, captured) {
+            syncRouteIfChanged();
+            const liveRoute = parseLessonRoute(targetWin.location.pathname);
+            if (!probeEnabled || generation !== captured.generation) return;
+            if ((liveRoute?.key || null) !== (captured.route?.key || null)) return;
+            if (meta.resource === 'submissions') {
+                if (!collectEnabled || !liveRoute) return;
+            }
+            const items = projectResource(meta.resource, body, {
+                route: liveRoute,
+                method: meta.method,
+                generation: captured.generation,
+                eligibleSteps,
+                eligibleAttempts,
+                boundSubmissions,
+            });
+            if (!items || !probeEnabled || generation !== captured.generation) return;
             if (meta.resource === 'submissions' && !collectEnabled) return;
-            if (typeof text !== 'string' || text.length === 0 || text.length > MAX_BODY_BYTES) return;
+            post({
+                type: API_EVENT,
+                v: PROTOCOL_VERSION,
+                generation: captured.generation,
+                resource: meta.resource,
+                method: meta.method,
+                items,
+            });
+        }
+
+        function handleTextPayload(meta, text, captured) {
+            if (!probeEnabled || generation !== captured.generation) return;
+            if (meta.resource === 'submissions' && (!collectEnabled || !captured.route)) return;
+            if (typeof text !== 'string' || text.length === 0) return;
+            if (new TextEncoder().encode(text).byteLength > MAX_BODY_BYTES) return;
             let parsed;
             try {
                 parsed = JSON.parse(text);
             } catch (_) {
                 return;
             }
-            const items = projectResource(meta.resource, parsed);
-            if (!items || !probeEnabled) return;
-            if (meta.resource === 'submissions' && !collectEnabled) return;
-            post({
-                type: API_EVENT,
-                v: PROTOCOL_VERSION,
-                generation: capturedGen,
-                resource: meta.resource,
-                method: meta.method,
-                items,
-            });
+            emitIfValid(meta, parsed, captured);
         }
 
-        function handleObjectPayload(meta, body, capturedGen) {
-            if (!probeEnabled) return;
-            if (meta.resource === 'submissions' && !collectEnabled) return;
-            const items = projectResource(meta.resource, body);
-            if (!items || !probeEnabled) return;
-            if (meta.resource === 'submissions' && !collectEnabled) return;
-            post({
-                type: API_EVENT,
-                v: PROTOCOL_VERSION,
-                generation: capturedGen,
-                resource: meta.resource,
-                method: meta.method,
-                items,
-            });
+        // Wrap history.pushState / replaceState passively — emit whenever observation OR screenshot mode is active!
+        function notifyRouteChange() {
+            syncRouteIfChanged();
+            if (routeWatchEnabled || probeEnabled) {
+                const g = generation;
+                Promise.resolve().then(() => {
+                    if (routeWatchEnabled || probeEnabled) {
+                        post({ type: ROUTE_EVENT, v: PROTOCOL_VERSION, generation: g });
+                    }
+                });
+            }
         }
 
-        // Wrap history.pushState / replaceState passively
         if (targetWin.history && typeof targetWin.history.pushState === 'function') {
             const origPush = targetWin.history.pushState;
             targetWin.history.pushState = function moodushStepikPushState() {
                 const ret = origPush.apply(this, arguments);
-                if (probeEnabled) {
-                    const g = generation;
-                    Promise.resolve().then(() => {
-                        if (probeEnabled) {
-                            post({ type: ROUTE_EVENT, v: PROTOCOL_VERSION, generation: g });
-                        }
-                    });
-                }
+                notifyRouteChange();
                 return ret;
             };
         }
@@ -517,14 +752,7 @@
             const origReplace = targetWin.history.replaceState;
             targetWin.history.replaceState = function moodushStepikReplaceState() {
                 const ret = origReplace.apply(this, arguments);
-                if (probeEnabled) {
-                    const g = generation;
-                    Promise.resolve().then(() => {
-                        if (probeEnabled) {
-                            post({ type: ROUTE_EVENT, v: PROTOCOL_VERSION, generation: g });
-                        }
-                    });
-                }
+                notifyRouteChange();
                 return ret;
             };
         }
@@ -539,28 +767,46 @@
                 const reqMethod = (init && typeof init.method === 'string')
                     ? init.method
                     : (input && typeof input.method === 'string' ? input.method : 'GET');
+
+                // Bind consent, generation & route BEFORE calling nativeFetch (P0-1 & P0-2)!
+                syncRouteIfChanged();
+                const enabledAtStart = probeEnabled;
+                const collectAtStart = collectEnabled;
+                const genAtStart = generation;
+                const routeAtStart = parseLessonRoute(targetWin.location.pathname);
+                const reqMeta = enabledAtStart ? parseAllowlistedApi(reqUrl, reqMethod) : null;
+                const shouldObserve = Boolean(
+                    enabledAtStart &&
+                    reqMeta &&
+                    (reqMeta.resource !== 'submissions' || (collectAtStart && routeAtStart !== null)),
+                );
+
                 const promise = nativeFetch(input, init);
-                if (!probeEnabled) {
+                if (!shouldObserve) {
                     return promise;
                 }
-                const capturedGen = generation;
+
+                const captured = { generation: genAtStart, route: routeAtStart };
                 promise.then((response) => {
-                    if (!probeEnabled || !response || !response.ok || response.redirected) return;
+                    if (!probeEnabled || generation !== captured.generation) return;
+                    if (!response || !response.ok || response.redirected) return;
                     const finalUrl = response.url || reqUrl;
-                    const meta = parseAllowlistedApi(finalUrl, reqMethod);
-                    if (!meta) return;
-                    if (meta.resource === 'submissions' && !collectEnabled) return;
+                    const finalMeta = parseAllowlistedApi(finalUrl, reqMethod);
+                    if (!finalMeta || finalMeta.resource !== reqMeta.resource || finalMeta.pathname !== reqMeta.pathname) return;
+                    if (finalMeta.resource === 'submissions' && (!collectEnabled || !captured.route)) return;
                     try {
                         const ct = response.headers && typeof response.headers.get === 'function'
-                            ? String(response.headers.get('content-type') || '').toLowerCase()
-                            : '';
-                        if (ct && !ct.includes('json')) return;
+                            ? response.headers.get('content-type')
+                            : null;
+                        // Require explicit application/json Content-Type (P2)
+                        if (!isJsonContentType(ct)) return;
                         const cl = response.headers && typeof response.headers.get === 'function'
                             ? Number(response.headers.get('content-length') || 0)
                             : 0;
-                        if (cl > MAX_BODY_BYTES) return;
-                        response.clone().text().then((text) => {
-                            handleTextPayload(meta, text, capturedGen);
+                        if (Number.isFinite(cl) && cl > MAX_BODY_BYTES) return;
+                        const cloned = response.clone();
+                        readBoundedResponseText(cloned, MAX_BODY_BYTES).then((text) => {
+                            if (text !== null) handleTextPayload(finalMeta, text, captured);
                         }).catch(() => {});
                     } catch (_) {}
                 }).catch(() => {});
@@ -579,27 +825,54 @@
                 return origOpen.apply(this, arguments);
             };
             NativeXHR.prototype.send = function moodushStepikXhrSend() {
-                if (probeEnabled) {
-                    const capturedGen = generation;
+                // Bind consent, generation & route BEFORE calling origSend (P0-1 & P0-2)!
+                syncRouteIfChanged();
+                const enabledAtStart = probeEnabled;
+                const collectAtStart = collectEnabled;
+                const genAtStart = generation;
+                const routeAtStart = parseLessonRoute(targetWin.location.pathname);
+                const reqMeta = enabledAtStart
+                    ? parseAllowlistedApi(this.__moodushStepikUrl, this.__moodushStepikMethod)
+                    : null;
+                const shouldObserve = Boolean(
+                    enabledAtStart &&
+                    reqMeta &&
+                    (reqMeta.resource !== 'submissions' || (collectAtStart && routeAtStart !== null)),
+                );
+
+                if (shouldObserve) {
+                    const captured = { generation: genAtStart, route: routeAtStart };
                     this.addEventListener('loadend', function onLoadEnd() {
-                        if (!probeEnabled) return;
+                        if (!probeEnabled || generation !== captured.generation) return;
                         const status = Number(this.status || 0);
                         if (status < 200 || status >= 300) return;
+
+                        // Reject XHR redirects by verifying responseURL matches requested origin & pathname (P2)
                         const finalUrl = String(this.responseURL || this.__moodushStepikUrl || '');
-                        const meta = parseAllowlistedApi(finalUrl, this.__moodushStepikMethod);
-                        if (!meta) return;
-                        if (meta.resource === 'submissions' && !collectEnabled) return;
+                        const finalMeta = parseAllowlistedApi(finalUrl, this.__moodushStepikMethod);
+                        if (!finalMeta || finalMeta.resource !== reqMeta.resource || finalMeta.pathname !== reqMeta.pathname) {
+                            return;
+                        }
+                        if (finalMeta.resource === 'submissions' && (!collectEnabled || !captured.route)) return;
+
                         try {
                             const ct = typeof this.getResponseHeader === 'function'
-                                ? String(this.getResponseHeader('content-type') || '').toLowerCase()
-                                : '';
-                            if (ct && !ct.includes('json')) return;
+                                ? this.getResponseHeader('content-type')
+                                : null;
+                            if (!isJsonContentType(ct)) return;
+                            const cl = typeof this.getResponseHeader === 'function'
+                                ? Number(this.getResponseHeader('content-length') || 0)
+                                : 0;
+                            if (Number.isFinite(cl) && cl > MAX_BODY_BYTES) return;
+
                             if (this.responseType === 'json') {
                                 if (this.response && typeof this.response === 'object') {
-                                    handleObjectPayload(meta, this.response, capturedGen);
+                                    const serialized = JSON.stringify(this.response);
+                                    if (new TextEncoder().encode(serialized).byteLength > MAX_BODY_BYTES) return;
+                                    emitIfValid(finalMeta, this.response, captured);
                                 }
                             } else if (this.responseType === '' || this.responseType === 'text') {
-                                handleTextPayload(meta, String(this.responseText || ''), capturedGen);
+                                handleTextPayload(finalMeta, String(this.responseText || ''), captured);
                             }
                         } catch (_) {}
                     }, { once: true });
@@ -612,11 +885,15 @@
         const handle = {
             isEnabled: () => probeEnabled,
             isCollectEnabled: () => collectEnabled,
+            isRouteWatchEnabled: () => routeWatchEnabled,
             getGeneration: () => generation,
             dispose() {
                 probeEnabled = false;
                 collectEnabled = false;
+                routeWatchEnabled = false;
+                clearRouteState();
                 targetWin.removeEventListener('message', onControlMessage);
+                targetWin.removeEventListener('popstate', onPopState);
             },
         };
         targetWin.__MOODUSH_STEPIK_PROBE_INSTALLED__ = handle;
@@ -631,10 +908,15 @@
         READY_EVENT,
         ROUTE_EVENT,
         API_EVENT,
+        MAX_BODY_BYTES,
+        parseLessonRoute,
         parseAllowlistedApi,
+        isJsonContentType,
+        isStepPositivelyGradedRaw,
         projectDataset,
-        projectReply,
+        projectReplyForBlock,
         projectResource,
+        readBoundedResponseText,
         installStepikNetworkProbe,
     };
 

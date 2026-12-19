@@ -31,6 +31,16 @@
         'table',
         'fill-blanks',
     ]);
+    // Explicit centralized per-type allowlist for verified LMS v3 collection writes (P1-2)
+    const STEPIK_COLLECT_ALLOWED_TYPES = Object.freeze(new Set([
+        'choice',
+        'string',
+        'number',
+        'matching',
+        'sorting',
+        'table',
+        'fill-blanks',
+    ]));
     const EXCLUDED_BLOCKS = new Set([
         'free-answer',
         'code',
@@ -38,6 +48,22 @@
         'random-tasks',
         'math',
     ]);
+    const PLUGIN_CLASS_BY_BLOCK = Object.freeze({
+        choice: '.choice-quiz',
+        string: '.string-quiz',
+        number: '.number-quiz',
+        matching: '.matching-quiz',
+        sorting: '.sorting-quiz',
+        table: '.table-quiz',
+        'fill-blanks': '.fill-blanks-quiz',
+    });
+    const MAX_INGEST_ITEMS = Object.freeze({
+        lessons: 50,
+        units: 50,
+        sections: 50,
+        steps: 50,
+        attempts: 20,
+    });
     const WHOLE_GROUPS = new Set([
         'match',
         'ordering',
@@ -223,6 +249,121 @@
         };
     }
 
+    function validateProjectedDataset(dataset) {
+        if (dataset === '') return true;
+        if (!dataset || typeof dataset !== 'object' || Array.isArray(dataset)) return false;
+        const kind = dataset.kind;
+        if (kind === 'choice') {
+            return (
+                typeof dataset.is_multiple_choice === 'boolean' &&
+                Array.isArray(dataset.options) &&
+                dataset.options.length > 0 &&
+                dataset.options.length <= MAX_ITEMS &&
+                dataset.options.every((o) => typeof o === 'string' && o.length <= MAX_TEXT_LEN)
+            );
+        }
+        if (kind === 'string') {
+            return (
+                typeof dataset.is_text_disabled === 'boolean' &&
+                typeof dataset.is_file_disabled === 'boolean'
+            );
+        }
+        if (kind === 'matching') {
+            return (
+                Array.isArray(dataset.pairs) &&
+                dataset.pairs.length > 0 &&
+                dataset.pairs.length <= MAX_ITEMS &&
+                dataset.pairs.every(
+                    (p) =>
+                        p &&
+                        typeof p === 'object' &&
+                        typeof p.first === 'string' &&
+                        typeof p.second === 'string' &&
+                        p.first.length <= MAX_TEXT_LEN &&
+                        p.second.length <= MAX_TEXT_LEN,
+                )
+            );
+        }
+        if (kind === 'sorting') {
+            return (
+                Array.isArray(dataset.options) &&
+                dataset.options.length > 0 &&
+                dataset.options.length <= MAX_ITEMS &&
+                dataset.options.every((o) => typeof o === 'string' && o.length <= MAX_TEXT_LEN)
+            );
+        }
+        if (kind === 'table') {
+            return (
+                typeof dataset.is_checkbox === 'boolean' &&
+                typeof dataset.description === 'string' &&
+                dataset.description.length <= MAX_TEXT_LEN &&
+                Array.isArray(dataset.rows) &&
+                Array.isArray(dataset.columns) &&
+                dataset.rows.length > 0 &&
+                dataset.rows.length <= MAX_ITEMS &&
+                dataset.columns.length > 0 &&
+                dataset.columns.length <= MAX_ITEMS &&
+                dataset.rows.every((r) => typeof r === 'string' && r.length <= MAX_TEXT_LEN) &&
+                dataset.columns.every((c) => typeof c === 'string' && c.length <= MAX_TEXT_LEN)
+            );
+        }
+        if (kind === 'fill-blanks') {
+            return (
+                Array.isArray(dataset.components) &&
+                dataset.components.length > 0 &&
+                dataset.components.length <= MAX_ITEMS &&
+                dataset.components.every((c) => {
+                    if (!c || typeof c !== 'object') return false;
+                    if (c.type === 'text') return typeof c.text === 'string' && c.text.length <= MAX_TEXT_LEN;
+                    if (c.type === 'input') return true;
+                    if (c.type === 'select') {
+                        return (
+                            Array.isArray(c.options) &&
+                            c.options.length > 0 &&
+                            c.options.length <= MAX_ITEMS &&
+                            c.options.every((o) => typeof o === 'string' && o.length <= MAX_TEXT_LEN)
+                        );
+                    }
+                    return false;
+                })
+            );
+        }
+        // Also support raw normalized datasets without explicit .kind in direct unit calls
+        if (typeof dataset.is_multiple_choice === 'boolean' && Array.isArray(dataset.options)) {
+            return dataset.options.length > 0 && dataset.options.length <= MAX_ITEMS && dataset.options.every((o) => typeof o === 'string');
+        }
+        if (Array.isArray(dataset.pairs)) {
+            return dataset.pairs.length > 0 && dataset.pairs.length <= MAX_ITEMS && dataset.pairs.every((p) => p && typeof p.first === 'string' && typeof p.second === 'string');
+        }
+        if (Array.isArray(dataset.rows) && Array.isArray(dataset.columns) && typeof dataset.is_checkbox === 'boolean') {
+            return dataset.rows.length > 0 && dataset.columns.length > 0 && dataset.rows.length <= MAX_ITEMS && dataset.columns.length <= MAX_ITEMS;
+        }
+        if (Array.isArray(dataset.components)) {
+            return dataset.components.length > 0 && dataset.components.length <= MAX_ITEMS;
+        }
+        if (Array.isArray(dataset.options)) {
+            return dataset.options.length > 0 && dataset.options.length <= MAX_ITEMS && dataset.options.every((o) => typeof o === 'string');
+        }
+        if (typeof dataset.is_text_disabled === 'boolean' || typeof dataset.is_file_disabled === 'boolean') {
+            return true;
+        }
+        return Object.keys(dataset).length === 0;
+    }
+
+    function isStepPositivelyGraded(step) {
+        if (!step || typeof step !== 'object') return false;
+        if (step.hasReview === true || step.isExam === true) return false;
+        if (step.isGraded === false || step.blockIsGraded === false) return false;
+        const worth = typeof step.worth === 'number' && Number.isFinite(step.worth) ? step.worth : null;
+        const cost = typeof step.cost === 'number' && Number.isFinite(step.cost) ? step.cost : null;
+        if (worth === 0 || cost === 0) return false;
+        if (step.isGraded === true || step.blockIsGraded === true) return true;
+        if (step.isGraded == null && ((worth !== null && worth > 0) || (cost !== null && cost > 0))) {
+            return true;
+        }
+        return false;
+    }
+
     function createMetadataStore() {
         const lessons = new Map();
         const units = new Map();
@@ -237,14 +378,17 @@
         }
 
         function ingest(resource, items) {
-            if (!Array.isArray(items)) return false;
+            const limit = MAX_INGEST_ITEMS[resource];
+            if (!limit || !Array.isArray(items) || items.length === 0 || items.length > limit) {
+                return false;
+            }
             let changed = false;
             if (resource === 'lessons') {
                 for (const item of items) {
                     const id = parseSafePosInt(item?.id);
                     if (!id) continue;
                     const stepIds = Array.isArray(item.steps)
-                        ? item.steps.map(parseSafePosInt).filter(Boolean)
+                        ? item.steps.map(parseSafePosInt).filter(Boolean).slice(0, 256)
                         : [];
                     lessons.set(id, { id, steps: stepIds });
                     changed = true;
@@ -268,7 +412,7 @@
                     sections.set(id, {
                         id,
                         course,
-                        units: Array.isArray(item.units) ? item.units.map(parseSafePosInt).filter(Boolean) : [],
+                        units: Array.isArray(item.units) ? item.units.map(parseSafePosInt).filter(Boolean).slice(0, 256) : [],
                         is_exam: Boolean(item.is_exam),
                     });
                     changed = true;
@@ -280,14 +424,25 @@
                     const lesson = parseSafePosInt(item?.lesson);
                     const position = parseSafePosInt(item?.position);
                     if (!id || !lesson || !position) continue;
+                    // Strict variation: never silently default missing variation to 1!
+                    const variation = parseSafePosInt(item.variation);
+                    const variationsCount = parseSafePosInt(item.variationsCount);
+                    const worth = typeof item.worth === 'number' && Number.isFinite(item.worth) ? item.worth : null;
+                    const cost = typeof item.cost === 'number' && Number.isFinite(item.cost) ? item.cost : null;
+                    const isGraded = typeof item.isGraded === 'boolean' ? item.isGraded : null;
+                    const blockIsGraded = typeof item.blockIsGraded === 'boolean' ? item.blockIsGraded : null;
                     steps.set(id, {
                         id,
                         lesson,
                         position,
                         blockName: String(item.blockName || 'unknown'),
                         updateDate: typeof item.updateDate === 'string' ? item.updateDate.trim() : '',
-                        variation: parseSafePosInt(item.variation) || 1,
-                        variationsCount: parseSafePosInt(item.variationsCount) || 1,
+                        variation,
+                        variationsCount,
+                        worth,
+                        cost,
+                        isGraded,
+                        blockIsGraded,
                         hasReview: Boolean(item.hasReview),
                         isExam: Boolean(item.isExam),
                         isMultipleChoice: typeof item.isMultipleChoice === 'boolean' ? item.isMultipleChoice : null,
@@ -300,6 +455,7 @@
                     const id = parseSafePosInt(item?.id);
                     const step = parseSafePosInt(item?.step);
                     if (!id || !step) continue;
+                    if (!validateProjectedDataset(item.dataset)) continue;
                     const existing = attempts.get(id);
                     // Freeze original dataset shuffle order once seen for an attempt ID!
                     const frozenDataset = existing ? existing.dataset : cloneDataset(item.dataset);
@@ -430,12 +586,12 @@
     }
 
     function resolveActiveAttempt(stepId, store) {
-        const forStep = [...store.attempts.values()].filter((a) => a.step === stepId);
-        if (!forStep.length) return null;
-        const active = forStep.filter((a) => a.status === 'active');
-        const pool = active.length ? active : forStep;
-        pool.sort((a, b) => (b.id - a.id));
-        return pool[0] || null;
+        // Strictly require a UNIQUE active attempt (never fall back to completed-only attempts!)
+        const active = [...store.attempts.values()].filter(
+            (a) => a.step === stepId && a.status === 'active',
+        );
+        if (active.length !== 1) return null;
+        return active[0];
     }
 
     function isNodeVisible(el, win) {
@@ -474,6 +630,21 @@
         }
         if (controlsEl && controlsEl.querySelector('input[type="file"], .string-quiz__file-upload')) {
             return true;
+        }
+        return false;
+    }
+
+    function hasExcludedGradingDomStatus(attemptEl) {
+        if (!attemptEl) return false;
+        const win = attemptEl.ownerDocument?.defaultView;
+        const bad = attemptEl.querySelectorAll(
+            '.attempt-wrapper-message__item[data-status="correct-not-graded"],' +
+            '.attempt-wrapper-message__item[data-status="correct-partially"],' +
+            '.attempt-wrapper-message__item[data-status="error"],' +
+            '.attempt-wrapper-submission-show[data-status="partially-correct"]',
+        );
+        for (const el of bad) {
+            if (isNodeVisible(el, win)) return true;
         }
         return false;
     }
@@ -627,10 +798,29 @@
         return true;
     }
 
-    function verifyDomMatchesDataset(blockName, controlsEl, dataset) {
+    function hasExpectedPluginClass(blockName, controlsEl, attemptEl) {
+        const expectedSel = PLUGIN_CLASS_BY_BLOCK[blockName];
+        if (!expectedSel) return false;
+        const pluginEl = attemptEl?.querySelector?.('.attempt-wrapper__plugin') || controlsEl?.closest?.('.attempt-wrapper__plugin');
+        if (controlsEl?.matches?.(expectedSel) || controlsEl?.querySelector?.(expectedSel)) {
+            return true;
+        }
+        if (pluginEl && (pluginEl.matches?.(expectedSel) || pluginEl.querySelector?.(expectedSel))) {
+            return true;
+        }
+        return false;
+    }
+
+    function verifyDomMatchesDataset(blockName, controlsEl, dataset, attemptEl = null) {
         if (!controlsEl) return { ok: false, reason: 'missing_controls' };
+        if (!hasExpectedPluginClass(blockName, controlsEl, attemptEl)) {
+            return { ok: false, reason: 'plugin_class_mismatch' };
+        }
 
         if (blockName === 'choice') {
+            if (!dataset || typeof dataset !== 'object' || typeof dataset.is_multiple_choice !== 'boolean' || !Array.isArray(dataset.options)) {
+                return { ok: false, reason: 'invalid_choice_dataset' };
+            }
             const multi = Boolean(dataset.is_multiple_choice);
             const selector = multi
                 ? 'label.s-checkbox input.s-checkbox__input[type="checkbox"]'
@@ -654,7 +844,9 @@
         }
 
         if (blockName === 'string') {
-            if (dataset.is_text_disabled === true) return { ok: false, reason: 'text_disabled' };
+            if (dataset && typeof dataset === 'object' && dataset.is_text_disabled === true) {
+                return { ok: false, reason: 'text_disabled' };
+            }
             if (controlsEl.querySelector('input[type="file"], .string-quiz__file-upload')) {
                 return { ok: false, reason: 'file_upload_excluded' };
             }
@@ -670,6 +862,9 @@
         }
 
         if (blockName === 'matching') {
+            if (!dataset || typeof dataset !== 'object' || !Array.isArray(dataset.pairs) || dataset.pairs.length === 0) {
+                return { ok: false, reason: 'invalid_matching_dataset' };
+            }
             const quiz = controlsEl.matches('.matching-quiz')
                 ? controlsEl
                 : controlsEl.querySelector('.matching-quiz');
@@ -678,8 +873,8 @@
             const rightEls = Array.from(quiz.querySelectorAll('.matching-quiz__right .matching-quiz__item .matching-quiz__item-content'));
             const leftDom = leftEls.map(readElementText);
             const rightDom = rightEls.map(readElementText);
-            const expectedLeft = dataset.pairs.map((p) => clean(p.first));
-            const expectedRight = dataset.pairs.map((p) => clean(p.second));
+            const expectedLeft = dataset.pairs.map((p) => clean(p?.first ?? ''));
+            const expectedRight = dataset.pairs.map((p) => clean(p?.second ?? ''));
             if (!sameSortedSet(leftDom, expectedLeft) || !sameSortedSet(rightDom, expectedRight)) {
                 return { ok: false, reason: 'matching_items_mismatch' };
             }
@@ -687,6 +882,9 @@
         }
 
         if (blockName === 'sorting') {
+            if (!dataset || typeof dataset !== 'object' || !Array.isArray(dataset.options) || dataset.options.length === 0) {
+                return { ok: false, reason: 'invalid_sorting_dataset' };
+            }
             const itemEls = Array.from(controlsEl.querySelectorAll('.sorting-quiz__drag-and-drop .sorting-quiz__item .dnd-quiz__item-content'));
             const domItems = itemEls.map(readElementText);
             if (!sameSortedSet(domItems, dataset.options.map(clean))) {
@@ -696,6 +894,15 @@
         }
 
         if (blockName === 'table') {
+            if (
+                !dataset ||
+                typeof dataset !== 'object' ||
+                !Array.isArray(dataset.rows) ||
+                !Array.isArray(dataset.columns) ||
+                typeof dataset.is_checkbox !== 'boolean'
+            ) {
+                return { ok: false, reason: 'invalid_table_dataset' };
+            }
             const table = controlsEl.querySelector('table.table-quiz__table');
             if (!table) return { ok: false, reason: 'missing_table_quiz' };
             const ths = Array.from(table.querySelectorAll('thead th'));
@@ -733,26 +940,59 @@
         }
 
         if (blockName === 'fill-blanks') {
+            if (!dataset || typeof dataset !== 'object' || !Array.isArray(dataset.components) || dataset.components.length === 0) {
+                return { ok: false, reason: 'invalid_fill_blanks_dataset' };
+            }
             const quiz = controlsEl.matches('.fill-blanks-quiz')
                 ? controlsEl
                 : controlsEl.querySelector('.fill-blanks-quiz');
             if (!quiz) return { ok: false, reason: 'missing_fill_blanks_quiz' };
             const compEls = Array.from(quiz.querySelectorAll('.fill-blanks-quiz__component'));
-            const expectedBlanks = dataset.components.filter((c) => c.type === 'input' || c.type === 'select');
-            const domBlanks = [];
-            for (const el of compEls) {
-                if (el.querySelector('input.fill-blanks-quiz__input')) {
-                    domBlanks.push('input');
-                } else if (el.querySelector('.fill-blanks-quiz__select')) {
-                    domBlanks.push('select');
+            if (compEls.length !== dataset.components.length) {
+                return { ok: false, reason: 'fill_blanks_component_count_mismatch' };
+            }
+            for (let i = 0; i < dataset.components.length; i += 1) {
+                const expected = dataset.components[i];
+                const el = compEls[i];
+                if (!expected || typeof expected !== 'object') {
+                    return { ok: false, reason: 'invalid_fill_blanks_component' };
                 }
-            }
-            if (domBlanks.length !== expectedBlanks.length) {
-                return { ok: false, reason: 'fill_blanks_count_mismatch' };
-            }
-            for (let i = 0; i < expectedBlanks.length; i += 1) {
-                if (domBlanks[i] !== expectedBlanks[i].type) {
-                    return { ok: false, reason: 'fill_blanks_type_mismatch' };
+                if (expected.type === 'text') {
+                    const textEl = el.querySelector('.fill-blanks-quiz__text');
+                    if (!textEl || readElementText(textEl) !== clean(expected.text || '')) {
+                        return { ok: false, reason: 'fill_blanks_text_mismatch' };
+                    }
+                } else if (expected.type === 'input') {
+                    if (!el.querySelector('input.fill-blanks-quiz__input')) {
+                        return { ok: false, reason: 'fill_blanks_type_mismatch' };
+                    }
+                } else if (expected.type === 'select') {
+                    const selectBox = el.querySelector('.fill-blanks-quiz__select');
+                    if (!selectBox || !Array.isArray(expected.options)) {
+                        return { ok: false, reason: 'fill_blanks_type_mismatch' };
+                    }
+                    const nativeSelect = selectBox.querySelector('select');
+                    let domOpts = [];
+                    if (nativeSelect) {
+                        domOpts = Array.from(nativeSelect.options)
+                            .filter((o) => !o.disabled && !o.hidden)
+                            .map((o) => clean(o.textContent || ''));
+                    } else {
+                        domOpts = Array.from(selectBox.querySelectorAll('li.select-box__option button'))
+                            .filter((btn) => {
+                                const li = btn.closest('li.select-box__option');
+                                if (li && (li.hidden || li.getAttribute('aria-hidden') === 'true' || li.classList.contains('is-disabled'))) {
+                                    return false;
+                                }
+                                return !btn.disabled;
+                            })
+                            .map((btn) => readElementText(btn));
+                    }
+                    if (!sameSortedSet(domOpts, expected.options.map(clean))) {
+                        return { ok: false, reason: 'fill_blanks_select_options_mismatch' };
+                    }
+                } else {
+                    return { ok: false, reason: 'invalid_fill_blanks_component' };
                 }
             }
             return { ok: true };
@@ -780,11 +1020,14 @@
         if (step.hasReview || step.isExam) {
             return { ok: false, excluded: true, reason: step.isExam ? 'exam_step' : 'peer_review_step' };
         }
+        if (!isStepPositivelyGraded(step)) {
+            return { ok: false, excluded: true, reason: 'ungraded_or_unknown_grading' };
+        }
         const updateDate = typeof step.updateDate === 'string' ? step.updateDate.trim() : '';
         if (!updateDate) return { ok: false, reason: 'missing_update_date' };
-        const variationsCount = parseSafePosInt(step.variationsCount) || 1;
         const variation = parseSafePosInt(step.variation);
-        if (!variation || (variationsCount > 1 && !step.variation)) {
+        const variationsCount = parseSafePosInt(step.variationsCount);
+        if (!variation || (variationsCount !== null && variation > variationsCount)) {
             return { ok: false, reason: 'missing_variation' };
         }
         if (!Array.isArray(segments) || segments.length === 0 || segments.length > MAX_ITEMS) {
@@ -1230,14 +1473,8 @@
     }
 
     function parseFullCreditScore(rawScore) {
-        if (typeof rawScore === 'number') {
-            return Number.isFinite(rawScore) && rawScore === 1;
-        }
-        if (typeof rawScore === 'string') {
-            const trimmed = rawScore.trim();
-            return /^1(?:\.0+)?$/.test(trimmed);
-        }
-        return false;
+        // Strictly require numeric score === 1 (fail-closed on string/partial/missing scores)
+        return typeof rawScore === 'number' && Number.isFinite(rawScore) && rawScore === 1;
     }
 
     function parseSubmissionRevisionMs(rawTime) {
@@ -1339,9 +1576,10 @@
 
     /**
      * Stateful per-run submission joiner:
-     * - Only binds submissions initiated by a fresh site POST /api/submissions for the active attempt.
-     * - Never credits arbitrary GET history entries.
-     * - Emits an Attempt DTO ONLY when status === 'correct' && score === 1 with monotonic revision.
+     * - Only binds single-item submissions initiated by a fresh site POST /api/submissions for the active attempt.
+     * - Never credits arbitrary GET history entries or mixed multi-item GET responses.
+     * - Enforces STEPIK_COLLECT_ALLOWED_TYPES and strictly numeric score === 1 with monotonic revision.
+     * - Supports deferred markSettled(subId, questionKey, revisionMs) so HTTP 200 'busy' can be retried boundedly.
      */
     function createSubmissionJoiner(deps = {}) {
         const now = deps.now || (() => Date.now());
@@ -1361,102 +1599,122 @@
             pending.clear();
         }
 
-        async function processSubmissions({ method, submissions, activeRun }) {
+        function resetAll() {
+            pending.clear();
+            settledIds.clear();
+            lastRevisionByQuestion.clear();
+        }
+
+        function markSettled(subId, questionKey, revisionMs) {
+            if (parseSafePosInt(subId)) settledIds.add(subId);
+            if (questionKey && Number.isSafeInteger(revisionMs)) {
+                const prev = lastRevisionByQuestion.get(questionKey) || 0;
+                if (revisionMs > prev) lastRevisionByQuestion.set(questionKey, revisionMs);
+            }
+        }
+
+        async function processSubmissions({ method, submissions, activeRun, deferSettle = false }) {
             pruneExpired();
             const emitted = [];
             if (!activeRun || !activeRun.built?.ok || !activeRun.scope || !activeRun.attemptId) {
                 return emitted;
             }
-            if (!Array.isArray(submissions) || submissions.length === 0) {
+            if (!STEPIK_COLLECT_ALLOWED_TYPES.has(activeRun.built.blockName)) {
+                return emitted;
+            }
+            // Reject empty, non-array, or mixed multi-item arrays for BOTH POST and GET!
+            if (!Array.isArray(submissions) || submissions.length !== 1) {
                 return emitted;
             }
 
-            // On POST, Stepik creates a single submission; drop ambiguous multi-item POST payloads
-            if (method === 'POST' && submissions.length !== 1) {
+            const sub = submissions[0];
+            const subId = parseSafePosInt(sub?.id);
+            const subAttemptId = parseSafePosInt(sub?.attempt);
+            if (!subId || !subAttemptId) return emitted;
+            if (subAttemptId !== activeRun.attemptId) return emitted;
+            if (settledIds.has(subId)) return emitted;
+
+            if (method === 'POST') {
+                pending.set(subId, {
+                    submissionId: subId,
+                    attemptId: subAttemptId,
+                    built: activeRun.built,
+                    scope: activeRun.scope,
+                    generation: activeRun.generation,
+                    reply: sub.reply || null,
+                    createdAt: now(),
+                });
+            } else if (method !== 'GET') {
                 return emitted;
             }
 
-            for (const sub of submissions) {
-                const subId = parseSafePosInt(sub?.id);
-                const subAttemptId = parseSafePosInt(sub?.attempt);
-                if (!subId || !subAttemptId) continue;
-                if (subAttemptId !== activeRun.attemptId) continue;
-                if (settledIds.has(subId)) continue;
+            const bound = pending.get(subId);
+            if (!bound) return emitted;
+            if (bound.attemptId !== subAttemptId || bound.generation !== activeRun.generation) {
+                pending.delete(subId);
+                return emitted;
+            }
 
-                if (method === 'POST') {
-                    // Track fresh POST submission bound to activeRun
-                    pending.set(subId, {
-                        submissionId: subId,
-                        attemptId: subAttemptId,
-                        built: activeRun.built,
-                        scope: activeRun.scope,
-                        generation: activeRun.generation,
-                        reply: sub.reply || null,
-                        createdAt: now(),
-                    });
-                }
-
-                // GET history entries NEVER enter pending — only already-bound fresh POST submissions match!
-                const bound = pending.get(subId);
-                if (!bound) continue;
-                if (bound.attemptId !== subAttemptId || bound.generation !== activeRun.generation) {
-                    pending.delete(subId);
-                    continue;
-                }
-
-                // If both bound POST and poll GET supply reply, verify they agree
-                if (bound.reply && sub.reply && canonical(bound.reply) !== canonical(sub.reply)) {
-                    pending.delete(subId);
-                    settledIds.add(subId);
-                    continue;
-                }
-                const effectiveReply = sub.reply || bound.reply;
-                if (!bound.reply && sub.reply) {
-                    bound.reply = sub.reply;
-                }
-
-                const status = String(sub.status || '');
-                if (status === 'evaluation' || status === 'pending' || status === '') {
-                    // Still grading; wait for site poll
-                    continue;
-                }
-
-                // Any terminal status settles this submission ID
+            if (bound.reply && sub.reply && canonical(bound.reply) !== canonical(sub.reply)) {
                 pending.delete(subId);
                 settledIds.add(subId);
-
-                // Strictly collect ONLY full-credit correct answers!
-                if (status !== 'correct') continue;
-                if (!parseFullCreditScore(sub.score)) continue;
-                if (!effectiveReply) continue;
-
-                const revisionMs = parseSubmissionRevisionMs(sub.time);
-                if (!revisionMs) continue;
-
-                const qKey = bound.built.question.questionKey;
-                const prevRev = lastRevisionByQuestion.get(qKey) || 0;
-                if (revisionMs <= prevRev) continue;
-
-                const decoded = decodeReply(bound.built, effectiveReply);
-                if (!decoded.ok) continue;
-
-                lastRevisionByQuestion.set(qKey, revisionMs);
-                const item = await attemptItem(
-                    bound.built,
-                    bound.scope,
-                    bound.attemptId,
-                    decoded.selected,
-                    revisionMs,
-                );
-                emitted.push(item);
+                return emitted;
+            }
+            const effectiveReply = sub.reply || bound.reply;
+            if (!bound.reply && sub.reply) {
+                bound.reply = sub.reply;
             }
 
+            const status = String(sub.status || '');
+            if (status === 'evaluation' || status === 'pending' || status === '') {
+                return emitted;
+            }
+
+            pending.delete(subId);
+
+            if (status !== 'correct' || !parseFullCreditScore(sub.score) || !effectiveReply) {
+                settledIds.add(subId);
+                return emitted;
+            }
+
+            const revisionMs = parseSubmissionRevisionMs(sub.time);
+            if (!revisionMs) {
+                settledIds.add(subId);
+                return emitted;
+            }
+
+            const qKey = bound.built.question.questionKey;
+            const prevRev = lastRevisionByQuestion.get(qKey) || 0;
+            if (revisionMs <= prevRev) {
+                settledIds.add(subId);
+                return emitted;
+            }
+
+            const decoded = decodeReply(bound.built, effectiveReply);
+            if (!decoded.ok) {
+                settledIds.add(subId);
+                return emitted;
+            }
+
+            if (!deferSettle) {
+                markSettled(subId, qKey, revisionMs);
+            }
+            const item = await attemptItem(
+                bound.built,
+                bound.scope,
+                bound.attemptId,
+                decoded.selected,
+                revisionMs,
+            );
+            emitted.push(deferSettle ? { submissionId: subId, questionKey: qKey, revisionMs, item } : item);
             return emitted;
         }
 
         return {
             processSubmissions,
+            markSettled,
             reset,
+            resetAll,
             getPendingCount: () => {
                 pruneExpired();
                 return pending.size;
@@ -1506,7 +1764,10 @@
         PROFILE,
         PARSER_VERSION,
         SUPPORTED_BLOCKS,
+        STEPIK_COLLECT_ALLOWED_TYPES,
         EXCLUDED_BLOCKS,
+        PLUGIN_CLASS_BY_BLOCK,
+        MAX_INGEST_ITEMS,
         PENDING_SUBMISSION_TTL_MS,
         normalize,
         clean,
@@ -1517,6 +1778,8 @@
         uuid,
         isValidText,
         isValidShortText,
+        validateProjectedDataset,
+        isStepPositivelyGraded,
         parseRoute,
         createMetadataStore,
         resolveScope,
@@ -1524,6 +1787,8 @@
         resolveActiveAttempt,
         findStepRoots,
         hasExcludedDomMarkers,
+        hasExcludedGradingDomStatus,
+        hasExpectedPluginClass,
         extractPromptSegments,
         readElementText,
         verifyDomMatchesDataset,

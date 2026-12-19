@@ -2,6 +2,7 @@
     'use strict';
     const STEPIK_ORIGIN = 'https://stepik.org';
     const STEPIK_HOST = 'stepik.org';
+    const STEPIK_LESSON_PATH_RE = /^\/lesson\/[1-9][0-9]*\/step\/[1-9][0-9]*\/?$/;
     const paths = new Map(
         Object.entries({
             query: 'query',
@@ -15,9 +16,11 @@
     const PLATFORM_POLICIES = {
         moodle: {
             allowedOps: new Set(['query', 'attempts', 'unknown_tasks', 'apply_events', 'rules']),
-            validateSender(_host, senderOrigin) {
+            validateSender(_host, senderOrigin, _senderUrl, tabUrl) {
                 // Reject Moodle claims originating from Stepik.
-                return senderOrigin !== STEPIK_ORIGIN;
+                if (senderOrigin === STEPIK_ORIGIN) return false;
+                if (tabUrl && tabUrl.origin !== senderOrigin) return false;
+                return true;
             },
             authorize(settings, op, payload) {
                 if (settings?.platforms?.moodle?.enabled === false || settings?.moodle?.enabled === false) {
@@ -39,13 +42,19 @@
         stepik: {
             // Skip GET rules for Stepik: pinned local selectors only.
             allowedOps: new Set(['query', 'attempts', 'unknown_tasks', 'apply_events']),
-            validateSender(host, senderOrigin) {
-                return senderOrigin === STEPIK_ORIGIN && host === STEPIK_HOST;
+            validateSender(host, senderOrigin, senderUrl, tabUrl) {
+                if (senderOrigin !== STEPIK_ORIGIN || host !== STEPIK_HOST) return false;
+                if (!senderUrl || !STEPIK_LESSON_PATH_RE.test(senderUrl.pathname || '')) return false;
+                if (!tabUrl || tabUrl.origin !== STEPIK_ORIGIN || !STEPIK_LESSON_PATH_RE.test(tabUrl.pathname || '')) {
+                    return false;
+                }
+                return true;
             },
             authorize(settings, op) {
+                // Require affirmative privacyAccepted === true AND allowTechnicalDataCollection === true (P0-1)
                 if (
                     settings?.onboarding?.privacyAccepted !== true ||
-                    settings?.onboarding?.allowTechnicalDataCollection === false ||
+                    settings?.onboarding?.allowTechnicalDataCollection !== true ||
                     settings?.platforms?.stepik?.enabled !== true
                 ) {
                     return { ok: false, status: 400, authError: false, code: 'disabled' };
@@ -75,13 +84,20 @@
 
         function onStorageChanged(changes, area) {
             if (area !== 'local' || !changes?.[key]) return;
+            const prev = changes[key].oldValue || {};
             const next = changes[key].newValue || {};
-            const hasToken = Boolean(next?.backend?.openedu?.apiToken?.trim());
+            const prevToken = String(prev?.backend?.openedu?.apiToken || '').trim();
+            const nextToken = String(next?.backend?.openedu?.apiToken || '').trim();
+            const prevRev = Number(prev?.meta?.connectionRevision || 0);
+            const nextRev = Number(next?.meta?.connectionRevision || 0);
+            const credentialReplaced = (prevToken && nextToken !== prevToken) || nextRev !== prevRev;
+
             for (const entry of activeConnections) {
                 for (const req of entry.pending.values()) {
                     const policy = PLATFORM_POLICIES[req.platform];
                     if (
-                        !hasToken ||
+                        !nextToken ||
+                        credentialReplaced ||
                         !policy ||
                         !policy.authorize(next, req.op, req.payload).ok
                     ) {
@@ -92,15 +108,48 @@
         }
         chrome.storage?.onChanged?.addListener?.(onStorageChanged);
 
-        async function handle({ op, payload }, host, senderOrigin, signal) {
+        function getTabById(tabId) {
+            return new Promise((resolve) => {
+                if (!chrome?.tabs || typeof chrome.tabs.get !== 'function' || !Number.isInteger(tabId)) {
+                    resolve(null);
+                    return;
+                }
+                try {
+                    chrome.tabs.get(tabId, (tab) => {
+                        if (chrome.runtime?.lastError) {
+                            resolve(null);
+                            return;
+                        }
+                        resolve(tab || null);
+                    });
+                } catch {
+                    resolve(null);
+                }
+            });
+        }
+
+        async function handle({ op, payload }, senderInfo, signal) {
+            const { host, senderOrigin, senderUrl, tabId, initialTabUrl } = senderInfo;
             const platform = payload?.scope?.platform;
             const policy = Object.prototype.hasOwnProperty.call(PLATFORM_POLICIES, platform)
                 ? PLATFORM_POLICIES[platform]
                 : null;
             if (!policy || !paths.has(op) || !policy.allowedOps.has(op) || payload?.scope?.siteHost !== host)
                 return { ok: false, status: 400 };
-            if (!policy.validateSender(host, senderOrigin))
+
+            // Resolve live tab URL when chrome.tabs.get is available, falling back to sender.tab.url
+            let effectiveTabUrl = initialTabUrl;
+            const liveTab = await getTabById(tabId);
+            if (liveTab && typeof liveTab.url === 'string') {
+                try {
+                    effectiveTabUrl = new URL(liveTab.url);
+                } catch {
+                    return { ok: false, status: 403, authError: false };
+                }
+            }
+            if (!policy.validateSender(host, senderOrigin, senderUrl, effectiveTabUrl))
                 return { ok: false, status: 403, authError: false };
+
             const settings = (await chrome.storage.local.get(key))[key];
             const authz = policy.authorize(settings, op, payload);
             if (!authz.ok) return authz;
@@ -199,13 +248,32 @@
             if (
                 sender.id !== chrome.runtime.id ||
                 !sender.tab ||
+                !Number.isInteger(sender.tab.id) ||
                 !/^https?:$/.test(url.protocol) ||
                 (sender.origin && sender.origin !== url.origin) ||
                 sender.frameId !== 0
             )
                 return port.disconnect();
+            let initialTabUrl = null;
+            if (sender.tab.url !== undefined) {
+                try {
+                    initialTabUrl = new URL(sender.tab.url);
+                } catch {
+                    return port.disconnect();
+                }
+                if (initialTabUrl.origin !== url.origin) {
+                    return port.disconnect();
+                }
+            }
             const senderOrigin = url.origin;
             const host = url.hostname.replace(/\.$/, '') + (url.port ? ':' + url.port : '');
+            const senderInfo = {
+                host,
+                senderOrigin,
+                senderUrl: url,
+                tabId: sender.tab.id,
+                initialTabUrl,
+            };
             const pending = new Map();
             const connEntry = { pending };
             activeConnections.add(connEntry);
@@ -232,7 +300,7 @@
                 const timer = setTimeout(() => controller.abort(), deps.timeoutMs ?? 15000);
                 let result;
                 try {
-                    result = await handle(msg, host, senderOrigin, controller.signal);
+                    result = await handle(msg, senderInfo, controller.signal);
                 } catch {
                     result = { ok: false, status: controller.signal.aborted ? 408 : 0 };
                 } finally {
