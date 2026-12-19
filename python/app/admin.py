@@ -271,7 +271,7 @@ def _split_csv_list(value: str) -> list[str]:
 
 def _diagnostic_text(value):
     # Also handle JSON-shaped summaries that may have been truncated by SQL.
-    text = re.sub(r'(?i)("(?:[\w-]*token|password|secret|cookie|authorization|api[_-]?key)"\s*:\s*)'
+    text = re.sub(r'(?i)("[\w-]*(?:token|password|secret|cookie|authorization|api[_-]?key)"\s*:\s*)'
                   r'(?:"(?:[^"\\]|\\.)*(?:"|$)|[^,}]+)', r'\1"[скрыто]"', str(value or ''))
     return redact_unknown_task_text(text)
 
@@ -700,6 +700,11 @@ async def admin_v2_question_delete(
 
 # ── Unknown Tasks & Runtime Rules (Wave 3) ────────────────────────
 
+def _unknown_task_status(value: str) -> str:
+    status = value.strip().lower()
+    return 'supported' if status == 'resolved' else status
+
+
 @admin_router.get('/admin/unknown-tasks', response_class=HTMLResponse)
 @admin_router.get('/api/admin/unknown-tasks', response_class=HTMLResponse)
 async def admin_unknown_tasks(
@@ -714,9 +719,7 @@ async def admin_unknown_tasks(
     _require_admin_or_login(request)
     if request.query_params.get('tab') == 'lms':
         return await _catalog(request, page, tasks=True)
-    effective_status = (status or status_filter).strip().lower()
-    if effective_status == 'resolved':
-        effective_status = 'supported'
+    effective_status = _unknown_task_status(status or status_filter)
     current_page = max(1, page)
     offset = (current_page - 1) * PAGE_SIZE
     data = await database.get_admin_unknown_tasks_page(
@@ -766,7 +769,7 @@ async def admin_unknown_tasks_export(
     limit: int = 500,
 ):
     require_admin_session(request)
-    effective_status = (status or status_filter).strip().lower()
+    effective_status = _unknown_task_status(status or status_filter)
     items = await database.export_unknown_tasks(
         status_filter=effective_status,
         reason=reason,
@@ -799,9 +802,7 @@ async def admin_unknown_task_status_update(
 ):
     _require_admin_or_login(request)
     verify_admin_csrf(request, csrf_token)
-    clean_status = str(status or '').strip().lower()
-    if clean_status == 'resolved':
-        clean_status = 'supported'
+    clean_status = _unknown_task_status(status)
     if clean_status not in UNKNOWN_TASK_STATUSES:
         raise HTTPException(
             status_code=http_status.HTTP_400_BAD_REQUEST,
@@ -920,11 +921,12 @@ async def admin_data(request: Request):
 @admin_router.get('/admin/metrics')
 @admin_router.get('/api/admin/metrics')
 async def admin_metrics(request: Request, days: int = 7):
-    require_admin_session(request)
     # Keep the original JSON contract for programmatic clients and explicit exports.
     output = request.query_params.get('format')
     if output == 'json' or (output != 'html' and 'text/html' not in request.headers.get('accept', '')):
+        require_admin_session(request)
         return await database.get_admin_metrics()
+    _require_admin_or_login(request)
     days = _period(days)
     metrics = await database.get_admin_metrics()
     report = await reports.dashboard(days, section='metrics')

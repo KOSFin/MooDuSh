@@ -1,5 +1,10 @@
 """Read-only dashboard queries. Inventory is cumulative, events use the selected window."""
+import asyncio
 import json
+from contextlib import asynccontextmanager
+
+import asyncpg
+from fastapi import HTTPException
 
 from .database import database, limited_admin_query
 from .lms_v3_service import _unknown_item
@@ -89,11 +94,20 @@ def readable(value):
     return str(value)
 
 
+@asynccontextmanager
+async def _admin_connection():
+    try:
+        async with database.pool.acquire(timeout=2) as conn:
+            yield conn
+    except (TimeoutError, asyncio.TimeoutError, asyncpg.QueryCanceledError) as exc:
+        raise HTTPException(status_code=503, detail='Database busy') from exc
+
+
 @limited_admin_query
 async def listing(filters, page, size, tasks=False):
     args = [filters[k] for k in ('platform', 'site_host', 'qtype')]
     args.extend(filters[k] for k in (('reason', 'sort') if tasks else ('q', 'status')))
-    async with database.pool.acquire(timeout=2) as conn:
+    async with _admin_connection() as conn:
         rows = await conn.fetch(TASKS if tasks else CATALOG, *args, size, (page-1)*size)
         options = await conn.fetch("""
             SELECT DISTINCT platform,site_host,qtype,reason FROM lms_unknown_tasks
@@ -134,7 +148,7 @@ async def quarantine(conn, platform, host, days):
 
 @limited_admin_query
 async def dashboard(days=7, platform='', site_host='', section='lms'):
-    async with database.pool.acquire(timeout=2) as conn:
+    async with _admin_connection() as conn:
         rows = await conn.fetch(SUMMARY, platform, site_host, days)
         result = dict(summary=next(r for r in rows if not any(r[k] for k in ('platform','site_host','qtype'))),
                       hosts=[r for r in rows if r['site_host']],

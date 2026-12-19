@@ -1,15 +1,20 @@
 """Admin HTTP contracts with a disposable schema in LMS_TEST_DSN."""
+import asyncio
+import json
 import os
 import re
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import asyncpg
 import httpx
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from app.admin import admin_router
+from app import admin_lms_queries as reports
+from app.admin import _diagnostic_text, admin_router
 from app.database import database
 from app.main import create_app
 from app.security import ADMIN_COOKIE, create_admin_cookie_value, load_admin_session
@@ -29,6 +34,61 @@ def test_all_admin_routes_and_aliases_require_session():
         assert response.status_code in (303, 401), (path, response.text)
         if response.status_code == 303:
             assert response.headers['location'] == '/admin/login'
+
+
+@pytest.mark.parametrize('key', ['admin_secret', 'x_api_key', 'user_password', 'X-Cookie',
+                                 'proxy-authorization', 'refresh_token'])
+def test_diagnostic_text_masks_prefixed_keys(key):
+    payload = json.dumps({key: 'first "middle", last', 'message': 'keep me'})
+    text = _diagnostic_text(payload)
+    assert 'keep me' in text
+    assert '[скрыто]' in text or '<redacted>' in text
+    assert not any(word in text for word in ('first', 'middle', 'last'))
+
+
+@pytest.mark.parametrize('path', ['/admin/metrics', '/api/admin/metrics'])
+def test_metrics_expired_session(path):
+    client = TestClient(create_app(app_env='development'), follow_redirects=False)
+    client.cookies.set(ADMIN_COOKIE, 'invalid')
+    browser = {'Accept': 'text/html,application/xhtml+xml'}
+    response = client.get(path, headers=browser)
+    assert response.status_code == 303
+    assert response.headers['location'] == '/admin/login'
+    assert client.get(path, headers={'Accept': 'application/json'}).status_code == 401
+    assert client.get(path + '?format=json', headers=browser).status_code == 401
+
+
+@pytest.mark.parametrize('param', ['status', 'status_filter'])
+def test_unknown_tasks_export_resolved_alias(monkeypatch, param):
+    export = AsyncMock(return_value=[])
+    monkeypatch.setattr(database, 'export_unknown_tasks', export)
+    client = TestClient(create_app(app_env='development'))
+    client.cookies.set(ADMIN_COOKIE, create_admin_cookie_value())
+    response = client.get('/admin/unknown-tasks.json', params={param: ' Resolved '})
+    assert response.status_code == 200
+    assert response.json()['filters']['status'] == 'supported'
+    assert export.await_args.kwargs['status_filter'] == 'supported'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('listing', [True, False])
+@pytest.mark.parametrize('error', [TimeoutError, asyncio.TimeoutError, asyncpg.QueryCanceledError])
+async def test_admin_lms_database_busy(monkeypatch, listing, error):
+    pool = MagicMock()
+    monkeypatch.setattr(database, 'pool', pool)
+    acquire = pool.acquire.return_value
+    if error is asyncpg.QueryCanceledError:
+        acquire.__aenter__.return_value.fetch = AsyncMock(side_effect=error)
+    else:
+        acquire.__aenter__.side_effect = error
+    with pytest.raises(HTTPException) as exc:
+        if listing:
+            filters = dict.fromkeys(('platform', 'site_host', 'qtype', 'q', 'status'), '')
+            await reports.listing(filters, 1, 10)
+        else:
+            await reports.dashboard()
+    assert exc.value.status_code == 503
+    assert exc.value.detail == 'Database busy'
 
 
 SEED = """
