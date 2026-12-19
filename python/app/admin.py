@@ -881,7 +881,9 @@ async def lms_v3_unknown_tasks(
     if pool is None:
         raise HTTPException(503, 'LMS unknown tasks unavailable')
     try:
-        return await list_unknown_tasks(pool, platform=platform, site_host=site_host, qtype=qtype,
-                                        reason=reason, status=status, days=days, limit=limit)
+        return await list_unknown_tasks(
+            pool, platform=platform or None, site_host=site_host or None, qtype=qtype or None,
+            reason=reason or None, status=status or None, days=days, limit=limit,
+        )
     except (TimeoutError, asyncpg.QueryCanceledError) as exc:
         raise HTTPException(503, 'LMS unknown tasks unavailable') from exc

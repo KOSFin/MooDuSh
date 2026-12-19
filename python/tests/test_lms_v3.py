@@ -597,8 +597,7 @@ def test_round_trip_without_slots(client, qtype, multi, selected):
 
     database.pool.conn._handler = handle
     observation = attempt(selected=selected, **fields)
-    route = 'submit' if qtype in svc.CALCULATED else 'attempts'
-    saved = client.post(f'/api/v3/lms/{route}', json=payload(observation))
+    saved = client.post('/api/v3/lms/attempts', json=payload(observation))
     assert saved.json()['results'][0]['status'] == 'accepted'
     response = client.post('/api/v3/lms/query', json=payload(query(**fields)))
     result, = response.json()['results']
@@ -730,12 +729,12 @@ def test_calculated_invalid_shapes_and_unknown(client, qtype):
     if qtype == 'calculatedmulti':
         cases.extend([(attempt(**fields, options=[]), 'missing_options'),
                       (attempt(**fields, selected='C'), 'invalid_choice')])
-    response = client.post('/api/v3/lms/submit', json=payload(*(item for item, _ in cases)))
+    response = client.post('/api/v3/lms/attempts', json=payload(*(item for item, _ in cases)))
     assert [(r['status'], r['reason']) for r in response.json()['results']] == [
         ('quarantined', reason) for _, reason in cases]
     assert not database.pool.conn.fetchrowed
     database.pool.conn._handler = lambda op, stmt, args: dict(id=1, status='new') if stmt == sql.UNKNOWN else None
-    response = client.post('/api/v3/lms/unknown', json=payload(dict(unknown(), qtype=qtype)))
+    response = client.post('/api/v3/lms/unknown-tasks', json=payload(dict(unknown(), qtype=qtype)))
     assert response.json()['results'][0]['status'] == 'aggregated'
     assert database.pool.conn.fetchrowed[-1][1][5] == qtype
 
@@ -755,6 +754,8 @@ def test_admin_unknown_auth_filters_and_privacy(client, prefix, monkeypatch):
     assert database.pool.conn.fetched[-1][1] == (14, None, None, None, None, None, 100)
 
     filters = dict(platform='moodle', site_host='a.edu', qtype='match', reason='parse_failed', status='new')
+    client.get(url, params=dict.fromkeys(filters, ''))
+    assert database.pool.conn.fetched[-1][1] == (14, None, None, None, None, None, 100)
     group = dict(site_host='a.edu', qtype='match', reason='parse_failed', tasks_count=2, occurrences_total=11)
     row = dict(filters, id=1, occurrences=8, first_seen_at='first', last_seen_at='last')
 
@@ -778,6 +779,15 @@ def test_admin_unknown_auth_filters_and_privacy(client, prefix, monkeypatch):
     assert client.get(url).status_code == 503
 
 
+@pytest.mark.parametrize('sample,counts', [
+    ({'radio': 2, 'token': 'secret'}, {'radio': 2}), ('bad json', {}), (42, {}), ('[]', {}),
+])
+def test_unknown_item_sample_formats(sample, counts):
+    row = dict(id=1, platform='moodle', site_host='a.edu', qtype='match', reason='parse_failed',
+               status='new', occurrences=1, first_seen_at='first', last_seen_at='last', sample=sample)
+    assert svc._unknown_item(row)['sample_summary'] == counts
+
+
 @pg
 @pytest.mark.asyncio
 async def test_pg_calculated_and_unknown_admin(monkeypatch):
@@ -791,11 +801,11 @@ async def test_pg_calculated_and_unknown_admin(monkeypatch):
         monkeypatch.setattr(database, 'pool', db.pool)
         for qtype, value in [('calculated', '12'), ('calculatedsimple', '3.2'), ('calculatedmulti', 'A')]:
             fields = dict(qtype=qtype, variant='a'*64, options=['A', 'B'] if qtype == 'calculatedmulti' else [])
-            saved = await api.post('/api/v3/lms/submit', json=payload(attempt(**fields, selected=value)))
+            saved = await api.post('/api/v3/lms/attempts', json=payload(attempt(**fields, selected=value)))
             assert saved.json()['results'][0]['status'] == 'accepted'
             hit = await api.post('/api/v3/lms/query', json=payload(query(**fields)))
             assert hit.json()['results'][0]['answers'][0]['response'] == value
-            report = await api.post('/api/v3/lms/unknown', json=payload(dict(unknown(), qtype=qtype)))
+            report = await api.post('/api/v3/lms/unknown-tasks', json=payload(dict(unknown(), qtype=qtype)))
             assert report.json()['results'][0]['status'] == 'aggregated'
         await api.post('/api/v3/lms/unknown-tasks', json=payload(
             dict(unknown(), qtype='calculated'), dict(unknown(), qtype='calculated', structureHash='b'*64)))

@@ -394,7 +394,11 @@ def _diagnostic_version(value):
 
 def _unknown_item(row):
     # Never echo arbitrary JSON, even for legacy or malformed samples.
-    sample = json.loads(row['sample'] or '{}')
+    raw = row['sample']
+    try:
+        sample = raw if isinstance(raw, dict) else json.loads(raw or '{}')
+    except (TypeError, ValueError):
+        sample = {}
     if not isinstance(sample, dict):
         sample = {}
     counts = {key: value for key, value in sample.items()
