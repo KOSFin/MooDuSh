@@ -206,7 +206,8 @@
             },
             platforms: {
                 openedu: { enabled: true },
-                moodle: { enabled: true }
+                moodle: { enabled: true },
+                stepik: { enabled: false }
             },
             backend: {
                 moodle: Object.assign(deepClone(DEFAULT_BACKEND_CONFIG), {
@@ -241,6 +242,12 @@
                 nextButtonText: 'Следующая страница',
                 autoSolving: false,
                 hideWidgetByDefault: false
+            },
+            stepik: {
+                displayMode: 'popover',
+                collectEnabled: false,
+                screenshotButtonEnabled: false,
+                wandHotkey: 'Alt+KeyS'
             },
             openedu: {
                 mode: 'stick',
@@ -372,11 +379,15 @@
         }
 
         // Explicitly drop legacy activePlatform — never interpret it as disabling the other LMS.
+        let hasCanonicalStepikEnabled = false;
         if (source.platforms && typeof source.platforms === 'object') {
-            ['openedu', 'moodle'].forEach((platform) => {
+            ['openedu', 'moodle', 'stepik'].forEach((platform) => {
                 const entry = source.platforms[platform];
                 if (entry && typeof entry === 'object' && typeof entry.enabled === 'boolean') {
                     next.platforms[platform].enabled = entry.enabled;
+                    if (platform === 'stepik') {
+                        hasCanonicalStepikEnabled = true;
+                    }
                 }
             });
         }
@@ -482,6 +493,24 @@
             }
         }
 
+        if (source.stepik && typeof source.stepik === 'object') {
+            const stepik = source.stepik;
+            if (stepik.displayMode === 'popover' || stepik.displayMode === 'sidebar') {
+                next.stepik.displayMode = stepik.displayMode;
+            }
+            if (Object.prototype.hasOwnProperty.call(stepik, 'collectEnabled')) {
+                next.stepik.collectEnabled = stepik.collectEnabled === true;
+            }
+            if (Object.prototype.hasOwnProperty.call(stepik, 'screenshotButtonEnabled')) {
+                next.stepik.screenshotButtonEnabled = stepik.screenshotButtonEnabled === true;
+            }
+            next.stepik.wandHotkey = normalizeToggleHotkey(stepik.wandHotkey, next.stepik.wandHotkey);
+            // Normalize an optional legacy stepik.enabled only if canonical flag is absent.
+            if (!hasCanonicalStepikEnabled && typeof stepik.enabled === 'boolean') {
+                next.platforms.stepik.enabled = stepik.enabled;
+            }
+        }
+
         if (source.openedu && typeof source.openedu === 'object') {
             const openedu = source.openedu;
             if (openedu.mode === 'stick' || openedu.mode === 'assist' || openedu.mode === 'autoSolve') {
@@ -556,7 +585,7 @@
         }
 
         if (source.ui && typeof source.ui === 'object') {
-            if (['openedu', 'moodle', 'stats', 'diagnostics'].includes(source.ui.lastTab)) {
+            if (['openedu', 'moodle', 'stepik', 'stats', 'diagnostics'].includes(source.ui.lastTab)) {
                 next.ui.lastTab = source.ui.lastTab;
             }
             if (['auto', 'light', 'dark'].includes(source.ui.theme)) {
@@ -1233,16 +1262,19 @@
 
     function isPlatformEnabled(settings, platform) {
         const normalized = normalizeSettings(settings);
-        const key = platform === 'moodle' ? 'moodle' : 'openedu';
+        const key = platform === 'moodle' ? 'moodle' : (platform === 'stepik' ? 'stepik' : 'openedu');
         return normalized.platforms[key].enabled !== false;
     }
 
     function setPlatformEnabled(settings, platform, enabled) {
         const normalized = normalizeSettings(settings);
-        const key = platform === 'moodle' ? 'moodle' : 'openedu';
+        const key = platform === 'moodle' ? 'moodle' : (platform === 'stepik' ? 'stepik' : 'openedu');
         normalized.platforms[key].enabled = Boolean(enabled);
         if (key === 'moodle' && normalized.moodle && Object.prototype.hasOwnProperty.call(normalized.moodle, 'enabled')) {
             delete normalized.moodle.enabled;
+        }
+        if (key === 'stepik' && normalized.stepik && Object.prototype.hasOwnProperty.call(normalized.stepik, 'enabled')) {
+            delete normalized.stepik.enabled;
         }
         return normalized;
     }
@@ -1954,6 +1986,7 @@
 
     function getBackendByPlatform(settings, platform) {
         const normalized = normalizeSettings(settings);
+        // Stepik explicitly uses the first-party MooDuSh (openedu) backend for connection status only.
         const selected = platform === 'moodle' ? 'moodle' : 'openedu';
         return deepClone(normalized.backend[selected]);
     }

@@ -3226,7 +3226,7 @@ test('Item 122: unified mandatory auth "Войти в MooDuSh", moodleOnly upgra
         assert.equal(savedAfterLogin.moodle.mode, 'autoInsert', 'previous Moodle mode preserved');
         assert.equal(savedAfterLogin.moodle.nextButtonText, 'Вперёд', 'previous Moodle nextButtonText preserved');
         assert.equal(savedAfterLogin.ui.lastTab, 'moodle', 'previous lastTab preserved');
-        assert.equal(w.document.querySelectorAll('#platformList .platform-row').length, 2, 'single deduplicated platform list');
+        assert.equal(w.document.querySelectorAll('#platformList .platform-row').length, 3, 'single deduplicated platform list');
 
         // Open Settings -> check unified connection label -> Disconnect -> returns to setupScreen while preserving platform settings
         w.document.getElementById('openSettingsBtn').click();

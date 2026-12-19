@@ -30,16 +30,22 @@ jobs:
         with:
           node-version: '20'
           cache: npm
-      - run: npm ci
-      - run: npm test
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Python checks in venv
+      - name: Setup Python venv for contract & backend tests
         run: |
           python -m venv .venv
           . .venv/bin/activate
           pip install -r python/requirements.txt pytest pytest-asyncio
+      - run: npm ci
+      - name: Run extension tests (including Stepik -> Python contract test)
+        env:
+          MOODUSH_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: npm test
+      - name: Python checks in venv
+        run: |
+          . .venv/bin/activate
           python -m compileall -q python/app
           pytest -q python/tests
 

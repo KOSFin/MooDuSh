@@ -13,9 +13,9 @@ from .lms_v3_schemas import Attempt, Batch, FieldSchema, Question, QueryItem
 
 CALCULATED = {'calculated', 'calculatedsimple', 'calculatedmulti'}
 PARAMETRIC = CALCULATED | {'stack'}
-GROUPS = {'multichoiceset', 'oumultiresponse', 'match', 'randomsamatch', 'gapselect',
+GROUPS = {'ddmatch', 'wordselect', 'multichoiceset', 'oumultiresponse', 'match', 'randomsamatch', 'gapselect',
           'ddwtos', 'ddimageortext', 'ddmarker', 'multianswer', 'ordering', 'kprime', 'matrix'}
-CHOICES = {'multichoice', 'multichoiceset', 'oumultiresponse', 'truefalse', 'calculatedmulti'}
+CHOICES = {'wordselect', 'multichoice', 'multichoiceset', 'oumultiresponse', 'truefalse', 'calculatedmulti'}
 SLOTTED_GROUPS = GROUPS - CHOICES - {'ordering'}
 MANUAL = {'description', 'essay', 'coderunner'}
 SUPPORTED = CHOICES | GROUPS | PARAMETRIC | {'shortanswer', 'numerical'}
@@ -58,10 +58,17 @@ def invalid_question(q, fingerprint, key):
         return 'identity_mismatch'
     if len(set(q.slots)) != len(q.slots) or len(set(q.options)) != len(q.options):
         return 'ambiguous_controls'
-    if q.multi and q.qtype not in {'multichoice', 'calculatedmulti', 'multichoiceset', 'oumultiresponse'}:
+    if q.multi and q.qtype not in CHOICES - {'truefalse'}:
         return 'invalid_multi'
-    if (q.qtype in CHOICES or q.qtype == 'ordering') and not q.options:
+    if (q.qtype in CHOICES or q.qtype in {'ordering', 'ddmatch'}) and not q.options:
         return 'missing_options'
+    if q.qtype == 'wordselect':
+        if not q.multi or q.slots:
+            return 'invalid_multi'
+        # Require one unambiguous, 1-based position per selectable word.
+        positions = {label.partition(': ')[0] for label in q.options if label.partition(': ')[2].strip()}
+        if positions != {str(i + 1) for i in range(len(q.options))}:
+            return 'invalid_tokens'
     if q.qtype in SLOTTED_GROUPS and not q.slots:
         return 'missing_slots'
     return ''
@@ -81,7 +88,8 @@ def response_for(q, value):
         return None
     if q.qtype in CHOICES:
         if whole_group(q):
-            if not isinstance(value, list) or len(set(value)) != len(value) or not set(value) <= set(q.options):
+            if (not isinstance(value, list) or not value or len(set(value)) != len(value)
+                    or not set(value) <= set(q.options)):
                 raise ValueError('invalid_combination')
             return sorted(value)
         if not isinstance(value, str) or value not in q.options:
@@ -93,6 +101,8 @@ def response_for(q, value):
         if not isinstance(value, dict) or set(value) != set(q.slots):
             raise ValueError('incomplete_slots')
         for part in value.values():
+            if q.qtype == 'ddmatch' and not isinstance(part, str):
+                raise ValueError('invalid_slot')
             # Cloze can mix free text and dropdowns. The flat option list only
             # constrains selections, not every scalar in the response map.
             if q.qtype == 'multianswer' and isinstance(part, str):

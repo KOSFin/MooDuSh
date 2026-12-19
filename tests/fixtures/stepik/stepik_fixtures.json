@@ -1,0 +1,348 @@
+{
+  "metadata": {
+    "lesson": {
+      "id": 9171,
+      "steps": [18241, 18269, 18250, 18270, 18271]
+    },
+    "unit": {
+      "id": 1716,
+      "lesson": 9171,
+      "section": 249,
+      "position": 1
+    },
+    "section": {
+      "id": 249,
+      "course": 1,
+      "units": [1716],
+      "is_exam": false
+    },
+    "scope": {
+      "platform": "stepik",
+      "siteHost": "stepik.org",
+      "courseKey": "course_1",
+      "testKey": "lesson_9171"
+    }
+  },
+  "cases": {
+    "choice_single_18269": {
+      "url": "https://stepik.org/lesson/9171/step/2?unit=1716",
+      "step": {
+        "id": 18269,
+        "lesson": 9171,
+        "position": 2,
+        "blockName": "choice",
+        "updateDate": "2020-05-15T11:52:09Z",
+        "worth": 1,
+        "variation": 1,
+        "variationsCount": 1
+      },
+      "segments": ["The sky is ...?"],
+      "dataset": {
+        "kind": "choice",
+        "is_multiple_choice": false,
+        "options": ["pink", "blue", "underground"]
+      },
+      "reply": {
+        "choices": [false, true, false]
+      },
+      "expectedSelected": "blue",
+      "expectedVariant": "4f9a03e51e611aab6452924b17e259f2b87eeec8b0a9f8f58f4c04b9d35c0307",
+      "expectedFingerprint": "d48a54b0f8a2e47678f363406accd735a2bfe7fb4743b4dcbb8b4631148f3fa3",
+      "expectedQuestionKey": "mq2_fe382db3f24589575c71fd49f95dcbc22c30fd6bca987af3d33af062b71df1af"
+    },
+    "choice_multi_18250": {
+      "url": "https://stepik.org/lesson/9171/step/3?unit=1716",
+      "step": {
+        "id": 18250,
+        "lesson": 9171,
+        "position": 3,
+        "blockName": "choice",
+        "updateDate": "2021-03-10T08:00:00Z",
+        "worth": 1,
+        "variation": 1,
+        "variationsCount": 1
+      },
+      "segments": ["Выберите чётные числа:"],
+      "dataset": {
+        "kind": "choice",
+        "is_multiple_choice": true,
+        "options": ["Четыре", "Три", "Два", "Пять"]
+      },
+      "reply": {
+        "choices": [true, false, true, false]
+      },
+      "expectedSelected": ["Два", "Четыре"]
+    },
+    "string_18256": {
+      "url": "https://stepik.org/lesson/9179/step/2?unit=1724",
+      "step": {
+        "id": 18256,
+        "lesson": 9179,
+        "position": 2,
+        "blockName": "string",
+        "updateDate": "2021-01-01T00:00:00Z",
+        "worth": 1,
+        "variation": 1,
+        "variationsCount": 1
+      },
+      "segments": ["Введите столицу Франции."],
+      "dataset": {
+        "kind": "string",
+        "is_text_disabled": false,
+        "is_file_disabled": true
+      },
+      "reply": {
+        "text": "Paris",
+        "files": []
+      },
+      "expectedSelected": "Paris"
+    },
+    "number_18260": {
+      "url": "https://stepik.org/lesson/9177/step/2?unit=1722",
+      "step": {
+        "id": 18260,
+        "lesson": 9177,
+        "position": 2,
+        "blockName": "number",
+        "updateDate": "2021-01-02T00:00:00Z",
+        "worth": 1,
+        "variation": 1,
+        "variationsCount": 1
+      },
+      "segments": ["Вычислите значение выражения с точностью до 0.01."],
+      "dataset": "",
+      "reply": {
+        "number": "-3.14e-2"
+      },
+      "expectedSelected": "-3.14e-2"
+    },
+    "matching_18266": {
+      "url": "https://stepik.org/lesson/9175/step/2?unit=1720",
+      "step": {
+        "id": 18266,
+        "lesson": 9175,
+        "position": 2,
+        "blockName": "matching",
+        "updateDate": "2021-01-03T00:00:00Z",
+        "worth": 1,
+        "variation": 1,
+        "variationsCount": 1
+      },
+      "segments": ["Сопоставьте языки и их парадигмы."],
+      "dataset": {
+        "kind": "matching",
+        "pairs": [
+          { "first": "Python", "second": "Dynamic" },
+          { "first": "Haskell", "second": "Pure functional" },
+          { "first": "Rust", "second": "Ownership" }
+        ]
+      },
+      "reply": {
+        "ordering": [2, 0, 1]
+      },
+      "expectedSelected": {
+        "l1": "Dynamic",
+        "l2": "Ownership",
+        "l3": "Pure functional"
+      }
+    },
+    "sorting_18257": {
+      "url": "https://stepik.org/lesson/9178/step/2?unit=1723",
+      "step": {
+        "id": 18257,
+        "lesson": 9178,
+        "position": 2,
+        "blockName": "sorting",
+        "updateDate": "2021-01-04T00:00:00Z",
+        "worth": 1,
+        "variation": 1,
+        "variationsCount": 1
+      },
+      "segments": ["Расположите этапы компиляции в правильном порядке."],
+      "dataset": {
+        "kind": "sorting",
+        "options": ["Линковка", "Лексинг", "Парсинг"]
+      },
+      "reply": {
+        "ordering": [1, 2, 0]
+      },
+      "expectedSelected": ["Лексинг", "Парсинг", "Линковка"]
+    },
+    "table_radio_33705": {
+      "url": "https://stepik.org/lesson/12054/step/3?unit=2727",
+      "step": {
+        "id": 33705,
+        "lesson": 12054,
+        "position": 3,
+        "blockName": "table",
+        "updateDate": "2021-01-05T00:00:00Z",
+        "worth": 1,
+        "variation": 1,
+        "variationsCount": 1
+      },
+      "segments": ["Определите класс каждого протокола."],
+      "dataset": {
+        "kind": "table",
+        "description": "Протокол / Уровень",
+        "rows": ["TCP", "HTTP"],
+        "columns": ["Прикладной", "Транспортный"],
+        "is_checkbox": false
+      },
+      "reply": {
+        "choices": [
+          {
+            "name_row": "TCP",
+            "columns": [
+              { "name": "Прикладной", "answer": false },
+              { "name": "Транспортный", "answer": true }
+            ]
+          },
+          {
+            "name_row": "HTTP",
+            "columns": [
+              { "name": "Прикладной", "answer": true },
+              { "name": "Транспортный", "answer": false }
+            ]
+          }
+        ]
+      },
+      "expectedSelected": {
+        "r1": "Прикладной",
+        "r2": "Транспортный"
+      }
+    },
+    "table_checkbox_34220": {
+      "url": "https://stepik.org/lesson/12054/step/2?unit=2727",
+      "step": {
+        "id": 34220,
+        "lesson": 12054,
+        "position": 2,
+        "blockName": "table",
+        "updateDate": "2021-01-06T00:00:00Z",
+        "worth": 1,
+        "variation": 1,
+        "variationsCount": 1
+      },
+      "segments": ["Выберите свойства структур данных."],
+      "dataset": {
+        "kind": "table",
+        "description": "Структура",
+        "rows": ["Массив", "Хеш-таблица"],
+        "columns": ["O(1) доступ", "Упорядоченность"],
+        "is_checkbox": true
+      },
+      "reply": {
+        "choices": [
+          {
+            "name_row": "Массив",
+            "columns": [
+              { "name": "O(1) доступ", "answer": true },
+              { "name": "Упорядоченность", "answer": true }
+            ]
+          },
+          {
+            "name_row": "Хеш-таблица",
+            "columns": [
+              { "name": "O(1) доступ", "answer": true },
+              { "name": "Упорядоченность", "answer": false }
+            ]
+          }
+        ]
+      },
+      "expectedSelected": {
+        "r1": ["O(1) доступ", "Упорядоченность"],
+        "r2": ["O(1) доступ"]
+      }
+    },
+    "fill_blanks_input_82201": {
+      "url": "https://stepik.org/lesson/23974/step/2?unit=6510",
+      "step": {
+        "id": 82201,
+        "lesson": 23974,
+        "position": 2,
+        "blockName": "fill-blanks",
+        "updateDate": "2021-01-07T00:00:00Z",
+        "worth": 1,
+        "variation": 1,
+        "variationsCount": 1
+      },
+      "segments": ["Заполните пропуски в формуле."],
+      "dataset": {
+        "kind": "fill-blanks",
+        "components": [
+          { "type": "text", "text": "2 + 2 =", "options": [] },
+          { "type": "input", "text": "", "options": [] },
+          { "type": "text", "text": ", а 3 * 3 =", "options": [] },
+          { "type": "input", "text": "", "options": [] }
+        ]
+      },
+      "reply": {
+        "blanks": ["4", "9"]
+      },
+      "expectedSelected": {
+        "b1": "4",
+        "b2": "9"
+      }
+    },
+    "fill_blanks_select_82213": {
+      "url": "https://stepik.org/lesson/23974/step/3?unit=6510",
+      "step": {
+        "id": 82213,
+        "lesson": 23974,
+        "position": 3,
+        "blockName": "fill-blanks",
+        "updateDate": "2021-01-08T00:00:00Z",
+        "worth": 1,
+        "variation": 1,
+        "variationsCount": 1
+      },
+      "segments": ["Выберите верные модификаторы."],
+      "dataset": {
+        "kind": "fill-blanks",
+        "components": [
+          { "type": "text", "text": "Метод", "options": [] },
+          { "type": "select", "text": "", "options": ["GET", "POST"] },
+          { "type": "text", "text": "безопасен, а", "options": [] },
+          { "type": "select", "text": "", "options": ["GET", "DELETE"] }
+        ]
+      },
+      "reply": {
+        "blanks": ["GET", "DELETE"]
+      },
+      "expectedSelected": {
+        "b1": "GET",
+        "b2": "DELETE"
+      }
+    },
+    "fill_blanks_mixed_82415": {
+      "url": "https://stepik.org/lesson/23974/step/4?unit=6510",
+      "step": {
+        "id": 82415,
+        "lesson": 23974,
+        "position": 4,
+        "blockName": "fill-blanks",
+        "updateDate": "2021-01-09T00:00:00Z",
+        "worth": 1,
+        "variation": 1,
+        "variationsCount": 1
+      },
+      "segments": ["Заполните текстовый и выпадающий пропуски."],
+      "dataset": {
+        "kind": "fill-blanks",
+        "components": [
+          { "type": "text", "text": "Порт HTTPS:", "options": [] },
+          { "type": "input", "text": "", "options": [] },
+          { "type": "text", "text": "протокол:", "options": [] },
+          { "type": "select", "text": "", "options": ["TCP", "UDP"] }
+        ]
+      },
+      "reply": {
+        "blanks": ["443", "TCP"]
+      },
+      "expectedSelected": {
+        "b1": "443",
+        "b2": "TCP"
+      }
+    }
+  }
+}

@@ -1,0 +1,135 @@
+:root {
+    color-scheme: dark;
+    --bg:#181d22; --panel:#22292f; --line:#364048; --hover:#303a42; --ink:#f2f6f8;
+    --sub:#afbec9; --green:#34d399; --accent:#62deb1; --wash:#1d4039; --warn:#efb86e; --danger:#f89a9a;
+    --control:#63717b; --mono:ui-monospace,Consolas,"Liberation Mono",monospace;
+    font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+    font-variant-numeric:tabular-nums; background:var(--bg); color:var(--ink);
+    accent-color:var(--green); caret-color:var(--accent); scrollbar-color:var(--control) transparent;
+}
+:root[data-theme=light] {
+    color-scheme: light;
+    --bg:#f6f8f9; --panel:#fff; --line:#dce2e5; --hover:#e9eff2; --ink:#17232a;
+    --sub:#505f69; --green:#1f9d75; --accent:#00675e; --wash:#e0f3ef; --warn:#8b4b04; --danger:#9f2222; --control:#89969e;
+}
+* {box-sizing:border-box; min-width:0}
+::selection {background:var(--accent); color:var(--bg)}
+:focus-visible {outline:2px solid var(--accent); outline-offset:2px}
+body,h1,h2,h3,p,pre {margin:0}
+body {overflow-wrap:anywhere}
+h1,h2,h3,.brand {font-weight:600; text-wrap:balance; letter-spacing:-.02em}
+h1 {font-size:24px; margin-right:auto}
+h2 {font-size:16px}
+h3 {font-size:20px}
+a {color:var(--ink); text-decoration:none; text-underline-offset:3px}
+a:hover {color:var(--accent); text-decoration:underline}
+button,summary,a,select {cursor:pointer; touch-action:manipulation}
+button,input,textarea,select,.btn,.pagination a {font:inherit; color:inherit; background:var(--bg); border:1px solid var(--control); border-radius:6px; padding:7px 11px; max-width:100%}
+button,.btn,.pagination a {display:inline-flex; align-items:center; justify-content:center; gap:8px; font-weight:500; text-decoration:none}
+button:hover,.btn:hover,.pagination a:hover {background:var(--hover); text-decoration:none; color:var(--ink)}
+.btn:not(.btn-secondary,.btn-danger) {background:var(--green); color:#09261e; font-weight:600; border-color:transparent}
+.btn:not(.btn-secondary,.btn-danger):hover {filter:brightness(1.1)}
+.btn-danger,.danger {color:var(--danger)}
+.btn-small {font-size:12px; padding:4px 8px}
+input::placeholder,.text-muted,small,.empty,.tree-meta,.question-meta,.metric span,.card p {color:var(--sub)}
+small,.text-muted,.question-meta {font-size:12px}
+small {display:block}
+.skip {position:fixed; left:12px; top:-80px; background:var(--panel); padding:10px; z-index:6}
+.skip:focus {top:8px}
+aside {position:fixed; inset:0 auto 0 0; width:228px; background:var(--panel); border-right:1px solid var(--line); padding:0 12px 16px; display:flex; flex-direction:column; overflow:auto; z-index:5}
+.brand,nav a,aside button,.theme {display:flex; align-items:center; gap:11px; border:0; background:none; padding:10px 12px; border-radius:6px; font-weight:500; color:var(--sub); width:100%; justify-content:flex-start}
+.brand {font-size:19px; font-weight:650; color:var(--ink); padding:25px 12px 32px}
+nav a:hover,nav a[aria-current],.pagination .active,.tabs [aria-current] {background:var(--hover); color:var(--ink); text-decoration:none}
+nav a[aria-current],.pagination .active,.tabs [aria-current] {background:var(--wash); color:var(--accent); font-weight:600}
+hr,footer {border:0; border-top:1px solid var(--line); margin:14px 10px}
+footer {margin:auto 0 0; padding-top:12px}
+#menu,[data-theme=dark] .light-only,[data-theme=light] .dark-only,.is-hidden {display:none}
+main {margin-left:228px; padding:24px 32px 48px; display:grid; gap:22px; grid-template-columns:minmax(0,1400px); justify-content:center}
+header,.section-head,.panel-head,.search-row,.header-actions,.pagination,.tree-toolbar,.answer-item,.answer-stats,.metric-grid,.compact-question-head,.tree-summary-stats,.tabs,.bar,.rate {display:flex; flex-wrap:wrap; align-items:center; gap:8px}
+header,.section-head,.panel-head,.answer-item,.compact-question-head {justify-content:space-between}
+header {min-height:40px}
+.tabs {gap:3px; font-size:13px}
+.tabs a {padding:7px 12px; border-radius:5px; color:var(--sub)}
+.period {border:1px solid var(--line); background:var(--panel); padding:3px}
+.period a {padding:4px 11px}
+.cards,.panel,.login form {background:var(--panel); border:1px solid var(--line); border-radius:10px}
+.cards {display:flex; flex-wrap:wrap; padding:16px 0; row-gap:20px}
+.card {flex:1 1 75px; padding:0 15px; border-left:1px solid var(--line)}
+.card:first-child {border:0}
+.card p {font-size:12px}
+.card h3 {margin:4px 0; font-size:22px}
+.card small {font-size:11.5px}
+.grid-2 {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:20px; align-items:start}
+.panel {overflow:auto; max-height:78vh}
+.panel-head {padding:15px 16px}
+.panel-head a,.section-head a:not(.btn),summary {color:var(--accent)}
+table {width:100%; border-collapse:separate; border-spacing:0; font-size:13px}
+th,td {padding:10px 14px; text-align:left; border-top:1px solid var(--line)}
+th {background:var(--bg); color:var(--sub); font-size:12px; font-weight:500; position:sticky; top:0; white-space:nowrap; z-index:1}
+td {max-width:36rem}
+tr:hover td {background:var(--hover)}
+.stats :is(th,td):not(.label) {text-align:right; white-space:nowrap}
+.stats td:not(.label),.num {font:13px var(--mono)}
+.stats .label {min-width:100px}
+.stats td.label a {font-weight:500}
+.stats td.label:first-child {min-width:145px}
+.stats .empty,.empty {text-align:center!important; padding:26px 12px; white-space:normal!important}
+.stats.compact :is(th,td) {padding:9px 10px}
+.rate {justify-content:flex-end; flex-wrap:nowrap}
+.rate span {min-width:6ch; text-align:right}
+.track {background:var(--line); height:5px; width:62px; display:inline-block; border-radius:3px; overflow:hidden}
+.track i {display:block; background:var(--green); height:100%}
+.bar {padding:9px 16px; border-top:1px solid var(--line); gap:18px}
+.bar .track {width:auto; flex:1}
+.bar .num {min-width:7ch}
+.badge {display:inline-block; padding:2px 6px; font-size:12px; color:var(--sub); border:1px solid var(--line); border-radius:4px}
+.good,.badge-green {color:var(--accent)}
+.warn,.badge-amber {color:var(--warn)}
+pre,.answer-text {white-space:pre-wrap; overflow-wrap:anywhere}
+pre {max-height:300px; overflow:auto; font:12px/1.6 var(--mono)}
+.tree,.tree-content,.question-row,.compact-question,.padded {padding:14px}
+.tree-node,.question-row,.compact-question,.answer-item {border-top:1px solid var(--line)}
+summary,.answer-item {padding:9px 0}
+.tree-title,.question-prompt {font-weight:600}
+.metric-grid,.answer-list,.tree-summary-stats,.question-meta {margin-top:7px}
+.metric-grid {gap:14px}
+.metric strong {margin-left:6px}
+.is-removing {opacity:.55; pointer-events:none}
+.login {display:grid; place-items:center; min-height:100dvh; padding:18px}
+.login form {width:min(360px,100%); padding:32px; display:grid; gap:12px}
+.login .brand {padding:0 0 18px}
+.login .theme {position:absolute; top:16px; right:16px; width:auto}
+.chart {width:100%; height:130px; display:block}
+@media(min-width:1300px) {
+    .overview .card {flex:1 1 0}
+    .overview .card:first-child {flex-grow:1.28}
+}
+@media(max-width:1250px) {.grid-2 {grid-template-columns:100%}}
+@media(max-width:959px) {
+    aside {display:none}
+    .open aside {display:flex; box-shadow:0 0 0 100vw #10161a80}
+    #menu {display:flex}
+    main {margin:0; padding:16px; gap:16px}
+    .card {flex-basis:135px}
+    h1 {font-size:21px}
+    input,select,textarea {font-size:16px}
+    nav a,aside button,.tabs a {min-height:42px}
+}
+.catalog td {vertical-align:top; min-width:105px; padding-block:15px}
+.catalog td:first-child {min-width:170px}
+.catalog small,.catalog .answer-item {margin-top:5px}
+.catalog .prompt {width:48%; min-width:280px}
+.catalog .answer-item {padding:6px 0 0}
+.catalog .answer-stats {font-size:12px}
+.catalog .answer-stats small {margin:0}
+.search-row input {width:168px}
+.search-row input:only-of-type {width:330px}
+.tree-toolbar {padding:0 14px 14px}
+.tree-search {width:340px}
+tbody th {position:static}
+.card h3 {line-height:1.35}
+[data-theme=light] .btn:not(.btn-secondary,.btn-danger) {background:var(--accent); color:#fff}
+[data-theme=light] .brand path {stroke:#fff}
+@media(min-width:1251px) {
+    .stats.compact td,.stats.compact th {height:40px}
+}

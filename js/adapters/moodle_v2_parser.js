@@ -93,11 +93,16 @@
         ...numericTypes,
         'match',
         'randomsamatch',
+        'ddmatch',
+        'wordselect',
+        'ddimageortext',
+        'stack',
         'gapselect',
         'ddwtos',
         'ordering',
         'multianswer',
     ];
+    const manualOnly = ['ordering', 'ddwtos', 'ddmatch', 'ddimageortext'];
     const own = '[data-moodush-host],[data-moodush-inline-host]';
     const nodes = (doc) =>
         all(doc, '.que').filter(
@@ -257,6 +262,7 @@
         own +
         ',.info,.profile,.answernumber,.accesshide,.sr-only,.visually-hidden,.feedback,.feedbackspan,.icon,.specificfeedback,.userpicture,.fullname,.usertext,.userinitials,.username,[data-userid],a[href*="/user/"],.qtype_multichoice_clearchoice,.MathJax_Preview,.MJX_Assistive_MathML,style,textarea,button,[hidden]';
     const EXCLUDED_MATH_NODE_SELECTOR = EXCLUDED_TEXT_ANCESTOR_SELECTOR + ',[aria-hidden=true]';
+    const EXCLUDED_DRAG_HOME_SELECTOR = EXCLUDED_TEXT_ANCESTOR_SELECTOR + ',.d-none';
     function hasExcludedAncestorBetween(el, stopAt) {
         let cur = el;
         while (cur && cur.nodeType === 1) {
@@ -681,9 +687,9 @@
                 if (type === 'truefalse') ensure(normalized !== null, 'parse_bad_control');
                 entries.push([normalized, input]);
             }
-        } else ensure(['number', 'text'].includes(kind), 'parse_bad_control');
+        } else ensure(['number', 'text', 'textarea'].includes(kind), 'parse_bad_control');
         const options = new Map(entries);
-        ensure(entries.length || kind === 'number' || kind === 'text', 'parse_no_options');
+        ensure(entries.length || ['number', 'text', 'textarea'].includes(kind), 'parse_no_options');
         ensure(entries.length === options.size, 'parse_dup_options');
         for (const [s] of entries) {
             if (!valid(s)) failParse(textFailureReason(s, 'option'));
@@ -691,11 +697,11 @@
         return { el, elements, kind, options };
     }
     function valueOf(f) {
-        if (f.kind === 'drag') return f.options.get(f.el.value) || null;
+        if (f.kind === 'drag') return f.placed || f.options.get(f.el.value) || null;
         if (f.kind === 'order') return all(f.el, ':scope > li').map(readText);
         if (!f.options.size) return validInput(f.el.value) ? normalize(f.el.value) : null;
         const selected = [...f.options]
-            .filter(([, n]) => n.selected || n.checked)
+            .filter(([, n]) => n.matches('option') ? n.selected : checked(n))
             .map(([v]) => v)
             .sort(compare);
         if (!selected.length) return null;
@@ -718,6 +724,104 @@
         }
         return false;
     }
+    function checked(el) {
+        if (el.matches('input')) return el.checked;
+        return el.hasAttribute('aria-checked')
+            ? el.getAttribute('aria-checked') === 'true'
+            : el.classList.contains('selected');
+    }
+    function wordField(box, visible) {
+        const words = visible('.selectable,span[role=checkbox],input[type=checkbox]').filter(
+            (el) => !el.parentElement.closest('.selectable,[role=checkbox]'),
+        );
+        const options = new Map();
+        for (const [i, word] of words.entries()) {
+            const inputs = all(word, 'input[type=checkbox]');
+            ensure(inputs.length <= 1, 'parse_bad_control');
+            const el = inputs[0] || word;
+            ensure(!isExcludedTextRoot(el, box), 'parse_bad_control');
+            const label = word.matches('input') ? labelOf(word, box) : tryReadLabelText(word, box);
+            const token = (i + 1) + ': ' + label;
+            ensure(label && valid(token), 'parse_no_options');
+            options.set(token, el);
+        }
+        const elements = [...options.values()];
+        ensure(elements.length, 'parse_no_controls');
+        return { kind: 'checkbox', el: elements[0], elements, options };
+    }
+    function dragChoices(homes, box, positional = false) {
+        const options = new Map();
+        const ids = homes.map((home) =>
+            home.dataset.choice || home.dataset.value || home.dataset.id ||
+            home.className.match(/\bchoice(\d+)\b/)?.[1],
+        );
+        const indexed = positional && ids.every((id) => !id);
+        for (const [i, home] of homes.entries()) {
+            const id = indexed ? String(i + 1) : ids[i];
+            ensure(/^[1-9]\d*$/.test(id), 'parse_no_slot');
+            ensure(!options.has(id), 'parse_dup_options');
+            options.set(id, readText(home, null, 'option', box));
+        }
+        ensure(new Set(options.values()).size === options.size, 'parse_dup_options');
+        return options;
+    }
+    function dragMatchFields(box, visible) {
+        const rows = visible('table.answer tr,.answer table tr,.ddmatch-table tr').filter((tr) =>
+            tr.querySelector('td'),
+        );
+        const homes = visible('.matchorigin .matchdrag,.matchorigin > li,.matchorigin > div,.draghome', EXCLUDED_DRAG_HOME_SELECTOR)
+            .filter((el) => !el.closest('td.control,td.c1') && !el.querySelector('.matchdrag,.draghome'));
+        const pool = dragChoices(homes, box, true);
+        const fields = [];
+        for (const tr of rows) {
+            const cell = tr.querySelector('.text,td.c0');
+            const target = tr.querySelector('.control,td.c1');
+            ensure(cell && target && !isExcludedTextRoot(target, box), 'parse_bad_control');
+            const context = readText(cell, null, 'stem', box);
+            const controls = all(target, 'select,input[type=hidden][name*="_sub"]');
+            const placed = all(target, '.matchdrag');
+            ensure(controls.length <= 1 && placed.length <= 1, 'parse_bad_control');
+            const el = controls[0] || target;
+            ensure(!isExcludedTextRoot(el, box), 'parse_bad_control');
+            // Native select rows are also used as the non-JS fallback.
+            let options = pool;
+            if (el.matches('select')) {
+                const labels = field([el], box, 'match').options;
+                options = new Map([...labels].map(([label, o]) => [o.value, label]));
+                ensure(options.size === labels.size, 'parse_dup_options');
+            }
+            ensure(options.size, 'parse_no_options');
+            const label = placed.length ? readText(placed[0], null, 'option', box) : null;
+            if (label) {
+                ensure([...options.values()].includes(label), 'parse_bad_control');
+                ensure(!el.value || el.value === '0' || options.get(el.value) === label, 'parse_bad_control');
+            }
+            fields.push({ kind: 'drag', el, elements: [el], options, context, placed: label });
+        }
+        fields.sort((a, b) => compare(a.context, b.context));
+        ensure(new Set(fields.map((f) => f.context)).size === fields.length, 'parse_dup_rows');
+        return fields;
+    }
+    function imageFields(box, visible) {
+        const homes = visible('.draghomes .draghome:not(.dragplaceholder)', EXCLUDED_DRAG_HOME_SELECTOR);
+        ensure(homes.length, 'parse_no_options');
+        // Moodle restarts numeric choice IDs in each group.
+        let pool;
+        const fields = [];
+        for (const el of visible('input.placeinput,input[type=hidden][name*="_p"]')) {
+            const place = el.className.match(/\bplace([1-9]\d*)\b/)?.[1];
+            const name = el.name.match(/_p([1-9]\d*)$/)?.[1];
+            if (!name && !el.matches('.placeinput')) continue;
+            ensure((place || name) && (!place || !name || place === name), 'parse_no_slot');
+            const group = el.className.match(/\bgroup\d+\b/)?.[0];
+            const options = group
+                ? dragChoices(homes.filter((home) => home.classList.contains(group)), box)
+                : (pool ||= dragChoices(homes, box));
+            ensure(options.size, 'parse_no_options');
+            fields.push({ kind: 'drag', slot: 'p' + (place || name), el, elements: [el], options });
+        }
+        return fields.sort((a, b) => compare(a.slot, b.slot));
+    }
     function controls(box, type) {
         const fields = [];
         const excludedInside =
@@ -734,7 +838,22 @@
                     ),
             );
         const checks = ':is(input[type=radio],input[type=checkbox])';
-        if (choices.includes(type)) {
+        if (type === 'ddmatch') {
+            fields.push(...dragMatchFields(box, visible));
+        } else if (type === 'ddimageortext') {
+            fields.push(...imageFields(box, visible));
+        } else if (type === 'wordselect') {
+            fields.push(wordField(box, visible));
+        } else if (type === 'stack') {
+            for (const el of visible('input:not([type=hidden]),select,textarea')) {
+                if (isExcludedTextRoot(el.parentElement, box) || el.closest('.stackinputfeedback,.stackvalidation')) continue;
+                const slot = el.name.match(/(?:^|_)(ans[a-zA-Z0-9]*)$/)?.[1];
+                if (!slot) continue;
+                ensure(slot.length <= 96 && !el.matches(checks), 'parse_bad_control');
+                fields.push({ ...field([el], box, type), slot });
+            }
+            if (fields.length === 1) delete fields[0].slot;
+        } else if (choices.includes(type)) {
             let choiceInputs = visible('.answer ' + checks).filter((n) => n.value !== '-1');
             if (!choiceInputs.length) choiceInputs = visible(checks).filter((n) => n.value !== '-1');
             const f = field(choiceInputs, box, type);
@@ -843,8 +962,8 @@
     function snapshot(q) {
         return q.fields.flatMap((f) =>
             f.elements.map((el) =>
-                el.matches('input[type=checkbox],input[type=radio]')
-                    ? el.checked
+                ['checkbox', 'radio'].includes(f.kind)
+                    ? checked(el)
                     : f.kind === 'order'
                       ? valueOf(f)
                       : el.value,
@@ -852,6 +971,28 @@
         );
     }
     function readStemText(box, qtype, fields) {
+        if (['stack', 'wordselect', 'ddmatch', 'ddimageortext'].includes(qtype)) {
+            const stem = box.cloneNode(true);
+            all(stem, '.validationerror,.stackinputfeedback,.stackvalidation,.im-controls,.d-none,.rightanswer').forEach((el) => el.remove());
+            if (qtype === 'wordselect') all(stem, 'input').forEach((el) => el.remove());
+            if (qtype === 'stack') {
+                for (const el of all(stem, 'input,select,textarea')) {
+                    if (el.type === 'hidden' || !/(?:^|_)ans[a-zA-Z0-9]*$/.test(el.name)) el.remove();
+                    else if (el.matches('textarea')) el.replaceWith(' □ ');
+                }
+            }
+            if (qtype === 'ddmatch') {
+                all(stem, 'table.answer,.answer table,.ddmatch-table,.matchorigin,.draghome').forEach((el) => el.remove());
+            }
+            if (qtype === 'ddimageortext') {
+                const backgrounds = all(stem, 'img.dropbackground');
+                ensure(backgrounds.length === 1 && backgrounds[0].getAttribute('src'), 'parse_bad_image');
+                const background = readText(backgrounds[0], null, 'stem', stem);
+                all(stem, '.dropbackground,.draghomes,.dropzones,.dragitems').forEach((el) => el.remove());
+                stem.append(' ' + background);
+            }
+            return readText(stem, null, 'stem', stem);
+        }
         const qtext = box.querySelector('.qtext');
         if (qtype === 'gapselect' && qtext && !qtext.querySelector('select') && box.querySelector('.ablock select, .answer select')) {
             return readText(box, null, 'stem', box);
@@ -888,6 +1029,7 @@
         try {
             const box = node.querySelector('.formulation');
             ensure(box, 'parse_no_formulation');
+            ensure(!isExcludedTextRoot(box, node) && !isExcludedTextRoot(node, node), 'parse_no_formulation');
             const fields = controls(box, qtype);
             const segments = [readStemText(box, qtype, fields)];
             const slots = [],
@@ -896,17 +1038,22 @@
             for (const [i, f] of fields.entries()) {
                 if (slotTypes.includes(qtype)) {
                     f.slot = 'p' + (i + 1);
-                    slots.push(f.slot);
                 }
+                if (qtype === 'ddmatch') f.slot = 's' + (i + 1);
+                if (f.slot) slots.push(f.slot);
                 if (f.context) segments.push(f.context);
                 const labels = [...(f.kind === 'drag' ? f.options.values() : f.options.keys())].sort(compare);
                 labels.forEach((label) => values.add(label));
                 schema.push([f.kind, labels]);
             }
-            const options = [...values].sort(compare);
+            ensure(new Set(slots).size === slots.length, 'parse_dup_rows');
+            // A flat allowlist cannot describe mixed CAS text and dropdown answers.
+            // Keep each dropdown's labels bound into the ordered variant instead.
+            const options = qtype === 'stack' && fields.some((f) => !f.options.size)
+                ? [] : [...values].sort(compare);
             ensure(segments.length <= 128, 'parse_too_many_slots');
             ensure(options.length <= 128, 'parse_too_many_options');
-            const multi = choices.includes(qtype) && fields[0].kind === 'checkbox';
+            const multi = qtype === 'wordselect' || (choices.includes(qtype) && fields[0].kind === 'checkbox');
             const variant = await digest([segments, schema]);
             const fingerprint = await digest([
                 PROFILE,
@@ -955,14 +1102,32 @@
     }
     function reference(q, el) {
         const { qtype, multi, options, slots } = q.question;
+        if (qtype === 'stack') return null; // CAS feedback is not necessarily a literal input.
         const entries = all(el, 'li');
+        if (qtype === 'ddmatch' && !entries.some((n) => n.hasAttribute('data-slot'))) {
+            // Accept complete, explicit stem → option lists only. Never infer
+            // bindings from order or split a comma inside an answer label.
+            const rows = entries.length
+                ? entries.map((n) => readText(n, null, 'option', el))
+                : readText(el).replace(/^(?:the correct answer is|правильный ответ)\s*:\s*/iu, '').split(/[,;]\s*/);
+            if (rows.length !== slots.length) return null;
+            const map = {};
+            for (const row of rows) {
+                const parts = row.split(/\s*(?:→|->)\s*/);
+                const f = q.fields.find((field) => field.context === parts[0]);
+                if (parts.length !== 2 || !f || map[f.slot] || ![...f.options.values()].includes(parts[1]))
+                    return null;
+                map[f.slot] = parts[1];
+            }
+            return map;
+        }
         if (slots.length) {
             // Only explicit, complete slot bindings are safe. Prose feedback is not a map.
             const map = {};
             for (const f of q.fields) {
                 const part = entries.filter((n) => n.dataset.slot === f.slot);
                 if (part.length !== 1) return null;
-                const value = readText(part[0]);
+                const value = readText(part[0], null, 'option', el);
                 if (
                     f.kind === 'checkbox' ||
                     (f.options.size &&
@@ -1045,13 +1210,14 @@
         const scope =
             question.multi || question.slots.length || question.qtype === 'ordering' ? 'group' : 'question';
         const refs = all(node, '.outcome .rightanswer,.content > .rightanswer,:scope > .rightanswer').filter(
-            (el) => !el.closest(own + ',[hidden],.d-none'),
+            (el) => !hasExcludedAncestorInsideBox(el, node,
+                own + ',[hidden],.d-none,[aria-hidden=true],.profile,[data-userid],.fullname,.username,.usertext,a[href*="/user/"]'),
         );
         if (refs.length > 1) return [];
         const evidence = [];
         // Moodle commonly describes a whole match/Cloze in prose. Such text has
         // no slot binding and cannot override an independently graded response.
-        if (refs.length && (!question.slots.length || refs[0].querySelector('li[data-slot]'))) {
+        if (refs.length && (question.qtype === 'ddmatch' || !question.slots.length || refs[0].querySelector('li[data-slot]'))) {
             let response;
             try {
                 response = reference(q, refs[0]);
@@ -1205,6 +1371,10 @@
         return target;
     }
     function write(el, v) {
+        if (typeof v === 'boolean' && !el.matches('input')) {
+            if (checked(el) !== v) el.click();
+            return;
+        }
         const prop = typeof v === 'boolean' ? 'checked' : 'value';
         if (el[prop] === v) return;
         if (prop === 'checked' && (v || el.type === 'checkbox')) {
@@ -1222,11 +1392,11 @@
             !signal?.aborted &&
             q.node.isConnected &&
             context(q.node.ownerDocument.URL)?.stage === 'attempt' &&
-            elements.every((el) => q.node.contains(el) && !el.matches(':disabled,[readonly]'));
+            elements.every((el) => q.node.contains(el) && !el.matches(':disabled,[readonly],[aria-disabled=true]'));
         const elements = q.fields.flatMap((f) => f.elements);
         if (!live() || matchPage(q.node.ownerDocument.URL, q.node.ownerDocument) !== 'attempt')
             return fail('unavailable');
-        if (['ordering', 'ddwtos'].includes(q.question.qtype)) return fail('manual_only');
+        if (manualOnly.includes(q.question.qtype)) return fail('manual_only');
         const isFieldPopulated = (f) =>
             !f.options.size ? String(f.el.value || '').trim() !== '' : valueOf(f) !== null;
         if (!same(q.initial, snapshot(q)) || q.fields.some(isFieldPopulated))
@@ -1301,6 +1471,7 @@
         typeOf,
         nodes,
         supported,
+        manualOnly,
     };
     if (typeof module !== 'undefined') module.exports = api;
     else root.MoodushMoodleV2Parser = api;

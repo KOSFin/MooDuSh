@@ -1908,7 +1908,7 @@ a:focus-visible {
             badge: '0'
         },
         [STATES.AUTH_REQUIRED]: {
-            title: 'Нужен токен OpenEdu',
+            title: 'Подключите MooDuSh',
             description: 'Подключите токен в окне расширения.',
             tone: 'warning',
             icon: 'lock',

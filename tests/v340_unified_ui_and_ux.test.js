@@ -288,7 +288,7 @@ test('v3.4.0 #3: Popup removes duplicate platforms, isolates OpenEdu & Moodle su
         assert.equal(doc.getElementById('moodleScreen').classList.contains('hidden'), true);
 
         const rows = Array.from(doc.querySelectorAll('#platformList .platform-row'));
-        assert.deepEqual(rows.map((r) => r.getAttribute('data-platform')), ['openedu', 'moodle']);
+        assert.deepEqual(rows.map((r) => r.getAttribute('data-platform')), ['openedu', 'moodle', 'stepik']);
         assert.equal(doc.getElementById('openBadgeOpenedu').classList.contains('hidden'), false);
         assert.equal(doc.getElementById('openeduSummary').textContent.trim(), 'Палочка · Боковая панель');
         assert.equal(doc.getElementById('moodleSummary').textContent.trim(), 'Авто (MooDuSh + SyncShare)');

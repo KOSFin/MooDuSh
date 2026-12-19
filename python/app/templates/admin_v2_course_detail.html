@@ -1,6 +1,6 @@
 {% extends "admin_base.html" %}
-{% block title %}Курс OpenEdu V2{% endblock %}
-{% block page_title %}Курс OpenEdu V2{% endblock %}
+{% block title %}Курс OpenEdu{% endblock %}
+{% block page_title %}Курс OpenEdu{% endblock %}
 {% block content %}
 <div class="section-head">
     <div>
@@ -8,7 +8,7 @@
         <p class="text-muted">{{ data.course.host }} · {{ data.course.course_id }}</p>
     </div>
     <div class="header-actions">
-        <form method="post" action="/admin/v2/courses/delete" class="inline-form" onsubmit="return confirm('Удалить этот курс V2 вместе с вопросами, ответами и попытками?');">
+        <form method="post" action="/admin/v2/courses/delete" class="inline-form" onsubmit="return confirm('Удалить этот курс вместе с вопросами, ответами и попытками?');">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <input type="hidden" name="course_id" value="{{ data.course.course_id }}">
             <button type="submit" class="btn btn-danger">Удалить курс</button>
@@ -21,13 +21,13 @@
     <article class="card"><p>Разделы</p><h3>{{ data.counters.chapters }}</h3></article>
     <article class="card"><p>Sequence</p><h3>{{ data.counters.sequentials }}</h3></article>
     <article class="card"><p>Vertical</p><h3>{{ data.counters.verticals }}</h3></article>
-    <article class="card"><p>Вопросы V2</p><h3>{{ data.counters.questions }}</h3></article>
+    <article class="card"><p>Вопросы</p><h3>{{ data.counters.questions }}</h3></article>
     <article class="card"><p>Карантин</p><h3>{{ data.counters.parse_reports }}</h3></article>
 </section>
 
 <div class="grid-2">
     <section class="panel">
-        <div class="panel-head"><h2>Версии расширения / parser</h2></div>
+        <div class="panel-head"><h2>Версии расширения и парсера</h2></div>
         <table>
             <thead><tr><th>Extension</th><th>Parser</th><th>Build</th><th>Вопросы</th><th>Confidence</th></tr></thead>
             <tbody>
@@ -90,7 +90,7 @@
                         <span class="badge badge-green">{{ ch.question_count }} questions</span>
                     </span>
                     <span class="tree-summary-actions" data-no-toggle>
-                        <form method="post" action="/admin/v2/chapters/delete" class="inline-form" data-ajax-delete data-remove-target="[data-admin-delete-row]" data-confirm="Удалить этот раздел V2 вместе с вопросами, ответами и попытками?">
+                        <form method="post" action="/admin/v2/chapters/delete" class="inline-form" data-ajax-delete data-remove-target="[data-admin-delete-row]" data-confirm="Удалить этот раздел вместе с вопросами, ответами и попытками?">
                             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                             <input type="hidden" name="course_id" value="{{ data.course.course_id }}">
                             <input type="hidden" name="chapter_id" value="{{ ch.chapter_id }}">
@@ -111,7 +111,7 @@
                                     <span class="badge badge-green">{{ seq.question_count }} questions</span>
                                 </span>
                                 <span class="tree-summary-actions" data-no-toggle>
-                                    <form method="post" action="/admin/v2/sequentials/delete" class="inline-form" data-ajax-delete data-remove-target="[data-admin-delete-row]" data-confirm="Удалить эту тему V2 вместе с вопросами, ответами и попытками?">
+                                    <form method="post" action="/admin/v2/sequentials/delete" class="inline-form" data-ajax-delete data-remove-target="[data-admin-delete-row]" data-confirm="Удалить эту тему вместе с вопросами, ответами и попытками?">
                                         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                                         <input type="hidden" name="course_id" value="{{ data.course.course_id }}">
                                         <input type="hidden" name="sequential_id" value="{{ seq.sequential_id }}">
@@ -137,7 +137,7 @@
                                                 <article class="compact-question" data-question-card data-admin-delete-row>
                                                     <div class="compact-question-head">
                                                         <div class="question-prompt">{{ q.prompt or q.question_key }}</div>
-                                                        <form method="post" action="/admin/v2/questions/delete" class="inline-form" data-ajax-delete data-remove-target="[data-admin-delete-row]" data-confirm="Удалить этот вопрос V2 вместе с ответами и статистикой?">
+                                                        <form method="post" action="/admin/v2/questions/delete" class="inline-form" data-ajax-delete data-remove-target="[data-admin-delete-row]" data-confirm="Удалить этот вопрос вместе с ответами и статистикой?">
                                                             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                                                             <input type="hidden" name="course_id" value="{{ data.course.course_id }}">
                                                             <input type="hidden" name="test_key" value="{{ q.test_key }}">
@@ -156,17 +156,17 @@
                                                     <div class="metric-grid">
                                                         <div class="metric"><span>Ответов</span><strong>{{ q.answer_count }}</strong></div>
                                                         <div class="metric"><span>Верно</span><strong>{{ q.verified_count }}</strong></div>
-                                                        <div class="metric"><span>Fallback</span><strong>{{ q.fallback_count }}</strong></div>
-                                                        <div class="metric"><span>Bad</span><strong>{{ q.incorrect_count }}</strong></div>
+                                                        <div class="metric"><span>Запасные</span><strong>{{ q.fallback_count }}</strong></div>
+                                                        <div class="metric"><span>Неверно</span><strong>{{ q.incorrect_count }}</strong></div>
                                                     </div>
                                                     <div class="answer-list">
                                                         {% for a in q.answers %}
                                                             <div class="answer-item">
                                                                 <div class="answer-text">{{ a.answer_text or a.answer_key }}</div>
                                                                 <div class="answer-stats">
-                                                                    <span class="badge badge-green">ok {{ a.verified_count }}</span>
-                                                                    <span class="badge badge-amber">fallback {{ a.fallback_count }}</span>
-                                                                    <span class="badge badge-gray">bad {{ a.incorrect_count }}</span>
+                                                                    <span class="badge badge-green">Верно {{ a.verified_count }}</span>
+                                                                    <span class="badge badge-amber">Запасные {{ a.fallback_count }}</span>
+                                                                    <span class="badge badge-gray">Неверно {{ a.incorrect_count }}</span>
                                                                 </div>
                                                             </div>
                                                         {% else %}
@@ -217,9 +217,9 @@
                                 <div class="answer-item">
                                     <div class="answer-text">{{ a.answer_text or a.answer_key }}</div>
                                     <div class="answer-stats">
-                                        <span class="badge badge-green">ok {{ a.verified_count }}</span>
-                                        <span class="badge badge-amber">fallback {{ a.fallback_count }}</span>
-                                        <span class="badge badge-gray">bad {{ a.incorrect_count }}</span>
+                                        <span class="badge badge-green">Верно {{ a.verified_count }}</span>
+                                        <span class="badge badge-amber">Запасные {{ a.fallback_count }}</span>
+                                        <span class="badge badge-gray">Неверно {{ a.incorrect_count }}</span>
                                     </div>
                                 </div>
                             {% else %}
@@ -230,9 +230,9 @@
                     <div class="metric-grid">
                         <div class="metric"><span>Ответов</span><strong>{{ q.answer_count }}</strong></div>
                         <div class="metric"><span>Верно</span><strong>{{ q.verified_count }}</strong></div>
-                        <div class="metric"><span>Fallback</span><strong>{{ q.fallback_count }}</strong></div>
-                        <div class="metric"><span>Bad</span><strong>{{ q.incorrect_count }}</strong></div>
-                        <form method="post" action="/admin/v2/questions/delete" class="metric-action" data-ajax-delete data-remove-target="[data-admin-delete-row]" data-confirm="Удалить этот вопрос V2 вместе с ответами и статистикой?">
+                        <div class="metric"><span>Запасные</span><strong>{{ q.fallback_count }}</strong></div>
+                        <div class="metric"><span>Неверно</span><strong>{{ q.incorrect_count }}</strong></div>
+                        <form method="post" action="/admin/v2/questions/delete" class="metric-action" data-ajax-delete data-remove-target="[data-admin-delete-row]" data-confirm="Удалить этот вопрос вместе с ответами и статистикой?">
                             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                             <input type="hidden" name="course_id" value="{{ data.course.course_id }}">
                             <input type="hidden" name="test_key" value="{{ q.test_key }}">
@@ -249,7 +249,7 @@
 {% endif %}
 
 <section class="panel">
-    <div class="panel-head"><h2>Карантин parser reports</h2></div>
+    <div class="panel-head"><h2>Карантин парсера</h2></div>
     <table>
         <thead><tr><th>Причина</th><th>Вопрос</th><th>Parser</th><th>Confidence</th></tr></thead>
         <tbody>

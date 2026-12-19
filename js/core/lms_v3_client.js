@@ -43,6 +43,10 @@
     function createClient(deps = {}) {
         const storage = deps.storage || root.chrome?.storage.local;
         const connect = deps.connect || (() => root.chrome.runtime.connect({ name: 'moodush.lms.v3' }));
+        const partition =
+            typeof deps.cachePartition === 'string' && /^[a-z0-9._:-]{1,64}$/i.test(deps.cachePartition)
+                ? deps.cachePartition + ':'
+                : '';
         let port,
             seq = 0,
             stopped = 0,
@@ -140,7 +144,7 @@
                     const [k, t] = pair;
                     if (
                         typeof k === 'string' &&
-                        /^(attempts|unknown_tasks|apply_events):/.test(k) &&
+                        /^(?:[a-z0-9._:-]{1,64}:)?(attempts|unknown_tasks|apply_events):/i.test(k) &&
                         Number.isFinite(t) &&
                         t <= Date.now()
                     )
@@ -153,7 +157,7 @@
             for (const { attemptFingerprint, ...dto } of payload.items) {
                 const identity = dto.eventId || attemptFingerprint;
                 if (!identity) throw error(400);
-                const key = op + ':' + identity;
+                const key = partition + op + ':' + identity;
                 if (sent.has(key) || unique.has(key)) continue;
                 keys.set(dto, key);
                 unique.add(key);

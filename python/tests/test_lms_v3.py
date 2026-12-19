@@ -556,7 +556,7 @@ def test_ineligible_exposures(client):
 
 
 @pytest.mark.parametrize('qtype', [
-    'match', 'randomsamatch', 'gapselect', 'ddwtos', 'ddimageortext', 'ddmarker',
+    'ddmatch', 'match', 'randomsamatch', 'gapselect', 'ddwtos', 'ddimageortext', 'ddmarker',
     'multianswer', 'kprime', 'matrix',
 ])
 def test_group_requires_slots(qtype):
@@ -835,3 +835,49 @@ async def test_pg_calculated_and_unknown_admin(monkeypatch):
         assert item['extension_version'] == '3.4.0' and item['parser_version'] == '2'
         for key in filters:
             assert (await api.get(url, params={key: 'nonmatching'})).json()['total'] == 0
+
+
+@pytest.mark.parametrize('qtype', sorted(svc.CHOICES - {'truefalse'}))
+def test_empty_stored_choice_combination_is_invalid(qtype):
+    item = QueryItem(**query(qtype=qtype, multi=True, options=['1: the', '2: the'], variant='a' * 64))
+    # Lookup reads stored JSON directly, without the Attempt schema's minimum length.
+    with pytest.raises(ValueError, match='invalid_combination'):
+        svc.response_for(item, [])
+
+
+def test_wordselect_position_identity_and_whole_set():
+    fields = dict(qtype='wordselect', multi=True, options=['1: the', '2: the'])
+    item = Attempt(**attempt(**fields, selected=['2: the', '1: the']))
+    obs = svc.prepare(item, (), 'moodle-v2', 'actor')
+    assert svc.whole_group(item.question)
+    assert list(obs.votes.values())[0]['response'] == '["1: the","2: the"]'
+    for overrides in [dict(multi=False), dict(slots=['s1']), dict(options=['1: a', '1: b']),
+                      dict(options=[]), dict(selected=[]), dict(selected=['1: the'] * 2), dict(selected='1: the'),
+                      dict(selected=['3: the'])]:
+        with pytest.raises(ValueError):
+            svc.prepare(Attempt(**attempt(**(fields | overrides))), (), 'moodle-v2', 'actor')
+
+
+@pytest.mark.parametrize('qtype', ['ddmatch', 'ddimageortext', 'stack'])
+def test_complete_moodle_response_maps(qtype):
+    fields = dict(qtype=qtype, slots=['p1', 'p2'], variant='a' * 64)
+    answer = dict(p1='A', p2='B')
+    item = Attempt(**attempt(**fields, selected=answer))
+    assert svc.prepare(item, (), 'moodle-v2', 'actor').verdict == 'correct'
+    item.evidence[0].scope = 'slot'
+    assert svc.prepare(item, (), 'moodle-v2', 'actor').verdict == 'unknown'
+    for bad in ['A', dict(p1='A'), dict(p1='A', p2='C')]:
+        with pytest.raises(ValueError):
+            svc.prepare(Attempt(**attempt(**fields, selected=bad)), (), 'moodle-v2', 'actor')
+    if qtype == 'ddmatch':
+        assert svc.whole_group(item.question)
+        for overrides in [dict(options=[]), dict(options=['A', 'A']), dict(slots=['p1', 'p1']),
+                          dict(selected=dict(p1=['A'], p2='B'))]:
+            with pytest.raises(ValueError):
+                svc.prepare(Attempt(**attempt(**(fields | overrides))), (), 'moodle-v2', 'actor')
+    if qtype == 'stack':
+        scalar = Attempt(**attempt(qtype='stack', variant='b' * 64, selected='2*x', options=[]))
+        assert svc.prepare(scalar, (), 'moodle-v2', 'actor').verdict == 'correct'
+        scalar.question.variant = ''
+        with pytest.raises(ValueError, match='missing_variant'):
+            svc.prepare(scalar, (), 'moodle-v2', 'actor')

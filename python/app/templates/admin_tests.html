@@ -7,7 +7,7 @@
 </div>
 
 <form method="get" action="/admin/tests" class="search-row">
-    <input type="text" name="q" value="{{ search }}" class="search-input" placeholder="Название, путь, host или test_key">
+    <input type="text" name="q" aria-label="Поиск" value="{{ search }}" class="search-input" placeholder="Название, путь, host или test_key">
     <button type="submit" class="btn">Найти</button>
     {% if search %}<a class="btn btn-secondary" href="/admin/tests">Сбросить</a>{% endif %}
 </form>

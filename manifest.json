@@ -115,6 +115,36 @@
             "*://*/*"
          ],
          "run_at": "document_idle"
+      },
+      {
+         "all_frames": false,
+         "js": [
+            "js/adapters/stepik_network_probe.js"
+         ],
+         "matches": [
+            "https://stepik.org/*"
+         ],
+         "run_at": "document_start",
+         "world": "MAIN"
+      },
+      {
+         "all_frames": false,
+         "js": [
+            "js/build_config.js",
+            "js/core/settings_facade.js",
+            "js/platform_settings.js",
+            "js/core/lms_v3_client.js",
+            "js/ui/moodush_screenshot.js",
+            "js/ui/moodush_stick_ui.js",
+            "js/adapters/stepik_parser.js",
+            "js/adapters/stepik_apply.js",
+            "js/adapters/stepik_content.js"
+         ],
+         "matches": [
+            "https://stepik.org/*"
+         ],
+         "run_at": "document_start",
+         "world": "ISOLATED"
       }
    ],
    "content_security_policy": {

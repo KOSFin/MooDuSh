@@ -1,0 +1,59 @@
+{% macro number(n) -%}{{ '{:,}'.format(n|int).replace(',', ' ') }}{%- endmacro %}
+{% macro percent(h,n) -%}{{ ('%.1f'|format(100*h/n)).replace('.',',') ~ '%' if n else '—' }}{%- endmacro %}
+{% macro rate(h,n) %}
+<div class="rate">{% if n %}<b class="track"><i style="width:{{ 100*h/n }}%"></i></b>{% endif %}<span>{{ percent(h,n) }}</span></div>
+{% endmacro %}
+{% macro kpi(label,value,note='',tone='') %}
+<div class="card"><p>{{ label }}</p><h3 class="{{ tone }}">{{ value }}</h3>{% if note %}<small>{{ note }}</small>{% endif %}</div>
+{% endmacro %}
+{% macro period(days,platform='',site_host='') %}
+<div class="tabs period">{% for d in [1,7,14,30] %}
+<a href="?days={{ d }}{% if platform %}&amp;platform={{ platform|urlencode }}{% endif %}{% if site_host %}&amp;site_host={{ site_host|urlencode }}{% endif %}" {% if days==d %}aria-current="true"{% endif %}>{{ '24 ч' if d==1 else d ~ ' дн.' }}</a>
+{% endfor %}</div>
+{% endmacro %}
+{% macro versions(rows) %}
+<section class="panel">
+<div class="panel-head"><h2>Версии расширения</h2><small>Активные пользователи</small></div>
+{% for r in rows %}
+<div class="bar"><span class="num">{{ r.version or 'Без версии' }}</span><b class="track"><i style="width:{{ 100*r.n/r.total }}%"></i></b>{{ number(r.n) }}<span class="num">{{ percent(r.n,r.total) }}</span></div>
+{% else %}<div class="empty">Нет активных пользователей</div>{% endfor %}
+</section>
+{% endmacro %}
+{% macro task_tabs(lms) %}
+<div class="tabs"><a href="/admin/unknown-tasks" {% if not lms %}aria-current="page"{% endif %}>OpenEdu</a>
+<a href="/admin/unknown-tasks?tab=lms" {% if lms %}aria-current="page"{% endif %}>Moodle и Stepik</a></div>
+{% endmacro %}
+{% macro portal(host,days=7) -%}
+<a href="/admin/lms?platform={{ host.platform|urlencode }}&amp;site_host={{ host.site_host|urlencode }}&amp;days={{ days }}">{{ host.site_host }}</a>
+{%- endmacro %}
+{% macro portals(hosts,days) %}
+<section class="panel">
+<div class="panel-head"><h2>Порталы</h2><small>Покрытие по доступным показам</small></div>
+<table class="stats compact"><thead><tr>
+<th class="label">Хост</th><th class="label">Платформа</th><th>Курсы</th><th>Тесты</th><th>Вопросы</th><th>Проверено</th><th>Показы</th><th>Попадания</th><th>Покрытие</th><th>WAU</th><th>Неизвестные</th>
+</tr></thead><tbody>
+{% for h in hosts %}
+<tr><td class="label">{{ portal(h,days) }}</td><td class="label"><span class="badge">{{ h.platform|capitalize }}</span></td>
+{% for n in [h.courses,h.tests,h.questions,h.answers,h.exposures,h.hits] %}<td>{{ number(n) }}</td>{% endfor %}
+<td>{{ rate(h.hits,h.eligible) }}</td><td>{{ number(h.wau) }}</td>
+<td><a href="/admin/unknown-tasks?tab=lms&amp;site_host={{ h.site_host|urlencode }}&amp;platform={{ h.platform|urlencode }}">{{ h.unknowns }}</a></td></tr>
+{% else %}<tr><td class="empty" colspan="11">Для выбранных фильтров нет порталов</td></tr>{% endfor %}
+</tbody></table>
+</section>
+{% endmacro %}
+{% macro types(rows,lms=true,platform='',site_host='') %}
+<section class="panel">
+<div class="panel-head"><h2>Типы заданий</h2><small>Качество применения ответов</small></div>
+<table class="stats compact"><thead><tr><th class="label">Тип</th>
+{% if lms %}<th>Вопросы</th><th>Проверено</th><th>Показы</th><th>Попадания</th><th>Неизвестные</th>{% endif %}
+<th>Применения</th><th>Частично</th><th>Ошибки</th><th>Полностью</th></tr></thead><tbody>
+{% for r in rows %}<tr>
+<td class="label">{% if lms %}<a href="/admin/lms/questions?{{ {'qtype':r.qtype,'platform':platform,'site_host':site_host}|urlencode }}">{{ r.qtype }}</a>{% else %}{{ r.qtype }}{% endif %}</td>
+{% if lms %}{% for n in [r.questions,r.answers,r.exposures,r.hits,r.unknowns] %}<td>{{ number(n) }}</td>{% endfor %}{% endif %}
+<td>{{ number(r.applies) }}</td><td class="{{ 'warn' if r.partial }}">{{ number(r.partial) }}</td>
+{% set failed=r.applies-r.successes-r.partial %}<td class="{{ 'danger' if failed }}">{{ number(failed) }}</td>
+<td title="{{ r.successes }} из {{ r.applies }}">{{ rate(r.successes,r.applies) }}</td></tr>
+{% else %}<tr><td class="empty" colspan="10">Нет данных по типам заданий</td></tr>{% endfor %}
+</tbody></table>
+</section>
+{% endmacro %}

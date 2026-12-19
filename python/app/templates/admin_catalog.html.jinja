@@ -1,0 +1,97 @@
+{% extends 'admin_base.html' %}
+{% from 'admin_macros.jinja' import task_tabs,number %}
+{% block title %}{{ 'Неизвестные задания' if tasks else 'Каталог вопросов' }}{% endblock %}
+{% block page_title %}{{ self.title() }}{% endblock %}
+{% block actions %}<a class="btn btn-secondary" href="/admin/lms?{{ {'platform':filters.platform,'site_host':filters.site_host}|urlencode }}">Moodle и Stepik</a>{% endblock %}
+{% block content %}
+{% if tasks %}{{ task_tabs(true) }}{% endif %}
+<form class="search-row" method="get">
+{% if tasks %}<input name="tab" type="hidden" value="lms">{% endif %}
+<select name="platform" aria-label="Платформа">
+{% for value,label in [('', 'Все платформы'),('moodle','Moodle'),('stepik','Stepik')] %}
+<option value="{{ value }}" {% if filters.platform==value %}selected{% endif %}>{{ label }}</option>
+{% endfor %}
+</select>
+{% for key,options in choices.items() %}
+{% set label={'site_host':'Портал','qtype':'Тип задания','reason':'Причина'}[key] %}
+<input name="{{ key }}" list="{{ key }}" value="{{ filters[key] }}" placeholder="{{ label }}…" aria-label="{{ label }}" autocomplete="off">
+<datalist id="{{ key }}">{% for value in options %}<option value="{{ value }}">{% endfor %}</datalist>
+{% endfor %}
+{% if tasks %}
+<select name="sort" aria-label="Сортировка">
+<option value="occurrences">Больше повторов</option>
+<option value="last_seen_at" {% if filters.sort=='last_seen_at' %}selected{% endif %}>Сначала свежие</option>
+</select>
+{% else %}
+<select name="status" aria-label="Статус">
+{% for value,label in [('', 'Все статусы'),('verified','Проверенные'),('unverified','Без проверки'),('conflict','Противоречия')] %}
+<option value="{{ value }}" {% if filters.status==value %}selected{% endif %}>{{ label }}</option>
+{% endfor %}
+</select>
+<input name="q" type="search" aria-label="Текст вопроса" placeholder="Текст вопроса…" value="{{ filters.q }}">
+{% endif %}
+<button class="btn">Применить</button>
+<a class="btn btn-secondary" href="{{ '?tab=lms' if tasks else '/admin/lms/questions' }}">Сбросить</a>
+</form>
+<section class="panel">
+<div class="panel-head"><h2>{{ 'Задания' if tasks else 'Вопросы и ответы' }} <span class="text-muted">{{ number(total) }}</span></h2>
+<small>Страница {{ page }}</small></div>
+<table class="catalog">
+<thead><tr><th>Источник</th><th>Тип задания</th>
+{% if tasks %}<th>Причина</th><th>Повторы</th><th>Диагностика</th>
+{% else %}<th>Вопрос и ответы</th><th>Участники</th>{% endif %}<th>Обновлено</th></tr></thead>
+<tbody>
+{% for r in rows %}
+<tr>
+<td><strong>{{ r.site_host }}</strong><small>{{ r.course_key }} / {{ r.test_key }}</small></td>
+<td>{{ r.qtype }}<small>{{ r.platform|capitalize }}</small></td>
+{% if tasks %}
+<td class="warn">{{ r.reason }}</td><td class="num">{{ number(r.occurrences) }}</td>
+<td>
+<button type="button" class="btn btn-small btn-secondary copy" aria-live="polite">Скопировать</button>
+<details><summary>Схема полей</summary><pre>{{ r.diagnostic }}</pre></details>
+</td>
+<td>{{ r.last_seen_at.strftime('%d.%m.%Y %H:%M') }}</td>
+{% else %}
+<td class="prompt">
+<strong>{{ r.prompt or 'Без текста' }}</strong>
+{% for a in r.answers %}
+<div class="answer-item">
+<span class="answer-text">{{ a.text }}</span>
+<div class="answer-stats">
+{% if a.verified %}<span class="good">Верно {{ a.verified }}</span>{% endif %}
+{% if a.incorrect %}<span class="danger">Неверно {{ a.incorrect }}</span>{% endif %}
+{% if a.conflicts %}<span class="warn">Конфликты {{ a.conflicts }}</span>{% endif %}
+<small>Выбрали {{ a.selected }}</small>
+</div></div>
+{% else %}<small>Ответов пока нет</small>{% endfor %}
+</td>
+<td>{{ number(r.participants) }}<small>Попыток за 30 дн. · {{ r.attempts }}</small></td>
+<td>{{ r.updated_at.strftime('%d.%m.%Y %H:%M') }}</td>
+{% endif %}
+</tr>
+{% else %}<tr><td class="empty" colspan="6">Записей нет. Измените фильтры или сбросьте поиск.</td></tr>{% endfor %}
+</tbody></table>
+</section>
+<div class="pagination">
+{% set params=filters|urlencode %}
+{% if page>1 %}<a href="?{% if tasks %}tab=lms&amp;{% endif %}{{ params }}&amp;page={{ page-1 }}">Назад</a>{% endif %}
+{% if page*size<total %}<a href="?{% if tasks %}tab=lms&amp;{% endif %}{{ params }}&amp;page={{ page+1 }}">Далее</a>{% endif %}
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+for (const button of document.querySelectorAll('.copy')) {
+    button.onclick = async () => {
+        const details = button.nextElementSibling;
+        try {
+            await navigator.clipboard.writeText(details.querySelector('pre').textContent);
+            button.textContent = 'Скопировано';
+        } catch {
+            details.open = true;
+            button.textContent = 'Скопируйте вручную';
+        }
+    };
+}
+</script>
+{% endblock %}
