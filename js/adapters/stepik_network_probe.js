@@ -134,9 +134,12 @@
     }
 
     function projectDataset(dataset, expectedBlockName = null) {
-        if (dataset === '' || dataset === null || dataset === undefined) {
+        if (dataset === '') {
             if (expectedBlockName && expectedBlockName !== 'number' && expectedBlockName !== 'string') return null;
             return '';
+        }
+        if (dataset === null || dataset === undefined) {
+            return null;
         }
         if (typeof dataset !== 'object' || Array.isArray(dataset)) {
             return null;
@@ -340,6 +343,49 @@
         return null;
     }
 
+    function isDatasetKindCompatibleWithBlock(datasetKind, blockName) {
+        if (!datasetKind || !ALLOWED_BLOCK_NAMES.has(blockName)) return false;
+        if (datasetKind === 'empty') return blockName === 'number' || blockName === 'string';
+        return datasetKind === blockName;
+    }
+
+    function reconcileStepEligibility(stepId, context) {
+        if (!context?.stepAttempts || !context?.eligibleAttempts || !context?.boundSubmissions) return;
+        const perStep = context.stepAttempts.get(stepId);
+        const stepInfo = context.eligibleSteps?.get(stepId) || null;
+        const activeEntries = [];
+        if (perStep) {
+            for (const [attId, entry] of perStep.entries()) {
+                if (entry && entry.status === 'active') {
+                    activeEntries.push([attId, entry]);
+                }
+            }
+        }
+        const uniqueActiveId = (
+            activeEntries.length === 1 &&
+            stepInfo &&
+            isDatasetKindCompatibleWithBlock(activeEntries[0][1].datasetKind, stepInfo.blockName)
+        )
+            ? activeEntries[0][0]
+            : null;
+
+        for (const [attId, info] of context.eligibleAttempts.entries()) {
+            if (info.stepId === stepId && attId !== uniqueActiveId) {
+                context.eligibleAttempts.delete(attId);
+            }
+        }
+        for (const [subId, bInfo] of context.boundSubmissions.entries()) {
+            if (bInfo.stepId === stepId && bInfo.attemptId !== uniqueActiveId) {
+                context.boundSubmissions.delete(subId);
+            }
+        }
+        if (uniqueActiveId !== null) {
+            context.eligibleAttempts.set(uniqueActiveId, { stepId, blockName: stepInfo.blockName });
+            while (context.eligibleAttempts.size > 32) {
+                context.eligibleAttempts.delete(context.eligibleAttempts.keys().next().value);
+            }
+        }
+    }
     function projectResource(resource, body, context = {}) {
         if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
         const list = body[resource];
@@ -446,13 +492,17 @@
                     while (context.eligibleSteps.size > 32) {
                         context.eligibleSteps.delete(context.eligibleSteps.keys().next().value);
                     }
+                    // Reconcile any attempts that arrived BEFORE steps (P1-A)!
+                    reconcileStepEligibility(id, context);
+                } else if (context.eligibleSteps) {
+                    context.eligibleSteps.delete(id);
+                    reconcileStepEligibility(id, context);
                 }
             }
             return out.length ? out : null;
         }
         if (resource === 'attempts') {
             const touchedSteps = new Set();
-            const validDatasets = new Map();
             for (const item of list) {
                 if (!item || typeof item !== 'object') continue;
                 const id = toSafePosInt(item.id);
@@ -461,58 +511,41 @@
                 const status = typeof item.status === 'string' && item.status.length <= 32
                     ? item.status.trim()
                     : '';
-                // Track ALL observed attempt statuses for this step so completed / 2nd active invalidates immediately (P1-C)
+                const stepInfo = context.eligibleSteps?.get(step) || null;
+                // Only project dataset if a non-null dataset property was actually provided on the attempt payload
+                const hasDatasetProp = Object.prototype.hasOwnProperty.call(item, 'dataset') && item.dataset !== undefined && item.dataset !== null;
+                const dataset = hasDatasetProp ? projectDataset(item.dataset, stepInfo?.blockName || null) : null;
+                const datasetKind = dataset === ''
+                    ? 'empty'
+                    : (dataset && typeof dataset === 'object' ? dataset.kind : null);
+
+                // Track ALL observed attempt statuses & datasetKind for this step (supports attempts -> steps order AND status-only active ambiguity!)
                 if (context.stepAttempts) {
                     let perStep = context.stepAttempts.get(step);
                     if (!perStep) {
                         perStep = new Map();
                         context.stepAttempts.set(step, perStep);
                     }
-                    perStep.set(id, status);
+                    const prevEntry = perStep.get(id);
+                    perStep.set(id, {
+                        status,
+                        datasetKind: datasetKind !== null ? datasetKind : (prevEntry?.datasetKind ?? null),
+                    });
                     while (perStep.size > 32) {
                         perStep.delete(perStep.keys().next().value);
                     }
                     touchedSteps.add(step);
                 }
-                const stepInfo = context.eligibleSteps?.get(step) || null;
-                const dataset = projectDataset(item.dataset, stepInfo?.blockName || null);
+
                 if (dataset !== null) {
-                    validDatasets.set(id, true);
                     out.push({ id, step, status, dataset });
-                } else if (status !== 'active') {
-                    // Forward status-only invalidation (e.g. completed) safely with empty dataset marker so ISOLATED tears down too
+                } else if (status) {
+                    // Forward status-only update for ANY status (including 2nd active without dataset!) so ISOLATED drops ambiguity immediately (P1-C)
                     out.push({ id, step, status, dataset: null, statusOnly: true });
                 }
             }
-            if (context.stepAttempts && context.eligibleAttempts && context.boundSubmissions) {
-                for (const stepId of touchedSteps) {
-                    const perStep = context.stepAttempts.get(stepId);
-                    const stepInfo = context.eligibleSteps?.get(stepId) || null;
-                    const activeIds = [];
-                    if (perStep) {
-                        for (const [attId, st] of perStep.entries()) {
-                            if (st === 'active') activeIds.push(attId);
-                        }
-                    }
-                    const uniqueActiveId = (activeIds.length === 1 && stepInfo) ? activeIds[0] : null;
-                    // Remove ANY stale/completed/ambiguous eligibleAttempts & boundSubmissions for this step!
-                    for (const [attId, info] of context.eligibleAttempts.entries()) {
-                        if (info.stepId === stepId && attId !== uniqueActiveId) {
-                            context.eligibleAttempts.delete(attId);
-                        }
-                    }
-                    for (const [subId, bInfo] of context.boundSubmissions.entries()) {
-                        if (bInfo.stepId === stepId && bInfo.attemptId !== uniqueActiveId) {
-                            context.boundSubmissions.delete(subId);
-                        }
-                    }
-                    if (uniqueActiveId !== null && (validDatasets.has(uniqueActiveId) || context.eligibleAttempts.has(uniqueActiveId))) {
-                        context.eligibleAttempts.set(uniqueActiveId, { stepId, blockName: stepInfo.blockName });
-                        while (context.eligibleAttempts.size > 32) {
-                            context.eligibleAttempts.delete(context.eligibleAttempts.keys().next().value);
-                        }
-                    }
-                }
+            for (const stepId of touchedSteps) {
+                reconcileStepEligibility(stepId, context);
             }
             return out.length ? out : null;
         }

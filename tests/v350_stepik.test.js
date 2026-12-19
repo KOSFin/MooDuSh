@@ -865,3 +865,122 @@ print(json.dumps({'ok': True, 'count': len(out), 'results': out}))
     const step18269 = parsed.results.find((r) => r.name === 'choice_single_18269');
     assert.equal(step18269.questionKey, Fixtures.cases.choice_single_18269.expectedQuestionKey);
 });
+
+test('v3.5.0 Stepik #8: Round 4 micro-fixes (P1-A attempts->steps order, P1-C dataset-less 2nd active, P2-D strict schema keys)', () => {
+    // P2-D: Extra unknown keys on dataset MUST be rejected by validateProjectedDataset and NEVER cached in store.attempts
+    const bloatedStringDs = {
+        kind: 'string',
+        is_text_disabled: false,
+        is_file_disabled: true,
+        extra: 'x'.repeat(5000),
+    };
+    assert.equal(Parser.validateProjectedDataset(bloatedStringDs), false, 'string dataset with extra 5000-char field rejected');
+    assert.equal(
+        Parser.validateProjectedDataset({ kind: 'choice', is_multiple_choice: false, options: ['a'], extra: 'boom' }),
+        false,
+        'choice dataset with extra key rejected',
+    );
+    assert.equal(
+        Parser.validateProjectedDataset({ kind: 'matching', pairs: [{ first: 'a', second: 'b', extra: 1 }] }),
+        false,
+        'matching pair with extra key rejected',
+    );
+    assert.equal(
+        Parser.validateProjectedDataset({ kind: 'fill-blanks', components: [{ type: 'text', text: 'x', options: [], extra: 1 }] }),
+        false,
+        'fill-blanks component with extra key rejected',
+    );
+    const storeP2D = Parser.createMetadataStore();
+    assert.equal(
+        storeP2D.ingest('attempts', [{ id: 8888, step: 18256, status: 'active', dataset: bloatedStringDs }]),
+        false,
+        'store.ingest rejects dataset with extra unknown keys',
+    );
+    assert.equal(storeP2D.attempts.has(8888), false, 'extra field never cached in store.attempts');
+
+    // P1-A: Arrival order independence: attempts BEFORE steps still reconciles eligibleAttempts and allows direct POST submission!
+    const ctxReverse = {
+        method: 'GET',
+        generation: 1,
+        route: { lessonId: 9171, position: 2 },
+        eligibleSteps: new Map(),
+        stepAttempts: new Map(),
+        eligibleAttempts: new Map(),
+        boundSubmissions: new Map(),
+    };
+    const attProj = Probe.projectResource(
+        'attempts',
+        {
+            attempts: [{
+                id: 5001,
+                step: 18269,
+                status: 'active',
+                dataset: { is_multiple_choice: false, options: ['pink', 'blue', 'underground'] },
+            }],
+        },
+        ctxReverse,
+    );
+    assert.equal(attProj.length, 1);
+    assert.equal(ctxReverse.eligibleAttempts.has(5001), false, 'not eligible before steps arrives');
+    const stepProj = Probe.projectResource(
+        'steps',
+        {
+            steps: [{
+                id: 18269,
+                lesson: 9171,
+                position: 2,
+                variation: 1,
+                variations_count: 1,
+                worth: 1,
+                block: { name: 'choice', text: '<p>What colour is the sky?</p>' },
+            }],
+        },
+        ctxReverse,
+    );
+    assert.equal(stepProj.length, 1);
+    assert.equal(ctxReverse.eligibleAttempts.has(5001), true, 'reconciled eligibleAttempts once steps arrived after attempts (P1-A)');
+    const subProj = Probe.projectResource(
+        'submissions',
+        {
+            submissions: [{
+                id: 9101,
+                attempt: 5001,
+                status: 'correct',
+                score: 1,
+                time: '2026-12-19T12:10:00Z',
+                reply: { choices: [false, true, false] },
+            }],
+        },
+        { ...ctxReverse, method: 'POST' },
+    );
+    assert.equal(subProj.length, 1, 'direct POST submission projected after attempts->steps order');
+    assert.deepEqual(subProj[0].reply, { choices: [false, true, false] });
+
+    // P1-C: 2nd active attempt WITHOUT dataset forwards statusOnly record to ISOLATED and evicts eligibleAttempts in MAIN
+    const secondNoDsProj = Probe.projectResource(
+        'attempts',
+        { attempts: [{ id: 5002, step: 18269, status: 'active' }] },
+        ctxReverse,
+    );
+    assert.deepEqual(secondNoDsProj, [{ id: 5002, step: 18269, status: 'active', dataset: null, statusOnly: true }]);
+    assert.equal(ctxReverse.eligibleAttempts.has(5001), false, '2nd dataset-less active evicted 5001 from eligibleAttempts');
+    // Also verify explicit dataset: null is treated as dataset-less (NOT empty number/string dataset)
+    const explicitNullDs = Probe.projectResource(
+        'attempts',
+        { attempts: [{ id: 5003, step: 18269, status: 'active', dataset: null }] },
+        ctxReverse,
+    );
+    assert.deepEqual(explicitNullDs, [{ id: 5003, step: 18269, status: 'active', dataset: null, statusOnly: true }]);
+
+    // ISOLATED store: ingesting 2nd active attempt with statusOnly:true makes resolveActiveAttempt return null!
+    const storeP1C = Parser.createMetadataStore();
+    storeP1C.ingest('attempts', attProj);
+    assert.equal(Parser.resolveActiveAttempt(18269, storeP1C)?.id, 5001);
+    assert.equal(storeP1C.ingest('attempts', secondNoDsProj), true);
+    assert.equal(Parser.resolveActiveAttempt(18269, storeP1C), null, '2nd dataset-less active attempt invalidates unique active attempt');
+
+    // Single active attempt with statusOnly:true (no dataset ever received) MUST also return null!
+    const storeOnlyStatus = Parser.createMetadataStore();
+    storeOnlyStatus.ingest('attempts', [{ id: 5002, step: 18269, status: 'active', dataset: null, statusOnly: true }]);
+    assert.equal(Parser.resolveActiveAttempt(18269, storeOnlyStatus), null);
+});

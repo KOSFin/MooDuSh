@@ -620,13 +620,22 @@ test('v3.5.0 Stepik UI #4: stepik_content enforces account/consent isolation, sc
     assert.equal(prepInnerDialog.reason, 'overlay_obscured');
     innerDialog.remove();
 
-    // P1-C: With screenshotButtonEnabled=false, losing unique active attempt (completed OR 2nd active) tears down Apply & ALL UI hosts!
+    // P1-C: With screenshotButtonEnabled=false, losing unique active attempt (completed OR 2nd active WITHOUT dataset) tears down Apply & ALL UI hosts!
     const noCamSettings = JSON.parse(JSON.stringify(store[SettingsFacade.STORAGE_KEY]));
     noCamSettings.stepik.screenshotButtonEnabled = false;
     store[SettingsFacade.STORAGE_KEY] = noCamSettings;
     changeListeners.forEach((fn) => fn({ [SettingsFacade.STORAGE_KEY]: { newValue: noCamSettings } }, 'local'));
     await new Promise((r) => setTimeout(r, 150));
     assert.ok(controller.getActiveRun(), 'run still active after disabling only screenshot button');
+    // First test 2nd active attempt WITHOUT dataset (statusOnly: true) -> immediate teardown!
+    emitApi('attempts', [{ id: 5002, step: 18269, status: 'active', dataset: null, statusOnly: true }], 'GET');
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(controller.getActiveRun(), null, '2nd dataset-less active attempt tore down active run when camera is off (P1-C)');
+    assert.equal(doc.querySelectorAll('[data-moodush-host], [data-moodush-inline-host]').length, 0, '0 UI hosts left after 2nd dataset-less active attempt');
+    // Complete 5002 so 5001 becomes unique active again, then complete 5001 -> teardown again!
+    emitApi('attempts', [{ id: 5002, step: 18269, status: 'completed', dataset: null, statusOnly: true }], 'GET');
+    await new Promise((r) => setTimeout(r, 150));
+    assert.ok(controller.getActiveRun(), 'run restored once 5002 completed and 5001 is uniquely active again');
     emitApi('attempts', [{ id: 5001, step: 18269, status: 'completed', dataset: c.dataset }], 'GET');
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(controller.getActiveRun(), null, 'completed attempt tore down active run when camera is off (P1-C)');

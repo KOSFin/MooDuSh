@@ -453,7 +453,7 @@
                     it &&
                     typeof it === 'object' &&
                     (
-                        (it.statusOnly === true && it.status !== 'active' && it.dataset === null) ||
+                        (it.statusOnly === true && typeof it.status === 'string' && it.status.length > 0 && it.dataset === null) ||
                         parser.validateProjectedDataset(it.dataset)
                     ),
                 );

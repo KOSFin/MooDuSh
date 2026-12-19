@@ -266,10 +266,18 @@
         );
     }
 
+    function hasOnlyKeys(obj, allowed) {
+        const allowSet = new Set(allowed);
+        for (const k of Object.keys(obj)) {
+            if (!allowSet.has(k)) return false;
+        }
+        return true;
+    }
+
     /**
-     * Strict validation of projected MAIN-world datasets (P1-D):
+     * Strict validation of projected MAIN-world datasets (P1-D & P2-D):
      * - Accepts ONLY '' (for number/empty datasets) OR a plain object with an allowlisted `kind`.
-     * - Rejects unknown `kind`, null/non-object nested items, >128 items, and strings >4096 chars at all depths.
+     * - Rejects unknown `kind`, extraneous unknown keys, null/non-object nested items, >128 items, and strings >4096 chars at all depths.
      */
     function validateProjectedDataset(dataset) {
         if (dataset === '') return true;
@@ -279,27 +287,31 @@
 
         if (kind === 'choice') {
             return (
+                hasOnlyKeys(dataset, ['kind', 'is_multiple_choice', 'options']) &&
                 typeof dataset.is_multiple_choice === 'boolean' &&
                 isBoundedStringArray(dataset.options)
             );
         }
         if (kind === 'string') {
             return (
+                hasOnlyKeys(dataset, ['kind', 'is_text_disabled', 'is_file_disabled']) &&
                 typeof dataset.is_text_disabled === 'boolean' &&
                 typeof dataset.is_file_disabled === 'boolean'
             );
         }
         if (kind === 'number') {
-            return Object.keys(dataset).every((k) => k === 'kind');
+            return hasOnlyKeys(dataset, ['kind']);
         }
         if (kind === 'matching') {
             return (
+                hasOnlyKeys(dataset, ['kind', 'pairs']) &&
                 Array.isArray(dataset.pairs) &&
                 dataset.pairs.length > 0 &&
                 dataset.pairs.length <= MAX_ITEMS &&
                 dataset.pairs.every(
                     (p) =>
                         isPlainObject(p) &&
+                        hasOnlyKeys(p, ['first', 'second']) &&
                         typeof p.first === 'string' &&
                         typeof p.second === 'string' &&
                         p.first.length <= MAX_TEXT_LEN &&
@@ -310,10 +322,11 @@
             );
         }
         if (kind === 'sorting') {
-            return isBoundedStringArray(dataset.options);
+            return hasOnlyKeys(dataset, ['kind', 'options']) && isBoundedStringArray(dataset.options);
         }
         if (kind === 'table') {
             return (
+                hasOnlyKeys(dataset, ['kind', 'description', 'rows', 'columns', 'is_checkbox']) &&
                 typeof dataset.is_checkbox === 'boolean' &&
                 typeof dataset.description === 'string' &&
                 dataset.description.length <= MAX_TEXT_LEN &&
@@ -324,11 +337,12 @@
         }
         if (kind === 'fill-blanks') {
             return (
+                hasOnlyKeys(dataset, ['kind', 'components']) &&
                 Array.isArray(dataset.components) &&
                 dataset.components.length > 0 &&
                 dataset.components.length <= MAX_ITEMS &&
                 dataset.components.every((c) => {
-                    if (!isPlainObject(c)) return false;
+                    if (!isPlainObject(c) || !hasOnlyKeys(c, ['type', 'text', 'options'])) return false;
                     if (c.type === 'text') {
                         return typeof c.text === 'string' && c.text.length <= MAX_TEXT_LEN && !c.text.includes('\0');
                     }
@@ -339,6 +353,47 @@
             );
         }
         return false;
+    }
+
+    function pickSchemaDataset(dataset) {
+        if (dataset === '') return '';
+        if (!validateProjectedDataset(dataset)) return null;
+        const kind = dataset.kind;
+        if (kind === 'choice') {
+            return { kind: 'choice', is_multiple_choice: dataset.is_multiple_choice, options: dataset.options.slice() };
+        }
+        if (kind === 'string') {
+            return { kind: 'string', is_text_disabled: dataset.is_text_disabled, is_file_disabled: dataset.is_file_disabled };
+        }
+        if (kind === 'number') {
+            return '';
+        }
+        if (kind === 'matching') {
+            return { kind: 'matching', pairs: dataset.pairs.map((p) => ({ first: p.first, second: p.second })) };
+        }
+        if (kind === 'sorting') {
+            return { kind: 'sorting', options: dataset.options.slice() };
+        }
+        if (kind === 'table') {
+            return {
+                kind: 'table',
+                description: dataset.description,
+                rows: dataset.rows.slice(),
+                columns: dataset.columns.slice(),
+                is_checkbox: dataset.is_checkbox,
+            };
+        }
+        if (kind === 'fill-blanks') {
+            return {
+                kind: 'fill-blanks',
+                components: dataset.components.map((c) => {
+                    if (c.type === 'text') return { type: 'text', text: c.text, options: [] };
+                    if (c.type === 'input') return { type: 'input', text: '', options: [] };
+                    return { type: 'select', text: '', options: c.options.slice() };
+                }),
+            };
+        }
+        return null;
     }
 
     function isStepPositivelyGraded(step) {
@@ -448,23 +503,29 @@
                     if (!id || !step) continue;
                     const status = typeof item.status === 'string' ? item.status : '';
                     const existing = attempts.get(id);
-                    // Allow status-only invalidation (e.g. completed) for an existing attempt without requiring dataset (P1-C)
-                    if (item.statusOnly === true && status !== 'active') {
+                    // Handle status-only updates for ANY status (including 2nd active attempt without dataset -> ambiguity!) (P1-C)
+                    if (item.statusOnly === true) {
                         if (existing) {
                             attempts.set(id, { ...existing, status, seenAt: Date.now() });
+                            changed = true;
+                        } else if (status === 'active') {
+                            attempts.set(id, { id, step, status: 'active', dataset: null, statusOnly: true, seenAt: Date.now() });
                             changed = true;
                         }
                         continue;
                     }
-                    if (!validateProjectedDataset(item.dataset)) continue;
-                    // Freeze original dataset shuffle order once seen for an attempt ID!
-                    const frozenDataset = existing ? existing.dataset : cloneDataset(item.dataset);
-                    if (frozenDataset === null) continue;
+                    const cleanDataset = pickSchemaDataset(item.dataset);
+                    if (cleanDataset === null) continue;
+                    // Freeze original dataset shuffle order once seen with a full schema dataset
+                    const frozenDataset = (existing && !existing.statusOnly && existing.dataset !== null)
+                        ? existing.dataset
+                        : cleanDataset;
                     attempts.set(id, {
                         id,
                         step,
                         status: status || (existing?.status || ''),
                         dataset: frozenDataset,
+                        statusOnly: false,
                         seenAt: Date.now(),
                     });
                     changed = true;
@@ -586,11 +647,12 @@
     }
 
     function resolveActiveAttempt(stepId, store) {
-        // Strictly require a UNIQUE active attempt (never fall back to completed-only attempts!)
+        // Strictly require a UNIQUE active attempt with a valid full dataset (never completed-only, >1 active, or dataset-less active!)
         const active = [...store.attempts.values()].filter(
             (a) => a.step === stepId && a.status === 'active',
         );
         if (active.length !== 1) return null;
+        if (active[0].statusOnly === true || active[0].dataset === null) return null;
         return active[0];
     }
 
