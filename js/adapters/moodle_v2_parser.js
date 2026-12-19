@@ -266,11 +266,27 @@
         }
         return false;
     }
+    const MATHML_INLINE_TAGS = new Set([
+        'mjx-assistive-mml',
+        'math',
+        'mrow',
+        'mstyle',
+        'mpadded',
+        'mphantom',
+        'merror',
+        'mtd',
+        'mi',
+        'mn',
+        'mo',
+        'mtext',
+        'ms',
+    ]);
     function readCleanMathSubtree(root, container) {
         if (!root || root.nodeType !== 1 || hasExcludedAncestorBetween(root, container)) {
-            return { text: '', excluded: true };
+            return { text: '', excluded: true, unsupported: false };
         }
         let excluded = false;
+        let unsupported = false;
         function walkMath(el) {
             if (el.nodeType === 3) return el.data;
             if (el.nodeType !== 1) return '';
@@ -278,9 +294,122 @@
                 excluded = true;
                 return '';
             }
-            return Array.from(el.childNodes, walkMath).join('');
+            const tag = String(el.tagName || '').toLowerCase();
+            if (tag === 'mspace') return ' ';
+            if (tag === 'annotation' || tag === 'annotation-xml') {
+                // Non-TeX annotations inside <semantics> should not duplicate presentation MathML,
+                // but still scan descendants for excluded private subtrees.
+                Array.from(el.childNodes, walkMath);
+                return '';
+            }
+            if (tag === 'semantics') {
+                const kids = Array.from(el.children);
+                let out = '';
+                for (const child of kids) {
+                    const childTag = String(child.tagName || '').toLowerCase();
+                    if (childTag === 'annotation' || childTag === 'annotation-xml') {
+                        walkMath(child);
+                        continue;
+                    }
+                    if (!out) out = walkMath(child);
+                    else walkMath(child);
+                }
+                return out;
+            }
+            if (MATHML_INLINE_TAGS.has(tag)) {
+                return Array.from(el.childNodes, walkMath).join('');
+            }
+            const kids = Array.from(el.children);
+            const parts = kids.map((child) => clean(walkMath(child)));
+            if (tag === 'msup') {
+                if (parts.length !== 2) {
+                    unsupported = true;
+                    return '';
+                }
+                return '(' + parts[0] + ')^(' + parts[1] + ')';
+            }
+            if (tag === 'msub') {
+                if (parts.length !== 2) {
+                    unsupported = true;
+                    return '';
+                }
+                return '(' + parts[0] + ')_(' + parts[1] + ')';
+            }
+            if (tag === 'msubsup') {
+                if (parts.length !== 3) {
+                    unsupported = true;
+                    return '';
+                }
+                return '(' + parts[0] + ')_(' + parts[1] + ')^(' + parts[2] + ')';
+            }
+            if (tag === 'mfrac') {
+                if (parts.length !== 2) {
+                    unsupported = true;
+                    return '';
+                }
+                return '(' + parts[0] + ')/(' + parts[1] + ')';
+            }
+            if (tag === 'msqrt') {
+                if (parts.length < 1) {
+                    unsupported = true;
+                    return '';
+                }
+                return 'sqrt(' + parts.join('') + ')';
+            }
+            if (tag === 'mroot') {
+                if (parts.length !== 2) {
+                    unsupported = true;
+                    return '';
+                }
+                return 'root(' + parts[1] + ', ' + parts[0] + ')';
+            }
+            if (tag === 'mover') {
+                if (parts.length !== 2) {
+                    unsupported = true;
+                    return '';
+                }
+                return 'over(' + parts[0] + ', ' + parts[1] + ')';
+            }
+            if (tag === 'munder') {
+                if (parts.length !== 2) {
+                    unsupported = true;
+                    return '';
+                }
+                return 'under(' + parts[0] + ', ' + parts[1] + ')';
+            }
+            if (tag === 'munderover') {
+                if (parts.length !== 3) {
+                    unsupported = true;
+                    return '';
+                }
+                return 'underover(' + parts[0] + ', ' + parts[1] + ', ' + parts[2] + ')';
+            }
+            if (tag === 'mfenced') {
+                const open = el.getAttribute('open') ?? '(';
+                const close = el.getAttribute('close') ?? ')';
+                const sep = (el.getAttribute('separators') ?? ',').charAt(0) || ',';
+                return open + parts.join(sep + ' ') + close;
+            }
+            if (tag === 'mtable') {
+                if (parts.length < 1) {
+                    unsupported = true;
+                    return '';
+                }
+                return '[' + parts.join('; ') + ']';
+            }
+            if (tag === 'mtr' || tag === 'mlabeledtr') {
+                if (parts.length < 1) {
+                    unsupported = true;
+                    return '';
+                }
+                return '[' + parts.join(', ') + ']';
+            }
+            // Unrecognized structural MathML element: still scan children for excluded nodes,
+            // and reject fallback serialization instead of blindly concatenating digits.
+            unsupported = true;
+            return '';
         }
-        return { text: clean(walkMath(root)), excluded };
+        return { text: clean(walkMath(root)), excluded, unsupported };
     }
     function isExcludedTextRoot(node, boundary) {
         if (!node || node.nodeType !== 1) return true;
@@ -405,16 +534,27 @@
                     const mathTarget = n.matches('math,mjx-assistive-mml')
                         ? n
                         : n.querySelector('mjx-assistive-mml, math');
-                    let fallback = '';
+                    let extracted = null;
                     if (mathTarget) {
-                        const extracted = readCleanMathSubtree(mathTarget, n);
+                        extracted = readCleanMathSubtree(mathTarget, n);
                         if (extracted.excluded) {
                             failParse('parse_bad_math');
                         }
-                        fallback = extracted.text;
                     }
-                    if (!fallback) {
-                        fallback = clean(n.getAttribute('aria-label') || '');
+                    const ariaLabel = clean(
+                        n.getAttribute('aria-label') ||
+                            mathTarget?.getAttribute('aria-label') ||
+                            mathTarget?.querySelector?.('math')?.getAttribute('aria-label') ||
+                            '',
+                    );
+                    let fallback = '';
+                    if (ariaLabel) {
+                        fallback = ariaLabel;
+                    } else if (extracted) {
+                        if (extracted.unsupported) {
+                            failParse('parse_bad_math');
+                        }
+                        fallback = extracted.text;
                     }
                     ensure(valid(fallback), 'parse_bad_math');
                     return ' ' + fallback + ' ';

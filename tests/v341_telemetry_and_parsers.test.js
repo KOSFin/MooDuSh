@@ -1398,3 +1398,95 @@ test('P1-R2 regression: ambiguous duplicate-row matching pairs with distinct ans
         }
     }
 });
+
+test('P1-R3 regression: accessible math preserves descriptive aria-label and structured MathML so distinct expressions never collide while keeping exclusion checks first', async () => {
+    const makeReviewShortAnswer = (id, qtextHtml, answerValue) => `
+        <div id="question-71-${id}" class="que shortanswer deferredfeedback correct">
+            <div class="info"><h3>Вопрос ${id}</h3><div class="state">Верно</div><div class="grade">Баллов: 1,00 из 1,00</div></div>
+            <div class="content"><div class="formulation">
+                <div class="qtext">${qtextHtml}</div>
+                <div class="ablock"><span class="answer"><input type="text" name="q71:${id}_answer" value="${answerValue}" readonly></span></div>
+            </div></div>
+        </div>`;
+
+    const doc = moodleDoc([
+        // 1 & 2. With descriptive aria-label on mjx-container
+        makeReviewShortAnswer(
+            1,
+            'Evaluate <mjx-container aria-label="2 cubed"><mjx-assistive-mml><math><msup><mn>2</mn><mn>3</mn></msup></math></mjx-assistive-mml></mjx-container>',
+            '8',
+        ),
+        makeReviewShortAnswer(
+            2,
+            'Evaluate <mjx-container aria-label="2 divided by 3"><mjx-assistive-mml><math><mfrac><mn>2</mn><mn>3</mn></mfrac></math></mjx-assistive-mml></mjx-container>',
+            '2/3',
+        ),
+        // 3 & 4. Same two MathML expressions WITHOUT aria-label
+        makeReviewShortAnswer(
+            3,
+            'Evaluate <mjx-container><mjx-assistive-mml><math><msup><mn>2</mn><mn>3</mn></msup></math></mjx-assistive-mml></mjx-container>',
+            '8',
+        ),
+        makeReviewShortAnswer(
+            4,
+            'Evaluate <mjx-container><mjx-assistive-mml><math><mfrac><mn>2</mn><mn>3</mn></mfrac></math></mjx-assistive-mml></mjx-container>',
+            '2/3',
+        ),
+        // 5. Excluded data-userid inside mjx-container with safe aria-label must STILL fail closed
+        makeReviewShortAnswer(
+            5,
+            'Evaluate <mjx-container aria-label="safe"><mjx-assistive-mml><math><mtext data-userid="12">Private Person</mtext></math></mjx-assistive-mml></mjx-container>',
+            '8',
+        ),
+        // 6. Unrecognized structural MathML without aria-label or TeX must fail closed with parse_bad_math
+        makeReviewShortAnswer(
+            6,
+            'Evaluate <mjx-container><mjx-assistive-mml><math><mmultiscripts><mi>X</mi><mn>1</mn><mn>2</mn></mmultiscripts></math></mjx-assistive-mml></mjx-container>',
+            '8',
+        ),
+    ].join('\n'), 'review');
+
+    const boxes = Array.from(doc.querySelectorAll('.que'));
+    const parsed = [];
+    for (const box of boxes) {
+        parsed.push(await moodleParser.parseQuestion(box));
+    }
+
+    // 1 & 2. With aria-label: distinct segments & distinct questionKey in both queryItem and attemptItem
+    assert.ok(!parsed[0].unknown && !parsed[1].unknown);
+    const q1 = moodleParser.queryItem(parsed[0]);
+    const q2 = moodleParser.queryItem(parsed[1]);
+    const a1 = await moodleParser.attemptItem(parsed[0], 'review', 'att-71');
+    const a2 = await moodleParser.attemptItem(parsed[1], 'review', 'att-71');
+    assert.deepEqual(q1.segments, ['Evaluate 2 cubed']);
+    assert.deepEqual(q2.segments, ['Evaluate 2 divided by 3']);
+    assert.deepEqual(a1.question.segments, ['Evaluate 2 cubed']);
+    assert.deepEqual(a2.question.segments, ['Evaluate 2 divided by 3']);
+    assert.notEqual(q1.questionKey, q2.questionKey, 'aria-label math expressions must produce distinct query questionKey');
+    assert.notEqual(a1.question.questionKey, a2.question.questionKey, 'aria-label math expressions must produce distinct review questionKey');
+
+    // 3 & 4. Without aria-label: structured MathML produces distinct segments & keys, neither "Evaluate 23"
+    assert.ok(!parsed[2].unknown && !parsed[3].unknown);
+    const q3 = moodleParser.queryItem(parsed[2]);
+    const q4 = moodleParser.queryItem(parsed[3]);
+    const a3 = await moodleParser.attemptItem(parsed[2], 'review', 'att-71');
+    const a4 = await moodleParser.attemptItem(parsed[3], 'review', 'att-71');
+    assert.deepEqual(q3.segments, ['Evaluate (2)^(3)']);
+    assert.deepEqual(q4.segments, ['Evaluate (2)/(3)']);
+    assert.deepEqual(a3.question.segments, ['Evaluate (2)^(3)']);
+    assert.deepEqual(a4.question.segments, ['Evaluate (2)/(3)']);
+    assert.notEqual(q3.segments[0], 'Evaluate 23');
+    assert.notEqual(q4.segments[0], 'Evaluate 23');
+    assert.notEqual(q3.questionKey, q4.questionKey, 'structured MathML expressions must produce distinct query questionKey');
+    assert.notEqual(a3.question.questionKey, a4.question.questionKey, 'structured MathML expressions must produce distinct review questionKey');
+
+    // 5. Excluded data-userid inside safe aria-label container must still reject with parse_bad_math
+    assert.ok(parsed[4].unknown, 'excluded node inside safe aria-label math container must fail closed');
+    assert.equal(parsed[4].unknown.reason, 'parse_bad_math');
+    assert.equal(parsed[4].question, undefined);
+
+    // 6. Unrecognized structural MathML without aria-label/TeX must reject with parse_bad_math
+    assert.ok(parsed[5].unknown, 'unrecognized structural MathML without aria-label/TeX must fail closed');
+    assert.equal(parsed[5].unknown.reason, 'parse_bad_math');
+    assert.equal(parsed[5].question, undefined);
+});
