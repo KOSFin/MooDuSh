@@ -3,7 +3,7 @@
     const RECOVERY_FLAG_KEY = '__moodush_context_recovery_ts';
     const AUTH_BLOCK_MS = 120000;
     const ERROR_BLOCK_MS = 15000;
-    const MOODLE_PARSER_VERSION = 'moodle-parser-v2.0.0';
+    const MOODLE_PARSER_VERSION = 'moodle-parser-v2.1.0';
     const EXTENSION_URL_SCHEME_RE = /^(?:chrome-extension|moz-extension|safari-web-extension|ms-browser-extension):\/\//i;
     const EXTERNAL_HTTP_URL_RE = /^https?:\/\//i;
     const FRAME_URL_SCAN_RE = /(?:blob:)?(?:https?|chrome-extension|moz-extension|safari-web-extension|ms-browser-extension|file|resource):\/\/[^\s)'",]+/gi;
@@ -289,8 +289,7 @@
 
     function getParserVersionForPlatform(platform, buildConfig) {
         if (platform === 'moodle') {
-            const moodleVersion = global.MoodushMoodleV2Parser?.PARSER_VERSION
-                || global.MoodushMoodleV2Parser?.VERSION
+            const moodleVersion = global.MoodushMoodleV2Parser?.TELEMETRY_PARSER_VERSION
                 || buildConfig?.moodleParserVersion
                 || MOODLE_PARSER_VERSION;
             return String(moodleVersion);

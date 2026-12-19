@@ -766,7 +766,7 @@ test('question media removes only usage and slot while keeping origin, context, 
         );
         assert.equal(
             (await parse('https://b.edu' + path + '50001/1/77/grid.png')).unknown.reason,
-            'parse_failed',
+            'parse_bad_image',
         );
     }
 });

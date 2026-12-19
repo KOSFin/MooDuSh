@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const { JSDOM } = require('jsdom');
 
 const REPO = path.resolve(__dirname, '..');
@@ -229,7 +230,7 @@ test('Telemetry: filters strictly page-only Chromium & Firefox/Gecko KPFU stacks
         assert.equal(httpCalls[0].url, 'https://paramext.example.test/api/v2/logs/client');
         assert.equal(httpCalls[0].headers['X-API-Token'], 'tok-paramext');
         assert.equal(httpCalls[0].packet.client.platform, 'moodle');
-        assert.equal(httpCalls[0].packet.client.parserVersion, 'moodle-parser-v2.0.0');
+        assert.equal(httpCalls[0].packet.client.parserVersion, 'moodle-parser-v2.1.0');
         assert.equal(httpCalls[0].packet.system.scope, 'moodle-content');
 
         // 5. Mixed extension + page stack -> PRESERVED
@@ -710,11 +711,12 @@ test('Moodle V2: calculated, calculatedsimple, calculatedmulti parse, key, route
     assert.equal(doc.getElementById('q777:4_choice2').checked, true);
     assert.equal(r4.undo(), true);
 
-    // Batch metadata uses shared Moodle parser version constant
+    // Batch metadata uses numeric Moodle parserVersion matching backend _diagnostic_version regex
     const scope = moodleParser.extractScope(doc.URL, doc);
     const batch = moodleParser.batch(scope, [moodleParser.queryItem(qs[0], 'stick')]);
     assert.equal(batch.client.parserVersion, moodleParser.PARSER_VERSION);
-    assert.equal(batch.client.parserVersion, 'moodle-parser-v2.0.0');
+    assert.equal(batch.client.parserVersion, '2.1.0');
+    assert.match(batch.client.parserVersion, /^v?[0-9]{1,6}(?:\.[0-9]{1,6}){0,3}$/);
 
     // Review evidence extraction (.rightanswer + grade)
     const revDoc = moodleDoc(`
@@ -823,4 +825,255 @@ test('Moodle V2: hardened Moodle 4.x/5.x & theme_space multichoice, match, gapse
 
     const resMatch = await moodleParser.applyMoodleAnswer(qs[2], { p1: '80', p2: '443' });
     assert.equal(resMatch.status, 'full');
+});
+
+test('Moodle V2 live parse_failed fixes: ancestor data-userid (KPFU/VolgMed), ddwtos aria-hidden, Cloze placeholders/tables (exam1.urfu.ru), tokenpluginfile.php', async () => {
+    const dom = new JSDOM(
+        `<!doctype html><body class="course-12 cmid-34" data-userid="987654"><div id="page" data-userid="987654">
+        <form id="responseform" action="attempt.php"><input type="hidden" name="cmid" value="34">
+            <!-- 1. KPFU / VolgMed shortanswer under <body data-userid> (inner [data-userid] still stripped!) -->
+            <div id="question-900-1" class="que shortanswer deferredfeedback notyetanswered">
+                <div class="content"><div class="formulation">
+                    <div class="qtext">Название столицы Франции <span data-userid="987654">Иван Иванов</span></div>
+                    <span class="answer"><input type="text" name="q900:1_answer" value=""></span>
+                </div></div>
+            </div>
+            <!-- 2. KPFU truefalse with "Правильно." / "Неправильно." -->
+            <div id="question-900-2" class="que truefalse deferredfeedback notyetanswered">
+                <div class="content"><div class="formulation">
+                    <div class="qtext">Земля вращается вокруг Солнца</div>
+                    <div class="answer">
+                        <div class="r0"><input type="radio" name="q900:2_answer" value="1" id="q900:2_t"><label for="q900:2_t">Правильно.</label></div>
+                        <div class="r1"><input type="radio" name="q900:2_answer" value="0" id="q900:2_f"><label for="q900:2_f">Неправильно.</label></div>
+                    </div>
+                </div></div>
+            </div>
+            <!-- 3. VolgMed / UrFU ddwtos with aria-hidden="true" on .draghome -->
+            <div id="question-900-3" class="que ddwtos deferredfeedback notyetanswered">
+                <div class="content"><div class="formulation">
+                    <div class="qtext">Кость <span class="drop"></span> соединяется с <span class="drop"></span></div>
+                    <input type="hidden" class="placeinput place1 group1" name="q900:3_p1" value="0">
+                    <input type="hidden" class="placeinput place2 group1" name="q900:3_p2" value="0">
+                    <div class="answercontainer">
+                        <span class="draghome choice1 group1" aria-hidden="true">Череп</span>
+                        <span class="draghome choice2 group1" aria-hidden="true">Позвоночник</span>
+                        <span class="draghome choice1 group1 dragplaceholder" aria-hidden="true"></span>
+                    </div>
+                </div></div>
+            </div>
+            <!-- 4. exam1.urfu.ru Cloze multianswer: <option value="0">&nbsp;</option>, "...", table radios without for/id, clear-choice -1, typeless input -->
+            <div id="question-900-4" class="que multianswer deferredfeedback notyetanswered">
+                <div class="content"><div class="formulation">
+                    Выберите:
+                    <select name="q900:4_sub1_answer"><option value="0">&nbsp;</option><option value="1">Один</option><option value="2">Два</option></select>
+                    и
+                    <select name="q900:4_sub2_answer"><option value="0">...</option><option value="1">Три</option><option value="2">Четыре</option></select>
+                    таблица:
+                    <span class="subquestion"><table class="answer">
+                        <tr><td class="c0"><input type="radio" name="q900:4_sub3_answer" value="0"></td><td class="c1">Вариант X</td></tr>
+                        <tr><td class="c0"><input type="radio" name="q900:4_sub3_answer" value="1"></td><td class="c1">Вариант Y</td></tr>
+                        <tr class="qtype_multichoice_clearchoice"><td class="c0"><input type="radio" name="q900:4_sub3_answer" value="-1"></td><td class="c1">Clear</td></tr>
+                    </table></span>
+                    ввод: <input name="q900:4_sub4_answer" value="">
+                </div></div>
+            </div>
+            <!-- 5. exam1.urfu.ru multichoice with tokenpluginfile.php image options (token MUST be stripped!) -->
+            <div id="question-900-5" class="que multichoice deferredfeedback notyetanswered">
+                <div class="content"><div class="formulation">
+                    <div class="qtext">Выберите график функции</div>
+                    <div class="answer">
+                        <div class="r0"><input type="radio" name="q900:5_answer" value="0" id="q900:5_0"><label for="q900:5_0"><img src="/tokenpluginfile.php/SECRET_USER_TOK_999/33/question/answer/50001/1/91/opt_a.png"></label></div>
+                        <div class="r1"><input type="radio" name="q900:5_answer" value="1" id="q900:5_1"><label for="q900:5_1"><img src="http://edu.kpfu.ru/tokenpluginfile.php/SECRET_USER_TOK_999/33/question/answer/50001/1/92/opt_b.png"></label></div>
+                    </div>
+                </div></div>
+            </div>
+        </form></div></body>`,
+        { url: 'https://edu.kpfu.ru/mod/quiz/attempt.php?attempt=900&cmid=34' },
+    );
+    const qs = await moodleParser.parseQuestions(dom.window.document);
+    assert.equal(qs.length, 5);
+    assert.ok(qs.every((q) => !q.unknown), 'all 5 live regression scenarios must parse cleanly');
+
+    assert.equal(qs[0].question.segments[0], 'Название столицы Франции', 'inner [data-userid] PII must still be stripped');
+    assert.deepEqual(qs[1].question.options, ['false', 'true']);
+    assert.deepEqual(qs[2].question.options, ['Позвоночник', 'Череп']);
+    assert.equal(qs[3].question.qtype, 'multianswer');
+    assert.deepEqual(qs[3].question.slots, ['p1', 'p2', 'p3', 'p4']);
+    assert.ok(qs[3].question.options.includes('Вариант X') && qs[3].question.options.includes('Один'));
+    assert.deepEqual(qs[4].question.options, [
+        '[img:/pluginfile.php/33/question/answer/91/opt_a.png]',
+        '[img:/pluginfile.php/33/question/answer/92/opt_b.png]',
+    ]);
+    assert.ok(!JSON.stringify(qs[4].question).includes('SECRET_USER_TOK_999'), 'tokenpluginfile.php user token must never leak');
+});
+
+test('Moodle V2 emits specific non-PII parse_* reason codes instead of generic parse_failed', async () => {
+    const cases = [
+        [
+            'parse_no_stem',
+            '<div id="question-1-1" class="que shortanswer"><div class="formulation"><div class="qtext">   </div><input type="text" name="q1:1_a"></div></div>',
+        ],
+        [
+            'parse_pii_stem',
+            '<div id="question-1-2" class="que shortanswer"><div class="formulation"><div class="qtext">Contact student@example.edu</div><input type="text" name="q1:2_a"></div></div>',
+        ],
+        [
+            'parse_no_controls',
+            '<div id="question-1-3" class="que shortanswer"><div class="formulation"><div class="qtext">Question text</div></div></div>',
+        ],
+        [
+            'parse_no_options',
+            '<div id="question-1-4" class="que multichoice"><div class="formulation"><div class="qtext">Pick one</div><div class="answer"><div class="r0"><input type="radio" name="q1:4_a" value="0"></div></div></div></div>',
+        ],
+        [
+            'parse_dup_options',
+            '<div id="question-1-5" class="que multichoice"><div class="formulation"><div class="qtext">Pick one</div><div class="answer"><div class="r0"><input type="radio" id="d0" name="q1:5_a" value="0"><label for="d0">Same</label></div><div class="r1"><input type="radio" id="d1" name="q1:5_a" value="1"><label for="d1">Same</label></div></div></div></div>',
+        ],
+        [
+            'parse_pii_option',
+            '<div id="question-1-6" class="que multichoice"><div class="formulation"><div class="qtext">Pick one</div><div class="answer"><div class="r0"><input type="radio" id="p0" name="q1:6_a" value="0"><label for="p0">admin@corp.example</label></div><div class="r1"><input type="radio" id="p1" name="q1:6_a" value="1"><label for="p1">Safe</label></div></div></div></div>',
+        ],
+        [
+            'parse_bad_image',
+            '<div id="question-1-7" class="que shortanswer"><div class="formulation"><div class="qtext"><img src="https://evil.example/a.png"></div><input type="text" name="q1:7_a"></div></div>',
+        ],
+        [
+            'parse_too_many_slots',
+            `<div id="question-1-8" class="que multianswer"><div class="formulation">Slots: ${Array.from({ length: 129 }, (_, i) => `<input type="text" name="q1:8_s${i}">`).join(' ')}</div></div>`,
+        ],
+        [
+            'parse_too_many_options',
+            `<div id="question-1-9" class="que multichoice"><div class="formulation"><div class="qtext">Many</div><div class="answer">${Array.from({ length: 129 }, (_, i) => `<div class="r0"><input type="radio" id="m${i}" name="q1:9_a" value="${i}"><label for="m${i}">Opt ${i}</label></div>`).join('')}</div></div></div>`,
+        ],
+    ];
+    for (const [expectedReason, html] of cases) {
+        const doc = moodleDoc(html, 'attempt');
+        const res = await moodleParser.parseQuestion(doc.querySelector('.que'));
+        assert.ok(res?.unknown, `${expectedReason}: must return unknown object`);
+        assert.equal(res.unknown.reason, expectedReason);
+        assert.match(res.unknown.reason, /^[a-z][a-z0-9_-]{0,63}$/);
+    }
+});
+
+test('Node -> Python contract parity: calculated, calculatedsimple, calculatedmulti & unknown_tasks pass lms_v3_service.prepare and _unknown_item (87f2032)', async (t) => {
+    const pyBin = fs.existsSync('/tmp/moodush-review312/bin/python')
+        ? '/tmp/moodush-review312/bin/python'
+        : 'python3';
+    const probe = spawnSync(pyBin, ['-c', 'import pydantic, fastapi'], { encoding: 'utf8' });
+    if (probe.status !== 0) {
+        t.skip('Python pydantic/fastapi venv unavailable');
+        return;
+    }
+
+    const revDoc = moodleDoc(`
+        <div id="question-777-1" class="que calculated deferredfeedback correct">
+            <div class="info"><h3>Вопрос 1</h3><div class="grade">Баллов: 1,00 из 1,00</div></div>
+            <div class="content"><div class="formulation">
+                <div class="qtext">Вычислите 3 * 4</div>
+                <div class="ablock"><span class="answer"><input type="text" name="q777:1_answer" value="12" readonly></span></div>
+            </div><div class="outcome"><div class="rightanswer">Правильный ответ: 12</div></div></div>
+        </div>
+        <div id="question-777-2" class="que calculatedsimple deferredfeedback correct">
+            <div class="info"><h3>Вопрос 2</h3><div class="grade">Баллов: 1,00 из 1,00</div></div>
+            <div class="content"><div class="formulation">
+                <div class="qtext">Скорость 100 / 5</div>
+                <div class="ablock"><span class="answer"><input type="number" name="q777:2_answer" value="20" readonly></span></div>
+            </div><div class="outcome"><div class="rightanswer">Правильный ответ: 20</div></div></div>
+        </div>
+        <div id="question-777-3" class="que calculatedmulti deferredfeedback correct">
+            <div class="info"><h3>Вопрос 3</h3><div class="grade">Баллов: 1,00 из 1,00</div></div>
+            <div class="content"><div class="formulation">
+                <div class="qtext">Результат 2 + 2</div>
+                <div class="ablock"><div class="answer">
+                    <div class="r0"><input type="radio" name="q777:3_answer" value="0" id="r3_0"><label for="r3_0">3</label></div>
+                    <div class="r1"><input type="radio" name="q777:3_answer" value="1" id="r3_1" checked><label for="r3_1">4</label></div>
+                </div></div>
+            </div><div class="outcome"><div class="rightanswer">Правильный ответ: 4</div></div></div>
+        </div>
+        <div id="question-777-4" class="que calculatedmulti deferredfeedback correct">
+            <div class="info"><h3>Вопрос 4</h3><div class="grade">Баллов: 1,00 из 1,00</div></div>
+            <div class="content"><div class="formulation">
+                <div class="qtext">Чётные числа</div>
+                <div class="ablock"><div class="answer">
+                    <div class="r0"><input type="checkbox" name="q777:4_choice0" value="1" id="c4_0" checked><label for="c4_0">2</label></div>
+                    <div class="r1"><input type="checkbox" name="q777:4_choice1" value="1" id="c4_1"><label for="c4_1">3</label></div>
+                    <div class="r0"><input type="checkbox" name="q777:4_choice2" value="1" id="c4_2" checked><label for="c4_2">4</label></div>
+                </div></div>
+            </div><div class="outcome"><div class="rightanswer">Правильные ответы: 2, 4</div></div></div>
+        </div>
+        <div id="question-777-5" class="que shortanswer deferredfeedback notyetanswered">
+            <div class="content"><div class="formulation"><div class="qtext">   </div><input type="text" name="q777:5_answer"></div></div>
+        </div>`, 'review');
+
+    const scope = moodleParser.extractScope(revDoc.URL, revDoc);
+    const parsed = await moodleParser.parseQuestions(revDoc);
+    const good = parsed.filter((q) => !q.unknown);
+    const bad = parsed.filter((q) => q.unknown);
+    assert.equal(good.length, 4);
+    assert.equal(bad.length, 1);
+
+    const attemptItems = [];
+    for (const q of good) {
+        const item = await moodleParser.attemptItem(q, 'review', 'a'.repeat(64));
+        assert.ok(item, `attemptItem missing for ${q.question.qtype}`);
+        const { attemptFingerprint: _localOnly, ...wireItem } = item;
+        attemptItems.push(wireItem);
+    }
+    const queryItems = good.map((q) => moodleParser.queryItem(q, 'stick'));
+    const unknownItems = bad.map((q) => ({ ...q.unknown, eventId: moodleParser.uuid() }));
+
+    const payload = {
+        attemptsBatch: moodleParser.batch(scope, attemptItems),
+        queryBatch: moodleParser.batch(scope, queryItems),
+        unknownBatch: moodleParser.batch(scope, unknownItems),
+    };
+
+    const pyCode = `
+import json, sys
+from python.app import lms_v3_schemas as schemas, lms_v3_service as svc
+
+data = json.load(sys.stdin)
+ab = schemas.Batch[schemas.Attempt].model_validate(data['attemptsBatch'])
+qb = schemas.Batch[schemas.QueryItem].model_validate(data['queryBatch'])
+ub = schemas.Batch[schemas.UnknownTask].model_validate(data['unknownBatch'])
+
+prepared = []
+for item in ab.items:
+    _, fp, key = svc.identity(item.question, ab.client.profileVersion)
+    assert fp == item.question.fingerprint and key == item.question.questionKey
+    assert svc.invalid_question(item.question, fp, key) == ''
+    obs = svc.prepare(item, ab.scope.params(), ab.client.profileVersion, 'actor_test')
+    assert isinstance(obs, svc.Observation)
+    assert obs.verdict == 'correct'
+    assert len(obs.votes) >= 1
+    prepared.append({'qtype': item.question.qtype, 'key': item.question.questionKey, 'variant': item.question.variant, 'slots': item.question.slots})
+
+for q in qb.items:
+    _, fp, key = svc.identity(q, qb.client.profileVersion)
+    assert svc.invalid_question(q, fp, key) == '', f'invalid query {q.qtype}'
+
+u = ub.items[0]
+sample = {**u.fieldSchema.model_dump(), 'extensionVersion': ub.client.extensionVersion, 'parserVersion': ub.client.parserVersion}
+rendered = svc._unknown_item({
+    'id': 1, 'platform': 'moodle', 'site_host': ub.scope.siteHost,
+    'qtype': u.qtype, 'reason': u.reason, 'status': 'new',
+    'occurrences': 1, 'first_seen_at': None, 'last_seen_at': None,
+    'sample': sample,
+})
+print(json.dumps({'prepared': prepared, 'unknown': rendered}))
+`;
+    const run = spawnSync(pyBin, ['-c', pyCode], {
+        cwd: REPO,
+        input: JSON.stringify(payload),
+        encoding: 'utf8',
+        env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+    });
+    assert.equal(run.status, 0, `Python contract check failed:\n${run.stderr}`);
+    const result = JSON.parse(run.stdout);
+    assert.equal(result.prepared.length, 4);
+    assert.deepEqual(result.prepared.map((p) => p.qtype), ['calculated', 'calculatedsimple', 'calculatedmulti', 'calculatedmulti']);
+    assert.ok(result.prepared.every((p) => /^[a-f0-9]{64}$/.test(p.variant) && p.slots.length === 0));
+    assert.equal(result.unknown.reason, 'parse_no_stem');
+    assert.equal(result.unknown.parser_version, '2.1.0');
+    assert.equal(result.unknown.extension_version, '3.4.0');
 });

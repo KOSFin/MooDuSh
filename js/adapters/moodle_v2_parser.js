@@ -1,7 +1,8 @@
 (function (root) {
     'use strict';
     const PROFILE = 'moodle-v2';
-    const PARSER_VERSION = 'moodle-parser-v2.0.0';
+    const PARSER_VERSION = '2.1.0';
+    const TELEMETRY_PARSER_VERSION = 'moodle-parser-v2.1.0';
     const all = (node, selector) => Array.from(node.querySelectorAll(selector));
     const normalize = (s) => s.replace(/\u00a0/g, ' ').normalize('NFC');
     const clean = (s) => normalize(s).replace(/\s+/gu, ' ').trim();
@@ -223,20 +224,36 @@
             return null;
         return { platform: 'moodle', siteHost, courseKey, testKey };
     }
+    const PII_SECRET_RE =
+        /[\0]|(?:sesskey|user_?id|password|cookie|token|signature)\s*[:=]|[\w.+-]+@[\w.-]+\.[a-z]+/iu;
     const valid = (s) =>
         typeof s === 'string' &&
         !!s.trim() &&
         s.length <= 4096 &&
-        !/[\0]|(?:sesskey|user_?id|password|cookie|token|signature)\s*[:=]|[\w.+-]+@[\w.-]+\.[a-z]+/iu.test(
-            s,
-        );
+        !PII_SECRET_RE.test(s);
     // Keep PII/secret/email/token/password filtering via valid(s) without rejecting legitimate
     // 3-word capitalized academic answers ("Лев Николаевич Толстой", "Central Processing Unit").
     const validInput = (s) => valid(s);
-    function ensure(ok) {
-        if (!ok) throw new Error('Unsupported or ambiguous Moodle controls');
+    class ParseError extends Error {
+        constructor(reason) {
+            super(reason);
+            this.reason = reason;
+        }
     }
-    function readText(node, clozeFields = null) {
+    function failParse(reason) {
+        throw new ParseError(reason);
+    }
+    function ensure(ok, reason = 'parse_failed') {
+        if (!ok) failParse(reason);
+    }
+    function textFailureReason(s, role = 'stem') {
+        const text = typeof s === 'string' ? s : '';
+        if (!text.trim()) return role === 'option' ? 'parse_no_options' : 'parse_no_stem';
+        if (text.length > 4096) return role === 'option' ? 'parse_option_too_long' : 'parse_stem_too_long';
+        if (PII_SECRET_RE.test(text)) return role === 'option' ? 'parse_pii_option' : 'parse_pii_stem';
+        return 'parse_failed';
+    }
+    function readText(node, clozeFields = null, role = 'stem') {
         // Inline Cloze can contain the entire choice group inside the stem.
         // Its labels already belong to the sorted option schema, not the prompt.
         const groupByNode = new Map(),
@@ -262,10 +279,11 @@
             if (n.nodeType === 3) return n.data;
             if (
                 n.nodeType !== 1 ||
-                n.matches(
-                    own +
-                        ',.info,.profile,.answernumber,.accesshide,.sr-only,.visually-hidden,.feedback,.feedbackspan,.icon,.specificfeedback,.userpicture,.fullname,.usertext,.userinitials,.username,[data-userid],a[href*="/user/"],.qtype_multichoice_clearchoice,.MathJax_Preview,.MJX_Assistive_MathML,style,textarea,button,[hidden],.sortablelist',
-                )
+                (n !== node &&
+                    n.matches(
+                        own +
+                            ',.info,.profile,.answernumber,.accesshide,.sr-only,.visually-hidden,.feedback,.feedbackspan,.icon,.specificfeedback,.userpicture,.fullname,.usertext,.userinitials,.username,[data-userid],a[href*="/user/"],.qtype_multichoice_clearchoice,.MathJax_Preview,.MJX_Assistive_MathML,style,textarea,button,[hidden],.sortablelist',
+                    ))
             )
                 return '';
             const group = groupByNode.get(n);
@@ -286,15 +304,26 @@
                     const bytes = new TextEncoder().encode(rawSrc);
                     return ' [img:data-' + sha256(bytes).slice(0, 16) + '] ';
                 }
-                const path = new URL(rawSrc, n.ownerDocument.URL);
+                let path;
+                try {
+                    path = new URL(rawSrc, n.ownerDocument.URL);
+                } catch {
+                    failParse('parse_bad_image');
+                }
+                // Strip per-user token from Moodle 4.x tokenpluginfile.php/<token>/<ctx>/question/...
+                const sanitizedPath = path.pathname.replace(
+                    /^((?:.*)\/)tokenpluginfile\.php\/[^/]+\/(\d+\/question\/.+)$/,
+                    '$1pluginfile.php/$2',
+                );
                 ensure(
-                    path.origin === n.ownerDocument.location.origin &&
+                    path.host === n.ownerDocument.location.host &&
                         /^https?:$/.test(path.protocol) &&
-                        !/token|signature|sesskey|\/user\//i.test(path.pathname),
+                        !/token|signature|sesskey|\/user\//i.test(sanitizedPath),
+                    'parse_bad_image',
                 );
                 // Question usages and slot numbers vary per attempt. Keep the installation,
                 // context, file area, stable item id and full relative path.
-                const resource = path.pathname.replace(
+                const resource = sanitizedPath.replace(
                     /(\/pluginfile\.php\/\d+\/question\/[a-zA-Z0-9_-]+\/)\d+\/\d+\/(?=\d+\/.+)/,
                     '$1',
                 );
@@ -316,43 +345,36 @@
                             n.querySelector('mjx-assistive-mml, math')?.textContent ||
                             '',
                     );
-                    ensure(valid(fallback));
+                    ensure(valid(fallback), 'parse_bad_math');
                     return ' ' + fallback + ' ';
                 }
                 atoms.push(normalize(tex.textContent.trim()));
                 return ' \u0001' + (atoms.length - 1) + '\u0002 ';
             }
-            if (n.matches('script,input,[aria-hidden=true]')) return '';
+            if (n.matches('script,input') || (n !== node && n.matches('[aria-hidden=true]'))) return '';
             const text = Array.from(n.childNodes, walk).join('');
             if (n.matches('sup,sub')) return (n.matches('sup') ? '^' : '_') + '{' + text + '}';
             return n.matches('p,br,div,li,tr') ? ' ' + text + ' ' : text;
         }
         const result = clean(walk(node)).replace(/\u0001(\d+)\u0002/g, (_, i) => '\\(' + atoms[i] + '\\)');
-        ensure(valid(result));
+        if (!valid(result)) failParse(textFailureReason(result, role));
         return result;
     }
-    function hasCrossOriginImage(node) {
-        if (!node) return false;
-        const origin = node.ownerDocument?.location?.origin;
-        for (const img of all(node, 'img[src]')) {
-            const rawSrc = String(img.getAttribute('src') || '').trim();
-            if (!rawSrc || /^data:image\//i.test(rawSrc)) continue;
-            try {
-                const path = new URL(rawSrc, node.ownerDocument.URL);
-                if (path.origin !== origin || !/^https?:$/.test(path.protocol)) return true;
-            } catch {
-                return true;
-            }
-        }
-        return false;
+    function isHardMediaOrPiiError(err) {
+        return (
+            err instanceof ParseError &&
+            ['parse_bad_image', 'parse_bad_math', 'parse_pii_stem', 'parse_pii_option', 'parse_stem_too_long', 'parse_option_too_long'].includes(
+                err.reason,
+            )
+        );
     }
     function tryReadLabelText(node) {
         if (!node) return '';
         try {
-            const text = readText(node).replace(/^□\s*/, '').replace(/\s*□$/, '').trim();
+            const text = readText(node, null, 'option').replace(/^□\s*/, '').replace(/\s*□$/, '').trim();
             return valid(text) ? text : '';
         } catch (err) {
-            if (hasCrossOriginImage(node)) throw err;
+            if (isHardMediaOrPiiError(err)) throw err;
             return '';
         }
     }
@@ -385,6 +407,18 @@
             }
         }
         addCandidate(el.parentElement?.querySelector('[data-region="answer-label"],.flex-fill'));
+        // Cloze vertical/horizontal radio tables put <input> in <td class="c0"> and label in sibling <td class="c1">
+        const td = el.closest('td');
+        if (
+            td &&
+            box.contains(td) &&
+            all(td, 'input[type=radio],input[type=checkbox]').filter((n) => n.value !== '-1').length === 1
+        ) {
+            const nextTd = td.nextElementSibling;
+            if (nextTd && box.contains(nextTd) && !nextTd.querySelector('input:not([type=hidden]),select')) {
+                addCandidate(nextTd);
+            }
+        }
         const row = el.closest('.r0,.r1,.form-check,.custom-control,.answer > div,.answer > p,.answer > li');
         if (
             row &&
@@ -400,45 +434,49 @@
             const text = tryReadLabelText(cand);
             if (text) return text;
         }
-        ensure(false);
+        failParse('parse_no_options');
     }
     function boolean(s) {
-        if (/^(true|верно|истина|да)$/iu.test(s)) return 'true';
-        if (/^(false|неверно|ложь|нет)$/iu.test(s)) return 'false';
+        const trimmed = clean(String(s || '')).replace(/[.!?:;]+$/, '').trim();
+        if (/^(true|верно|правильно|истина|истинно|да)$/iu.test(trimmed)) return 'true';
+        if (/^(false|неверно|неправильно|ложь|ложно|нет)$/iu.test(trimmed)) return 'false';
         return null;
     }
     function field(elements, box, type) {
         const el = elements[0];
-        ensure(el);
+        ensure(el, 'parse_no_controls');
         const kind = el.type;
         const entries = [];
         if (el.tagName === 'SELECT') {
-            ensure(!el.multiple);
+            ensure(!el.multiple, 'parse_bad_control');
             for (const o of el.options) {
+                const rawText = clean(o.textContent || '');
                 if (
                     !o.value ||
                     o.disabled ||
                     ((o.value === '0' || o.value === '-1') &&
-                        (['match', 'randomsamatch', 'gapselect'].includes(type) ||
-                            !clean(o.textContent) ||
-                            /choose|выбер|выбор|^\s*…/i.test(o.textContent)))
+                        (['match', 'randomsamatch', 'gapselect', 'multianswer'].includes(type) ||
+                            !rawText ||
+                            /^(?:choose|выбер|выбор|…+|\.{2,}|[-—–]{2,})/i.test(rawText)))
                 )
                     continue;
-                entries.push([readText(o), o]);
+                entries.push([readText(o, null, 'option'), o]);
             }
         } else if (['radio', 'checkbox'].includes(kind)) {
             for (const input of elements) {
-                ensure(input.type === kind);
+                ensure(input.type === kind, 'parse_bad_control');
                 const label = labelOf(input, box);
-                entries.push([type === 'truefalse' ? boolean(label) : label, input]);
+                const normalized = type === 'truefalse' ? boolean(label) : label;
+                if (type === 'truefalse') ensure(normalized !== null, 'parse_bad_control');
+                entries.push([normalized, input]);
             }
-        } else ensure(['number', 'text'].includes(kind));
+        } else ensure(['number', 'text'].includes(kind), 'parse_bad_control');
         const options = new Map(entries);
-        ensure(
-            entries.length === options.size &&
-                entries.every(([s]) => valid(s)) &&
-                (entries.length || kind === 'number' || kind === 'text'),
-        );
+        ensure(entries.length || kind === 'number' || kind === 'text', 'parse_no_options');
+        ensure(entries.length === options.size, 'parse_dup_options');
+        for (const [s] of entries) {
+            if (!valid(s)) failParse(textFailureReason(s, 'option'));
+        }
         return { el, elements, kind, options };
     }
     function valueOf(f) {
@@ -461,15 +499,25 @@
             return valid(canonical(values)) ? canonical(values) : null;
         return values[0];
     }
+    function hasExcludedAncestorInsideBox(el, box, selector) {
+        let cur = el;
+        while (cur && cur !== box) {
+            if (cur.matches?.(selector)) return true;
+            cur = cur.parentElement;
+        }
+        return false;
+    }
     function controls(box, type) {
         const fields = [];
-        const visible = (selector) =>
+        const excludedInside =
+            own +
+            ',.info,.profile,[data-userid],.qtype_multichoice_clearchoice,.feedbackspan,[hidden],.d-none,[aria-hidden=true]';
+        const excludedDragInside =
+            own + ',.info,.profile,[data-userid],.qtype_multichoice_clearchoice,.feedbackspan,[hidden],.d-none';
+        const visible = (selector, excludeSel = excludedInside) =>
             all(box, selector).filter(
                 (el) =>
-                    !el.closest(
-                        own +
-                            ',.info,.profile,[data-userid],.qtype_multichoice_clearchoice,.feedbackspan,[hidden],.d-none,[aria-hidden=true]',
-                    ) &&
+                    !hasExcludedAncestorInsideBox(el, box, excludeSel) &&
                     !/password|sesskey|user_?id|fullname|firstname|lastname|email|cookie|token/i.test(
                         el.name || '',
                     ),
@@ -485,17 +533,19 @@
                     (type === 'truefalse'
                         ? f.kind === 'radio' && f.options.size === 2
                         : f.kind === 'checkbox'),
+                'parse_bad_control',
             );
             fields.push(f);
         } else if (type === 'shortanswer' || numericTypes.includes(type)) {
             const inputs = visible('input:is([type=text],[type=number],:not([type]))');
-            ensure(inputs.length === 1);
+            ensure(inputs.length === 1, inputs.length === 0 ? 'parse_no_controls' : 'parse_bad_control');
             fields.push(field(inputs, box, type));
             const units = visible('select,input[type=radio]');
             if (units.length) {
                 ensure(
                     numericTypes.includes(type) &&
                         (units.length === 1 || units.every((e) => e.type === 'radio')),
+                    'parse_bad_control',
                 );
                 fields.push(field(units, box, type));
             }
@@ -510,44 +560,46 @@
                     Array.from(tr.cells || []).find((td) => !td.contains(sel));
                 if (!cell) continue;
                 const f = field([sel], box, type);
-                f.context = readText(cell);
+                f.context = readText(cell, null, 'stem');
                 fields.push(f);
             }
             fields.sort((a, b) => compare(a.context, b.context));
-            ensure(new Set(fields.map((f) => f.context)).size === fields.length);
+            ensure(new Set(fields.map((f) => f.context)).size === fields.length, 'parse_dup_rows');
         } else if (type === 'ddwtos') {
-            const homes = visible('.draghome[class*="choice"]');
-            for (const el of visible('input.placeinput')) {
+            const homes = visible('.draghome[class*="choice"]:not(.dragplaceholder)', excludedDragInside);
+            for (const el of visible('input.placeinput', excludedDragInside)) {
                 const options = new Map();
                 const group = [...el.classList].find((c) => /^group\d+$/.test(c));
                 for (const home of homes) {
                     if (group && !home.classList.contains(group)) continue;
                     const id = home.className.match(/\bchoice(\d+)\b/)?.[1];
-                    ensure(id);
-                    const word = readText(home);
-                    ensure(valid(word) && (!options.has(id) || options.get(id) === word));
+                    ensure(id, 'parse_no_slot');
+                    const word = readText(home, null, 'option');
+                    ensure(!options.has(id) || options.get(id) === word, 'parse_dup_options');
                     options.set(id, word);
                 }
-                ensure(options.size && new Set(options.values()).size === options.size);
+                ensure(options.size, 'parse_no_options');
+                ensure(new Set(options.values()).size === options.size, 'parse_dup_options');
                 fields.push({ kind: 'drag', el, options, elements: [el] });
             }
         } else if (type === 'ordering') {
             const el = box.querySelector('.sortablelist');
-            ensure(el);
-            const entries = all(el, ':scope > li').map((li) => [readText(li), li]);
-            ensure(entries.length > 1 && new Map(entries).size === entries.length);
+            ensure(el, 'parse_no_controls');
+            const entries = all(el, ':scope > li').map((li) => [readText(li, null, 'option'), li]);
+            ensure(entries.length > 1, 'parse_no_options');
+            ensure(new Map(entries).size === entries.length, 'parse_dup_options');
             fields.push({ kind: 'order', el, elements: [el], options: new Map(entries) });
         } else {
             const inputs = visible(
                 type === 'gapselect'
                     ? 'select'
-                    : 'select,input:is([type=text],[type=number],[type=radio],[type=checkbox])',
-            );
+                    : 'select,input:is([type=text],[type=number],[type=radio],[type=checkbox],:not([type]))',
+            ).filter((el) => !(el.type === 'radio' && el.value === '-1'));
             const groups = new Map();
             for (const el of inputs) {
                 let key = el;
                 if (el.matches(checks)) {
-                    ensure(el.name);
+                    ensure(el.name, 'parse_bad_control');
                     key = el.type + ':' + el.name.replace(/(?:_choice\d+|\[\d*\])$/, '');
                 }
                 if (!groups.has(key)) groups.set(key, []);
@@ -555,8 +607,9 @@
             }
             for (const group of groups.values()) fields.push(field(group, box, type));
         }
-        ensure(fields.length > 0 && fields.length <= 128);
-        for (const f of fields) ensure(f.options.size <= 128);
+        ensure(fields.length > 0, 'parse_no_controls');
+        ensure(fields.length <= 128, 'parse_too_many_slots');
+        for (const f of fields) ensure(f.options.size <= 128, 'parse_too_many_options');
         return fields;
     }
     function unknown(node, qtype, ref, reason) {
@@ -590,30 +643,30 @@
     function readStemText(box, qtype, fields) {
         const qtext = box.querySelector('.qtext');
         if (qtype === 'gapselect' && qtext && !qtext.querySelector('select') && box.querySelector('.ablock select, .answer select')) {
-            return readText(box, null);
+            return readText(box, null, 'stem');
         }
         if (qtext) {
             try {
-                return readText(qtext, qtype === 'multianswer' ? fields : null);
+                return readText(qtext, qtype === 'multianswer' ? fields : null, 'stem');
             } catch (err) {
-                if (hasCrossOriginImage(qtext)) throw err;
+                if (isHardMediaOrPiiError(err)) throw err;
             }
         }
         if (slotTypes.includes(qtype)) {
-            return readText(box, qtype === 'multianswer' ? fields : null);
+            return readText(box, qtype === 'multianswer' ? fields : null, 'stem');
         }
         const clone = box.cloneNode(true);
         all(
             clone,
-            '.answer, .qtype_multichoice_clearchoice, .prompt, .im-controls, .validationerror, h4.accesshide',
+            '.answer, .qtype_multichoice_clearchoice, .prompt, .im-controls, .validationerror, h4.accesshide, input, select, textarea',
         ).forEach((el) => el.remove());
         try {
-            return readText(clone, null);
+            return readText(clone, null, 'stem');
         } catch (err) {
-            if (hasCrossOriginImage(clone)) throw err;
+            if (isHardMediaOrPiiError(err)) throw err;
             const promptEl = box.querySelector('.ablock .prompt, .prompt');
-            ensure(promptEl);
-            return readText(promptEl, null);
+            ensure(promptEl, 'parse_no_stem');
+            return readText(promptEl, null, 'stem');
         }
     }
     async function parseQuestion(node, index = 0) {
@@ -623,6 +676,7 @@
         if (!supported.includes(qtype)) return { unknown: await unknown(node, qtype, ref, 'unsupported') };
         try {
             const box = node.querySelector('.formulation');
+            ensure(box, 'parse_no_formulation');
             const fields = controls(box, qtype);
             const segments = [readStemText(box, qtype, fields)];
             const slots = [],
@@ -639,7 +693,8 @@
                 schema.push([f.kind, labels]);
             }
             const options = [...values].sort(compare);
-            ensure(segments.length <= 128 && options.length <= 128);
+            ensure(segments.length <= 128, 'parse_too_many_slots');
+            ensure(options.length <= 128, 'parse_too_many_options');
             const multi = choices.includes(qtype) && fields[0].kind === 'checkbox';
             const variant = await digest([segments, schema]);
             const fingerprint = await digest([
@@ -656,8 +711,12 @@
             q.selected = selectedOf(q);
             q.initial = snapshot(q);
             return q;
-        } catch {
-            return { unknown: await unknown(node, qtype, ref, 'parse_failed') };
+        } catch (err) {
+            const reason =
+                err instanceof ParseError && /^[a-z][a-z0-9_-]{0,63}$/.test(err.reason)
+                    ? err.reason
+                    : 'parse_failed';
+            return { unknown: await unknown(node, qtype, ref, reason) };
         }
     }
     async function parseQuestions(doc) {
@@ -1009,6 +1068,7 @@
     const api = {
         PROFILE,
         PARSER_VERSION,
+        TELEMETRY_PARSER_VERSION,
         VERSION: PARSER_VERSION,
         canonical,
         sha256,
