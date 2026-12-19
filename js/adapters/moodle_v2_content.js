@@ -97,9 +97,9 @@
             if (!stage) return;
             const ctx = parser.context(url);
             const sync = opts.providerMode === 'syncshare';
-            const collect = sync
-                ? stage === 'review' && opts.collectEnabled === true
-                : opts.collectEnabled !== false;
+            // SyncShare-only opt-in permits local drafts on attempts. The worker
+            // accepts only review observations in that mode.
+            const collect = sync ? opts.collectEnabled === true : opts.collectEnabled !== false;
             const shouldParse =
                 opts.connected && (collect || (!sync && gate.owner(stage, doc, opts) === 'moodush'));
             const initial = shouldParse ? await parser.parseQuestions(doc) : [];
@@ -406,15 +406,23 @@
                 ui.setQuestions(
                     [...questions.values()].map((q) => {
                         const hit = hits.get(q.ref);
-                        const manual = ['ddwtos', 'ordering'].includes(q.question.qtype);
+                        const manual = parser.manualOnly.includes(q.question.qtype);
+                        const format = (response) => {
+                            if (q.question.qtype === 'ddmatch')
+                                return q.fields.map((f) => f.context + ' → ' + response[f.slot]).join(' · ');
+                            if (q.question.qtype === 'wordselect') return response.join(', ');
+                            return show(response);
+                        };
                         return {
                             id: q.ref,
                             questionKey: q.question.questionKey,
+                            manualOnly: manual,
+                            canApplyEmpty: !manual,
                             prompt: q.question.segments.join(' · '),
                             answers: (hit?.answers || []).map((a) => ({
                                 ...a,
                                 id: a.answerKey,
-                                text: show(a.response),
+                                text: (manual ? 'Введите вручную · ' : '') + format(a.response),
                                 source: 'verified',
                                 count: a.verified,
                                 note: manual ? 'Введите вручную' : '',
@@ -460,12 +468,12 @@
                     }
                     questions.set(q.ref, q);
                     const id = q.ref + q.question.questionKey;
-                    if (stage === 'attempt' && queried.get(q.ref) !== id) {
+                    if (!sync && stage === 'attempt' && queried.get(q.ref) !== id) {
                         hits.delete(q.ref);
                         queries.push(parser.queryItem(q, uiOwner ? 'stick' : 'shadow'));
                         queried.delete(q.ref);
                     }
-                    if (collect) {
+                    if (collect && (!sync || stage === 'review')) {
                         const item = await parser.attemptItem(q, stage, ref);
                         if (item) attempts.push(item);
                     }
@@ -566,7 +574,7 @@
                 childList: true,
                 subtree: true,
                 attributes: true,
-                attributeFilter: ['class', 'checked', 'disabled', 'selected', 'value'],
+                attributeFilter: ['class', 'checked', 'aria-checked', 'disabled', 'selected', 'value'],
                 characterData: true,
             });
             if (stage === 'attempt')
