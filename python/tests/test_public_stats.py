@@ -51,7 +51,7 @@ def test_public_get_and_head(client, query, prefix, path):
         datetime.strptime(data.pop('updatedAt'), '%Y-%m-%dT%H:%M:%SZ')
         assert data == {
             'verifiedAnswers': 253661, 'questions': 47955, 'courses': 107, 'tests': 2338,
-            'coveragePercent': 92, 'platforms': ['openedu', 'moodle'],
+            'coveragePercent': 92, 'platforms': ['openedu', 'moodle', 'stepik'],
         }
 
 
@@ -183,6 +183,52 @@ def test_expiration_failure_backoff_and_recovery(client, query, monkeypatch, war
     assert 'stale' not in recovered.json()
 
 
+@pytest.mark.asyncio
+async def test_get_public_stats_sql_includes_stepik_and_excludes_users():
+    captured_sql = []
+
+    class FakeConn:
+        async def fetchrow(self, sql):
+            captured_sql.append(sql)
+            return dict(
+                verified_answers=13, questions=9, courses=6, tests=7,
+                coverage_rate_7d=Decimal('0.92'),
+            )
+
+    class FakeAcquire:
+        async def __aenter__(self):
+            return FakeConn()
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class FakePool:
+        def acquire(self, timeout=None):
+            return FakeAcquire()
+
+    db = Database()
+    db.pool = FakePool()
+    result = await db.get_public_stats()
+
+    assert set(result.keys()) == {
+        'verified_answers', 'questions', 'courses', 'tests', 'coverage_rate_7d',
+    }
+    assert len(captured_sql) == 1
+    sql = ' '.join(captured_sql[0].split())
+    assert sql.count("platform IN ('moodle', 'stepik')") == 2
+    assert 'COUNT(DISTINCT (platform, site_host, course_key))' in sql
+    assert 'COUNT(DISTINCT (platform, site_host, course_key, test_key))' in sql
+    assert 'COUNT(*) FROM lms_answers a JOIN lms_questions q ON q.id = a.qid WHERE q.platform IN (\'moodle\', \'stepik\') AND a.verified > 0' in sql
+    assert 'users' not in sql.lower()
+
+
+def test_stats_payload_lists_stepik_and_strips_private_fields(client):
+    data = client.get(ROOT + '/stats').json()
+    assert data['platforms'] == ['openedu', 'moodle', 'stepik']
+    for forbidden in ('users', 'wau', 'installations', 'active_users', 'site_host', 'token'):
+        assert forbidden not in data
+
+
 @pytest.mark.skipif(not os.getenv('LMS_TEST_DSN'), reason='requires LMS_TEST_DSN')
 @pytest.mark.asyncio
 async def test_postgres_aggregate_scope_and_seven_calendar_days():
@@ -204,7 +250,11 @@ async def test_postgres_aggregate_scope_and_seven_calendar_days():
                 INSERT INTO lms_questions(platform, site_host, course_key, test_key, question_key, qtype)
                 VALUES ('moodle','a.test','c','t','q','choice'), ('moodle','a.test','c','t','r','choice'),
                        ('moodle','a.test','c','u','s','choice'), ('moodle','a.test','d','t','q','choice'),
-                       ('moodle','b.test','c','t','q','choice'), ('generic','a.test','c','t','q','choice');
+                       ('moodle','b.test','c','t','q','choice'),
+                       ('stepik','a.test','c','t','q','choice'), ('stepik','a.test','c','t','r','choice'),
+                       ('stepik','stepik.org','course-1','lesson-2','q1','choice'),
+                       ('generic','a.test','c','t','q','choice'),
+                       ('canvas','canvas.test','c9','t9','q9','choice');
                 INSERT INTO lms_answers(qid,answer_key,response,verified)
                 SELECT id,'a','{}',3 FROM lms_questions;
                 INSERT INTO lms_answers(qid,answer_key,response,verified)
@@ -213,9 +263,11 @@ async def test_postgres_aggregate_scope_and_seven_calendar_days():
                 VALUES (CURRENT_DATE,90,80,5), (CURRENT_DATE-6,10,5,2),
                        (CURRENT_DATE-7,100,0,0), (CURRENT_DATE+1,100,0,0);
             """)
-            assert await db.get_public_stats() == dict(
-                verified_answers=10, questions=6, courses=4, tests=5, coverage_rate_7d=Decimal('0.92'),
+            stats = await db.get_public_stats()
+            assert stats == dict(
+                verified_answers=13, questions=9, courses=6, tests=7, coverage_rate_7d=Decimal('0.92'),
             )
+            assert not any(k in stats for k in ('users', 'wau', 'active_users', 'installations'))
             for hits, expected in [(200, 1), (-200, 0), (0, None)]:
                 await pool.execute('UPDATE openedu_v2_query_metrics_daily SET verified_hits=$1, queries_total=$2',
                                    hits, 100 if hits else 0)

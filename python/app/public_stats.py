@@ -123,7 +123,7 @@ def create_public_router() -> APIRouter:
             'courses': snapshot.courses,
             'tests': snapshot.tests,
             'coveragePercent': snapshot.coverage,
-            'platforms': ['openedu', 'moodle'],
+            'platforms': ['openedu', 'moodle', 'stepik'],
             'updatedAt': snapshot.updated_at,
             **({'stale': True} if stale else {}),
         }, headers=_headers(stale))
