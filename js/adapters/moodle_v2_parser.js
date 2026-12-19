@@ -1,6 +1,7 @@
 (function (root) {
     'use strict';
     const PROFILE = 'moodle-v2';
+    const PARSER_VERSION = 'moodle-parser-v2.0.0';
     const all = (node, selector) => Array.from(node.querySelectorAll(selector));
     const normalize = (s) => s.replace(/\u00a0/g, ' ').normalize('NFC');
     const clean = (s) => normalize(s).replace(/\s+/gu, ' ').trim();
@@ -83,11 +84,12 @@
             : sha256(bytes);
     }
     const skip = new Set(['description', 'essay', 'coderunner']);
-    const choices = ['multichoice', 'multichoiceset', 'oumultiresponse', 'truefalse'];
+    const choices = ['multichoice', 'multichoiceset', 'oumultiresponse', 'truefalse', 'calculatedmulti'];
+    const numericTypes = ['numerical', 'calculated', 'calculatedsimple'];
     const supported = [
         ...choices,
         'shortanswer',
-        'numerical',
+        ...numericTypes,
         'match',
         'randomsamatch',
         'gapselect',
@@ -275,7 +277,16 @@
             if (n !== node && n.matches('.draghome,.drag')) return '';
             if (n.matches('select,input:not([type=hidden]),.drop')) return ' □ ';
             if (n.matches('img')) {
-                const path = new URL(n.getAttribute('src'), n.ownerDocument.URL);
+                const rawSrc = String(n.getAttribute('src') || '').trim();
+                if (!rawSrc) {
+                    const alt = clean(n.getAttribute('alt') || '');
+                    return alt ? ' ' + alt + ' ' : '';
+                }
+                if (/^data:image\//i.test(rawSrc)) {
+                    const bytes = new TextEncoder().encode(rawSrc);
+                    return ' [img:data-' + sha256(bytes).slice(0, 16) + '] ';
+                }
+                const path = new URL(rawSrc, n.ownerDocument.URL);
                 ensure(
                     path.origin === n.ownerDocument.location.origin &&
                         /^https?:$/.test(path.protocol) &&
@@ -289,13 +300,24 @@
                 );
                 return ' [img:' + resource + '] ';
             }
-            if (n.matches('.katex,.MathJax,.MathJax_Display,mjx-container,math,script[type^="math/tex"]')) {
+            if (n.matches('.katex,.MathJax,.MathJax_Display,.MathJax_SVG,mjx-container,math,script[type^="math/tex"]')) {
                 const tex = n.matches('script')
                     ? n
                     : n.querySelector('annotation[encoding="application/x-tex"],script[type^="math/tex"]');
                 if (!tex) {
-                    ensure(n.nextElementSibling?.matches('script[type^="math/tex"]'));
-                    return '';
+                    if (
+                        n.nextElementSibling?.matches('script[type^="math/tex"]') ||
+                        n.parentElement?.nextElementSibling?.matches('script[type^="math/tex"]')
+                    ) {
+                        return '';
+                    }
+                    const fallback = clean(
+                        n.getAttribute('aria-label') ||
+                            n.querySelector('mjx-assistive-mml, math')?.textContent ||
+                            '',
+                    );
+                    ensure(valid(fallback));
+                    return ' ' + fallback + ' ';
                 }
                 atoms.push(normalize(tex.textContent.trim()));
                 return ' \u0001' + (atoms.length - 1) + '\u0002 ';
@@ -309,14 +331,76 @@
         ensure(valid(result));
         return result;
     }
+    function hasCrossOriginImage(node) {
+        if (!node) return false;
+        const origin = node.ownerDocument?.location?.origin;
+        for (const img of all(node, 'img[src]')) {
+            const rawSrc = String(img.getAttribute('src') || '').trim();
+            if (!rawSrc || /^data:image\//i.test(rawSrc)) continue;
+            try {
+                const path = new URL(rawSrc, node.ownerDocument.URL);
+                if (path.origin !== origin || !/^https?:$/.test(path.protocol)) return true;
+            } catch {
+                return true;
+            }
+        }
+        return false;
+    }
+    function tryReadLabelText(node) {
+        if (!node) return '';
+        try {
+            const text = readText(node).replace(/^□\s*/, '').replace(/\s*□$/, '').trim();
+            return valid(text) ? text : '';
+        } catch (err) {
+            if (hasCrossOriginImage(node)) throw err;
+            return '';
+        }
+    }
     function labelOf(el, box) {
-        const id = el.getAttribute('aria-labelledby')?.split(/\s+/);
-        const labels = id?.map((k) => el.ownerDocument.getElementById(k)) || Array.from(el.labels || []);
-        const label =
-            labels.find((n) => n && box.contains(n) && !n.matches('.accesshide,.sr-only,.visually-hidden')) ||
-            el.parentElement.querySelector('[data-region="answer-label"],.flex-fill');
-        ensure(label && box.contains(label));
-        return readText(label).replace(/^□\s*/, '').trim();
+        const hiddenSel = '.accesshide,.sr-only,.visually-hidden';
+        const ids = (el.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean);
+        if (ids.length) {
+            const ariaNodes = ids
+                .map((k) => el.ownerDocument.getElementById(k))
+                .filter((n) => n && box.contains(n) && !n.matches(hiddenSel + ',.answernumber'));
+            const parts = [];
+            for (const node of ariaNodes) {
+                if (ariaNodes.some((other) => other !== node && other.contains(node))) continue;
+                const text = tryReadLabelText(node);
+                if (text && !parts.includes(text)) parts.push(text);
+            }
+            if (parts.length) return clean(parts.join(' '));
+        }
+
+        const candidates = [];
+        const addCandidate = (n) => {
+            if (n && box.contains(n) && !n.matches(hiddenSel) && !candidates.includes(n)) {
+                candidates.push(n);
+            }
+        };
+        for (const lbl of Array.from(el.labels || [])) addCandidate(lbl);
+        if (el.id) {
+            for (const lbl of all(box, 'label[for]')) {
+                if (lbl.getAttribute('for') === el.id) addCandidate(lbl);
+            }
+        }
+        addCandidate(el.parentElement?.querySelector('[data-region="answer-label"],.flex-fill'));
+        const row = el.closest('.r0,.r1,.form-check,.custom-control,.answer > div,.answer > p,.answer > li');
+        if (
+            row &&
+            box.contains(row) &&
+            all(row, 'input[type=radio],input[type=checkbox]').filter((n) => n.value !== '-1').length === 1
+        ) {
+            addCandidate(row.querySelector('[data-region="answer-label"],.flex-fill'));
+            addCandidate(row.querySelector('label'));
+            addCandidate(row);
+        }
+
+        for (const cand of candidates) {
+            const text = tryReadLabelText(cand);
+            if (text) return text;
+        }
+        ensure(false);
     }
     function boolean(s) {
         if (/^(true|верно|истина|да)$/iu.test(s)) return 'true';
@@ -334,8 +418,9 @@
                 if (
                     !o.value ||
                     o.disabled ||
-                    (o.value === '0' &&
+                    ((o.value === '0' || o.value === '-1') &&
                         (['match', 'randomsamatch', 'gapselect'].includes(type) ||
+                            !clean(o.textContent) ||
                             /choose|выбер|выбор|^\s*…/i.test(o.textContent)))
                 )
                     continue;
@@ -372,7 +457,7 @@
         const values = q.fields.map(valueOf);
         if (values.includes(null)) return null;
         if (q.question.slots.length) return Object.fromEntries(q.fields.map((f, i) => [f.slot, values[i]]));
-        if (q.question.qtype === 'numerical' && values.length === 2)
+        if (numericTypes.includes(q.question.qtype) && values.length === 2)
             return valid(canonical(values)) ? canonical(values) : null;
         return values[0];
     }
@@ -391,34 +476,40 @@
             );
         const checks = ':is(input[type=radio],input[type=checkbox])';
         if (choices.includes(type)) {
-            const f = field(
-                visible('.answer ' + checks).filter((n) => n.value !== '-1'),
-                box,
-                type,
-            );
+            let choiceInputs = visible('.answer ' + checks).filter((n) => n.value !== '-1');
+            if (!choiceInputs.length) choiceInputs = visible(checks).filter((n) => n.value !== '-1');
+            const f = field(choiceInputs, box, type);
             ensure(
                 type === 'multichoice' ||
+                    type === 'calculatedmulti' ||
                     (type === 'truefalse'
                         ? f.kind === 'radio' && f.options.size === 2
                         : f.kind === 'checkbox'),
             );
             fields.push(f);
-        } else if (type === 'shortanswer' || type === 'numerical') {
+        } else if (type === 'shortanswer' || numericTypes.includes(type)) {
             const inputs = visible('input:is([type=text],[type=number],:not([type]))');
             ensure(inputs.length === 1);
             fields.push(field(inputs, box, type));
             const units = visible('select,input[type=radio]');
             if (units.length) {
                 ensure(
-                    type === 'numerical' && (units.length === 1 || units.every((e) => e.type === 'radio')),
+                    numericTypes.includes(type) &&
+                        (units.length === 1 || units.every((e) => e.type === 'radio')),
                 );
                 fields.push(field(units, box, type));
             }
         } else if (type === 'match' || type === 'randomsamatch') {
-            for (const tr of visible('table.answer tr')) {
-                const cell = tr.querySelector('.text');
+            let rows = visible('table.answer tr');
+            if (!rows.length) rows = visible('.answer table tr, table tr');
+            for (const tr of rows) {
+                const sel = tr.querySelector('.control select') || tr.querySelector('select');
+                if (!sel) continue;
+                const cell =
+                    tr.querySelector('.text') ||
+                    Array.from(tr.cells || []).find((td) => !td.contains(sel));
                 if (!cell) continue;
-                const f = field([tr.querySelector('.control select')], box, type);
+                const f = field([sel], box, type);
                 f.context = readText(cell);
                 fields.push(f);
             }
@@ -496,6 +587,35 @@
             ),
         );
     }
+    function readStemText(box, qtype, fields) {
+        const qtext = box.querySelector('.qtext');
+        if (qtype === 'gapselect' && qtext && !qtext.querySelector('select') && box.querySelector('.ablock select, .answer select')) {
+            return readText(box, null);
+        }
+        if (qtext) {
+            try {
+                return readText(qtext, qtype === 'multianswer' ? fields : null);
+            } catch (err) {
+                if (hasCrossOriginImage(qtext)) throw err;
+            }
+        }
+        if (slotTypes.includes(qtype)) {
+            return readText(box, qtype === 'multianswer' ? fields : null);
+        }
+        const clone = box.cloneNode(true);
+        all(
+            clone,
+            '.answer, .qtype_multichoice_clearchoice, .prompt, .im-controls, .validationerror, h4.accesshide',
+        ).forEach((el) => el.remove());
+        try {
+            return readText(clone, null);
+        } catch (err) {
+            if (hasCrossOriginImage(clone)) throw err;
+            const promptEl = box.querySelector('.ablock .prompt, .prompt');
+            ensure(promptEl);
+            return readText(promptEl, null);
+        }
+    }
     async function parseQuestion(node, index = 0) {
         const qtype = typeOf(node);
         if (skip.has(qtype)) return null;
@@ -504,8 +624,7 @@
         try {
             const box = node.querySelector('.formulation');
             const fields = controls(box, qtype);
-            const stem = box.querySelector('.qtext') || (slotTypes.includes(qtype) ? box : null);
-            const segments = [readText(stem, qtype === 'multianswer' ? fields : null)];
+            const segments = [readStemText(box, qtype, fields)];
             const slots = [],
                 schema = [],
                 values = new Set();
@@ -614,7 +733,7 @@
             return answers.sort(compare);
         }
         if (choices.includes(qtype)) return options.includes(text) ? text : null;
-        if (qtype === 'numerical') {
+        if (numericTypes.includes(qtype)) {
             if (q.fields.length > 1) {
                 const unit = options.filter((u) => text.endsWith(' ' + u));
                 if (unit.length !== 1) return null;
@@ -728,7 +847,7 @@
             scope,
             client: {
                 extensionVersion: root.chrome?.runtime?.getManifest?.().version || '3.4.0',
-                parserVersion: '2',
+                parserVersion: PARSER_VERSION,
                 profileVersion: PROFILE,
             },
             items,
@@ -888,6 +1007,9 @@
         };
     }
     const api = {
+        PROFILE,
+        PARSER_VERSION,
+        VERSION: PARSER_VERSION,
         canonical,
         sha256,
         digest,

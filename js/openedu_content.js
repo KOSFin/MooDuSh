@@ -8,7 +8,7 @@
     const WAND_VISIBILITY_KEY = 'paramExtOpeneduWandsHidden';
     const QUESTION_INPUT_SELECTOR = 'input[type="radio"], input[type="checkbox"], input[type="text"], input[type="number"], input[type="hidden"], select, textarea.answer, textarea[name="answer"]';
     const QUESTION_ROOT_SELECTOR = '[data-problem-id], .problem, .xblock-student_view-problem, .problems-wrapper, .wrapper-problem-response, fieldset, [role="group"], .choicegroup, [id^="problem_"]';
-    const QUESTION_GROUP_SELECTOR = 'fieldset, .question, .subquestion, .problem-question, .wrapper-problem-response, .choicegroup, .answers, .options, .response, .answer, .inputtype.option-input, .inline[role="group"]';
+    const QUESTION_GROUP_SELECTOR = 'fieldset, .question, .subquestion, .problem-question, .wrapper-problem-response, .choicegroup, .answers, .options, .response, .answer, .inputtype.option-input, .inline[role="group"], .rsv1-field, .rsw-field';
     const PROBLEM_BOUNDARY_SELECTOR = '.problem, .problems-wrapper, .xblock-student_view-problem, [data-problem-id]';
     const STATUS_ONLY_WRAPPER_SELECTOR = '.correct, .incorrect, .partially-correct, .unanswered, .capa_inputtype, .textline, .inputtype';
     const PROMPT_EXCLUDED_TABLE_CONTENT_SELECTOR = [
@@ -2850,6 +2850,9 @@
             if (isDomMatchingTableVueApp(app)) {
                 return true;
             }
+            if (hasVisibleLoadingSpinner(app)) {
+                return false;
+            }
             const initialData = parseOpenEduDataLiteral(app.getAttribute('data-initial-data') || '');
             return Boolean(initialData && typeof initialData === 'object' && Array.isArray(initialData.table) && Array.isArray(initialData.answers));
         }
@@ -2861,10 +2864,6 @@
 
     function isUnmountedKnownAdvAppWithSpinner(app) {
         if (!(app instanceof Element) || !app.matches('.adv-app')) {
-            return false;
-        }
-        const dataType = String(app.getAttribute('data-type') || '').trim();
-        if (dataType !== 'MatchingTableVueApp' && dataType !== 'VideoErrorsApp') {
             return false;
         }
         if (isAdvAppMountedElement(app)) {
@@ -4073,8 +4072,14 @@
                 if (isLoadingAdvApp(control) || hasUnmountedKnownAdvAppSpinner(control)) {
                     return;
                 }
+                if (isRsvStorageBlock(control)) {
+                    return;
+                }
 
-                const root = findQuestionRoot(control);
+                const rsvFieldRoot = control.closest('.rsv1-field, .rsw-field');
+                const root = (rsvFieldRoot instanceof HTMLElement && rsvFieldRoot.closest('.rsv1-stage, .rsw-stage'))
+                    ? rsvFieldRoot
+                    : findQuestionRoot(control);
                 if (!(root instanceof HTMLElement) || seen.has(root)) {
                     return;
                 }
@@ -4088,7 +4093,7 @@
                     return;
                 }
 
-                if (isPhilosophyTestInputBlock(root)) {
+                if (isPhilosophyTestInputBlock(root) || isRsvStorageBlock(root)) {
                     return;
                 }
 
@@ -4116,6 +4121,63 @@
                 && Boolean(root.closest('[data-problem-id], .problem, .problems-wrapper, .xblock-student_view-problem')
                     ?.querySelector('script'))
             );
+    }
+
+    function isRsvStorageBlock(node) {
+        if (!(node instanceof Element)) {
+            return false;
+        }
+        const storage = node.closest('.rsv1-storage, .rsw-storage');
+        if (!(storage instanceof Element)) {
+            return false;
+        }
+        const container = storage.closest('.rsv1-problem, .rsw-problem, .rsv1-root, .rsw-root');
+        return Boolean(container && container.querySelector('.rsv1-stage .rsv1-field, .rsw-stage .rsw-field'));
+    }
+
+    function getRsvFieldPrompt(groupRoot) {
+        if (!(groupRoot instanceof Element)) {
+            return '';
+        }
+        const field = groupRoot.matches('.rsv1-field, .rsw-field')
+            ? groupRoot
+            : groupRoot.closest('.rsv1-field, .rsw-field');
+        if (!(field instanceof Element)) {
+            return '';
+        }
+        const stage = field.closest('.rsv1-stage, .rsw-stage');
+        const stageHeading = stage instanceof Element
+            ? normalizePromptLikeText(textOf(stage.querySelector('h3, h2, h4')))
+            : '';
+
+        let fieldLabel = '';
+        const select = field.querySelector('select');
+        if (select instanceof HTMLSelectElement) {
+            fieldLabel = normalizePromptLikeText(String(select.getAttribute('aria-label') || '').replace(/[:：]+$/, ''));
+        }
+        if (!fieldLabel) {
+            const label = field.querySelector('.rsv1-label, .rsw-label');
+            if (label instanceof Element) {
+                const clone = label.cloneNode(true);
+                clone.querySelectorAll('select, option, input, textarea').forEach((el) => el.remove());
+                fieldLabel = normalizePromptLikeText(textOf(clone).replace(/[:：]+$/, ''));
+            }
+        }
+        if (!fieldLabel) {
+            const legend = field.querySelector('legend');
+            if (legend instanceof Element) {
+                fieldLabel = normalizePromptLikeText(textOf(legend).replace(/[:：]+$/, ''));
+            }
+        }
+
+        const parts = [];
+        if (stageHeading && !isPromptNoiseText(stageHeading)) {
+            parts.push(stageHeading);
+        }
+        if (fieldLabel && !isPromptNoiseText(fieldLabel) && !parts.some((p) => normalizeText(p).includes(normalizeText(fieldLabel)))) {
+            parts.push(fieldLabel);
+        }
+        return collapseWhitespace(parts.join(' — '));
     }
 
     const PROMPT_NOISE_RE = /^(?:набран\w*\s+баллов|использован\w*\s+попыток|вы\s+использовали\s+\d+\s*из\s*\d+\s*попыток|разместите\s+ответ\s+здесь|перетащите\s+(?:ответ(?:ы)?|элемент(?:ы)?))\b/i;
@@ -5249,6 +5311,15 @@
                 return { groupPath: hostPath, groupKey: 'cb:' + (hostPath || 'root') };
             }
         }
+        const fieldsetHost = input.closest('fieldset');
+        if (fieldsetHost instanceof HTMLElement && root.contains(fieldsetHost)) {
+            const siblingFieldsetCheckboxes = Array.from(fieldsetHost.querySelectorAll('input[type="checkbox"]'))
+                .filter((cb) => !String(cb.name || '').trim());
+            if (siblingFieldsetCheckboxes.length >= 2) {
+                const hostPath = fieldsetHost !== root ? buildElementPath(root, fieldsetHost) : '';
+                return { groupPath: hostPath, groupKey: 'cb:' + (hostPath || 'fieldset') };
+            }
+        }
         if (!input.closest('fieldset, .choicegroup, table')) {
             let current = input.parentElement;
             while (current instanceof HTMLElement && current !== root) {
@@ -5401,6 +5472,11 @@
             }
 
             if (input instanceof HTMLSelectElement) {
+                return;
+            }
+
+            // Skip labels wrapping a <select> or text/number/textarea control (e.g. .rsv1-label).
+            if (!input && label.querySelector('select, input[type="text"], input[type="number"], textarea')) {
                 return;
             }
 
@@ -6635,12 +6711,14 @@
                 const inlineInputPrompt = getInlineInputPrompt(groupRoot, groupOptions);
                 const multiInputPrompt = getMultiInputPrompt(groupRoot);
                 const videoErrorsPrompt = getVideoErrorsAppData(groupRoot) ? getVideoErrorsAppPrompt(groupRoot) : '';
+                const rsvFieldPrompt = getRsvFieldPrompt(groupRoot);
                 const isVideoErrorsGroup = groupOptions.length > 0 && groupOptions.every((option) => option.inputType === 'video-errors');
                 const isPureTextGroup = groupOptions.length > 0 && groupOptions.every((option) => option.inputType === 'text');
                 const isSelectGroup = groupOptions.length > 0 && groupOptions.every((option) => option.inputType === 'select');
                 let prompt = sanitizeQuestionPromptText(
                     (getMatchingTableData(groupRoot) ? getMatchingTablePrompt(groupRoot) : '')
                         || videoErrorsPrompt
+                        || rsvFieldPrompt
                         || inlineInputPrompt
                         || multiInputPrompt
                         || contextualNearPrompt
@@ -7599,9 +7677,11 @@
     }
 
     function canonicalChoiceText(value) {
-        return normalizeText(value).toLowerCase().replace(/ё/g, 'е')
+        const sanitized = typeof sanitizeAnswerText === 'function' ? sanitizeAnswerText(value) : String(value || '');
+        return normalizeText(sanitized).toLowerCase().replace(/ё/g, 'е')
             .replace(/[«»„“”"'‘’]/g, '').replace(/[—–]/g, '-')
-            .replace(/[\s\u00a0\u202f]+/g, ' ').replace(/[.;,]+$/g, '').trim();
+            .replace(/\s*-\s*/g, '-').replace(/\s+([,.;:!?])/g, '$1')
+            .replace(/[\s\u00a0\u202f]+/g, ' ').replace(/[.;,:!?]+$/g, '').trim();
     }
 
 
@@ -7873,9 +7953,23 @@
             }
             if (!matched) {
                 const expected = canonicalChoiceText(target?.answerText || target || '');
-                const candidates = options.filter(option => ['radio', 'checkbox'].includes(option.inputType)
-                    && expected && canonicalChoiceText(option.answerText) === expected);
-                if (candidates.length === 1) matched = candidates[0];
+                const matchesCanonical = (option) => {
+                    if (!['radio', 'checkbox'].includes(option.inputType) || !expected) {
+                        return false;
+                    }
+                    if (canonicalChoiceText(option.answerText) === expected) {
+                        return true;
+                    }
+                    return (Array.isArray(option.answerAliases) ? option.answerAliases : [])
+                        .some((alias) => canonicalChoiceText(alias) === expected);
+                };
+                const candidates = options.filter(matchesCanonical);
+                const unseenCandidates = candidates.filter((option) => !seen.has(option.answerKey + '|' + clean(option.answerText)));
+                if (unseenCandidates.length === 1) {
+                    matched = unseenCandidates[0];
+                } else if (candidates.length === 1) {
+                    matched = candidates[0];
+                }
             }
             if (!matched) {
                 return;
@@ -7979,6 +8073,7 @@
             : normalizeText(decoded);
         return normalizeText(
             String(normalized || '')
+                .replace(/ё/gi, 'е')
                 .replace(/[«»“”„"']/g, '')
                 .replace(/\s*[:/|]\s*/g, ': ')
                 .replace(/(?::\s*){2,}/g, ': ')
@@ -8571,6 +8666,41 @@
             }).length;
     }
 
+    function countUniqueChoiceTargets(answers) {
+        const seen = new Set();
+        (Array.isArray(answers) ? answers : []).forEach((answer) => {
+            const rawText = (answer && typeof answer === 'object')
+                ? String(answer.answerText || answer.text || answer.value || '').trim()
+                : String(answer || '').trim();
+            const canonical = rawText ? canonicalChoiceText(rawText) : '';
+            const key = canonical || (answer && typeof answer === 'object' ? String(answer.answerKey || '').trim() : '');
+            if (key) {
+                seen.add(key);
+            }
+        });
+        return seen.size;
+    }
+
+    function countUniqueMatchingTargets(answers) {
+        const seen = new Set();
+        (Array.isArray(answers) ? answers : []).forEach((answer) => {
+            const hasPair = Boolean(answer && typeof answer === 'object' && answer.cellLabel && answer.answerTitle);
+            const rawText = hasPair
+                ? (String(answer.cellLabel).trim() + ': ' + String(answer.answerTitle).trim())
+                : ((answer && typeof answer === 'object')
+                    ? String(answer.answerText || answer.text || answer.value || '').trim()
+                    : String(answer || '').trim());
+            const norm = rawText
+                ? String(normalizeMatchingTargetKey(rawText) || '').replace(/[.,;!?…—–-]+/g, ' ').replace(/\s+/g, ' ').trim()
+                : '';
+            const key = norm || (answer && typeof answer === 'object' ? String(answer.answerKey || '').trim() : '');
+            if (key) {
+                seen.add(key);
+            }
+        });
+        return seen.size;
+    }
+
     function applyMatchingTableAnswers(block, question, answers, mode) {
         const matchingData = getMatchingTableData(block);
         if (!matchingData || !matchingData.input) {
@@ -8582,7 +8712,8 @@
             return false;
         }
 
-        const requestedTargetCount = countImportedAnswerTargets(answers);
+        const requestedTargetCount = (typeof countUniqueMatchingTargets === 'function' ? countUniqueMatchingTargets(answers) : 0)
+            || countImportedAnswerTargets(answers);
         const targets = resolveMatchingTargets(block, answers, { matchSource: question?.matchSource || '' });
         if (targets.failureReason === 'table_mapping_ambiguous') {
             question.applyResult = {
@@ -9367,9 +9498,27 @@
             }
             if (status !== 'full') {
                 const block = locateQuestionBlock(question);
-                const isRealTable = ['drag_table', 'drag_order', 'matching_table'].includes(questionType)
-                    || Boolean(block?.querySelector?.('table.matching-table, table.conf-table, table.drag-table, table.answerPlaceStudent, table input, table select'));
-                globalThis.ParamExtOpeneduUnknownCapture?.capture(block, isRealTable ? 'complex_table' : 'apply_failed', settings?.backend?.openedu);
+                const isSupportedMatchingTable = Boolean(
+                    block
+                    && (
+                        (typeof getMatchingTableData === 'function' && getMatchingTableData(block))
+                        || (typeof getDragMatchingTableData === 'function' && getDragMatchingTableData(block))
+                    )
+                );
+                const isAlreadyGradedCorrect = Boolean(
+                    question?.correct
+                    || (block && typeof isQuestionCorrect === 'function' && isQuestionCorrect(block))
+                );
+                const isAllDisabledCheckboxes = failureReason === 'disabled_controls'
+                    && Boolean(block)
+                    && questionType === 'multiple_choice'
+                    && typeof areAllQuestionControlsDisabled === 'function'
+                    && areAllQuestionControlsDisabled(block, question);
+                if (!isSupportedMatchingTable && !isAlreadyGradedCorrect && !isAllDisabledCheckboxes) {
+                    const isRealTable = ['drag_table', 'drag_order', 'matching_table'].includes(questionType)
+                        || Boolean(block?.querySelector?.('table.matching-table, table.conf-table, table.drag-table, table.answerPlaceStudent, table input, table select'));
+                    globalThis.ParamExtOpeneduUnknownCapture?.capture(block, isRealTable ? 'complex_table' : 'apply_failed', settings?.backend?.openedu);
+                }
             }
             return Boolean(appliedOk);
         };
@@ -9610,7 +9759,9 @@
 
         const checkedTargetInputs = [...selectedInputs].filter((i) => i.checked);
         const checkboxApplied = checkedTargetInputs.length;
-        const checkboxTotal = Math.max(targets.length, countImportedAnswerTargets(answers));
+        const uniqueRequestedCheckboxes = (typeof countUniqueChoiceTargets === 'function' ? countUniqueChoiceTargets(answers) : 0)
+            || countImportedAnswerTargets(answers);
+        const checkboxTotal = Math.max(targets.length, uniqueRequestedCheckboxes);
         const extraStillChecked = modeName === 'set-all'
             ? allCheckboxes.filter((i) => !selectedInputs.has(i) && i.checked)
             : [];

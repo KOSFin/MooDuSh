@@ -3,6 +3,11 @@
     const RECOVERY_FLAG_KEY = '__moodush_context_recovery_ts';
     const AUTH_BLOCK_MS = 120000;
     const ERROR_BLOCK_MS = 15000;
+    const MOODLE_PARSER_VERSION = 'moodle-parser-v2.0.0';
+    const EXTENSION_URL_SCHEME_RE = /^(?:chrome-extension|moz-extension|safari-web-extension|ms-browser-extension):\/\//i;
+    const EXTERNAL_HTTP_URL_RE = /^https?:\/\//i;
+    const FRAME_URL_SCAN_RE = /(?:blob:)?(?:https?|chrome-extension|moz-extension|safari-web-extension|ms-browser-extension|file|resource):\/\/[^\s)'",]+/gi;
+    const GECKO_FRAME_RE = /^(?:(?!:\/\/)[^@])*@((?:blob:)?(?:https?|chrome-extension|moz-extension|safari-web-extension|ms-browser-extension|file|resource):\/\/[^\s]+)$/i;
     const queue = [];
     let handlersInstalled = false;
     let activeHandlerScope = 'bootstrap';
@@ -10,6 +15,109 @@
     let blockedUntil = 0;
     let rejectedToken = null;
     let cachedSettings = null;
+
+    function safeGetExtensionUrlPrefix() {
+        try {
+            if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getURL === 'function') {
+                const base = String(chrome.runtime.getURL('') || '').trim();
+                if (base) {
+                    return base.endsWith('/') ? base : (base + '/');
+                }
+            }
+        } catch (_) {
+            // Unavailable in minimal test environments or invalidated context.
+        }
+        return '';
+    }
+
+    function normalizeFrameUrl(raw) {
+        const value = String(raw || '').trim();
+        if (!value) {
+            return '';
+        }
+        return value.replace(/[),;]+$/, '').replace(/:\d+(?::\d+)?$/, '');
+    }
+
+    function extractErrorLocationUrls(stack, filename) {
+        const urls = [];
+        const add = (candidate) => {
+            const normalized = normalizeFrameUrl(candidate);
+            if (normalized) {
+                urls.push(normalized);
+            }
+        };
+
+        if (typeof filename === 'string' && filename.trim()) {
+            add(filename);
+        }
+
+        if (typeof stack === 'string' && stack.trim()) {
+            const lines = stack.split(/\r?\n/);
+            for (const rawLine of lines) {
+                const line = rawLine.trim();
+                if (!line) {
+                    continue;
+                }
+                if (/^at\s+/i.test(line)) {
+                    FRAME_URL_SCAN_RE.lastIndex = 0;
+                    let match;
+                    while ((match = FRAME_URL_SCAN_RE.exec(line)) !== null) {
+                        add(match[0]);
+                    }
+                    continue;
+                }
+                const geckoMatch = line.match(GECKO_FRAME_RE);
+                if (geckoMatch && geckoMatch[1]) {
+                    add(geckoMatch[1]);
+                }
+            }
+        }
+
+        return urls;
+    }
+
+    function isOwnExtensionUrl(url, extensionPrefix) {
+        const value = String(url || '');
+        if (!value) {
+            return false;
+        }
+        if (extensionPrefix) {
+            return value.toLowerCase().startsWith(extensionPrefix.toLowerCase());
+        }
+        return EXTENSION_URL_SCHEME_RE.test(value);
+    }
+
+    function isStrictlyPageOnlyError(stack, filename) {
+        const urls = extractErrorLocationUrls(stack, filename);
+        if (urls.length === 0) {
+            return false;
+        }
+        const extensionPrefix = safeGetExtensionUrlPrefix();
+        if (urls.some((url) => isOwnExtensionUrl(url, extensionPrefix))) {
+            return false;
+        }
+        return urls.some((url) => EXTERNAL_HTTP_URL_RE.test(url));
+    }
+
+    function inferInitialScopeFromLocation(loc) {
+        try {
+            const target = loc || (typeof location !== 'undefined' ? location : null);
+            if (!target) {
+                return 'bootstrap';
+            }
+            const hostname = String(target.hostname || '').toLowerCase().replace(/\.$/, '');
+            if (/(^|\.)openedu\.ru$/i.test(hostname)) {
+                return 'openedu-content';
+            }
+            const pathname = String(target.pathname || '');
+            if (/\/mod\/quiz\/(?:attempt|review)\.php$/i.test(pathname)) {
+                return 'moodle-content';
+            }
+        } catch (_) {
+            // Fall back to bootstrap when location cannot be inspected.
+        }
+        return 'bootstrap';
+    }
 
     function safeGetExtensionVersion() {
         try {
@@ -127,39 +235,72 @@
             return false;
         }
         const platforms = settings.platforms;
-        if (platforms && typeof platforms === 'object') {
-            if (platform === 'openedu') {
-                return platforms.openedu?.enabled !== false;
-            }
-            if (platform === 'moodle') {
-                return platforms.moodle?.enabled !== false;
-            }
-            // For 'unknown' (e.g. bootstrap before platform scope is attached), allow only if
-            // at least one platform is enabled.
-            const openeduOn = platforms.openedu?.enabled !== false;
-            const moodleOn = platforms.moodle?.enabled !== false;
-            return openeduOn || moodleOn;
+        const moodleDisabledInSection = settings.moodle && settings.moodle.enabled === false;
+        const openeduOn = !platforms || typeof platforms !== 'object'
+            ? true
+            : platforms.openedu?.enabled !== false;
+        const moodleOn = (!platforms || typeof platforms !== 'object'
+            ? true
+            : platforms.moodle?.enabled !== false) && !moodleDisabledInSection;
+
+        if (platform === 'openedu') {
+            return openeduOn;
         }
-        return true;
+        if (platform === 'moodle') {
+            return moodleOn;
+        }
+        // For 'unknown' (e.g. bootstrap before platform scope is attached), allow only if
+        // at least one platform is enabled.
+        return openeduOn || moodleOn;
     }
 
-    function pickBackendConfig(settings, platform) {
-        const backendPlatform = platform === 'moodle' ? 'moodle' : 'openedu';
+    function isSyncShareBaseUrl(url) {
+        const raw = normalizeBaseUrl(url);
+        if (!raw) {
+            return false;
+        }
+        try {
+            const host = new URL(raw).hostname.toLowerCase().replace(/\.$/, '');
+            return host === 'syncshare.naloaty.me' || host.endsWith('.syncshare.naloaty.me');
+        } catch (_) {
+            return /syncshare\.naloaty\.me/i.test(raw);
+        }
+    }
 
+    function pickBackendConfig(settings) {
+        // MooDuSh client logs (/v2/logs/client) always use the configured MooDuSh/paramext
+        // backend (backend.openedu), never the legacy SyncShare backend (backend.moodle).
+        let config = null;
         if (global.ParamExtSettings && typeof global.ParamExtSettings.getBackendByPlatform === 'function') {
-            return global.ParamExtSettings.getBackendByPlatform(settings, backendPlatform);
+            config = global.ParamExtSettings.getBackendByPlatform(settings, 'openedu');
+        } else {
+            const backend = settings?.backend || {};
+            if (backend.moodle || backend.openedu) {
+                config = backend.openedu || {};
+            } else {
+                config = backend;
+            }
         }
-
-        const backend = settings?.backend || {};
-        if (backend.moodle || backend.openedu) {
-            return backendPlatform === 'moodle' ? (backend.moodle || {}) : (backend.openedu || {});
+        if (!config || isSyncShareBaseUrl(config.apiBaseUrl)) {
+            return {};
         }
+        return config;
+    }
 
-        return backend;
+    function getParserVersionForPlatform(platform, buildConfig) {
+        if (platform === 'moodle') {
+            const moodleVersion = global.MoodushMoodleV2Parser?.PARSER_VERSION
+                || global.MoodushMoodleV2Parser?.VERSION
+                || buildConfig?.moodleParserVersion
+                || MOODLE_PARSER_VERSION;
+            return String(moodleVersion);
+        }
+        return String(buildConfig?.parserVersion || 'openedu-parser-v2');
     }
 
     function getClientMeta(scope) {
         const buildConfig = global.ParamExtBuildConfig || {};
+        const platform = getPlatformFromScope(scope);
         let clientId = '';
         try {
             clientId = localStorage.getItem('paramExtClientId') || '';
@@ -171,10 +312,10 @@
             clientId = 'client_ephemeral';
         }
         return {
-            platform: getPlatformFromScope(scope),
+            platform,
             extensionVersion: safeGetExtensionVersion(),
             buildId: String(buildConfig.buildId || 'local-dev'),
-            parserVersion: String(buildConfig.parserVersion || 'openedu-parser-v2'),
+            parserVersion: getParserVersionForPlatform(platform, buildConfig),
             clientId,
             sessionId: String(Date.now()),
             channel: String(buildConfig.buildChannel || 'local')
@@ -411,12 +552,17 @@
                 return;
             }
 
+            const stack = event.error && event.error.stack ? String(event.error.stack) : '';
+            if (isStrictlyPageOnlyError(stack, event.filename)) {
+                return;
+            }
+
             push('error', {
                 message: event.message,
                 source: event.filename,
                 line: event.lineno,
                 column: event.colno,
-                stack: event.error && event.error.stack ? String(event.error.stack) : ''
+                stack
             }, currentScope);
         });
 
@@ -431,9 +577,14 @@
                 return;
             }
 
+            const stack = reason && reason.stack ? String(reason.stack) : '';
+            if (isStrictlyPageOnlyError(stack, '')) {
+                return;
+            }
+
             push('unhandledrejection', {
                 message: typeof reason === 'string' ? reason : (reason && reason.message ? String(reason.message) : 'unknown rejection'),
-                stack: reason && reason.stack ? String(reason.stack) : ''
+                stack
             }, currentScope);
         });
     }
@@ -462,13 +613,17 @@
     }
 
     if (typeof window !== 'undefined') {
-        installGlobalHandlers('bootstrap');
+        installGlobalHandlers(inferInitialScopeFromLocation(global.location));
     }
 
     global.ParamExtTelemetry = {
         push,
         installGlobalHandlers,
         resetConnection,
-        isTelemetryAllowed
+        isTelemetryAllowed,
+        extractErrorLocationUrls,
+        isStrictlyPageOnlyError,
+        inferInitialScopeFromLocation,
+        getActiveScope: () => activeHandlerScope
     };
 })(globalThis);

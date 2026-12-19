@@ -215,6 +215,7 @@
     }
     function capture(el, reason, config) {
         if (!el || !config?.apiBaseUrl || root.ParamExtOpeneduRules?.get().flags.unknownCaptureEnabled === false) return;
+        if ((reason === 'low_confidence' || reason === 'parse_failed') && hasUnmountedKnownAdvAppSpinner(el)) return;
         let context = {};
         try { context = root.ParamExtOpeneduTelemetryContext?.() || {}; } catch (_) {}
         config = { ...config, ...context };
@@ -336,6 +337,12 @@
         ));
     }
 
+    function hasVisibleAdvAppSpinner(app) {
+        if (!app || typeof app.querySelectorAll !== 'function') return false;
+        const spinners = Array.from(app.querySelectorAll('.loadingspinner, .initial-load-spinner'));
+        return spinners.some((spinner) => isNodeVisiblyDisplayed(spinner, app));
+    }
+
     function isAdvAppMounted(app) {
         const dataType = String(app.getAttribute?.('data-type') || '').trim();
         if (dataType === 'MatchingTableVueApp') {
@@ -345,6 +352,9 @@
                 && app.querySelector('.answers .answer[id], td .answer[id], [data-problem-type="answer"][id]')
             ) {
                 return true;
+            }
+            if (hasVisibleAdvAppSpinner(app)) {
+                return false;
             }
             return Boolean(app.getAttribute?.('data-initial-data'));
         }
@@ -356,11 +366,8 @@
 
     function isUnmountedKnownAdvAppWithSpinner(app) {
         if (!app || typeof app.matches !== 'function' || !app.matches('.adv-app')) return false;
-        const dataType = String(app.getAttribute('data-type') || '').trim();
-        if (dataType !== 'MatchingTableVueApp' && dataType !== 'VideoErrorsApp') return false;
         if (isAdvAppMounted(app)) return false;
-        const spinners = Array.from(app.querySelectorAll('.loadingspinner, .initial-load-spinner'));
-        return spinners.some((spinner) => isNodeVisiblyDisplayed(spinner, app));
+        return hasVisibleAdvAppSpinner(app);
     }
 
     function hasUnmountedKnownAdvAppSpinner(el) {

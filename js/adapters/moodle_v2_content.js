@@ -21,6 +21,10 @@
     async function start(deps = {}) {
         const doc = deps.document || root.document,
             win = doc.defaultView;
+        const telemetry = deps.telemetry || root.ParamExtTelemetry;
+        if (telemetry && typeof telemetry.installGlobalHandlers === 'function') {
+            telemetry.installGlobalHandlers('moodle-content');
+        }
         const chrome = deps.chrome || root.chrome,
             storage = chrome.storage.local;
         const facade = deps.facade || root.MoodushSettingsFacade;
@@ -603,6 +607,9 @@
     const api = { start, applyMoodleAnswer: parser.applyMoodleAnswer };
     if (common) module.exports = api;
     else if (!root.MoodushMoodleV2Content) {
+        if (root.ParamExtTelemetry && typeof root.ParamExtTelemetry.installGlobalHandlers === 'function') {
+            root.ParamExtTelemetry.installGlobalHandlers('moodle-content');
+        }
         root.MoodushMoodleV2Content = api;
         api.ready = start();
     }

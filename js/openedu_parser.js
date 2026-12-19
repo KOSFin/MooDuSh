@@ -721,6 +721,9 @@
             if (hasMountedTable) {
                 return true;
             }
+            if (hasVisibleLoadingSpinner(app)) {
+                return false;
+            }
             const initialData = parseDataLiteral(app.getAttribute('data-initial-data') || '');
             return Boolean(initialData && typeof initialData === 'object' && Array.isArray(initialData.table) && Array.isArray(initialData.answers));
         }
@@ -732,10 +735,6 @@
 
     function isUnmountedKnownAdvAppWithSpinner(app) {
         if (!app || typeof app.matches !== 'function' || !app.matches('.adv-app')) {
-            return false;
-        }
-        const dataType = String(app.getAttribute('data-type') || '').trim();
-        if (dataType !== 'MatchingTableVueApp' && dataType !== 'VideoErrorsApp') {
             return false;
         }
         if (isAdvAppMountedElement(app)) {
@@ -840,6 +839,149 @@
     function isPhilosophyTestInputBlock(root) {
         return Boolean(root?.closest?.('[id^="philosophy_test_input_"]'))
             || Boolean(root?.querySelector?.('[id^="philosophy_test_input_"]'));
+    }
+
+    function isRsvStageProblem(node) {
+        const container = node?.closest?.('.rsv1-problem, .rsw-problem, .rsv1-root, .rsw-root')
+            || (node?.matches?.('.rsv1-problem, .rsw-problem, .rsv1-root, .rsw-root') ? node : null);
+        if (!container) {
+            return false;
+        }
+        return Boolean(container.querySelector('.rsv1-stage .rsv1-field, .rsw-stage .rsw-field'));
+    }
+
+    function isRsvStorageBlock(block) {
+        if (!block || typeof block.closest !== 'function') {
+            return false;
+        }
+        const storage = block.closest('.rsv1-storage, .rsw-storage');
+        return Boolean(storage && isRsvStageProblem(storage));
+    }
+
+    function extractRsvFieldLabel(field) {
+        if (!field || typeof field.querySelector !== 'function') {
+            return '';
+        }
+        const select = field.querySelector('select');
+        const ariaLabel = cleanPromptText(String(select?.getAttribute?.('aria-label') || '').replace(/[:：]+$/, ''));
+        if (ariaLabel && !SYSTEM_TEXT_RE.test(ariaLabel)) {
+            return ariaLabel;
+        }
+        const label = field.querySelector('.rsv1-label, .rsw-label');
+        if (label) {
+            const clone = label.cloneNode(true);
+            clone.querySelectorAll?.('select, option, input, textarea').forEach((el) => el.remove());
+            const text = cleanPromptText(textOf(clone).replace(/[:：]+$/, ''));
+            if (text && !SYSTEM_TEXT_RE.test(text)) {
+                return text;
+            }
+        }
+        const legend = field.querySelector('legend');
+        if (legend) {
+            const text = cleanPromptText(textOf(legend).replace(/[:：]+$/, ''));
+            if (text && !SYSTEM_TEXT_RE.test(text)) {
+                return text;
+            }
+        }
+        return '';
+    }
+
+    function buildRsvStageQuestions(doc, options) {
+        const result = [];
+        const stages = Array.from(doc.querySelectorAll('.rsv1-stage, .rsw-stage'));
+        const seenFingerprints = new Set();
+
+        stages.forEach((stage, stageIdx) => {
+            const fields = Array.from(stage.querySelectorAll('.rsv1-field, .rsw-field'));
+            if (!fields.length) {
+                return;
+            }
+            const stageHeading = cleanPromptText(textOf(stage.querySelector('h3, h2, h4')));
+            const problemRoot = stage.closest?.('.rsv1-problem, .rsw-problem, [data-problem-id]') || stage;
+            const problemId = problemRoot.getAttribute?.('data-problem-id') || problemRoot.id || '';
+            const sourceFrame = options?.sourceUrl || doc.__PARAMEXT_SOURCE_PATH || '';
+
+            fields.forEach((field, fieldIdx) => {
+                const select = field.querySelector('select');
+                const checkboxes = Array.from(field.querySelectorAll('input[type="checkbox"]')).filter((el) => !el.disabled);
+                const fieldLabel = extractRsvFieldLabel(field);
+                const promptParts = [];
+                if (stageHeading && !SYSTEM_TEXT_RE.test(stageHeading)) {
+                    promptParts.push(stageHeading);
+                }
+                if (fieldLabel && !promptParts.some((p) => p.toLowerCase().includes(fieldLabel.toLowerCase()))) {
+                    promptParts.push(fieldLabel);
+                }
+                const rawPrompt = collapseWhitespace(promptParts.join(' — ')) || ('Поле ' + String(fieldIdx + 1));
+
+                let answers = [];
+                let questionType = 'unknown';
+
+                if (select && !select.disabled) {
+                    questionType = 'select';
+                    answers = Array.from(select.options || [])
+                        .filter((opt) => opt && !isSelectPlaceholderOption(opt))
+                        .map((opt, optIdx) => {
+                            const answerText = sanitizeAnswer(textOf(opt) || opt.label || opt.value || '');
+                            return {
+                                answerKey: (select.name || select.id || ('rsv_select_' + stageIdx + '_' + fieldIdx)) + ':' + String(opt.value || optIdx),
+                                answerText,
+                                inputType: 'select',
+                                selected: Boolean(opt.selected),
+                                correct: false,
+                                incorrect: false,
+                                answerFingerprint: hashText(answerText || String(optIdx))
+                            };
+                        })
+                        .filter((item) => item.answerText);
+                } else if (checkboxes.length > 0) {
+                    questionType = 'multiple_choice';
+                    answers = checkboxes.map((input, cbIdx) => {
+                        const answerText = deriveAnswerText(input, field);
+                        const answerKey = input.name || input.id || ('rsv_cb_' + stageIdx + '_' + fieldIdx + '_' + cbIdx);
+                        return {
+                            answerKey,
+                            answerText,
+                            inputType: 'checkbox',
+                            selected: Boolean(input.checked),
+                            correct: /\b(correct|choicegroup_correct)\b/i.test(input.className || ''),
+                            incorrect: /\b(incorrect|choicegroup_incorrect)\b/i.test(input.className || ''),
+                            answerFingerprint: hashText(answerText || answerKey)
+                        };
+                    }).filter((item) => item.answerText);
+                }
+
+                if (!answers.length) {
+                    return;
+                }
+
+                const visibleAnswers = answers.map((a) => a.answerText);
+                const prompt = sanitizePrompt(rawPrompt, visibleAnswers);
+                const questionFingerprint = fingerprintQuestion(prompt, visibleAnswers);
+                if (!prompt || seenFingerprints.has(questionFingerprint)) {
+                    return;
+                }
+                seenFingerprints.add(questionFingerprint);
+
+                const question = {
+                    questionKey: 'qv2_' + questionFingerprint,
+                    prompt,
+                    questionType,
+                    questionFingerprint,
+                    parserSource: 'openedu_parser_rsv_stage',
+                    parseConfidence: 0,
+                    rawType: field.className || 'rsv_field',
+                    problemId,
+                    answers,
+                    sourceFrame,
+                    root: field
+                };
+                question.parseConfidence = confidenceFor(question);
+                result.push(question);
+            });
+        });
+
+        return result;
     }
 
     function buildPhilosophyTestQuestions(doc, options) {
@@ -1143,6 +1285,9 @@
         buildPhilosophyTestQuestions(doc, options).forEach((question) => {
             questions.push(question);
         });
+        buildRsvStageQuestions(doc, options).forEach((question) => {
+            questions.push(question);
+        });
         questions.forEach((question) => {
             seen.add(question.questionFingerprint || question.questionKey);
         });
@@ -1157,7 +1302,7 @@
             if (block.closest?.('.adv-app[data-type="VideoErrorsApp"]')) {
                 return;
             }
-            if (isPhilosophyTestInputBlock(block)) {
+            if (isPhilosophyTestInputBlock(block) || isRsvStorageBlock(block) || block.closest?.('.rsv1-stage, .rsw-stage') || block.matches?.('.rsv1-problem, .rsw-problem')) {
                 return;
             }
             const inputs = Array.from(block.querySelectorAll(INPUT_SELECTOR))

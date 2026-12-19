@@ -475,6 +475,10 @@
             // P1-5: autoSolving is strictly per-tab runtime state, never persisted as active across tabs/reloads.
             next.moodle.autoSolving = false;
             next.moodle.hideWidgetByDefault = Boolean(moodle.hideWidgetByDefault);
+            if (moodle.enabled === false) {
+                next.moodle.enabled = false;
+                next.platforms.moodle.enabled = false;
+            }
         }
 
         if (source.openedu && typeof source.openedu === 'object') {
