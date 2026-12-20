@@ -496,7 +496,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             refs.currentSiteTitle.textContent = detectedTab.host || 'Moodle';
             showRestore = Boolean(detectedTab.confirmed && detectedTab.canShow && detectedTab.hidden === true && enabled);
         } else if (detectedTab.platform === 'stepik') {
-            const enabled = settings.platforms?.stepik?.enabled === true;
+            const enabled = settings.platforms?.stepik?.enabled !== false;
             refs.currentSiteCaption.textContent = 'Сейчас открыт Stepik';
             refs.currentSiteTitle.textContent = detectedTab.host || 'stepik.org';
             showRestore = Boolean(detectedTab.confirmed && detectedTab.canShow && detectedTab.hidden === true && enabled);
@@ -542,12 +542,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         const displayLabel = (settings.stepik?.displayMode || 'popover') === 'sidebar'
             ? 'Боковая панель'
             : 'Всплывающее';
-        if (settings.platforms?.stepik?.enabled !== true) {
+        if (settings.platforms?.stepik?.enabled === false) {
             return `Выключено · ${displayLabel}`;
         }
-        return settings.stepik?.collectEnabled === true
+        return settings.stepik?.collectEnabled !== false
             ? `Палочка · ${displayLabel} · Сбор`
-            : `Палочка · ${displayLabel}`;
+            : `Поиск и сбор выключены`;
     }
 
     function renderPlatformList() {
@@ -562,7 +562,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         const openeduEnabled = settings.platforms?.openedu?.enabled !== false;
         const moodleEnabled = settings.platforms?.moodle?.enabled !== false;
-        const stepikEnabled = settings.platforms?.stepik?.enabled === true;
+        const stepikEnabled = settings.platforms?.stepik?.enabled !== false;
         refs.toggleOpenedu.setAttribute('aria-checked', String(openeduEnabled));
         refs.toggleMoodle.setAttribute('aria-checked', String(moodleEnabled));
         refs.toggleStepik?.setAttribute('aria-checked', String(stepikEnabled));
@@ -815,7 +815,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 ? 'Боковая панель со списком и поиском'
                 : 'Только иконка и выпадающее меню у вопроса';
         }
-        refs.stepikCollectToggle?.setAttribute('aria-checked', String(settings.stepik?.collectEnabled === true));
+        refs.stepikCollectToggle?.setAttribute('aria-checked', String(settings.stepik?.collectEnabled !== false));
         refs.stepikScreenshotToggle?.setAttribute('aria-checked', String(settings.stepik?.screenshotButtonEnabled === true));
         setHotkeyInputValue(refs.stepikHotkey, settings.stepik?.wandHotkey || 'Alt+KeyS');
 

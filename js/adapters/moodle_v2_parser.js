@@ -1282,7 +1282,7 @@
         return {
             scope,
             client: {
-                extensionVersion: root.chrome?.runtime?.getManifest?.().version || '3.4.0',
+                extensionVersion: root.chrome?.runtime?.getManifest?.().version || '3.5.0',
                 parserVersion: PARSER_VERSION,
                 profileVersion: PROFILE,
             },

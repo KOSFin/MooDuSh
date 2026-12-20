@@ -96,7 +96,7 @@
             platforms: {
                 openedu: { enabled: true },
                 moodle: { enabled: true },
-                stepik: { enabled: false }
+                stepik: { enabled: true }
             },
             backend: {
                 moodle: Object.assign(deepClone(DEFAULT_BACKEND_CONFIG), {
@@ -134,7 +134,7 @@
             },
             stepik: {
                 displayMode: 'popover',
-                collectEnabled: false,
+                collectEnabled: true,
                 screenshotButtonEnabled: false,
                 wandHotkey: 'Alt+KeyS'
             },
@@ -293,8 +293,8 @@
         }
 
         if (source.onboarding && typeof source.onboarding === 'object') {
-            next.onboarding.privacyAccepted = Boolean(source.onboarding.privacyAccepted);
-            next.onboarding.allowTechnicalDataCollection = source.onboarding.allowTechnicalDataCollection !== false;
+            next.onboarding.privacyAccepted = source.onboarding.privacyAccepted === true;
+            next.onboarding.allowTechnicalDataCollection = source.onboarding.allowTechnicalDataCollection === true;
             next.onboarding.completed = Boolean(source.onboarding.completed);
             next.onboarding.moodleOnly = Boolean(source.onboarding.moodleOnly);
         }

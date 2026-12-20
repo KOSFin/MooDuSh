@@ -41,20 +41,21 @@
         // Affirmative consent checks directly against raw storage for Stepik (missing flag = DENIAL!)
         const privacyAccepted = raw?.onboarding?.privacyAccepted === true;
         const allowTechnical = raw?.onboarding?.allowTechnicalDataCollection === true;
-        const stepikEnabled = normalized?.platforms?.stepik?.enabled === true;
+        const stepikEnabled = (normalized?.platforms?.stepik?.enabled ?? normalized?.stepik?.enabled ?? true) === true;
         const stepikCfg = normalized?.stepik || {};
         const apiToken = typeof normalized?.backend?.openedu?.apiToken === 'string'
             ? normalized.backend.openedu.apiToken.trim()
             : '';
         const hasToken = Boolean(apiToken || normalized?.backend?.openedu?.hasToken);
+        // Disabling contribution also stops observation and lookup of Stepik questions.
+        const networkAllowed = privacyAccepted && allowTechnical && hasToken && stepikEnabled
+            && (stepikCfg.collectEnabled ?? true) === true;
         return {
             privacyAccepted,
             allowTechnical,
             stepikEnabled,
-            // Master gate for passive network observation and v3 queries
-            observeAllowed: Boolean(privacyAccepted && stepikEnabled && allowTechnical),
-            // Separate write gate for submission observation, attempts, apply-events
-            collectAllowed: Boolean(privacyAccepted && stepikEnabled && allowTechnical && stepikCfg.collectEnabled === true),
+            observeAllowed: networkAllowed,
+            collectAllowed: networkAllowed,
             // Separate opt-in gate for local clipboard screenshot (matches background_worker.js!)
             screenshotAllowed: Boolean(privacyAccepted && stepikEnabled && stepikCfg.screenshotButtonEnabled === true),
             connected: hasToken,
@@ -1049,7 +1050,7 @@
             }
 
             if (!opts.observeAllowed) {
-                // Technical consent revoked while screenshot is enabled: strip Apply/answers and show local screenshot only!
+                // Networking disabled while screenshot is enabled: strip Apply/answers and show local screenshot only!
                 maybeMountScreenshotOnlyFallback(url, route, roots);
                 return;
             }

@@ -1,5 +1,5 @@
 /**
- * MooDuSh Reusable Question Screenshot Module (v3.4.0)
+ * MooDuSh Reusable Question Screenshot Module (v3.5.0)
  *
  * Opt-in utility for OpenEdu, Moodle V2, and future LMS adapters:
  * - Connects strictly over the trusted `moodush.capture.v1` extension port

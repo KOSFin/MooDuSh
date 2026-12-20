@@ -51,17 +51,14 @@
                 }
                 return true;
             },
-            authorize(settings, op) {
+            authorize(settings) {
                 // Require affirmative privacyAccepted === true AND allowTechnicalDataCollection === true (P0-1)
                 if (
                     settings?.onboarding?.privacyAccepted !== true ||
                     settings?.onboarding?.allowTechnicalDataCollection !== true ||
-                    settings?.platforms?.stepik?.enabled !== true
+                    (settings?.platforms?.stepik?.enabled ?? settings?.stepik?.enabled ?? true) !== true ||
+                    (settings?.stepik?.collectEnabled ?? true) !== true
                 ) {
-                    return { ok: false, status: 400, authError: false, code: 'disabled' };
-                }
-                const policy = settings?.stepik || {};
-                if (WRITE_OPS.has(op) && policy.collectEnabled !== true) {
                     return { ok: false, status: 400, authError: false, code: 'disabled' };
                 }
                 return { ok: true };

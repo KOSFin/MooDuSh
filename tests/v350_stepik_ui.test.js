@@ -212,14 +212,14 @@ function buildStepikDom(blockName, promptText, dataset, opts = {}) {
     return dom;
 }
 
-test('v3.5.0 Stepik UI #1: SettingsFacade and standalone platform_settings.js default Stepik OFF and preserve OpenEdu/Moodle', () => {
+test('v3.5.0 Stepik UI #1: SettingsFacade and standalone platform_settings.js default Stepik ON and preserve OpenEdu/Moodle', () => {
     const def = SettingsFacade.createDefaultSettings();
     assert.equal(def.platforms.openedu.enabled, true);
     assert.equal(def.platforms.moodle.enabled, true);
-    assert.equal(def.platforms.stepik.enabled, false);
+    assert.equal(def.platforms.stepik.enabled, true);
     assert.deepEqual(def.stepik, {
         displayMode: 'popover',
-        collectEnabled: false,
+        collectEnabled: true,
         screenshotButtonEnabled: false,
         wandHotkey: 'Alt+KeyS',
     });
@@ -250,8 +250,44 @@ test('v3.5.0 Stepik UI #1: SettingsFacade and standalone platform_settings.js de
     sandbox.globalThis = sandbox;
     vm.runInNewContext(fs.readFileSync(path.join(REPO, 'js/platform_settings.js'), 'utf8'), sandbox);
     const standaloneDef = sandbox.ParamExtSettings.normalizeSettings({});
-    assert.equal(standaloneDef.platforms.stepik.enabled, false);
-    assert.equal(sandbox.ParamExtSettings.isPlatformEnabled(standaloneDef, 'stepik'), false);
+    assert.equal(standaloneDef.platforms.stepik.enabled, true);
+    assert.equal(sandbox.ParamExtSettings.isPlatformEnabled(standaloneDef, 'stepik'), true);
+
+    const oldProfile = {
+        onboarding: { privacyAccepted: true, allowTechnicalDataCollection: true },
+        backend: { openedu: { apiToken: 'fixture' } },
+        platforms: { moodle: { enabled: false } },
+    };
+    for (const facade of [SettingsFacade, sandbox.ParamExtSettings]) {
+        const migrated = facade.normalizeSettings(oldProfile);
+        assert.equal(migrated.platforms.stepik.enabled, true);
+        assert.equal(migrated.platforms.moodle.enabled, false);
+        assert.equal(migrated.stepik.collectEnabled, true);
+        assert.equal(migrated.stepik.screenshotButtonEnabled, false);
+        const off = facade.normalizeSettings({ ...oldProfile,
+            platforms: { stepik: { enabled: false } }, stepik: { collectEnabled: false } });
+        assert.equal(off.platforms.stepik.enabled, false);
+        assert.equal(off.stepik.collectEnabled, false);
+    }
+    for (const facade of [SettingsFacade, sandbox.ParamExtSettings, null]) {
+        const opts = Content.readStepikOptions(oldProfile, facade);
+        assert.equal(opts.observeAllowed, true);
+        assert.equal(opts.collectAllowed, true);
+        for (const change of [
+            { onboarding: { privacyAccepted: true } },
+            { onboarding: { allowTechnicalDataCollection: true } },
+            { onboarding: { privacyAccepted: true, allowTechnicalDataCollection: 'true' } },
+            { platforms: { stepik: { enabled: false } } },
+            { stepik: { collectEnabled: false } },
+            { backend: {} },
+        ]) {
+            const raw = { ...oldProfile, ...change };
+            const saved = facade ? facade.normalizeSettings(raw) : raw;
+            const denied = Content.readStepikOptions(saved, facade);
+            assert.equal(denied.observeAllowed, false);
+            assert.equal(denied.collectAllowed, false);
+        }
+    }
 });
 
 test('v3.5.0 Stepik UI #2: Popup renders 3-platform list (OpenEdu, Moodle, Stepik), isolates ← Stepik settings, and updates auth-required copy', async () => {
@@ -267,7 +303,7 @@ test('v3.5.0 Stepik UI #2: Popup renders 3-platform list (OpenEdu, Moodle, Stepi
     const changeListeners = [];
 
     w.chrome = {
-        runtime: { getManifest: () => ({ version: '3.4.0' }), sendMessage: (_m, cb) => cb?.({ ok: true }), lastError: null },
+        runtime: { getManifest: () => ({ version: '3.5.0' }), sendMessage: (_m, cb) => cb?.({ ok: true }), lastError: null },
         storage: {
             local: {
                 get: (keys, cb) => {
@@ -319,8 +355,11 @@ test('v3.5.0 Stepik UI #2: Popup renders 3-platform list (OpenEdu, Moodle, Stepi
     assert.deepEqual(rows.map((r) => r.getAttribute('data-platform')), ['openedu', 'moodle', 'stepik']);
     assert.equal(doc.getElementById('platformSearchWrap').classList.contains('hidden'), true);
     assert.equal(doc.getElementById('currentSiteCaption').textContent.trim(), 'Сейчас открыт Stepik');
-    assert.equal(doc.getElementById('toggleStepik').getAttribute('aria-checked'), 'false');
+    assert.equal(doc.getElementById('toggleStepik').getAttribute('aria-checked'), 'true');
 
+    doc.getElementById('toggleStepik').click();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(store[SettingsFacade.STORAGE_KEY].platforms.stepik.enabled, false);
     doc.getElementById('toggleStepik').click();
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(store[SettingsFacade.STORAGE_KEY].platforms.stepik.enabled, true);
@@ -328,13 +367,14 @@ test('v3.5.0 Stepik UI #2: Popup renders 3-platform list (OpenEdu, Moodle, Stepi
     doc.getElementById('stepikGearBtn').click();
     await new Promise((r) => setTimeout(r, 30));
     doc.getElementById('stepikDisplaySidebar').click();
+    assert.equal(doc.getElementById('stepikCollectToggle').getAttribute('aria-checked'), 'true');
     doc.getElementById('stepikCollectToggle').click();
     doc.getElementById('stepikScreenshotToggle').click();
     await new Promise((r) => setTimeout(r, 60));
 
     const saved = store[SettingsFacade.STORAGE_KEY];
     assert.equal(saved.stepik.displayMode, 'sidebar');
-    assert.equal(saved.stepik.collectEnabled, true);
+    assert.equal(saved.stepik.collectEnabled, false);
     assert.equal(saved.stepik.screenshotButtonEnabled, true);
 
     const uiDom = new JSDOM('<!doctype html><html><body></body></html>');
@@ -487,7 +527,7 @@ test('v3.5.0 Stepik UI #4: stepik_content enforces account/consent isolation, sc
     const mockChrome = {
         runtime: {
             id: 'ext-1',
-            getManifest: () => ({ version: '3.4.0' }),
+            getManifest: () => ({ version: '3.5.0' }),
             onMessage: { addListener: () => {}, removeListener: () => {} },
             connect: () => ({
                 postMessage: () => {},
@@ -779,6 +819,13 @@ test('v3.5.0 Stepik UI #5: background_worker.js capture policy verifies post-cap
         }
         throw new Error('timeout');
     }
+
+    const profile = storageData[SettingsFacade.STORAGE_KEY];
+    delete profile.platforms.stepik;
+    assert.equal(await sandbox.isScreenshotOptedInForPlatform('stepik'), true);
+    profile.platforms.stepik = { enabled: false };
+    assert.equal(await sandbox.isScreenshotOptedInForPlatform('stepik'), false);
+    profile.platforms.stepik.enabled = true;
 
     // 1. P1-5: URL changes DURING captureVisibleTab -> frame discarded before clipboard!
     onCaptureVisibleTab = () => { currentTabUrl = 'https://stepik.org/lesson/9171/step/3?unit=1716'; };

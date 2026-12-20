@@ -345,7 +345,7 @@ async function isScreenshotOptedInForPlatform(platformKey) {
     if (key === 'stepik') {
         return Boolean(
             stored.onboarding?.privacyAccepted === true
-            && stored.platforms?.stepik?.enabled === true
+            && (stored.platforms?.stepik?.enabled ?? stored.stepik?.enabled ?? true) === true
             && stored.stepik?.screenshotButtonEnabled === true
         );
     }
@@ -658,7 +658,7 @@ async function handleWorkerSettingsMutate(message) {
         }
         if (op === 'acceptPrivacyConsent') {
             const res = await facade.acceptPrivacyConsentLocal({
-                allowTechnicalDataCollection: payload.allowTechnicalDataCollection !== false
+                allowTechnicalDataCollection: payload.allowTechnicalDataCollection === true
             });
             return Object.assign({ handledByWorker: true }, res);
         }

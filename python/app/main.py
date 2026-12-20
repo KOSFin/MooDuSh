@@ -265,7 +265,7 @@ def _register_routes(application: FastAPI) -> None:
     @application.get('/v2/update')
     @application.get('/api/v2/update')
     async def legacy_update(version: str = '', build_id: str = '') -> dict:
-        latest = settings.extension_project_version or settings.extension_latest_version or '3.4.0'
+        latest = settings.extension_project_version or settings.extension_latest_version or '3.5.0'
         required = settings.extension_required_version or ''
         update_required = bool(
             version and (
@@ -286,7 +286,7 @@ def _register_routes(application: FastAPI) -> None:
     @application.get('/v2/version')
     @application.get('/api/v2/version')
     async def extension_project_version() -> dict:
-        version = settings.extension_project_version or settings.extension_latest_version or '3.4.0'
+        version = settings.extension_project_version or settings.extension_latest_version or '3.5.0'
         return {
             'projectVersion': version,
             'latestVersion': version,

@@ -207,7 +207,7 @@
             platforms: {
                 openedu: { enabled: true },
                 moodle: { enabled: true },
-                stepik: { enabled: false }
+                stepik: { enabled: true }
             },
             backend: {
                 moodle: Object.assign(deepClone(DEFAULT_BACKEND_CONFIG), {
@@ -245,7 +245,7 @@
             },
             stepik: {
                 displayMode: 'popover',
-                collectEnabled: false,
+                collectEnabled: true,
                 screenshotButtonEnabled: false,
                 wandHotkey: 'Alt+KeyS'
             },
@@ -578,8 +578,8 @@
         }
 
         if (source.onboarding && typeof source.onboarding === 'object') {
-            next.onboarding.privacyAccepted = Boolean(source.onboarding.privacyAccepted);
-            next.onboarding.allowTechnicalDataCollection = source.onboarding.allowTechnicalDataCollection !== false;
+            next.onboarding.privacyAccepted = source.onboarding.privacyAccepted === true;
+            next.onboarding.allowTechnicalDataCollection = source.onboarding.allowTechnicalDataCollection === true;
             next.onboarding.completed = Boolean(source.onboarding.completed);
             next.onboarding.moodleOnly = Boolean(source.onboarding.moodleOnly);
         }
@@ -925,14 +925,14 @@
         }
 
         const privacyAccepted = Boolean(
-            (hasLegacy && legacy.privacyPolicyAcceptedByUser)
-            || (hasOld && oldSettings.privacyPolicyAcceptedByUser)
+            (hasLegacy && legacy.privacyPolicyAcceptedByUser === true)
+            || (hasOld && oldSettings.privacyPolicyAcceptedByUser === true)
         );
-        let allowTechnical = true;
+        let allowTechnical = false;
         if (hasLegacy && Object.prototype.hasOwnProperty.call(legacy, 'allowTechnicalDataCollection')) {
-            allowTechnical = legacy.allowTechnicalDataCollection !== false;
+            allowTechnical = legacy.allowTechnicalDataCollection === true;
         } else if (hasOld && Object.prototype.hasOwnProperty.call(oldSettings, 'allowTechnicalDataCollection')) {
-            allowTechnical = oldSettings.allowTechnicalDataCollection !== false;
+            allowTechnical = oldSettings.allowTechnicalDataCollection === true;
         }
         migrated.onboarding.privacyAccepted = privacyAccepted;
         migrated.onboarding.allowTechnicalDataCollection = allowTechnical;
@@ -1056,7 +1056,7 @@
      */
     async function acceptPrivacyConsentLocal(params, overrideStorage) {
         const opts = params && typeof params === 'object' ? params : {};
-        const allowTechnical = opts.allowTechnicalDataCollection !== false;
+        const allowTechnical = opts.allowTechnicalDataCollection === true;
         return enqueueMutation(overrideStorage, async () => {
             const payload = await storageGet([STORAGE_KEY, LEGACY_KEY, OLD_SETTINGS_KEY, 'stickCollapsedMode'], overrideStorage);
             const standaloneMode = payload.stickCollapsedMode;
@@ -1094,7 +1094,7 @@
 
     async function acceptPrivacyConsent(params, overrideStorage) {
         const opts = params && typeof params === 'object' ? params : {};
-        const allowTechnical = opts.allowTechnicalDataCollection !== false;
+        const allowTechnical = opts.allowTechnicalDataCollection === true;
         if (canUseWorkerPort(overrideStorage)) {
             const workerRes = await mutateViaWorkerPort('acceptPrivacyConsent', {
                 allowTechnicalDataCollection: allowTechnical

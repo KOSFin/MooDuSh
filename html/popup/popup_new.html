@@ -132,19 +132,19 @@
                         </div>
                     </div>
 
-                    <div class="platform-row" data-platform="stepik" data-enabled="false" role="listitem">
+                    <div class="platform-row" data-platform="stepik" data-enabled="true" role="listitem">
                         <button type="button" id="openStepikBtn" class="platform-nav-btn" data-open-platform="stepik" aria-label="Открыть настройки Stepik">
                             <span class="platform-row-top">
                                 <span class="platform-name" translate="no">Stepik</span>
                                 <span id="openBadgeStepik" class="platform-open-badge hidden">открыто</span>
                             </span>
-                            <span id="stepikSummary" class="platform-summary">Выключено · Всплывающее</span>
+                            <span id="stepikSummary" class="platform-summary">Палочка · Всплывающее · Сбор</span>
                         </button>
                         <div class="platform-controls">
                             <button type="button" id="stepikGearBtn" class="platform-gear-btn" data-open-platform="stepik" aria-label="Настройки Stepik" title="Настройки Stepik">
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
                             </button>
-                            <button type="button" id="toggleStepik" class="switch" role="switch" aria-checked="false" aria-label="Включить Stepik"></button>
+                            <button type="button" id="toggleStepik" class="switch" role="switch" aria-checked="true" aria-label="Включить Stepik"></button>
                         </div>
                     </div>
                 </div>
@@ -367,9 +367,9 @@
                 <div class="setting-row setting-row--toggle">
                     <div class="setting-label-stack">
                         <span class="setting-row-label" id="stepikCollectLabel">Пополнять базу MooDuSh</span>
-                        <span class="setting-subhint">Сохраняет только полностью верные ответы тестов (без кода, эссе и личных данных)</span>
+                        <span class="setting-subhint">Сохраняет только полностью верные ответы. При отключении поиск тоже остановится.</span>
                     </div>
-                    <button type="button" id="stepikCollectToggle" class="switch" role="switch" aria-checked="false" aria-labelledby="stepikCollectLabel"></button>
+                    <button type="button" id="stepikCollectToggle" class="switch" role="switch" aria-checked="true" aria-labelledby="stepikCollectLabel"></button>
                 </div>
 
                 <div class="setting-row setting-row--hotkey">
@@ -514,7 +514,7 @@
                 <h3 class="group-title">Диагностика</h3>
                 <div class="setting-row">
                     <span>Версия MooDuSh</span>
-                    <span id="devVersion" class="mono-val">3.4.0</span>
+                    <span id="devVersion" class="mono-val">3.5.0</span>
                 </div>
                 <div class="setting-row">
                     <span>Правила</span>
