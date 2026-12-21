@@ -1,8 +1,10 @@
 """Integration tests use a unique schema in the explicit LMS_TEST_DSN database."""
 
+import asyncio
 import json
 import os
 import subprocess
+import threading
 from pathlib import Path
 from typing import get_args
 from uuid import uuid4
@@ -390,3 +392,297 @@ async def test_locked_row_is_not_reported_as_deleted(pg):
         result = (await cleanup(client, [action], dry_run=False))['results'][action]
         assert result['matched'] == result['skipped'] == 1 and result['has_more'] and result['deleted'] == 0
     assert (await cleanup(client, [action], dry_run=False))['results'][action]['deleted'] == 1
+
+
+RU_PLAYER = (
+    'Видеоплеер загружается. Текущее время 0:00 настройки субтитров, откроется диалог '
+    'Полноэкранный режим Это модальное окно. Начало диалогового окна. '
+    'Сбросить все настройки к значениям по умолчанию Готово Закрыть модальное окно. Конец диалогового окна.'
+)
+EN_PLAYER = (
+    'Video Player is loading. captions settings Fullscreen This is a modal window. '
+    'Beginning of dialog window. Reset restore all settings to the default values '
+    'Done Close Modal Dialog. End of dialog window.'
+)
+
+
+def dirty_row(segments, qtype='multianswer'):
+    matching = qtype in ('match', 'randomsamatch', 'ddmatch')
+    labels = ['Blue', 'Red'] if matching else []
+    slots = ['p1', 'p2'] if matching else ['p1']
+    schema = [['select-one' if matching else 'text', labels]] * len(slots)
+    variant = digest([segments, schema])
+    fp = digest(['moodle-v2', qtype, segments, slots, labels, variant])
+    return {
+        'platform': 'moodle',
+        'site_host': 'a.edu',
+        'qtype': qtype,
+        'fingerprint': fp,
+        'variant': variant,
+        'question_key': 'mq2_' + digest([fp, None]),
+        'body': canonical(
+            {'profile': 'moodle-v2', 'slots': slots, 'segments': segments, 'options': labels, 'multi': False}
+        ),
+    }
+
+
+@pytest.fixture(scope='module')
+def parser_probes():
+    script = """
+    const {JSDOM}=require('jsdom');
+    const parser=require('./js/adapters/moodle_v2_parser');
+    const [url,ru,en,short]=process.argv.slice(1);
+    const media=(src,text)=>`<div class="video-js vjs-audio"><audio><source src="${src}"></audio>
+         <div class="vjs-control-bar">${text}</div></div>`;
+    const q=(id,content,type='multianswer',rows='')=>`
+       <div id="question-6132203-${id}" class="que ${type} deferredfeedback notyetanswered">
+       <div class="content"><div class="formulation"><div class="qtext">
+       ${content.replace('□',`<span class="subquestion"><input type="text" name="q6132203:${id}_sub1"></span>`)}
+       </div>${rows}</div></div></div>`;
+    const tr=(text,i)=>`<tr><td class="text">${text}</td><td class="control"><select name="q6132203:6_sub${i}">
+        <option value="0">Choose</option><option value="1">Blue</option><option value="2">Red</option>
+        </select></td></tr>`;
+    const html=[ru,en,short].map((t,i)=>q(i+1,`Listen. ${media(url,t)} Country: □`));
+    html.push(q(4,'The capital is □ Баллов: 1 из 1.'));
+    html.push(q(5,`Listen. ${media('/moodle'+url,'')} Country: □`));
+    html.push(q(6,'Match:','match',`<table class="answer">${tr('beta',1)}${tr(media(url,''),2)}</table>`));
+    html.push(q(7,`Listen. ${media(url,'')} ${'word '.repeat(830)}Country: □`));
+    const dom=new JSDOM('<body class="course-1016 cmid-24510">'+html.join('')+'</body>',
+         {url:'https://a.edu/mod/quiz/attempt.php?attempt=777&cmid=24510'});
+    parser.parseQuestions(dom.window.document).then(qs=>console.log(JSON.stringify(qs.map(q=>q.question||q.reason))));
+    """
+    return json.loads(
+        subprocess.check_output(['node', '-e', script, URL, RU_PLAYER, EN_PLAYER, CHROME], cwd=ROOT, text=True)
+    )
+
+
+@pytest.mark.parametrize(
+    ('index', 'stem'),
+    [
+        (0, STEM.replace(CHROME, RU_PLAYER)),
+        (1, STEM.replace(CHROME, EN_PLAYER)),
+        (3, 'The capital is □ Баллов: 1 из 1.'),
+        (4, f'Listen. /moodle{URL} Country: □'),
+    ],
+    ids=['1A-ru', '1B-en', '1D-inline', '1E-subpath'],
+)
+def test_proven_parser_parity(parser_probes, index, stem):
+    expected = parser_probes[index]
+    kind, _, plan = maintenance.moodle.classify(dirty_row([stem]))
+    assert kind == 'rehash_verifiable'
+    assert plan['body']['segments'] == expected['segments']
+    assert plan['variant'] == expected['variant']
+    assert plan['question_key'] == expected['questionKey']
+
+
+def test_missing_media_and_unsafe_boundaries(parser_probes):
+    # 1C: v3.5.0 retained the player's text but lost the source URL.
+    assert '[audio:' in parser_probes[2]['segments'][0]
+    kind, _, plan = maintenance.moodle.classify(dirty_row([f'Listen. {CHROME} Country: □']))
+    assert kind == 'dead_unmatchable' and plan is None
+    # 1F: the new first context used to belong to p2.
+    assert parser_probes[5]['segments'][1].startswith('[audio:')
+    assert parser_probes[5]['segments'][2] == 'beta'
+    for qtype in ('match', 'randomsamatch', 'ddmatch'):
+        row = dirty_row(['Match:', 'beta', 'https://a.edu' + URL], qtype)
+        assert maintenance.moodle.classify(row)[0] == 'review'
+    # 1G: the first chunk ends at a different word after canonicalization.
+    text = 'Listen. https://a.edu' + URL + ' ' + 'word ' * 830 + 'Country: □'
+    cut = text.rfind(' ', 0, 4097)
+    segments = [text[:cut], text[cut + 1 :]]
+    assert len(parser_probes[6]['segments']) == 2
+    assert parser_probes[6]['segments'][1] != segments[1]
+    assert maintenance.moodle.classify(dirty_row(segments))[0] == 'review'
+
+
+@pytest.mark.parametrize(
+    'fragment',
+    [
+        'модальное окно',
+        'диалогового окна',
+        'Сбросить все настройки',
+        'Полноэкранный режим',
+        'modal window',
+        'dialog window',
+        'Close Modal Dialog',
+        'End of dialog',
+        'Reset restore all settings',
+        'captions settings',
+        'MediaElement',
+    ],
+)
+def test_residual_player_forces_review(fragment):
+    assert maintenance.moodle.classify(dirty_row([STEM + ' ' + fragment]))[0] == 'review'
+
+
+@pytest.mark.parametrize(
+    'placeholder',
+    [
+        'change_me_admin_password',
+        'changeme',
+        'changeme-admin-token',
+        'change-me-admin-password',
+        'TEST_Change_Me_123',
+    ],
+)
+def test_placeholder_header_auth(monkeypatch, placeholder):
+    monkeypatch.setattr(settings, 'admin_token', placeholder)
+    client = TestClient(create_app())
+    assert client.get(API + '/audit', headers={'X-Admin-Token': placeholder}).status_code == 401
+    assert client.post(API + '/cleanup', headers={'Authorization': 'Bearer ' + placeholder}).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_locked_mc_and_moodle_target_do_not_abort_batch(pg):
+    pool, client = pg
+    await pool.execute("""
+        INSERT INTO openedu_v2_questions(test_key,question_key,question_type)
+            VALUES('t','a','multiple_choice'),('t','b','multiple_choice');
+        INSERT INTO openedu_v2_answers(test_key,question_key,answer_key,verified_count,incorrect_count)
+            VALUES('t','a','x',1,1),('t','b','y',1,1);
+    """)
+    other = await insert_question(pool, STEM.replace('audio.mp3', 'other.mp3'))
+    src = await insert_question(pool)
+    dst = await insert_question(pool, maintenance.moodle.normalize_segment(STEM, 'a.edu', True))
+    actions = ['cleanup_openedu_mc_contradictions', 'rehash_moodle_dirty_verifiable']
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.fetch("SELECT * FROM openedu_v2_answers WHERE question_key='a' FOR UPDATE")
+        await conn.fetch('SELECT * FROM lms_questions WHERE id=$1 FOR UPDATE', dst)
+        results = (await cleanup(client, actions, dry_run=False))['results']
+        for action in actions:
+            result = results[action]
+            assert result['matched'] == 2 and result['affected'] == result['skipped'] == 1 and result['has_more']
+        assert await conn.fetchval("SELECT incorrect_count FROM openedu_v2_answers WHERE question_key='a'") == 1
+        assert await conn.fetchval("SELECT incorrect_count FROM openedu_v2_answers WHERE question_key='b'") == 0
+        assert (
+            CHROME
+            in json.loads(await conn.fetchval('SELECT body FROM lms_questions WHERE id=$1', src))['segments'][0]
+        )
+        assert (
+            CHROME
+            not in json.loads(await conn.fetchval('SELECT body FROM lms_questions WHERE id=$1', other))[
+                'segments'
+            ][0]
+        )
+    results = (await cleanup(client, actions, dry_run=False))['results']
+    assert results[actions[1]]['merged'] == 1 and results[actions[0]]['affected'] == 1
+
+
+@pytest.mark.asyncio
+async def test_inventory_and_hash_samples(pg, monkeypatch):
+    pool, client = pg
+    key = 'q2_' + '1234abcd' * 8
+    await pool.execute("INSERT INTO openedu_v2_questions(test_key,question_key) VALUES('t',$1)", key)
+    queries = []
+    original = maintenance.ShortReads.fetch
+
+    async def record(self, sql, *args):
+        queries.append(sql)
+        return await original(self, sql, *args)
+
+    monkeypatch.setattr(maintenance.ShortReads, 'fetch', record)
+    data = (await client.get(API + '/audit')).json()
+    tables = {r['name']: r for r in data['tables']}
+    assert 'openedu_v2_questions' in tables
+    legacy = data['openedu_questions']['legacy']
+    assert legacy and all(t['estimated'] and t['rows'] == tables[t['name']]['n_live_tup'] for t in legacy)
+    assert not any('count(*) from openedu_questions' in sql.lower() for sql in queries)
+    sample = data['openedu_questions']['categories']['empty']['samples'][0]
+    assert sample['question_key'] == key
+    action = 'purge_openedu_garbage_questions'
+    assert (await cleanup(client, [action]))['results'][action]['samples'][0]['question_key'] == key
+    assert (
+        maintenance.sample({'question_key': 'student@example.org'}, 'question_key')['question_key']
+        != 'student@example.org'
+    )
+    assert maintenance.safe(key) != key
+
+
+@pytest.mark.asyncio
+async def test_null_answers_keyset_and_concurrent_change(pg, monkeypatch):
+    pool, client = pg
+    await pool.execute("""INSERT INTO openedu_v2_parse_reports(test_key,question_key,payload)
+        SELECT 't',i::text,'{"question":{"answers":null}}'::jsonb FROM generate_series(1,510) i""")
+    action = 'purge_openedu_quarantine_unrecoverable'
+    assert (await cleanup(client, [action]))['results'][action]['matched'] == 510
+    checked = []
+    original = maintenance.validate_reports
+
+    def track(rows):
+        checked.extend(r['id'] for r in rows)
+        return original(rows)
+
+    monkeypatch.setattr(maintenance, 'validate_reports', track)
+    first = (await cleanup(client, [action], dry_run=False, batch_limit=250))['results'][action]
+    assert first['affected'] == 250 and first['has_more'] and len(checked) == 250
+    before = first['next_before_id']
+    assert before == min(checked)
+    checked.clear()
+    second = (await cleanup(client, [action], dry_run=False, batch_limit=250, params={'before_id': before}))[
+        'results'
+    ][action]
+    assert second['deleted'] == 250 and max(checked) < before
+    # Change a tuple after validation but before the write transaction.
+    batch = maintenance.Batch(action, maintenance.Cleanup(actions=[action], dry_run=False))
+    await maintenance.quarantine(maintenance.ShortReads(), batch)
+    await pool.execute("UPDATE openedu_v2_parse_reports SET payload='{}' WHERE id=$1", batch.ids[0])
+    async with pool.acquire() as conn, conn.transaction():
+        await maintenance.apply_reports(conn, batch)
+    assert batch.skipped == 1 and batch.deleted == 9
+    assert await pool.fetchval('SELECT id FROM openedu_v2_parse_reports') == batch.ids[0]
+
+
+@pytest.mark.asyncio
+async def test_paged_audit_loop_lag_and_destinations(pg, monkeypatch):
+    pool, client = pg
+    await pool.execute("""INSERT INTO openedu_v2_parse_reports(test_key,question_key,payload)
+        SELECT 't',i::text,'{"question":{"prompt":"Select your answer","questionType":"multiple_choice",
+            "parseConfidence":1,"answers":[{"answerKey":"a","answerText":"hello","selected":true}]}}'::jsonb
+        FROM generate_series(1,2100) i;
+        INSERT INTO openedu_v2_questions(test_key,question_key,prompt)
+        SELECT 't',i::text,'Normal prompt' FROM generate_series(1,501) i;
+    """)
+    await insert_question(pool)
+    await insert_question(pool, STEM.replace('audio.mp3', 'other.mp3'))
+    await insert_question(pool, maintenance.moodle.normalize_segment(STEM, 'a.edu', True))
+    calls = []
+    main_thread = threading.get_ident()
+
+    def monitor(fn):
+        def wrapped(rows, *args):
+            assert threading.get_ident() != main_thread
+            assert pool.get_idle_size() == pool.get_size()
+            assert 0 < len(rows) <= 250
+            calls.append(fn.__name__)
+            return fn(rows, *args)
+
+        return wrapped
+
+    for name in ('classify_page', 'scan_questions', 'validate_reports'):
+        monkeypatch.setattr(maintenance, name, monitor(getattr(maintenance, name)))
+    original = maintenance.ShortReads.fetch
+
+    async def record(self, sql, *args):
+        if 'AS pairs(src,new_key)' in sql:
+            calls.append('targets')
+            assert len(args[0]) == 2
+        return await original(self, sql, *args)
+
+    monkeypatch.setattr(maintenance.ShortReads, 'fetch', record)
+    loop = asyncio.get_running_loop()
+    task = asyncio.create_task(client.get(API + '/audit'))
+    lag = []
+    while not task.done():
+        start = loop.time()
+        await asyncio.sleep(0.02)
+        lag.append(loop.time() - start - 0.02)
+    response = await task
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data['openedu_quarantine']['by_current_validation']['recoverable'] == 2100
+    assert data['openedu_questions']['total'] == 501
+    assert data['moodle_lms_questions']['collisions'] == 1
+    assert calls.count('targets') == calls.count('classify_page') == 1
+    assert calls.count('scan_questions') == 3 and calls.count('validate_reports') == 9
+    print(f'20ms ticker, {len(lag)} ticks, max lag {max(lag) * 1000:.1f} ms')
+    assert len(lag) >= 5 and max(lag) < 0.150

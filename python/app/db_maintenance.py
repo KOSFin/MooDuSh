@@ -48,6 +48,7 @@ class Options(BaseModel):
     client_logs_older_than_days: int = Field(14, ge=7, le=36500)
     quarantine_older_than_days: int = Field(0, ge=0, le=36500)
     only_zero_verified: bool = True
+    before_id: int | None = Field(None, gt=0, le=2**63 - 1)
 
 
 class Cleanup(BaseModel):
@@ -64,7 +65,8 @@ def cookie_auth(request):
     if (
         token
         and token.isascii()
-        and settings.admin_token not in ('', 'changeme-admin-token')
+        and settings.admin_token.strip()
+        and not re.search(r'change[_-]?me', settings.admin_token, re.IGNORECASE)
         and verify_admin_password(token)
     ):
         return False
@@ -84,7 +86,14 @@ def safe(value):
 
 
 def sample(row, *fields):
-    return {k: safe(row[k]) if isinstance(row[k], str) else row[k] for k in fields}
+    result = {}
+    for key in fields:
+        value = row[key]
+        if key == 'question_key' and isinstance(value, str) and re.fullmatch(r'q2_[0-9a-fA-F]{32,64}', value):
+            result[key] = value
+        else:
+            result[key] = safe(value) if isinstance(value, str) else value
+    return result
 
 
 def age(stamp, logs=False):
@@ -113,6 +122,33 @@ async def breakdown(conn, table, dimensions):
     return result
 
 
+class ShortReads:
+    """Return each page to the caller only after the connection is back in the pool."""
+
+    async def fetch(self, sql, *args):
+        async with database.pool.acquire(timeout=3) as conn, conn.transaction(readonly=True):
+            await conn.execute("SET LOCAL lock_timeout='500ms'; SET LOCAL statement_timeout='15s'")
+            return await conn.fetch(sql, *args)
+
+    async def fetchval(self, sql, *args):
+        return (await self.fetch(sql, *args))[0][0]
+
+
+PAGE = 250
+
+
+async def pages(reader, sql, before=None):
+    """Scan descending positive identity keys. New arrivals cannot extend the scan."""
+    while True:
+        rows = await reader.fetch(sql, before, PAGE)
+        if not rows:
+            return
+        yield rows
+        if len(rows) < PAGE:
+            return
+        before = rows[-1]['id']
+
+
 async def inventory(conn):
     tables = [
         dict(r)
@@ -120,11 +156,10 @@ async def inventory(conn):
         SELECT relname AS name, pg_total_relation_size(relid) AS total_bytes,
             pg_relation_size(relid) AS relation_bytes, pg_indexes_size(relid) AS index_bytes,
             n_live_tup,n_dead_tup,last_autovacuum,last_autoanalyze
-        FROM pg_stat_user_tables WHERE schemaname='public' ORDER BY total_bytes DESC
+        FROM pg_stat_user_tables WHERE schemaname=current_schema() ORDER BY total_bytes DESC
     """)
     ]
-    legacy = []
-    for table in (
+    legacy_names = {
         'openedu_tests',
         'openedu_questions',
         'openedu_answer_stats',
@@ -134,16 +169,17 @@ async def inventory(conn):
         'questions',
         'answers',
         'submissions',
-    ):
-        size = await conn.fetchval('SELECT pg_total_relation_size(to_regclass($1))', table)
-        if size is not None:
-            legacy.append(
-                {
-                    'name': table,
-                    'rows': await conn.fetchval(f'SELECT count(*) FROM {table}'),
-                    'size_mb': round(size / 1048576, 3),
-                }
-            )
+    }
+    legacy = [
+        {
+            'name': row['name'],
+            'rows': row['n_live_tup'],
+            'estimated': True,
+            'size_mb': round(row['total_bytes'] / 1048576, 3),
+        }
+        for row in tables
+        if row['name'] in legacy_names
+    ]
     return tables, legacy
 
 
@@ -159,6 +195,8 @@ def recovery(row):
         raw = json.loads(row['payload'])
         question = raw.get('question', {}) if isinstance(raw, dict) else {}
         answers = question.get('answers', []) if isinstance(question, dict) else []
+        if answers is None:
+            answers = []
         if not isinstance(answers, list) or not all(isinstance(a, dict) for a in answers):
             return 'invalid_payload', 0, 0
         selected = sum(bool(a.get('selected')) for a in answers)
@@ -170,48 +208,63 @@ def recovery(row):
         return 'invalid_payload', 0, 0
 
 
+REPORTS = """
+    SELECT id,xmin::text AS version,test_key,question_key,course_id,vertical_id,payload,prompt_preview,
+           reason,question_type,recovered_at,created_at,now() AS stamp
+    FROM openedu_v2_parse_reports WHERE ($1::bigint IS NULL OR id<$1)
+    ORDER BY id DESC LIMIT $2
+"""
+
+
+def validate_reports(rows):
+    return [(row, *recovery(row)) for row in rows]
+
+
 async def quarantine(conn, batch=None):
     counts, examples = Counter(), defaultdict(list)
+    stats = {'by_reason': Counter(), 'by_question_type': Counter(), 'by_age': Counter()}
     empty = recovered = total = 0
-    async for row in conn.cursor(
-        """
-        SELECT id,test_key,question_key,course_id,vertical_id,payload,prompt_preview,reason,
-               question_type,recovered_at,created_at,now() AS stamp
-        FROM openedu_v2_parse_reports ORDER BY id DESC
-    """,
-        prefetch=64,
-    ):
-        total += 1
-        if total % 32 == 0:
-            await asyncio.sleep(0)
-        reason, answers, selected = recovery(row)
-        empty += not selected
-        if row['recovered_at']:
-            recovered += 1
-            reason = 'recovered'
-        counts[reason] += 1
-        if batch:
-            eligible = reason in UNRECOVERABLE or reason == 'recovered'
-            cutoff = row['stamp'] - timedelta(days=batch.params.quarantine_older_than_days)
-            if not eligible or (row['recovered_at'] or row['created_at']) >= cutoff:
-                batch.skipped += 1
-                continue
-        original = safe(row['reason'])
-        if not batch and len(examples[original]) >= 5:
-            continue
-        item = sample(row, 'id', 'question_type', 'prompt_preview', 'created_at')
-        item.update(reason=original, current=reason, answers=answers, selected=selected)
-        if batch:
-            batch.add(row['id'], item)
-        else:
-            examples[original].append(item)
+    before = batch.params.before_id if batch else None
+    async for rows in pages(conn, REPORTS, before):
+        for row, reason, answers, selected in await asyncio.to_thread(validate_reports, rows):
+            total += 1
+            empty += not selected
+            if row['recovered_at']:
+                recovered += 1
+                reason = 'recovered'
+            counts[reason] += 1
+            if batch:
+                cutoff = row['stamp'] - timedelta(days=batch.params.quarantine_older_than_days)
+                if (reason not in UNRECOVERABLE and reason != 'recovered') or (
+                    row['recovered_at'] or row['created_at']
+                ) >= cutoff:
+                    batch.skipped += 1
+                    continue
+            original = safe(row['reason'])
+            if not batch:
+                days = (row['stamp'] - row['created_at']).total_seconds() / 86400
+                stats['by_age']['<7d' if days < 7 else '7-30d' if days <= 30 else '>30d'] += 1
+                stats['by_reason'][original] += 1
+                stats['by_question_type'][safe(row['question_type'])] += 1
+                if len(examples[original]) >= 5:
+                    continue
+            item = sample(row, 'id', 'question_type', 'prompt_preview', 'created_at')
+            item.update(reason=original, current=reason, answers=answers, selected=selected)
+            if batch:
+                batch.add(row['id'], item)
+                if not batch.dry_run:
+                    batch.versions.append(row['version'])
+                    if len(batch.ids) == batch.limit:
+                        if await conn.fetchval(
+                            'SELECT EXISTS(SELECT FROM openedu_v2_parse_reports WHERE id<$1)', row['id']
+                        ):
+                            batch.next_before_id = row['id']
+                        return
+            else:
+                examples[original].append(item)
     if batch:
         return
-    stats = await breakdown(
-        conn,
-        'openedu_v2_parse_reports',
-        {'reason': 'reason', 'question_type': 'question_type', 'age': age('created_at')},
-    )
+    stats['total'] = total
     for reason in ('empty_prompt', 'unknown_question_type'):
         stats['by_reason'].setdefault(reason, 0)
     for reason in (*UNRECOVERABLE, 'recoverable', 'recovered'):
@@ -230,13 +283,16 @@ async def quarantine(conn, batch=None):
 OPEN_QUESTIONS = """
     SELECT q.test_key,q.question_key,q.question_type,q.prompt,q.completed_count,
         q.updated_at AS last_seen_at, coalesce(a.verified,0) AS verified_count,
-        coalesce(a.other,0) AS other_count,coalesce(a.contradictions,0) AS contradictions
-    FROM openedu_v2_questions q LEFT JOIN (
-        SELECT test_key,question_key,sum(verified_count)::bigint verified,
+        coalesce(a.other,0) AS other_count,a.contradictions
+    FROM (SELECT * FROM openedu_v2_questions
+          WHERE ($1::text IS NULL OR (test_key,question_key)>($1,$2))
+          ORDER BY test_key,question_key LIMIT $3) q
+    CROSS JOIN LATERAL (
+        SELECT sum(verified_count)::bigint verified,
                sum(fallback_count+incorrect_count)::bigint other,
                count(*) FILTER(WHERE verified_count>0 AND incorrect_count>0) contradictions
-        FROM openedu_v2_answers GROUP BY test_key,question_key
-    ) a USING(test_key,question_key) ORDER BY q.updated_at DESC
+        FROM openedu_v2_answers WHERE test_key=q.test_key AND question_key=q.question_key
+    ) a ORDER BY q.test_key,q.question_key
 """
 NOISE = re.compile(
     r'MatchingTableVueApp|^Загрузка[.… ]*$|^[-+]?\d+(?:[.,]\d+)?$|'
@@ -252,8 +308,23 @@ async def questions(conn):
     }
     contradictions = {'mc': 0, 'non_mc': 0}
     total = 0
-    async for row in conn.cursor(OPEN_QUESTIONS, prefetch=100):
-        total += 1
+    cursor = (None, None)
+    while rows := await conn.fetch(OPEN_QUESTIONS, *cursor, PAGE):
+        await asyncio.to_thread(scan_questions, rows, categories, contradictions)
+        total += len(rows)
+        cursor = (rows[-1]['test_key'], rows[-1]['question_key'])
+        if len(rows) < PAGE:
+            break
+    return {
+        'total': total,
+        'categories': categories,
+        'contradictory_answers': contradictions,
+        'activity': 'updated_at is last_seen_at. Attempts are test-wide. No per-question hit log.',
+    }
+
+
+def scan_questions(rows, categories, contradictions):
+    for row in rows:
         prompt = row['prompt'].strip()
         group = 'mc' if row['question_type'] in _WHOLE_GROUP_GRADED_TYPES else 'non_mc'
         contradictions[group] += row['contradictions']
@@ -268,7 +339,8 @@ async def questions(conn):
             if hit:
                 info = categories[key]
                 info['count'] += 1
-                if len(info['samples']) < 10:
+                samples = info['samples']
+                if len(samples) < 10 or row['last_seen_at'] > samples[-1]['last_seen_at']:
                     info['samples'].append(
                         sample(
                             row,
@@ -282,23 +354,63 @@ async def questions(conn):
                             'contradictions',
                         )
                     )
-    return {
-        'total': total,
-        'categories': categories,
-        'contradictory_answers': contradictions,
-        'activity': 'updated_at is last_seen_at. Attempts are test-wide. No per-question hit log.',
-    }
+                    samples.sort(key=lambda r: r['last_seen_at'], reverse=True)
+                    del samples[10:]
 
 
 LMS_ROWS = """
-    SELECT q.*,coalesce(a.verified,0) verified_count,e.last_hit_at
-    FROM lms_questions q LEFT JOIN (
-        SELECT qid,sum(verified)::bigint verified FROM lms_answers GROUP BY qid
-    ) a ON q.id=a.qid LEFT JOIN (
-        SELECT platform,site_host,course_key,test_key,question_key,max(created_at) last_hit_at
-        FROM lms_query_exposures WHERE verified_hit GROUP BY 1,2,3,4,5
-    ) e USING(platform,site_host,course_key,test_key,question_key)
+    SELECT q.*,coalesce(a.verified,0) verified_count
+    FROM (SELECT * FROM lms_questions WHERE ($1::bigint IS NULL OR id<$1)
+          {platform} ORDER BY id DESC LIMIT $2) q
+    CROSS JOIN LATERAL (SELECT sum(verified)::bigint verified FROM lms_answers WHERE qid=q.id) a
+    ORDER BY q.id DESC
 """
+
+
+def classify_page(rows):
+    return [(row, *moodle.classify(row)) for row in rows]
+
+
+async def classified_rows(conn, moodle_only):
+    sql = LMS_ROWS.format(platform="AND platform='moodle'" if moodle_only else '')
+    async for rows in pages(conn, sql):
+        classified = await asyncio.to_thread(classify_page, rows)
+        candidates = [(row, plan) for row, _, _, plan in classified if plan]
+        targets = {}
+        if candidates:
+            # One indexed, scope-aware join for all destinations in this page.
+            hits = await conn.fetch(
+                """
+                SELECT src,t.id,t.qtype,t.variant,t.fingerprint,t.body
+                FROM unnest($1::bigint[],$2::text[]) AS pairs(src,new_key)
+                JOIN lms_questions q ON q.id=src JOIN lms_questions t ON
+                  (t.platform,t.site_host,t.course_key,t.test_key,t.question_key)=
+                  (q.platform,q.site_host,q.course_key,q.test_key,new_key)
+            """,
+                [row['id'] for row, _ in candidates],
+                [plan['question_key'] for _, plan in candidates],
+            )
+            targets = {r['src']: r for r in hits}
+        for row, kind, reasons, plan in classified:
+            yield row, kind, reasons, plan, targets.get(row['id'])
+
+
+async def fill_last_hits(conn, items):
+    if not items:
+        return
+    hits = await conn.fetch(
+        """
+        SELECT q.id,max(e.created_at) AS last_hit_at FROM lms_questions q
+        JOIN lms_query_exposures e USING(platform,site_host,course_key,test_key,question_key)
+        WHERE verified_hit AND q.id=ANY($1::bigint[]) GROUP BY q.id
+    """,
+        [item['id'] for item in items],
+    )
+    by_id = {r['id']: r['last_hit_at'] for r in hits}
+    for item in items:
+        item['last_hit_at'] = by_id.get(item['id'])
+
+
 LMS_TYPES = ('clean', 'review', 'rehash_verifiable', 'dead_unmatchable')
 
 
@@ -307,19 +419,15 @@ async def lms_questions(conn, batch=None):
     classes = {name: Counter(has_verified=0, zero_verified=0) for name in LMS_TYPES}
     examples, flags = defaultdict(list), Counter()
     collisions = total = 0
-    sql = LMS_ROWS + (" WHERE q.platform='moodle'" if batch else '') + ' ORDER BY q.id'
-    async for row in conn.cursor(sql, prefetch=64):
+    async for row, kind, reasons, plan, target in classified_rows(conn, batch is not None):
         total += 1
-        if total % 32 == 0:
-            await asyncio.sleep(0)
         status = 'has_verified' if row['verified_count'] else 'zero_verified'
         groups[safe(row['platform']), safe(row['qtype'])][status] += 1
-        kind, reasons, plan = moodle.classify(row)
         classes[kind][status] += 1
         flags.update(reasons)
         if kind == 'clean':
             continue
-        item = sample(row, 'id', 'platform', 'site_host', 'qtype', 'verified_count', 'last_hit_at', 'updated_at')
+        item = sample(row, 'id', 'platform', 'site_host', 'qtype', 'verified_count', 'updated_at')
         item.update(classification=kind, flags=reasons, dead_unrehashable=kind == 'dead_unmatchable')
         body = json.loads(row['body'])
         if isinstance(body, dict):
@@ -327,7 +435,6 @@ async def lms_questions(conn, batch=None):
             if isinstance(segments, list) and segments and isinstance(segments[0], str):
                 item['prompt'] = safe(segments[0])
         if plan:
-            target = await moodle.target_for(conn, row, plan)
             collisions += bool(target)
             item.update(
                 new_variant=plan['variant'],
@@ -350,6 +457,7 @@ async def lms_questions(conn, batch=None):
                 batch.skipped += 1
         elif len(examples[kind + '_' + status]) < 10:
             examples[kind + '_' + status].append(item)
+    await fill_last_hits(conn, batch.samples if batch else [item for group in examples.values() for item in group])
     totals = Counter()
     for count in groups.values():
         totals.update(count)
@@ -463,6 +571,8 @@ class Batch:
         self.limit = request.batch_limit
         self.params = request.params
         self.ids = []
+        self.versions = []
+        self.next_before_id = None
         self.samples = []
         self.matched = self.skipped = self.affected = self.deleted = self.merged = 0
 
@@ -480,7 +590,9 @@ class Batch:
             'skipped': self.skipped,
             'merged': self.merged,
             'deleted': self.deleted,
-            'has_more': self.matched > (self.limit if self.dry_run else self.affected),
+            'has_more': self.next_before_id is not None
+            or self.matched > (self.limit if self.dry_run else self.affected),
+            'next_before_id': self.next_before_id,
             'samples': self.samples,
         }
 
@@ -568,23 +680,23 @@ async def simple_action(conn, batch, dry_run):
 
 
 async def apply_reports(conn, batch):
-    # Revalidate locked payloads, including concurrent recovery and retention changes.
-    rows = await conn.fetch(
+    # Match the exact tuple versions validated off-thread. Concurrent edits
+    # (including recovery) invalidate eligibility, without CPU work under locks.
+    ids = await conn.fetch(
         """
-        SELECT * FROM openedu_v2_parse_reports WHERE id=ANY($1::bigint[])
-        AND coalesce(recovered_at,created_at)<now()-make_interval(days=>$2)
-        FOR UPDATE SKIP LOCKED
+        WITH locked AS (
+            SELECT r.id FROM openedu_v2_parse_reports r
+            JOIN unnest($1::bigint[],$2::text[]) AS checked(id,version)
+                ON r.id=checked.id AND r.xmin::text=checked.version
+            WHERE coalesce(recovered_at,created_at)<now()-make_interval(days=>$3)
+            FOR UPDATE OF r SKIP LOCKED
+        )
+        DELETE FROM openedu_v2_parse_reports WHERE id IN (SELECT id FROM locked) RETURNING id
     """,
         batch.ids,
+        batch.versions,
         batch.params.quarantine_older_than_days,
     )
-    ids = []
-    for index, row in enumerate(rows):
-        if index % 32 == 0:
-            await asyncio.sleep(0)
-        if row['recovered_at'] or recovery(row)[0] in UNRECOVERABLE:
-            ids.append(row['id'])
-    await conn.execute('DELETE FROM openedu_v2_parse_reports WHERE id=ANY($1::bigint[])', ids)
     batch.deleted = batch.affected = len(ids)
     batch.skipped += len(batch.ids) - len(ids)
 
@@ -600,15 +712,18 @@ async def apply_moodle(conn, batch):
         if not row:
             batch.skipped += 1
             continue
-        kind, _, plan = moodle.classify(row)
+        kind, _, plan = await asyncio.to_thread(moodle.classify, row)
         if batch.action == 'rehash_moodle_dirty_verifiable' and plan:
-            target = await moodle.target_for(conn, row, plan, lock=True)
-            if target and not moodle.compatible(row, target, plan):
-                batch.skipped += 1
-                continue
             try:
                 async with conn.transaction():
+                    target = await moodle.target_for(conn, row, plan, lock=True)
+                    if target and not moodle.compatible(row, target, plan):
+                        batch.skipped += 1
+                        continue
                     await moodle.rekey(conn, row, plan, target)
+            except (asyncpg.LockNotAvailableError, asyncpg.UniqueViolationError):
+                batch.skipped += 1
+                continue
             except (KeyError, TypeError, ValueError, AttributeError):
                 # Inconsistent legacy observations must not partially migrate a question.
                 batch.skipped += 1
@@ -643,25 +758,19 @@ async def run_action(action, request):
         return dict(**batch.summary(), by_question_type=result['by_question_type'])
     reports = action == 'purge_openedu_quarantine_unrecoverable'
     lms = action in ('rehash_moodle_dirty_verifiable', 'purge_moodle_dirty_unrehashable')
-    async with database.pool.acquire(timeout=3) as conn:
-        async with conn.transaction(
-            readonly=request.dry_run or reports or lms,
-            isolation='repeatable_read' if request.dry_run or reports or lms else 'read_committed',
-        ):
-            await conn.execute("SET LOCAL lock_timeout='500ms'; SET LOCAL statement_timeout='15s'")
-            if reports:
-                await quarantine(conn, batch)
-            elif lms:
-                await lms_questions(conn, batch)
-            else:
-                await simple_action(conn, batch, request.dry_run)
-        if not request.dry_run and batch.ids:
-            async with conn.transaction():
-                await conn.execute("SET LOCAL lock_timeout='500ms'; SET LOCAL statement_timeout='10s'")
-                if reports:
-                    await apply_reports(conn, batch)
-                else:
-                    await apply_moodle(conn, batch)
+    if reports or lms:
+        scan = quarantine if reports else lms_questions
+        await scan(ShortReads(), batch)
+        if request.dry_run or not batch.ids:
+            return batch.summary()
+    async with database.pool.acquire(timeout=3) as conn, conn.transaction(readonly=request.dry_run):
+        await conn.execute("SET LOCAL lock_timeout='500ms'; SET LOCAL statement_timeout='15s'")
+        if reports:
+            await apply_reports(conn, batch)
+        elif lms:
+            await apply_moodle(conn, batch)
+        else:
+            await simple_action(conn, batch, request.dry_run)
     return batch.summary()
 
 
@@ -674,13 +783,8 @@ async def maintenance_audit(request: Request):
 @limited_admin_query
 async def read_audit():
     try:
-        async with (
-            asyncio.timeout(60),
-            database.pool.acquire(timeout=3) as conn,
-            conn.transaction(readonly=True, isolation='repeatable_read'),
-        ):
-            await conn.execute("SET LOCAL lock_timeout='500ms'; SET LOCAL statement_timeout='15s'")
-            return await audit(conn)
+        async with asyncio.timeout(60):
+            return await audit(ShortReads())
     except (TimeoutError, asyncpg.QueryCanceledError, asyncpg.LockNotAvailableError):
         raise HTTPException(503, 'Audit timed out') from None
 

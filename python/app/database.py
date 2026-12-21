@@ -6187,15 +6187,16 @@ class Database:
 
             updated_answers = 0
             if not dry_run and candidate_answers > 0:
+                skip_locked = 'SKIP LOCKED' if batch_limit is not None else ''
                 res = await conn.execute(
-                    """
+                    f"""
                     WITH batch AS (
                         SELECT a.ctid FROM openedu_v2_answers a
                         JOIN openedu_v2_questions q USING (test_key, question_key)
                         WHERE q.question_type = ANY($1::text[])
                           AND a.verified_count > 0 AND a.incorrect_count > 0
                         ORDER BY a.test_key, a.question_key, a.answer_key
-                        LIMIT $2 FOR UPDATE OF a
+                        LIMIT $2 FOR UPDATE OF a {skip_locked}
                     )
                     UPDATE openedu_v2_answers a
                     SET incorrect_count = 0,

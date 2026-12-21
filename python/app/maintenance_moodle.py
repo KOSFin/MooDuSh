@@ -11,17 +11,23 @@ from .lms_v3_service import canonical, digest, identity, invalid_question
 AREA = r'/pluginfile\.php/[0-9]+/(?:question|qtype_[\w-]+)/[\w-]+/'
 USAGE = re.compile(f'({AREA})' + r'[0-9]+/[0-9]+/(?=[0-9]+/.+)', re.ASCII)
 TOKEN = re.compile(r'/tokenpluginfile\.php/[^/\s]+/(?=[0-9]+/(?:question|qtype_[\w-]+)/)', re.ASCII)
-URL = re.compile(r"""(?:https?://[^\s<>"'\])]+|/(?:token)?pluginfile\.php/[^\s<>"'\])]+)""")
+URL = re.compile(r"""(?:https?://[^\s<>"'\])]+|(?:/[\w.%-]+)*/(?:token)?pluginfile\.php/[^\s<>"'\])]+)""")
+MEDIA = re.compile(r'\[(?:audio|video|media):/(?:[\w.%-]+/)*pluginfile\.php/[^\s\[\]]+\]')
 PLAYER = re.compile(
     r'Видеоплеер загружается|Video Player is loading|Тип потока ПРЯМОЙ ЭФИР|'
-    r'Текущее время \d+:|mediaelement|mejs[-_]+controls|video\.js',
+    r'Текущее время \d+:|mediaelement|mejs[-_]+controls|video\.js|'
+    r'модальное окно|диалогового окна|Сбросить все настройки|Полноэкранный режим|'
+    r'настройки субтитров|modal window|dialog window|Close Modal Dialog|End of dialog|'
+    r'Reset restore all settings|captions settings',
     re.IGNORECASE,
 )
+# Control-bar and reset labels are internal to the player. Consume a complete
+# closing sequence, including the optional final screen-reader announcement.
 CHROME = re.compile(
     r'(?:Видеоплеер загружается\.|Video Player is loading\.|MediaElement(?:\.js)?)'
-    r'[^□\[\]]{0,4096}?(?:Закрыть модальное окно\.|Конец диалогового окна\.|'
-    r'настройки субтитров, откроется диалог|Сбросить все настройки к значениям по умолчанию|'
-    r'Close Modal Dialog|End of dialog window\.|Reset restore all settings to the default values)',
+    r'[^□\[\]]{0,4096}?(?:Закрыть модальное окно\.?(?:\s*Конец диалогового окна\.?)?|'
+    r'Конец диалогового окна\.?|Close Modal Dialog\.?(?:\s*End of dialog window\.?)?|'
+    r'End of dialog window\.?)',
     re.IGNORECASE,
 )
 GRADE = re.compile(
@@ -29,7 +35,7 @@ GRADE = re.compile(
     r'|Mark\s+\d+(?:[.,]\d+)?\s+out of\s+\d+(?:[.,]\d+)?',
     re.IGNORECASE,
 )
-INLINE = re.compile(r'□\s*(?:' + GRADE.pattern + ')', re.IGNORECASE)
+INLINE = re.compile(r'(□\s*)(?:' + GRADE.pattern + ')', re.IGNORECASE)
 FEEDBACK = re.compile(r'Отзыв\s*:', re.IGNORECASE)
 
 
@@ -76,7 +82,7 @@ def normalize_segment(segment, host, cloze):
     text = URL.sub(media, segment)
     text = CHROME.sub(' ', text)
     if cloze:
-        text = INLINE.sub('□', text)
+        text = INLINE.sub(r'\1', text)
     return ' '.join(unicodedata.normalize('NFC', text).split())
 
 
@@ -121,6 +127,25 @@ def classify(row):
     # A matching variant alone cannot recover a missing bankId or repair a different profile.
     if identity(q, 'moodle-v2') != (body, q.fingerprint, q.questionKey):
         return 'review', flags, None
+    if q.qtype in {'match', 'randomsamatch', 'ddmatch'}:
+        # The client sorts contexts before assigning slots. Never relabel stored answers.
+        contexts = clean[1:]
+        if (
+            len(contexts) != len(q.slots)
+            or contexts != sorted(set(contexts))
+            or segments[1:] != sorted(set(segments[1:]))
+        ):
+            return 'review', flags, None
+    elif len(segments) > 1:
+        return 'review', flags, None
+    if 'player' in flags:
+        # Old players often emitted controls but no <source> URL. The schema
+        # hash alone cannot distinguish recordings with identical instructions.
+        for old, new in zip(segments, clean, strict=True):
+            if PLAYER.search(old) and not MEDIA.search(new):
+                return 'dead_unmatchable', flags, None
+            if len(CHROME.findall(old)) > len(MEDIA.findall(new)):
+                return 'review', flags, None
     labels = sorted(q.options)
     for kind in ('text', 'number', 'radio', 'checkbox', 'select-one', 'drag', 'order'):
         schema = [[kind, labels]] * (len(q.slots) or 1)
@@ -152,7 +177,7 @@ async def target_for(conn, row, plan, lock=False):
         SELECT id, qtype, variant, fingerprint, body FROM lms_questions
         WHERE platform=$1 AND site_host=$2 AND course_key=$3 AND test_key=$4 AND question_key=$5
     """
-        + (' FOR UPDATE' if lock else ''),
+        + (' FOR UPDATE NOWAIT' if lock else ''),
         row['platform'],
         row['site_host'],
         row['course_key'],
