@@ -8,11 +8,13 @@ from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from fastapi import Depends, FastAPI, Request, Response
+import asyncpg
+from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 
 from .admin import admin_router
 from .bot import start_bot, stop_bot
@@ -20,6 +22,7 @@ from .config import settings
 from .database import database
 from .lms_v3_router import router as lms_v3_router
 from .public_stats import create_public_router
+from .request_limits import read_bounded_body
 from .runtime_rules import compute_rules_etag, etag_matches
 from .schemas import (
     ApplyEventsBatchIn,
@@ -108,15 +111,29 @@ def _summarize_validation_errors(errors: list[dict[str, Any]]) -> tuple[list[dic
     return summary, first_type
 
 
+async def _monitor_loop() -> None:
+    loop = asyncio.get_running_loop()
+    while True:
+        started = loop.time()
+        await asyncio.sleep(1)
+        lag = loop.time() - started - 1
+        if lag >= 0.5:
+            logger.warning('Event loop lag_ms=%.1f', lag * 1000)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     await database.connect()
     set_database_ref(database)
+    monitor = asyncio.create_task(_monitor_loop())
     repair_task = asyncio.create_task(database.run_repair_worker())
     try:
         await start_bot(database)
         yield
     finally:
+        monitor.cancel()
+        with suppress(asyncio.CancelledError):
+            await monitor
         repair_task.cancel()
         with suppress(asyncio.CancelledError):
             await repair_task
@@ -232,6 +249,21 @@ def _is_known_parser_version(value: str) -> bool:
     return not known or str(value or '').strip() in known
 
 
+class OpenEduDataRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def limited(request: Request):
+            await read_bounded_body(request, 4 * 1024 * 1024)
+            try:
+                return await handler(request)
+            except (asyncpg.QueryCanceledError, asyncpg.LockNotAvailableError, asyncpg.DeadlockDetectedError) as exc:
+                logger.warning('OpenEdu busy path=%s type=%s', request.url.path, type(exc).__name__)
+                return JSONResponse({'detail': 'OpenEdu busy'}, status_code=503, headers={'Retry-After': '2'})
+
+        return limited
+
+
 def _register_routes(application: FastAPI) -> None:
     # ── Health ─────────────────────────────────────────────────────
 
@@ -244,7 +276,7 @@ def _register_routes(application: FastAPI) -> None:
     @application.get('/healthz')
     @application.get('/api/health')
     @application.get('/api/healthz')
-    async def healthcheck():
+    async def healthcheck(request: Request):
         db_ok = await database.check_health(timeout=2.0)
         payload = {
             'status': 'ok' if db_ok else 'degraded',
@@ -254,6 +286,8 @@ def _register_routes(application: FastAPI) -> None:
             'timestamp': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
         }
         if not db_ok:
+            # Do not acquire another connection for metrics when the probe timed out.
+            request.state.error_metric_recorded = True
             return JSONResponse(status_code=503, content=payload)
         return payload
 
@@ -366,8 +400,10 @@ def _register_routes(application: FastAPI) -> None:
 
     # ── OpenEdu API V2 ─────────────────────────────────────────────
 
-    @application.post('/v2/openedu/attempts')
-    @application.post('/api/v2/openedu/attempts')
+    data_router = APIRouter(route_class=OpenEduDataRoute)
+
+    @data_router.post('/v2/openedu/attempts')
+    @data_router.post('/api/v2/openedu/attempts')
     async def post_openedu_v2_attempt(payload: OpenEduV2AttemptIn, user_id: Optional[int] = Depends(require_api_token)) -> dict:
         result = await database.upsert_openedu_v2_attempt(payload.model_dump(), user_id=user_id)
         return {
@@ -379,8 +415,8 @@ def _register_routes(application: FastAPI) -> None:
             'parserKnown': _is_known_parser_version(payload.client.parserVersion),
         }
 
-    @application.post('/v2/openedu/solutions/query')
-    @application.post('/api/v2/openedu/solutions/query')
+    @data_router.post('/v2/openedu/solutions/query')
+    @data_router.post('/api/v2/openedu/solutions/query')
     async def post_openedu_v2_query(payload: OpenEduV2SolutionsQueryIn, user_id: Optional[int] = Depends(require_api_token)) -> dict:
         await database.update_user_client_meta(user_id, payload.client.model_dump())
         question_keys = payload.questionKeys
@@ -413,6 +449,8 @@ def _register_routes(application: FastAPI) -> None:
             'buildKnown': _is_known_build_id(payload.client.buildId),
             'parserKnown': _is_known_parser_version(payload.client.parserVersion),
         }
+
+    application.include_router(data_router)
 
     @application.post('/v2/openedu/unknown-tasks')
     @application.post('/api/v2/openedu/unknown-tasks')

@@ -75,7 +75,9 @@ class Question(Model):
     questionKey: Key
     fingerprint: Digest
     variant: Digest | Literal[''] = ''
-    segments: Values = Field(min_length=1)
+    segments: list[Annotated[str, Field(max_length=16000), AfterValidator(normalize)]] = Field(
+        min_length=1, max_length=128
+    )
     options: Values = Field(default_factory=list)
     slots: list[Key] = Field(default_factory=list, max_length=128)
     multi: bool = Field(False, strict=True)

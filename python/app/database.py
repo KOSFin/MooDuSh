@@ -8,6 +8,7 @@ import logging
 import re
 import uuid
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from typing import Any
 
@@ -21,7 +22,7 @@ from .runtime_rules import (
     get_default_runtime_rules,
     validate_runtime_rules,
 )
-from .schemas import UNKNOWN_TASK_REASONS, UNKNOWN_TASK_STATUSES
+from .schemas import UNKNOWN_TASK_REASONS, UNKNOWN_TASK_STATUSES, V2_ANSWER_LIMIT, V2_PROMPT_LIMIT
 from .telegram import _SECRET_RE
 
 logger = logging.getLogger(__name__)
@@ -42,7 +43,7 @@ _LONG_DIGIT_ID_RE = re.compile(r'(?<!\d)\d{7,}(?!\d)')
 _NORM_PUNCT_RE = re.compile(r'[^\w\s]', re.UNICODE)
 _NORM_WS_RE = re.compile(r'\s+')
 _ZERO_WIDTH_RE = re.compile(r'[\u200b-\u200f\ufeff]')
-_QUESTION_UI_RE = re.compile(r'(\|\*\~?\??|\?+\s*(?=MooDuSh|Вставить)|похож\.)', re.IGNORECASE)
+_QUESTION_UI_RE = re.compile(r'(\|\*\~?\??|(?<!\?)\?+\s*(?=MooDuSh|Вставить)|похож\.)', re.IGNORECASE)
 _MATCHING_TABLE_VERSION_RE = re.compile(r'\bMatchingTable\s+v\.?\d+(?:\.\d+)*\b', re.IGNORECASE)
 _TABLE_ANSWER_BANK_RE = re.compile(r'\bВарианты\s+ответ(?:а|ов)\s*:', re.IGNORECASE)
 _TABLE_QUESTION_TYPES = frozenset({'drag_table', 'matching_table', 'drag_order'})
@@ -288,9 +289,13 @@ def fallback_types_compatible(incoming: str, stored: str, fingerprint_hit: bool)
 
 
 def fallback_answers_compatible(item: dict[str, Any], entry: dict[str, Any]) -> bool:
-    options = {normalize_answer_text(a) for a in item['answersRaw'] if normalize_answer_text(a)}
     kind = item['questionType']
-    if not options or kind in {'text_input', 'drag_table', 'matching_table', 'drag_order'}:
+    if kind in {'text_input', 'drag_table', 'matching_table', 'drag_order'}:
+        return True
+    if 'normalizedOptions' not in item:
+        item['normalizedOptions'] = {value for a in item['answersRaw'] if (value := normalize_answer_text(a))}
+    options = item['normalizedOptions']
+    if not options:
         return True
     verified = entry['verifiedAnswers']
     answers = verified or entry['fallbackAnswers'][:1]
@@ -299,7 +304,9 @@ def fallback_answers_compatible(item: dict[str, Any], entry: dict[str, Any]) -> 
     if kind == 'select':
         def option(value):
             return normalize_answer_text(value.split(':', 1)[-1])
-        options = options | {opt for a in item['answersRaw'] if (opt := option(a))}
+        if 'selectOptions' not in item:
+            item['selectOptions'] = options | {opt for a in item['answersRaw'] if (opt := option(a))}
+        options = item['selectOptions']
         hits = sum(normalize_answer_text(a['answerText']) in options or option(a['answerText']) in options for a in answers)
         return hits >= max(1, (len(answers) + 1) // 2)
     if kind == 'single_choice':
@@ -314,6 +321,20 @@ def collapse_whitespace(value: Any) -> str:
     return _NORM_WS_RE.sub(' ', html.unescape(str(value or ''))).strip()
 
 
+def _unwrap_math(text: str, opening: str, closing: str) -> str:
+    # A lazy wildcard retries every unmatched opener against the entire suffix.
+    parts = []
+    pos = 0
+    while (start := text.find(opening, pos)) >= 0:
+        end = text.find(closing, start + len(opening))
+        if end < 0:
+            break
+        parts.extend((text[pos:start], text[start + len(opening):end]))
+        pos = end + len(closing)
+    parts.append(text[pos:])
+    return ''.join(parts)
+
+
 def normalize_tex_math_text(value: Any) -> str:
     text = html.unescape(str(value or ''))
     stripped = text.strip()
@@ -326,9 +347,9 @@ def normalize_tex_math_text(value: Any) -> str:
             return stripped
     has_tex = any(marker in text for marker in ('\\', '$', '^', '_'))
     for _ in range(3):
-        next_text = re.sub(r'\\\(([\s\S]*?)\\\)', r'\1', text)
-        next_text = re.sub(r'\\\[([\s\S]*?)\\\]', r'\1', next_text)
-        next_text = re.sub(r'\$\$([\s\S]*?)\$\$', r'\1', next_text)
+        next_text = _unwrap_math(text, r'\(', r'\)')
+        next_text = _unwrap_math(next_text, r'\[', r'\]')
+        next_text = _unwrap_math(next_text, '$$', '$$')
         next_text = re.sub(r'(^|[^\w$])\$([^$\n]+)\$', r'\1\2', next_text)
         if next_text == text:
             break
@@ -349,7 +370,7 @@ def normalize_tex_math_text(value: Any) -> str:
         text,
     )
     text = re.sub(r'\\([{}()[\],.;:+\-*/=])', r'\1', text)
-    text = re.sub(r'\s+([)\],.;:])', r'\1', text)
+    text = re.sub(r'(?<!\s)\s+([)\],.;:])', r'\1', text)
     text = re.sub(r'([([])\s+', r'\1', text)
     return collapse_whitespace(text)
 
@@ -457,12 +478,12 @@ def sanitize_question_prompt(prompt: str, answer_texts: list[str] | None = None)
         flags=re.IGNORECASE,
     )
     text = re.sub(
-        r'\s*\b(верно|неверно|правильно|неправильно|correct|incorrect|true|false)\b\s*$',
+        r'\b(верно|неверно|правильно|неправильно|correct|incorrect|true|false)\b\s*$',
         ' ',
         text,
         flags=re.IGNORECASE,
     )
-    text = re.sub(r'\s+([?.!,;:])', r'\1', text)
+    text = re.sub(r'(?<!\s)\s+([?.!,;:])', r'\1', text)
 
     cleaned = collapse_whitespace(text)
     if not cleaned and _MATCHING_TABLE_VERSION_RE.search(raw):
@@ -637,7 +658,7 @@ def synthesize_v2_prompt(
 
 def sanitize_answer_text(answer_text: str) -> str:
     text = normalize_tex_math_text(_strip_question_ui_phrases(answer_text))
-    return re.sub(r'\s+([?.!,;:])', r'\1', text)
+    return re.sub(r'(?<!\s)\s+([?.!,;:])', r'\1', text)
 
 
 def looks_like_css_noise_text(value: str) -> bool:
@@ -735,6 +756,9 @@ def merge_key_order(primary: list[str], extra: list[str]) -> list[str]:
 class Database:
     def __init__(self) -> None:
         self.pool: asyncpg.Pool | None = None
+        self._active_until: OrderedDict[int, float] = OrderedDict()
+        self._active_pending: set[int] = set()
+        self._client_meta: OrderedDict[int, tuple[float, tuple[str, ...]]] = OrderedDict()
         self.skipped_activity_touches = 0
         self._last_touch_warning = float("-inf")
 
@@ -772,21 +796,36 @@ class Database:
         text = str(value or '').strip()
         return '' if text.lower() in {'unknown', 'undefined', 'null'} else text
 
-    async def _touch_user_client_meta(self, conn, user_id: int | None, client: dict[str, Any]) -> None:
+    @staticmethod
+    def _remember(cache: OrderedDict, user_id: int, value: Any) -> None:
+        cache[user_id] = value
+        cache.move_to_end(user_id)
+        if len(cache) > 4096:
+            cache.popitem(last=False)
+
+    def _pending_meta(self, user_id: int | None, client: dict[str, Any]) -> tuple[str, ...] | None:
         if user_id is None:
-            return
+            return None
+        values = tuple(self._client_meta_value(client.get(k)) for k in (
+            'extensionVersion', 'buildId', 'parserVersion', 'platform', 'clientId',
+        ))
+        if not any(values):
+            return None
+        cached = self._client_meta.get(user_id)
+        if cached and cached[0] > time.monotonic() and all(
+            not new or new == old for new, old in zip(values, cached[1])
+        ):
+            return None
+        return values
 
-        extension_version = self._client_meta_value(client.get('extensionVersion'))
-        build_id = self._client_meta_value(client.get('buildId'))
-        parser_version = self._client_meta_value(client.get('parserVersion'))
-        platform = self._client_meta_value(client.get('platform'))
-        client_id = self._client_meta_value(client.get('clientId'))
-        if not any([extension_version, build_id, parser_version, platform, client_id]):
+    async def _touch_user_client_meta(self, conn, user_id: int | None, client: dict[str, Any]) -> None:
+        values = self._pending_meta(user_id, client)
+        if not values:
             return
-
+        self._client_meta.pop(user_id, None)
         try:
             async with conn.transaction():
-                await conn.execute(
+                status = await conn.execute(
                     """
                     UPDATE users
                     SET latest_extension_version = COALESCE(NULLIF($2, ''), latest_extension_version),
@@ -798,13 +837,12 @@ class Database:
                     WHERE id IN (SELECT id FROM users WHERE id = $1 AND ((NULLIF($2, '') IS NOT NULL AND latest_extension_version IS DISTINCT FROM $2) OR (NULLIF($3, '') IS NOT NULL AND latest_build_id IS DISTINCT FROM $3) OR (NULLIF($4, '') IS NOT NULL AND latest_parser_version IS DISTINCT FROM $4) OR (NULLIF($5, '') IS NOT NULL AND latest_client_platform IS DISTINCT FROM $5) OR (NULLIF($6, '') IS NOT NULL AND latest_client_id IS DISTINCT FROM $6)) FOR UPDATE SKIP LOCKED)
                     """,
                     user_id,
-                    extension_version,
-                    build_id,
-                    parser_version,
-                    platform,
-                    client_id,
+                    values[0], values[1], values[2], values[3], values[4],
                     timeout=1.0,
                 )
+            # UPDATE 0 can mean SKIP LOCKED. Never cache a skipped or uncommitted write.
+            if status == 'UPDATE 1' and not conn.is_in_transaction():
+                self._remember(self._client_meta, user_id, (time.monotonic() + 300, values))
         except (asyncpg.exceptions.LockNotAvailableError, asyncpg.exceptions.QueryCanceledError, TimeoutError) as exc:
             self._skip_touch(exc)
 
@@ -1349,7 +1387,9 @@ class Database:
                 """
             )
             updates = []
-            for row in rows:
+            for index, row in enumerate(rows):
+                if index % 32 == 0:
+                    await asyncio.sleep(0)
                 prompt_norm = normalize_prompt(row['prompt'])
                 if prompt_norm or row['prompt_norm']:
                     updates.append((prompt_norm, row['test_key'], row['question_key']))
@@ -1384,7 +1424,9 @@ class Database:
                 return
 
             updates = []
-            for row in rows:
+            for index, row in enumerate(rows):
+                if index % 32 == 0:
+                    await asyncio.sleep(0)
                 fingerprint = compute_question_fingerprint(
                     str(row['prompt'] or ''),
                     list(row['answer_texts'] or []),
@@ -1432,7 +1474,9 @@ class Database:
                 limit,
             )
             updates = []
-            for row in rows:
+            for index, row in enumerate(rows):
+                if index % 32 == 0:
+                    await asyncio.sleep(0)
                 answer_texts = [sanitize_answer_text(str(item or '')) for item in (row['answer_texts'] or [])]
                 clean_prompt = sanitize_question_prompt(str(row['prompt'] or ''), answer_texts)
                 if not clean_prompt or clean_prompt == str(row['prompt'] or ''):
@@ -1483,7 +1527,9 @@ class Database:
                 limit,
             )
             updates = []
-            for row in rows:
+            for index, row in enumerate(rows):
+                if index % 32 == 0:
+                    await asyncio.sleep(0)
                 answer_text = sanitize_answer_text(str(row['answer_text'] or ''))
                 answer_norm = normalize_answer_text(answer_text)
                 if answer_text == str(row['answer_text'] or '') and answer_norm == str(row['answer_norm'] or ''):
@@ -1527,7 +1573,9 @@ class Database:
                 """
             )
             updates = []
-            for row in rows:
+            for index, row in enumerate(rows):
+                if index % 32 == 0:
+                    await asyncio.sleep(0)
                 answer_norm = normalize_answer_text(str(row['answer_text'] or ''))
                 if not answer_norm:
                     continue
@@ -1927,10 +1975,22 @@ class Database:
     async def get_user_by_token(self, token: str) -> asyncpg.Record | None:
         assert self.pool is not None
         async with self.pool.acquire() as conn:
-            return await conn.fetchrow(
-                "SELECT * FROM users WHERE api_token = $1 AND is_active = TRUE",
+            user = await conn.fetchrow(
+                """SELECT *, EXTRACT(EPOCH FROM last_active_at + INTERVAL '60 seconds' - NOW()) AS active_for
+                   FROM users WHERE api_token = $1 AND is_active = TRUE""",
                 token,
             )
+        # Reuse the authenticated snapshot even just after a restart. No token is cached.
+        if user:
+            remaining = min(60, float(user['active_for'] or 0))
+            if remaining > 0:
+                self._remember(self._active_until, user['id'], time.monotonic() + remaining)
+            values = tuple(user[k] or '' for k in (
+                'latest_extension_version', 'latest_build_id', 'latest_parser_version',
+                'latest_client_platform', 'latest_client_id',
+            ))
+            self._remember(self._client_meta, user['id'], (time.monotonic() + 300, values))
+        return user
 
     async def get_user_by_telegram_id(self, telegram_id: int) -> asyncpg.Record | None:
         assert self.pool is not None
@@ -1974,19 +2034,28 @@ class Database:
 
     async def touch_user_activity(self, user_id: int) -> None:
         assert self.pool is not None
+        now = time.monotonic()
+        if user_id in self._active_pending or self._active_until.get(user_id, 0) > now:
+            return
+        self._active_pending.add(user_id)
         try:
             async with self.pool.acquire(timeout=1.0) as conn:
-                await conn.execute(
+                status = await conn.execute(
                     """UPDATE users SET last_active_at = NOW()
                     WHERE id IN (SELECT id FROM users WHERE id = $1
                     AND (last_active_at IS NULL OR last_active_at < NOW() - INTERVAL '60 seconds')
                     FOR UPDATE SKIP LOCKED)""", user_id, timeout=1.0)
+                if status == 'UPDATE 1':
+                    self._remember(self._active_until, user_id, time.monotonic() + 60)
         except (asyncpg.exceptions.LockNotAvailableError, asyncpg.exceptions.QueryCanceledError, TimeoutError) as exc:
             self._skip_touch(exc)
-
+        finally:
+            self._active_pending.discard(user_id)
 
     async def update_user_client_meta(self, user_id: int | None, client: dict[str, Any]) -> None:
         assert self.pool is not None
+        if not self._pending_meta(user_id, client):
+            return
         async with self.pool.acquire() as conn:
             await self._touch_user_client_meta(conn, user_id, client)
 
@@ -2549,14 +2618,14 @@ class Database:
                 return 'empty_prompt'
         if looks_like_css_noise_text(prompt):
             return 'css_prompt_noise'
-        if len(prompt) > 12000:
+        if len(prompt) > V2_PROMPT_LIMIT:
             return 'prompt_too_large'
         if question_type in {'', 'unknown', 'unsupported'}:
             return 'unknown_question_type'
         min_confidence = 0.20 if rescued_promptless else 0.45
         if confidence < min_confidence:
             return 'low_confidence'
-        if len(answer_texts) > 500:
+        if len(answer_texts) > V2_ANSWER_LIMIT:
             return 'too_many_answers'
         selected_count = sum(
             1
@@ -2767,7 +2836,8 @@ class Database:
         completed = bool(payload.get('completed', False))
         participant_key = str(context.get('participantKey') or '').strip() or 'anonymous'
         actor_key = f'user:{user_id}' if user_id is not None else f'participant:{participant_key}'
-        fingerprint = self._compute_attempt_fingerprint(
+        fingerprint = await asyncio.to_thread(
+            self._compute_attempt_fingerprint,
             context,
             questions,
             actor_key,
@@ -2792,6 +2862,7 @@ class Database:
             prepared_questions = []
             actor_hash = hashlib.sha256(actor_key.encode('utf-8')).hexdigest()
             for original in ordered_questions:
+                await asyncio.sleep(0)
                 question = dict(original)
                 entries = self._dedupe_v2_answer_entries(
                     question.get('answers', []), self._pick_answer_text,
@@ -2891,6 +2962,28 @@ class Database:
                     if not inserted_attempt:
                         return {'accepted': 0, 'quarantined': 0, 'duplicate': 1}
 
+                    keys = [str(q['questionKey']).strip() for q, _, _, reason, _, _ in prepared_questions if not reason]
+                    previous_by_key = {}
+                    if keys:
+                        # Keep Python sort order. Read in a separate statement AFTER all locks
+                        # so READ COMMITTED observes the preceding writer's commit.
+                        await conn.execute(
+                            """SELECT pg_advisory_xact_lock(hashtext($1), hashtext(k))
+                               FROM unnest($2::text[]) WITH ORDINALITY AS locks(k, n) ORDER BY n""",
+                            context['testKey'], [participant_key + '|' + key for key in dict.fromkeys(keys)],
+                        )
+                        if len(keys) > 1:
+                            with self._sql_timer("previous_state", questions=len(keys)):
+                                states = await conn.fetch(
+                                    """SELECT question_key, selected_answer_keys, verified_answer_keys,
+                                              incorrect_answer_keys, is_correct
+                                       FROM openedu_v2_participant_question_state
+                                       WHERE test_key = $1 AND participant_key = $2 AND question_key = ANY($3::text[])""",
+                                    context['testKey'], participant_key, keys,
+                                )
+                            previous_by_key = dict.fromkeys(keys)
+                            previous_by_key.update((row['question_key'], row) for row in states)
+
                     for question, raw_answer_entries, prepared_q, quarantine_reason, question_fp, report in prepared_questions:
                         question_key = str(question.get('questionKey') or '').strip()
                         if not question_key:
@@ -2924,12 +3017,6 @@ class Database:
                             )
                             continue
 
-                        await conn.execute(
-                            "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
-                            context['testKey'],
-                            participant_key + '|' + question_key,
-                        )
-
                         accepted += 1
                         question_correct = bool(question.get('isCorrect'))
                         is_group_graded = question_type in _WHOLE_GROUP_GRADED_TYPES
@@ -2955,17 +3042,21 @@ class Database:
                         current_verified = set(current_verified_list)
                         current_incorrect = set(current_incorrect_list)
 
-                        with self._sql_timer("previous_state"):
-                            previous_state = await conn.fetchrow(
-                                """
-                                SELECT selected_answer_keys, verified_answer_keys, incorrect_answer_keys, is_correct
-                                FROM openedu_v2_participant_question_state
-                                WHERE test_key = $1 AND participant_key = $2 AND question_key = $3
-                                """,
-                                context['testKey'],
-                                participant_key,
-                                question_key,
-                            )
+                        # A repeated key in one payload must see the preceding write.
+                        if question_key in previous_by_key:
+                            previous_state = previous_by_key.pop(question_key)
+                        else:
+                            with self._sql_timer("previous_state"):
+                                previous_state = await conn.fetchrow(
+                                    """
+                                    SELECT selected_answer_keys, verified_answer_keys, incorrect_answer_keys, is_correct
+                                    FROM openedu_v2_participant_question_state
+                                    WHERE test_key = $1 AND participant_key = $2 AND question_key = $3
+                                    """,
+                                    context['testKey'],
+                                    participant_key,
+                                    question_key,
+                                )
                         prev_selected = set(previous_state['selected_answer_keys'] or []) if previous_state else set()
                         prev_verified = set(previous_state['verified_answer_keys'] or []) if previous_state else set()
                         prev_incorrect = set(previous_state['incorrect_answer_keys'] or []) if previous_state else set()
@@ -3221,19 +3312,15 @@ class Database:
         )
         order_rows = await conn.fetch(
             """
-            SELECT test_key, question_key, verified_answer_keys
-            FROM (
-                SELECT ps.test_key,
-                       ps.question_key,
-                       ps.verified_answer_keys,
-                       ROW_NUMBER() OVER (PARTITION BY ps.test_key, ps.question_key ORDER BY ps.updated_at DESC) AS rn
+            SELECT p.test_key, p.question_key, latest.verified_answer_keys
+            FROM unnest($1::text[], $2::text[]) AS p(test_key, question_key)
+            CROSS JOIN LATERAL (
+                SELECT verified_answer_keys
                 FROM openedu_v2_participant_question_state ps
-                JOIN unnest($1::text[], $2::text[]) AS p(test_key, question_key)
-                    ON ps.test_key = p.test_key AND ps.question_key = p.question_key
-                WHERE ps.is_correct
-                  AND array_length(ps.verified_answer_keys, 1) > 0
-            ) ranked
-            WHERE rn = 1
+                WHERE ps.test_key = p.test_key AND ps.question_key = p.question_key
+                  AND ps.is_correct AND array_length(ps.verified_answer_keys, 1) > 0
+                ORDER BY ps.updated_at DESC LIMIT 1
+            ) latest
             """,
             test_keys,
             question_keys,
@@ -3285,6 +3372,7 @@ class Database:
         allow_single_table_fallback: bool,
         total_table_queries_in_test: int = 1,
         matched_question_keys_in_test: set[str] | frozenset[str] | None = None,
+        parsed_candidates: dict | None = None,
     ) -> Any | None:
         eligible = [
             cand for cand in (candidates or [])
@@ -3323,10 +3411,14 @@ class Database:
 
         scored: list[tuple[tuple[int, float, int, int, int, int, int], frozenset[str], dict[str, set[str]], Any]] = []
         parsed_eligible: list[tuple[frozenset[str], dict[str, set[str]], Any]] = []
+        if parsed_candidates is None:
+            parsed_candidates = {}
         for cand in eligible:
-            cand_texts = list(cls._row_get(cand, 'answer_texts', []) or [])
-            cand_units = frozenset(extract_table_label_units(cand_texts))
-            cand_mappings = extract_table_answer_mappings(cand_texts)
+            pair = cand['test_key'], cand['question_key']
+            if pair not in parsed_candidates:
+                texts = list(cls._row_get(cand, 'answer_texts', []) or [])
+                parsed_candidates[pair] = frozenset(extract_table_label_units(texts)), extract_table_answer_mappings(texts)
+            cand_units, cand_mappings = parsed_candidates[pair]
             parsed_eligible.append((cand_units, cand_mappings, cand))
             if not cand_units:
                 continue
@@ -3453,6 +3545,7 @@ class Database:
         assert self.pool is not None
         if not question_keys:
             return {}
+        question_keys = list(dict.fromkeys(question_keys))
         incoming_type_by_qk: dict[str, str] = {}
         for q in (questions or []):
             if isinstance(q, dict):
@@ -3482,18 +3575,15 @@ class Database:
             with self._sql_timer("Stage A state", questions=len(question_keys)):
                 order_rows = await conn.fetch(
                     """
-                    SELECT question_key, verified_answer_keys
-                    FROM (
-                        SELECT question_key,
-                               verified_answer_keys,
-                               ROW_NUMBER() OVER (PARTITION BY question_key ORDER BY updated_at DESC) AS rn
-                        FROM openedu_v2_participant_question_state
-                        WHERE test_key = $1
-                          AND question_key = ANY($2::text[])
-                          AND is_correct
-                          AND array_length(verified_answer_keys, 1) > 0
-                    ) ranked
-                    WHERE rn = 1
+                    SELECT p.question_key, latest.verified_answer_keys
+                    FROM unnest($2::text[]) AS p(question_key)
+                    CROSS JOIN LATERAL (
+                        SELECT verified_answer_keys
+                        FROM openedu_v2_participant_question_state ps
+                        WHERE ps.test_key = $1 AND ps.question_key = p.question_key
+                          AND ps.is_correct AND array_length(ps.verified_answer_keys, 1) > 0
+                        ORDER BY ps.updated_at DESC LIMIT 1
+                    ) latest
                     """,
                     test_key,
                     question_keys,
@@ -3536,6 +3626,7 @@ class Database:
             total_table_queries_in_test = 0
             matched_same_test_question_keys: set[str] = set()
             for q in questions:
+                await asyncio.sleep(0)
                 if not isinstance(q, dict):
                     continue
                 qk = str(q.get('questionKey') or '').strip()
@@ -3628,6 +3719,8 @@ class Database:
                     conn, [(c['test_key'], c['question_key']) for c in same_test_candidates]
                 )
 
+            previews = {}
+
             def _pick_best_candidate(
                 item: dict[str, Any],
                 candidates: list[Any],
@@ -3648,10 +3741,13 @@ class Database:
                     if not fallback_types_compatible(item['questionType'], str(self._row_get(cand, 'question_type', '') or 'unknown'), fp_hit):
                         continue
                     pair = (cand['test_key'], cand['question_key'])
-                    preview = self._build_v2_stats_entry(
-                        int(cand['completed_count'] or 0), candidate_stats.get(pair, []),
-                        candidate_orders.get(pair), question_type=str(self._row_get(cand, 'question_type', '') or item['questionType']),
-                    )
+                    kind = str(self._row_get(cand, 'question_type', '') or item['questionType'])
+                    if (pair, kind) not in previews:
+                        previews[pair, kind] = self._build_v2_stats_entry(
+                            int(cand['completed_count'] or 0), candidate_stats.get(pair, []),
+                            candidate_orders.get(pair), question_type=kind,
+                        )
+                    preview = previews[pair, kind]
                     if not fallback_answers_compatible(item, preview):
                         continue
                     rank = (
@@ -3669,6 +3765,7 @@ class Database:
             fingerprint_matches: dict[str, tuple[dict[str, Any], Any]] = {}
             still_missing: list[dict[str, Any]] = []
             for item in missing_items:
+                await asyncio.sleep(0)
                 best = _pick_best_candidate(item, same_test_candidates, exclude_same_pair=True)
                 if best is not None:
                     fingerprint_matches[item['questionKey']] = (item, best)
@@ -3757,6 +3854,7 @@ class Database:
                         more_stats, more_orders = await self._fetch_v2_stats_for_pairs(
                             conn, [(c['test_key'], c['question_key']) for c in course_candidates]
                         )
+                    previews.clear()
                     candidate_stats.update(more_stats)
                     candidate_orders.update(more_orders)
                     candidates_by_course: dict[str, list[Any]] = {}
@@ -3765,6 +3863,7 @@ class Database:
 
                     course_matches: dict[str, tuple[dict[str, Any], Any]] = {}
                     for item in course_missing:
+                        await asyncio.sleep(0)
                         best = _pick_best_candidate(
                             item,
                             candidates_by_course.get(item['courseId'], []),
@@ -3826,9 +3925,10 @@ class Database:
 
                 same_test_table_matches: dict[str, tuple[dict[str, Any], Any]] = {}
                 remaining_table_missing: list[dict[str, Any]] = []
+                parsed_tables = {}
                 for item in table_missing:
-                    best = self._pick_best_table_label_candidate(
-                        item,
+                    best = await asyncio.to_thread(
+                        self._pick_best_table_label_candidate, item,
                         same_test_table_candidates,
                         exclude_test_key=test_key,
                         min_matched=2,
@@ -3836,6 +3936,7 @@ class Database:
                         allow_single_table_fallback=True,
                         total_table_queries_in_test=total_table_queries_in_test,
                         matched_question_keys_in_test=matched_same_test_question_keys,
+                        parsed_candidates=parsed_tables,
                     )
                     if best is not None:
                         same_test_table_matches[item['questionKey']] = (item, best)
@@ -3907,14 +4008,16 @@ class Database:
                             table_cands_by_course.setdefault(cand['course_id'], []).append(cand)
 
                         course_table_matches: dict[str, tuple[dict[str, Any], Any]] = {}
+                        parsed_tables = {}
                         for item in course_table_missing:
-                            best = self._pick_best_table_label_candidate(
-                                item,
+                            best = await asyncio.to_thread(
+                                self._pick_best_table_label_candidate, item,
                                 table_cands_by_course.get(item['courseId'], []),
                                 exclude_test_key=test_key,
                                 min_matched=3,
                                 min_coverage=0.70,
                                 allow_single_table_fallback=False,
+                                parsed_candidates=parsed_tables,
                             )
                             if best is not None:
                                 course_table_matches[item['questionKey']] = (item, best)
@@ -4060,7 +4163,7 @@ class Database:
         clean_endpoint = str(endpoint or '')[:160]
         clean_error_type = str(error_type or '')[:96]
         try:
-            async with self.pool.acquire() as conn:
+            async with self.pool.acquire(timeout=0.25) as conn:
                 await conn.execute(
                     """
                     INSERT INTO api_error_metrics_daily
@@ -4073,6 +4176,7 @@ class Database:
                     clean_endpoint,
                     int(status_code),
                     clean_error_type,
+                    timeout=0.5,
                 )
         except Exception as exc:
             logger.debug('Failed to record api error metric: %s', exc)
@@ -5620,6 +5724,7 @@ class Database:
             legacy_anonymous_actor_rows = 0
 
             for row in rows:
+                await asyncio.sleep(0)
                 row_id = int(row['id'])
                 test_key = str(row['test_key'] or '').strip()
                 payload_obj = self._parse_json_obj(row['payload'])

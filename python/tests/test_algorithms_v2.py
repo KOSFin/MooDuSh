@@ -43,7 +43,7 @@ def test_sanitize_question_prompt_strips_ui_phrases_and_handles_162_matching_pai
         ('drag_table', 100, 10, ''),
         ('select', 93, 3, ''),
         ('multiple_choice', 100, 4, ''),
-        ('matching_table', 501, 10, 'too_many_answers'),
+        ('matching_table', 1001, 10, 'too_many_answers'),
         ('matching_table', 162, 121, 'too_many_selected_answers'),
         ('single_choice', 100, 81, 'too_many_selected_answers'),
     ],
@@ -238,7 +238,7 @@ async def test_upsert_openedu_v2_attempt_dedupes_answers_sorts_locks_caches_hier
 
     # 1. Advisory locks acquired in sorted question_key order: q_a before q_b
     lock_calls = [args[1] for sql, args in conn.executed if 'pg_advisory_xact_lock' in sql]
-    assert lock_calls == ['p1|q_a', 'p1|q_b']
+    assert lock_calls == [['p1|q_a', 'p1|q_b']]
 
     # 2. Duplicate answerKey incremented ONLY ONCE
     answer_inserts = [

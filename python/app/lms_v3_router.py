@@ -14,6 +14,7 @@ from . import lms_v3_service as service
 from .config import settings
 from .database import database
 from .lms_v3_schemas import ApplyEvent, Attempt, Batch, QueryItem, Rules, RulesQuery, UnknownTask
+from .request_limits import read_bounded_body
 from .runtime_rules import etag_matches
 from .security import enforce_lms_site_limit, require_api_token
 
@@ -25,13 +26,7 @@ class LMSRoute(APIRoute):
         async def limited(request: Request):
             if not settings.lms_v3_enabled:
                 raise HTTPException(503, 'LMS v3 disabled', headers={'Retry-After': '60'})
-            # Bound actual bytes before FastAPI parses JSON, including chunked requests.
-            body = bytearray()
-            async for chunk in request.stream():
-                if len(body) + len(chunk) > settings.lms_v3_max_body_bytes:
-                    raise HTTPException(413, 'LMS request too large')
-                body.extend(chunk)
-            request._body = bytes(body)
+            await read_bounded_body(request, settings.lms_v3_max_body_bytes)
             request.state.lms_v3 = True
             try:
                 return await handler(request)

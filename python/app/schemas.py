@@ -5,6 +5,9 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
+V2_PROMPT_LIMIT = 16000
+V2_ANSWER_LIMIT = 1000
+
 _EVENT_VERSION_RE = re.compile(r'^(?:unknown|[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:-[0-9A-Za-z.]{1,12})?)$')
 _EVENT_BUILD_ID_RE = re.compile(r'^[0-9A-Za-z._-]{0,64}$')
 _SAFE_TOKEN_RE = re.compile(r'^[0-9A-Za-z._:-]{0,128}$')
@@ -110,7 +113,7 @@ class OpenEduV2AnswerIn(BaseModel):
 
 class OpenEduV2QuestionIn(BaseModel):
     questionKey: str = Field(..., min_length=1, max_length=256)
-    prompt: str = Field(default='', max_length=12000)
+    prompt: str = Field(default='', max_length=V2_PROMPT_LIMIT)
     questionType: str = Field(default='unknown', max_length=96)
     questionFingerprint: str = Field(default='', max_length=128)
     parserSource: str = Field(default='dom', max_length=64)
@@ -118,7 +121,7 @@ class OpenEduV2QuestionIn(BaseModel):
     rawType: str = Field(default='', max_length=128)
     verified: bool = False
     isCorrect: bool = False
-    answers: list[OpenEduV2AnswerIn] = Field(default_factory=list, max_length=500)
+    answers: list[OpenEduV2AnswerIn] = Field(default_factory=list, max_length=V2_ANSWER_LIMIT)
     course: OpenEduV2CourseRef = Field(default_factory=OpenEduV2CourseRef)
 
 
@@ -132,7 +135,7 @@ class OpenEduV2AttemptIn(BaseModel):
 
 class OpenEduV2QuestionQueryItem(BaseModel):
     questionKey: str = Field(..., min_length=1, max_length=256)
-    prompt: str = Field(default='', max_length=12000)
+    prompt: str = Field(default='', max_length=V2_PROMPT_LIMIT)
     answers: list[str] = Field(default_factory=list, max_length=1000)
     questionType: str = Field(default='unknown', max_length=96)
     questionFingerprint: str = Field(default='', max_length=128)

@@ -8,7 +8,7 @@ from urllib.parse import quote, urlencode
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.exceptions import TelegramForbiddenError
+from aiogram.exceptions import TelegramForbiddenError, TelegramNetworkError, TelegramServerError
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
@@ -51,6 +51,9 @@ async def _safe_answer(message: Message, text: str, **kwargs: Any) -> bool:
     try:
         await message.answer(text, **kwargs)
         return True
+    except (ConnectionError, TimeoutError, TelegramNetworkError, TelegramServerError) as exc:
+        logger.warning('Telegram delivery failed type=%s', type(exc).__name__)
+        return False
     except TelegramForbiddenError:
         tg_id = message.from_user.id if message.from_user else 'unknown'
         logger.warning('Telegram user %s blocked the bot during answer', tg_id)
@@ -62,6 +65,9 @@ async def _safe_edit_text(callback: CallbackQuery, text: str, **kwargs: Any) -> 
         if callback.message:
             await callback.message.edit_text(text, **kwargs)
         return True
+    except (ConnectionError, TimeoutError, TelegramNetworkError, TelegramServerError) as exc:
+        logger.warning('Telegram delivery failed type=%s', type(exc).__name__)
+        return False
     except TelegramForbiddenError:
         tg_id = callback.from_user.id if callback.from_user else 'unknown'
         logger.warning('Telegram user %s blocked the bot during edit_text', tg_id)
@@ -75,6 +81,9 @@ async def _safe_callback_answer(callback: CallbackQuery, text: str | None = None
         else:
             await callback.answer(text, **kwargs)
         return True
+    except (ConnectionError, TimeoutError, TelegramNetworkError, TelegramServerError) as exc:
+        logger.warning('Telegram delivery failed type=%s', type(exc).__name__)
+        return False
     except TelegramForbiddenError:
         tg_id = callback.from_user.id if callback.from_user else 'unknown'
         logger.warning('Telegram user %s blocked the bot during callback.answer', tg_id)

@@ -67,8 +67,8 @@ def test_v2_query_item_dedupes_and_soft_caps_over_1000():
     assert item.raw_answers_len == 1250
 
 
-@pytest.mark.parametrize('count', [93, 100, 162, 500])
-def test_v2_attempt_question_accepts_up_to_500_answers(count: int):
+@pytest.mark.parametrize('count', [93, 100, 162, 500, 782, 810, 1000])
+def test_v2_attempt_question_accepts_up_to_1000_answers(count: int):
     answers = [
         OpenEduV2AnswerIn(
             answerKey=f'a_{i}',
@@ -88,14 +88,14 @@ def test_v2_attempt_question_accepts_up_to_500_answers(count: int):
     assert len(q.answers) == count
 
 
-def test_v2_attempt_question_rejects_over_500_answers():
+def test_v2_attempt_question_rejects_over_1000_answers():
     answers = [
         {'answerKey': f'a_{i}', 'answerText': f'Opt {i}'}
-        for i in range(501)
+        for i in range(1001)
     ]
     with pytest.raises(ValidationError) as exc_info:
         OpenEduV2QuestionIn(
-            questionKey='q_over_500',
+            questionKey='q_over_1000',
             prompt='Too many',
             questionType='matching_table',
             answers=answers,
@@ -177,7 +177,7 @@ def test_validation_error_handler_logs_summary_and_records_metric(monkeypatch, c
                 'questionKey': 'q1',
                 'prompt': 'Test',
                 'questionType': 'matching_table',
-                'answers': [{'answerKey': f'k{i}', 'answerText': f't{i}'} for i in range(501)],
+                'answers': [{'answerKey': f'k{i}', 'answerText': f't{i}'} for i in range(1001)],
             }
         ],
     }
@@ -198,5 +198,5 @@ def test_validation_error_handler_logs_summary_and_records_metric(monkeypatch, c
     )
     assert log_obj['path'] == '/api/v2/openedu/attempts'
     assert log_obj['errors'][0]['type'] == 'too_long'
-    assert log_obj['errors'][0]['input_len'] == 501
+    assert log_obj['errors'][0]['input_len'] == 1001
     assert 'questions.0.answers' in log_obj['errors'][0]['loc']

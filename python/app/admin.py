@@ -11,6 +11,7 @@ from fastapi import APIRouter, Form, HTTPException, Request, status as http_stat
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from . import admin_lms_queries as reports
 from .config import settings
@@ -47,6 +48,11 @@ LOGIN_CLEANUP_INTERVAL_SECONDS = 60.0
 LOGIN_ATTEMPTS_MAX_KEYS = 10000
 _login_attempts: dict[str, deque[float]] = {}
 _login_attempts_last_cleanup: float = 0.0
+
+
+async def _render(**kwargs):
+    # Jinja loads, compiles and renders synchronously, including large catalog pages.
+    return await run_in_threadpool(templates.TemplateResponse, **kwargs)
 
 
 def _client_key(request: Request) -> str:
@@ -154,14 +160,14 @@ def _wants_json(request: Request) -> bool:
 async def admin_login_page(request: Request):
     if load_admin_session(request):
         return RedirectResponse(url='/admin', status_code=303)
-    return templates.TemplateResponse(request=request, name='admin_login.html', context={'error': None})
+    return await _render(request=request, name='admin_login.html', context={'error': None})
 
 
 @admin_router.post('/admin/login', response_class=HTMLResponse)
 @admin_router.post('/api/admin/login', response_class=HTMLResponse)
 async def admin_login_submit(request: Request, password: str = Form(...)):
     if _login_limited(request):
-        return templates.TemplateResponse(
+        return await _render(
             request=request,
             name='admin_login.html',
             context={'error': 'Слишком много попыток. Подождите несколько минут.'},
@@ -170,7 +176,7 @@ async def admin_login_submit(request: Request, password: str = Form(...)):
 
     if not verify_admin_password(password):
         _record_failed_login(request)
-        return templates.TemplateResponse(
+        return await _render(
             request=request,
             name='admin_login.html',
             context={'error': 'Неверный пароль администратора'},
@@ -205,7 +211,7 @@ async def admin_logout(request: Request, csrf_token: str = Form(..., alias=ADMIN
 async def admin_overview(request: Request):
     _require_admin_or_login(request)
     data = await database.get_admin_overview()
-    return templates.TemplateResponse(
+    return await _render(
         request=request,
         name='admin_overview.html',
         context=_admin_context(request, 'overview', data=data,
@@ -225,7 +231,7 @@ async def admin_lms(request: Request, platform: str = '', site_host: str = '', d
     _require_admin_or_login(request)
     days = _period(days)
     report = await reports.dashboard(days, platform, site_host)
-    return templates.TemplateResponse(
+    return await _render(
         request=request, name='admin_lms.html.jinja',
         context=_admin_context(request, 'lms', platform=platform, site_host=site_host, days=days, **report),
     )
@@ -238,7 +244,7 @@ async def _catalog(request, page, tasks=False):
         filters['sort'] = 'occurrences'
     page = max(1, min(page, 10**9))
     data = await reports.listing(filters, page, PAGE_SIZE, tasks)
-    return templates.TemplateResponse(
+    return await _render(
         request=request, name='admin_catalog.html.jinja',
         context=_admin_context(request, 'unknown_tasks' if tasks else 'lms', tasks=tasks,
                                page=page, size=PAGE_SIZE, filters=filters, **data),
@@ -313,7 +319,7 @@ async def admin_logs(
         if report.get('payload_pretty'):
             report['payload_pretty'] = _diagnostic_text(report['payload_pretty'])
     safe_next_cursor = max(0, int(recover_next_cursor or next_cursor or 0))
-    return templates.TemplateResponse(
+    return await _render(
         request=request,
         name='admin_logs.html',
         context=_admin_context(
@@ -478,7 +484,7 @@ async def admin_users(request: Request, page: int = 1, q: str = ''):
     _require_admin_or_login(request)
     offset = (max(1, page) - 1) * PAGE_SIZE
     data = await database.get_admin_users_page(search=q, limit=PAGE_SIZE, offset=offset)
-    return templates.TemplateResponse(
+    return await _render(
         request=request,
         name='admin_users.html',
         context=_admin_context(
@@ -500,7 +506,7 @@ async def admin_user_detail(request: Request, user_id: int):
     data = await database.get_admin_user_detail(user_id)
     if not data.get('user'):
         raise HTTPException(status_code=404, detail='Пользователь не найден')
-    return templates.TemplateResponse(
+    return await _render(
         request=request,
         name='admin_user_detail.html',
         context=_admin_context(request, 'users', data=data),
@@ -515,7 +521,7 @@ async def admin_tests(request: Request, page: int = 1, q: str = ''):
     _require_admin_or_login(request)
     offset = (max(1, page) - 1) * PAGE_SIZE
     data = await database.get_admin_tests_page(search=q, limit=PAGE_SIZE, offset=offset)
-    return templates.TemplateResponse(
+    return await _render(
         request=request,
         name='admin_tests.html',
         context=_admin_context(
@@ -538,7 +544,7 @@ async def admin_test_detail(request: Request, test_key: str, page: int = 1):
     data = await database.get_admin_test_detail(test_key, limit=PAGE_SIZE, offset=offset)
     if not data.get('test'):
         raise HTTPException(status_code=404, detail='Тест не найден')
-    return templates.TemplateResponse(
+    return await _render(
         request=request,
         name='admin_test_detail.html',
         context=_admin_context(request, 'tests', data=data, page=max(1, page), page_size=PAGE_SIZE),
@@ -553,7 +559,7 @@ async def admin_questions(request: Request, page: int = 1, q: str = ''):
     _require_admin_or_login(request)
     offset = (max(1, page) - 1) * PAGE_SIZE
     data = await database.get_admin_questions_page(search=q, limit=PAGE_SIZE, offset=offset)
-    return templates.TemplateResponse(
+    return await _render(
         request=request,
         name='admin_questions.html',
         context=_admin_context(
@@ -594,7 +600,7 @@ async def admin_v2_courses(request: Request, page: int = 1, q: str = ''):
     _require_admin_or_login(request)
     offset = (max(1, page) - 1) * PAGE_SIZE
     data = await database.get_admin_v2_courses_page(search=q, limit=PAGE_SIZE, offset=offset)
-    return templates.TemplateResponse(
+    return await _render(
         request=request,
         name='admin_v2_courses.html',
         context=_admin_context(
@@ -616,7 +622,7 @@ async def admin_v2_course_detail(request: Request, course_id: str):
     data = await database.get_admin_v2_course_detail(course_id)
     if not data.get('course'):
         raise HTTPException(status_code=404, detail='Курс не найден')
-    return templates.TemplateResponse(
+    return await _render(
         request=request,
         name='admin_v2_course_detail.html',
         context=_admin_context(request, 'v2_courses', data=data),
@@ -741,7 +747,7 @@ async def admin_unknown_tasks(
         }.items()
         if v
     }
-    return templates.TemplateResponse(
+    return await _render(
         request=request,
         name='admin_unknown_tasks.html',
         context=_admin_context(
@@ -777,7 +783,8 @@ async def admin_unknown_tasks_export(
         block_type=block_type,
         limit=limit,
     )
-    return JSONResponse(
+    return await run_in_threadpool(
+        JSONResponse,
         {
             'count': len(items),
             'filters': {
@@ -832,7 +839,7 @@ async def admin_rules_page(request: Request):
     rules = data.get('rules') or get_default_runtime_rules()
     rules_version = int(data.get('rulesVersion') or 1)
     etag = compute_rules_etag(rules_version, rules)
-    return templates.TemplateResponse(
+    return await _render(
         request=request,
         name='admin_rules.html',
         context=_admin_context(
@@ -885,7 +892,7 @@ async def admin_rules_submit(
         current = await database.get_openedu_runtime_rules()
         current_rules = current.get('rules') or get_default_runtime_rules()
         current_version = int(current.get('rulesVersion') or 1)
-        return templates.TemplateResponse(
+        return await _render(
             request=request,
             name='admin_rules.html',
             context=_admin_context(
@@ -930,7 +937,7 @@ async def admin_metrics(request: Request, days: int = 7):
     days = _period(days)
     metrics = await database.get_admin_metrics()
     report = await reports.dashboard(days, section='metrics')
-    return templates.TemplateResponse(
+    return await _render(
         request=request, name='admin_metrics.html.jinja',
         context=_admin_context(request, 'metrics', days=days, conflicts=metrics['contradictions'],
                                public=await database.get_public_stats(), **report),
