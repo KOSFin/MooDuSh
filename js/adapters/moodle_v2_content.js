@@ -194,16 +194,21 @@
                 check();
                 const undoToken = result.undo ? parser.uuid() : '';
                 if (result.undo) undos.set(undoToken, result.undo);
-                if (collect)
+                if (collect && result.reason !== 'manual_only')
                     send('apply_events', [parser.applyEvent(q, hit, result, Date.now() - start)]).catch(
                         () => {},
                     );
                 return {
                     ok: !!result.undo,
+                    manualOnly: result.reason === 'manual_only',
                     appliedCount: result.applied,
                     totalCount: result.total,
                     undoToken,
-                    message: result.undo ? 'Вставлено' : 'Проверьте поля и введите ответ вручную',
+                    message: result.undo
+                        ? 'Вставлено'
+                        : (result.reason === 'manual_only'
+                            ? 'Введите ответ вручную'
+                            : 'Проверьте поля и введите ответ вручную'),
                 };
             }
             const isSupportedMoodleQuizPath = () => {
@@ -406,7 +411,10 @@
                 ui.setQuestions(
                     [...questions.values()].map((q) => {
                         const hit = hits.get(q.ref);
-                        const manual = parser.manualOnly.includes(q.question.qtype);
+                        const manual =
+                            typeof parser.isQuestionManualOnly === 'function'
+                                ? parser.isQuestionManualOnly(q)
+                                : parser.manualOnly.includes(q.question.qtype);
                         const format = (response) => {
                             if (q.question.qtype === 'ddmatch')
                                 return q.fields.map((f) => f.context + ' → ' + response[f.slot]).join(' · ');

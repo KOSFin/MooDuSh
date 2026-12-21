@@ -2557,6 +2557,7 @@ a:focus-visible {
             alreadyMatchesVerified,
             canApplyEmpty,
             canReplaceFilled,
+            manualOnly: Boolean(q.manualOnly),
             stateSignature: String(q.stateSignature || ''),
             verifiedTargetsFingerprint: String(q.verifiedTargetsFingerprint || ''),
             isStale: Boolean(q.isStale),
@@ -3944,15 +3945,15 @@ a:focus-visible {
         }
 
         function getBulkApplyTargetQuestions() {
-            return questions.filter((q) => !q.validationError && q.canApplyEmpty && getQuestionVerifiedAnswers(q).length > 0);
+            return questions.filter((q) => !q.validationError && !q.manualOnly && q.canApplyEmpty && getQuestionVerifiedAnswers(q).length > 0);
         }
 
         function getReplaceableFilledQuestions() {
-            return questions.filter((q) => !q.validationError && q.canReplaceFilled && getQuestionVerifiedAnswers(q).length > 0);
+            return questions.filter((q) => !q.validationError && !q.manualOnly && q.canReplaceFilled && getQuestionVerifiedAnswers(q).length > 0);
         }
 
         function getAllReplaceableVerifiedQuestions() {
-            return questions.filter((q) => !q.validationError && (q.canApplyEmpty || q.canReplaceFilled) && getQuestionVerifiedAnswers(q).length > 0);
+            return questions.filter((q) => !q.validationError && !q.manualOnly && (q.canApplyEmpty || q.canReplaceFilled) && getQuestionVerifiedAnswers(q).length > 0);
         }
 
         function computeStatsSummary() {
@@ -5384,6 +5385,16 @@ a:focus-visible {
                 const q = rowRec.boundQuestion;
                 const a = rowRec.boundAnswer;
                 if (!q || !a || a.source === ANSWER_SOURCES.INCORRECT || rowRec.isIncorrectRow || typeof opts.onApplyAnswer !== 'function') return;
+                if (q.manualOnly) {
+                    const manualMsg = { status: 'idle', text: 'Введите ответ вручную', canUndo: false, undoToken: '' };
+                    applyFeedbackByKey.set(compositeKey, manualMsg);
+                    questionApplyFeedbackById.set(q.id, manualMsg);
+                    applyAllFeedback = manualMsg;
+                    syncQuestionViews(q);
+                    renderHeaderAndFooter();
+                    announce(manualMsg.text);
+                    return;
+                }
                 const payload = {
                     questionId: a.slotQuestionId || q.id,
                     groupQuestionId: q.isGroupedBlanks ? q.id : '',

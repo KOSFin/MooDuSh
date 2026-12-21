@@ -600,6 +600,13 @@ test('v3.5.0 Stepik UI #4: stepik_content enforces account/consent isolation, sc
     emitApi('units', [Fixtures.metadata.unit], 'GET', 999);
     assert.equal(controller.getStore().units.size, 0, 'stale generation MAIN event rejected');
 
+    const waitUntil = async (pred, timeoutMs = 2500) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!pred() && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 20));
+        }
+    };
+
     // Feed valid events on gen 0 -> first mount MUST NOT bump consentGeneration (P1-A)!
     const genBeforeFirstMount = controller.getGeneration();
     emitApi('units', [Fixtures.metadata.unit]);
@@ -607,7 +614,7 @@ test('v3.5.0 Stepik UI #4: stepik_content enforces account/consent isolation, sc
     emitApi('lessons', [Fixtures.metadata.lesson]);
     emitApi('steps', [c.step]);
     emitApi('attempts', [{ id: 5001, step: 18269, status: 'active', dataset: c.dataset }]);
-    await new Promise((r) => setTimeout(r, 120));
+    await waitUntil(() => Boolean(controller.getActiveRun()) && sentOps.some((x) => x.op === 'query'));
 
     assert.ok(controller.getActiveRun());
     assert.equal(controller.getGeneration(), genBeforeFirstMount, 'first UI mount on same route/consent MUST NOT bump consentGeneration (P1-A)');
@@ -615,7 +622,7 @@ test('v3.5.0 Stepik UI #4: stepik_content enforces account/consent isolation, sc
 
     // P2 + P1-A: Trigger submission immediately on SAME generation (without re-sending steps/attempts!) -> HTTP 200 'busy' retries and settles!
     emitApi('submissions', [{ id: 801, attempt: 5001, status: 'correct', score: 1, time: '2026-12-19T12:00:00Z', reply: c.reply }], 'POST', genBeforeFirstMount);
-    await new Promise((r) => setTimeout(r, 100));
+    await waitUntil(() => sentOps.filter((x) => x.op === 'attempts').length >= 2);
     const attemptOps = sentOps.filter((x) => x.op === 'attempts');
     assert.equal(attemptOps.length, 2, 'HTTP 200 busy retried once');
     assert.deepEqual(attemptOps[0].payload, attemptOps[1].payload, 'busy retry kept unchanged payload');
