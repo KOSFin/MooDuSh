@@ -142,7 +142,7 @@
         return { origin: u.origin, prefix: m[1], stage: m[2], id: ids[0] };
     }
     const SUMMARY_OWNER_ROW_RE =
-        /^(?:started\s+by|user|student|пользователь|студент|ученик|выполнил|автор)\b/iu;
+        /^(?:started\s+by|attempted\s+by|completed\s+by|user|student|participant|пользователь|студент|ученик|участник|слушатель|обучающийся|тестируемый|выполнил|автор)(?:$|[\s:–—-])/iu;
     function extractOwnUserId(doc, ctx) {
         const ids = new Set();
         const add = (val) => {
@@ -155,7 +155,10 @@
         if (doc.body?.dataset?.userid !== undefined && !add(doc.body.dataset.userid)) return null;
         // Strictly trust logged-in account containers only — never arbitrary #page-header or nav nodes
         // which may belong to the reviewed student on teacher grading pages.
-        for (const el of all(doc, '.usermenu [data-userid], #user-menu-toggle[data-userid], .logininfo [data-userid]')) {
+        for (const el of all(
+            doc,
+            '.usermenu[data-userid], .usermenu [data-userid], #user-menu-toggle[data-userid], .logininfo[data-userid], .logininfo [data-userid]',
+        )) {
             if (el.closest('.quizreviewsummary,.quizattemptsummary,.que')) continue;
             if (!add(el.dataset.userid)) return null;
         }
@@ -181,10 +184,14 @@
         if (!summaries.length) return false;
         const ownUid = extractOwnUserId(doc, ctx);
         for (const summary of summaries) {
-            if (summary.querySelector('.otherattempts, a[href*="report.php"]')) return true;
+            if (summary.matches('.otherattempts') || summary.querySelector('.otherattempts, a[href*="report.php"]'))
+                return true;
             const userLinks = all(summary, 'a[href*="/user/"]');
             const userPics = all(summary, '.userpicture');
-            const userIdEls = all(summary, '[data-userid]');
+            const userIdEls = [
+                ...(summary.hasAttribute('data-userid') ? [summary] : []),
+                ...all(summary, '[data-userid]'),
+            ];
             const userNameEls = all(summary, '.fullname, .username, .usertext, .userinitials');
             const hasOwnerRow = all(summary, 'tr').some((tr) => {
                 const header = tr.querySelector('th, td.c0');
@@ -350,7 +357,7 @@
     const SECRET_RE =
         /[\0]|(?:sesskey|moodlesession|csrftoken|user_?id|auth_?token|access_?token|api_?key|password|cookie|token|signature)\s*[:=](?!\s*□(?:\s|$))|(?:^|[\s:(])bearer\s+[A-Za-z0-9._~+/=-]{4,}/iu;
     const SNILS_RE =
-        /(?:^|[^\d])\d{3}[-\s]?\d{3}[-\s]?\d{3}[-\s]\d{2}(?!\d)|(?:^|[^a-zа-яё0-9])(?:снилс|snils)\s*[:=#-]?\s*\d{3}[-\s]?\d{3}[-\s]?\d{3}[-\s]?\d{2}(?!\d)/iu;
+        /(?:^|[^\d])\d{3}[-\s]\d{3}[-\s]\d{3}[-\s]?\d{2}(?!\d)|(?:^|[^\d])\d{9}[-\s]\d{2}(?!\d)|(?:^|[^a-zа-яё0-9])(?:снилс|snils)\s*[:=#-]?\s*\d{3}[-\s]?\d{3}[-\s]?\d{3}[-\s]?\d{2}(?!\d)/iu;
     const hasSecret = (s) => typeof s === 'string' && (SECRET_RE.test(s) || SNILS_RE.test(s));
     const valid = (s, maxLen = MAX_SEGMENT_LEN) =>
         typeof s === 'string' &&
@@ -426,7 +433,15 @@
     const MEDIA_PLAYER_SELECTOR = '.mediaplugin,.video-js,.mejs-container,.mejs__container,.plyr,audio,video';
     const AUDIO_EXT_RE = /\.(?:mp3|ogg|oga|wav|m4a|aac|flac|opus)(?:$|[?#])/i;
     const VIDEO_EXT_RE = /\.(?:mp4|webm|ogv|mov|mkv|m4v)(?:$|[?#])/i;
-    const PLUGINFILE_URL_RE = /https?:\/\/[^\s<>"']+\/(?:tokenpluginfile|pluginfile|draftfile)\.php(?:\/[^\s<>"']*|\?[^\s<>"']*)?/gi;
+    const PLUGINFILE_URL_RE = new RegExp(
+        '(?:^|(?<=[\\s(\\[{"\'<>=]))(?:' +
+            '(?:https?:\\/\\/[^\\s<>"\')\\]]+\\/|\\/\\/[^\\s<>"\')\\]]+\\/|\\/(?:[^\\s<>"\')\\]]*\\/)?)(?:tokenpluginfile|pluginfile|draftfile)\\.php(?:[/?][^\\s<>"\')\\]]*)?' +
+            '|(?:[a-zA-Z0-9._-]+\\/)*(?:tokenpluginfile|draftfile)\\.php(?:[/?][^\\s<>"\')\\]]*)?' +
+            '|(?:[a-zA-Z0-9._-]+\\/)*pluginfile\\.php[/?][^\\s<>"\')\\]]+' +
+            ')',
+        'gi',
+    );
+    const RESIDUAL_UNSAFE_URL_RE = /(?:^|[^a-zA-Z0-9_])(?:tokenpluginfile|draftfile)\.php(?:[/?#]|$)/i;
     const UNSAFE_PATH_SEGMENT_RE = /(?:^|\/)(?:tokenpluginfile\.php|draftfile\.php|sesskey|user)(?:\/|$)/i;
     const FOREIGN_UNSAFE_PATH_RE = /(?:^|\/)(?:tokenpluginfile\.php|pluginfile\.php|draftfile\.php|sesskey|token|signature|user)(?:\/|$)/i;
     const CLOZE_INLINE_GRADE_RE =
@@ -550,11 +565,16 @@
     }
     function sanitizeRawPluginfileUrls(text, doc, role = 'stem') {
         const failReason = role === 'option' ? 'parse_pii_option' : 'parse_pii_stem';
-        return text.replace(PLUGINFILE_URL_RE, (match) => {
+        const out = text.replace(PLUGINFILE_URL_RE, (match) => {
             const canon = canonicalMoodleMediaPath(match, doc, { strictImage: false, failReason });
+            if (!canon) failParse(failReason);
             const kind = mediaKindFor(null, match);
             return '[' + kind + ':' + canon + ']';
         });
+        if (RESIDUAL_UNSAFE_URL_RE.test(out)) {
+            failParse(failReason);
+        }
+        return out;
     }
     function hasExcludedAncestorBetween(el, stopAt) {
         let cur = el;
@@ -788,7 +808,7 @@
                 const linkText = clean(n.textContent || '');
                 if (
                     n.matches('.mediafallbacklink') ||
-                    (/\/(?:tokenpluginfile|pluginfile|draftfile)\.php(?:\/|\?|$)/i.test(href) &&
+                    (/(?:^|\/)(?:tokenpluginfile|pluginfile|draftfile)\.php(?:\/|\?|$)/i.test(href) &&
                         (!linkText ||
                             /(?:tokenpluginfile|pluginfile|draftfile)\.php/i.test(linkText) ||
                             AUDIO_EXT_RE.test(href) ||
@@ -1018,8 +1038,10 @@
         ensure(el, 'parse_no_controls');
         const kind = el.type;
         let entries = [];
+        let blankToken = null;
         if (el.tagName === 'SELECT') {
             ensure(!el.multiple, 'parse_bad_control');
+            const blankOptionEls = [];
             for (const o of el.options) {
                 const rawText = clean(o.textContent || '');
                 if (
@@ -1034,14 +1056,25 @@
                     continue;
                 if (!rawText) {
                     if (o.index === 0) continue;
-                    // Distinct encoding for intentional empty/NBSP zero-article option in Cloze so it never
-                    // collides with literal mathematical '∅' options or shifts math question keys.
                     if (type === 'multianswer') {
-                        entries.push([BLANK_CLOZE_OPTION_TOKEN, o]);
+                        blankOptionEls.push(o);
                     }
                     continue;
                 }
                 entries.push([readText(o, null, 'option', box), o]);
+            }
+            if (blankOptionEls.length) {
+                const literalLabels = new Set(entries.map(([label]) => label));
+                let candidate = BLANK_CLOZE_OPTION_TOKEN;
+                if (literalLabels.has(candidate)) {
+                    let idx = 1;
+                    while (literalLabels.has('[blank#' + idx + ']')) idx++;
+                    candidate = '[blank#' + idx + ']';
+                }
+                blankToken = candidate;
+                for (const blankEl of blankOptionEls) {
+                    entries.push([blankToken, blankEl]);
+                }
             }
         } else if (['radio', 'checkbox'].includes(kind)) {
             const resolveChoiceEntries = (strictRecovery) => {
@@ -1082,7 +1115,7 @@
         for (const [s] of entries) {
             if (!valid(s) || EMAIL_TEST_RE.test(s)) failParse(textFailureReason(s, 'option'));
         }
-        return { el, elements, kind, options };
+        return blankToken ? { el, elements, kind, options, blankToken } : { el, elements, kind, options };
     }
     function valueOf(f) {
         if (f.kind === 'drag') return f.placed || f.options.get(f.el.value) || null;
@@ -1306,16 +1339,22 @@
             ensure(new Set(fields.map((f) => f.context)).size === fields.length, 'parse_dup_rows');
         } else if (type === 'ddwtos') {
             const homes = visible('.draghome[class*="choice"]:not(.dragplaceholder)', excludedDragInside);
-            const homeGroups = new Set(
-                homes.map((h) => [...h.classList].find((c) => /^group\d+$/.test(c))).filter(Boolean),
-            );
+            const groupOf = (n) => [...(n?.classList || [])].find((c) => /^group\d+$/.test(c)) || null;
+            const homeGroups = new Set(homes.map(groupOf).filter(Boolean));
             for (const el of visible('input.placeinput', excludedDragInside)) {
                 const options = new Map();
-                const group = [...el.classList].find((c) => /^group\d+$/.test(c)) || null;
+                const inputGroup = groupOf(el);
                 const placeClass = [...el.classList].find((c) => /^place[1-9]\d*$/.test(c)) || null;
+                const placeDrops = placeClass ? all(box, '.drop.' + placeClass) : [];
+                const dropGroups = new Set(placeDrops.map(groupOf).filter(Boolean));
+                ensure(dropGroups.size <= 1, 'parse_no_slot');
+                const dropGroup = dropGroups.size === 1 ? [...dropGroups][0] : null;
+                ensure(!inputGroup || !dropGroup || inputGroup === dropGroup, 'parse_no_slot');
+                const group = inputGroup || dropGroup || null;
                 ensure(group || homeGroups.size <= 1, 'parse_no_slot');
                 for (const home of homes) {
-                    if (group && !home.classList.contains(group)) continue;
+                    const homeGroup = groupOf(home);
+                    if (group && homeGroup !== group) continue;
                     const id = home.className.match(/\bchoice(\d+)\b/)?.[1];
                     ensure(id, 'parse_no_slot');
                     const word = readText(home, null, 'option', box);
@@ -1333,7 +1372,7 @@
             const entries = items.map((li) => [readText(li, null, 'option', box), li]);
             ensure(entries.length > 1, 'parse_no_options');
             ensure(new Map(entries).size === entries.length, 'parse_dup_options');
-            const binding = resolveOrderingHiddenBinding(box, items);
+            const binding = resolveOrderingHiddenBinding(box, items, box.closest('.que') || box);
             fields.push({
                 kind: 'order',
                 el,
@@ -1382,7 +1421,15 @@
             structureHash,
         }));
     }
-    function resolveOrderingHiddenBinding(box, items) {
+    function isSubmittableOrderingHidden(input, qNode) {
+        if (!input || !qNode || !qNode.contains(input)) return false;
+        if (!String(input.name || '').trim()) return false;
+        if (input.disabled || input.matches(':disabled,[readonly],[aria-disabled=true]')) return false;
+        const form = qNode.closest('form') || null;
+        if ((input.form || null) !== form) return false;
+        return true;
+    }
+    function resolveOrderingHiddenBinding(box, items, qNode = box) {
         if (!box || !items?.length) return null;
         const hiddenInputs = all(
             box,
@@ -1390,6 +1437,7 @@
         ).filter((inp) => !inp.matches(':disabled,[readonly],[aria-disabled=true]'));
         if (hiddenInputs.length !== 1) return null;
         const input = hiddenInputs[0];
+        if (!isSubmittableOrderingHidden(input, qNode)) return null;
         const raw = String(input.value || '').trim();
         if (!raw) return null;
         const tokens = raw.split(',').map((s) => s.trim());
@@ -1491,7 +1539,7 @@
                 if (f.context) segments.push(f.context);
                 const labels = [...(f.kind === 'drag' ? f.options.values() : f.options.keys())].sort(compare);
                 labels.forEach((label) => values.add(label));
-                schema.push([f.kind, labels]);
+                schema.push(f.blankToken ? [f.kind, labels, { blank: f.blankToken }] : [f.kind, labels]);
             }
             ensure(new Set(slots).size === slots.length, 'parse_dup_rows');
             // A flat allowlist cannot describe mixed CAS text and dropdown answers.
@@ -1681,8 +1729,8 @@
                     }
                     return null;
                 }
-                // Free-text Cloze answer: reject multi-sentence prose/explanations, secrets, emails, wildcards.
-                if (/[*\n]|[.!?]\s+[A-ZА-ЯЁ]/u.test(ans) || !validInput(ans)) return null;
+                // Free-text Cloze answer: reject multi-sentence prose/explanations (any case), secrets, emails, wildcards.
+                if (/[*\n]|[.!?]\s+\S/u.test(ans) || !validInput(ans)) return null;
                 candidates.add(ans);
             }
         }
@@ -1830,6 +1878,23 @@
     const GRADE_HIDDEN_MARKS_RE =
         /^(?:marked\s+out\s+of|отмечено\s+из|макс\.?\s*балл|балл(?:ов|ы)?\s+из|из\s+макс)/iu;
     const STATE_NEGATIVE_RE = /(?:неверно|неправильно|incorrect|wrong|частично|partially|не заверш|not yet|not answered|ответ сохранен|answer saved|требует оценки|requires grading)/iu;
+    const LOCAL_NON_CORRECT_SELECTOR =
+        '.incorrect,.partiallycorrect,.notanswered,.notyetanswered,.invalid,.text-danger,.text-warning,img[src*="grade_incorrect" i],img[src*="grade_partiallycorrect" i],img[src*="/i/invalid" i],img[src*="/i/caution" i],.questioncorrectnessicon[src*="incorrect" i],.questioncorrectnessicon[src*="partiallycorrect" i]';
+    const ICON_NEGATIVE_ALT_RE =
+        /^(?:неверно|неправильно|частично\s+верно|частично\s+правильно|incorrect|partially\s+correct|wrong|not\s+answered)$/iu;
+    function hasNonCorrectIndicator(container) {
+        if (!container) return false;
+        if (container.matches?.(LOCAL_NON_CORRECT_SELECTOR)) return true;
+        if (container.querySelector(LOCAL_NON_CORRECT_SELECTOR)) return true;
+        for (const el of all(
+            container,
+            'img[alt],img[title],.icon[title],.icon[aria-label],.questioncorrectnessicon[alt],.questioncorrectnessicon[title]',
+        )) {
+            const label = clean(el.getAttribute('alt') || el.getAttribute('title') || el.getAttribute('aria-label') || '');
+            if (label && ICON_NEGATIVE_ALT_RE.test(label)) return true;
+        }
+        return false;
+    }
     function extractReviewEvidence(q) {
         const { node, question, selected } = q;
         const refs = all(node, '.outcome .rightanswer,.content > .rightanswer,:scope > .rightanswer').filter(
@@ -1866,11 +1931,7 @@
         const [state] = marks;
         const expected = grade === 1 ? 'correct' : grade === 0 ? 'incorrect' : 'partiallycorrect';
         if (grade !== null && state && state !== expected) return [];
-        const hasLocalNonCorrectSignal = Boolean(
-            node.querySelector(
-                '.formulation :is(.incorrect,.partiallycorrect,.notanswered,.notyetanswered,.invalid,.text-danger,.text-warning,img[src*="/grade_incorrect"],img[src*="/grade_partiallycorrect"])',
-            ) || node.querySelector('.outcome :is(.incorrect,.partiallycorrect)'),
-        );
+        const hasLocalNonCorrectSignal = all(node, '.formulation, .outcome').some(hasNonCorrectIndicator);
         if (state === 'correct' && hasLocalNonCorrectSignal) return [];
         const marksGenuinelyHidden =
             !gradeText || (nums?.length === 1 && GRADE_HIDDEN_MARKS_RE.test(gradeText));
@@ -1947,9 +2008,8 @@
                 if (
                     local &&
                     value != null &&
-                    !field.el.matches('.incorrect') &&
-                    !row?.matches('.incorrect') &&
-                    !row?.querySelector('.incorrect')
+                    !hasNonCorrectIndicator(field.el) &&
+                    !hasNonCorrectIndicator(row)
                 )
                     evidence.push({
                         scope: 'slot',
@@ -2022,20 +2082,37 @@
         };
     }
     const same = (a, b) => canonical(a) === canonical(b);
+    const ddwtosGroupOf = (el) => [...(el?.classList || [])].find((c) => /^group\d+$/.test(c)) || null;
     function resolveDdwtosDrop(q, field) {
         const box = q.node.querySelector('.formulation');
         if (!box || !field.placeClass) return null;
-        const drops = all(box, '.drop.' + field.placeClass).filter(
-            (d) => !field.groupClass || d.classList.contains(field.groupClass),
-        );
-        return drops.length === 1 ? drops[0] : null;
+        const inputGroup = ddwtosGroupOf(field.el);
+        const allDrops = all(box, '.drop.' + field.placeClass);
+        if (allDrops.length !== 1) return null;
+        const drop = allDrops[0];
+        const dropGroup = ddwtosGroupOf(drop);
+        if (inputGroup && dropGroup && inputGroup !== dropGroup) return null;
+        if (field.groupClass) {
+            if ((inputGroup && inputGroup !== field.groupClass) || (dropGroup && dropGroup !== field.groupClass))
+                return null;
+        }
+        return drop;
     }
     function hasDdwtosHomeForChoice(q, field, choiceId) {
         const box = q.node.querySelector('.formulation');
         if (!box || !choiceId) return false;
-        return all(box, '.draghome.choice' + choiceId + ':not(.dragplaceholder)').some(
-            (h) => !field.groupClass || h.classList.contains(field.groupClass),
-        );
+        const drop = resolveDdwtosDrop(q, field);
+        if (!drop) return false;
+        const inputGroup = ddwtosGroupOf(field.el);
+        const dropGroup = ddwtosGroupOf(drop);
+        const effectiveGroup = inputGroup || dropGroup || field.groupClass || null;
+        const allHomes = all(box, '.draghome[class*="choice"]:not(.dragplaceholder)');
+        const homeGroups = new Set(allHomes.map(ddwtosGroupOf).filter(Boolean));
+        if (!effectiveGroup && homeGroups.size > 1) return false;
+        return all(box, '.draghome.choice' + choiceId + ':not(.dragplaceholder)').some((h) => {
+            const hg = ddwtosGroupOf(h);
+            return effectiveGroup ? hg === effectiveGroup : true;
+        });
     }
     function isQuestionManualOnly(q) {
         if (!q?.question) return true;
@@ -2043,7 +2120,7 @@
         if (manualOnly.includes(qtype)) return true;
         if (qtype === 'ordering') {
             const f = q.fields?.[0];
-            return !(f?.orderInput && f?.orderIdMode);
+            return !(f?.orderInput && f?.orderIdMode && isSubmittableOrderingHidden(f.orderInput, q.node));
         }
         if (qtype === 'ddwtos') {
             return !q.fields?.length || q.fields.some((f) => !resolveDdwtosDrop(q, f));
@@ -2151,10 +2228,7 @@
         if (!hiddenInput || !idMode) {
             return fail('manual_only');
         }
-        const hiddenLive = () =>
-            live() &&
-            q.node.contains(hiddenInput) &&
-            !hiddenInput.matches(':disabled,[readonly],[aria-disabled=true]');
+        const hiddenLive = () => live() && isSubmittableOrderingHidden(hiddenInput, q.node);
         if (!hiddenLive()) return fail('unavailable');
         const win = listEl.ownerDocument.defaultView;
         const beforeItems = all(listEl, ':scope > li');

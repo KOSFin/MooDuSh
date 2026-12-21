@@ -789,3 +789,194 @@ test('v3.5.1 Round-2 P2 regressions: Stepik aria-hidden/disabled select options 
     const [qBlobOnly] = await parser.parseQuestions(blobOnly);
     assert.equal(qBlobOnly.unknown?.reason, 'parse_unresolved_media');
 });
+
+test('v3.5.1 Round-3 regressions: all 8 Codex Round-2 edge cases (3 P0 + 5 P1)', async () => {
+    const revUrl = 'https://campus.test/mod/quiz/review.php?attempt=101';
+    const baseQ = '<div id="question-1-1" class="que shortanswer correct"><div class="formulation"><div class="qtext">Q</div><input type="text" value="ok"></div></div>';
+
+    // 1. P0-1a: data-userid on the .quizreviewsummary element itself (foreign vs body[data-userid=777]) MUST be blocked
+    const selfAttrForeign = new JSDOM(
+        `<!doctype html><html><body class="course-42 cmid-731" data-userid="777">
+         <div class="quizreviewsummary" data-userid="123">Student</div>${baseQ}</body></html>`,
+        { url: revUrl },
+    ).window.document;
+    assert.equal(parser.matchPage(revUrl, selfAttrForeign), null);
+    assert.equal(parser.extractScope(revUrl, selfAttrForeign), null);
+
+    // 1. P0-1b: Cyrillic owner row headers ("Студент", "Пользователь", "Участник") without verified ownUid MUST fail closed
+    for (const label of ['Студент', 'Пользователь', 'Пользователь:', 'Участник', 'Слушатель']) {
+        const cyrSummary = new JSDOM(
+            `<!doctype html><html><body class="course-42 cmid-731">
+             <table class="quizreviewsummary"><tr><th>${label}</th><td>Иванов Иван</td></tr></table>${baseQ}</body></html>`,
+            { url: revUrl },
+        ).window.document;
+        assert.equal(parser.matchPage(revUrl, cyrSummary), null, `must block Cyrillic owner header: ${label}`);
+    }
+
+    // 2. P0-2: SNILS 123-456-78901 (dashed triples without space before last 2 digits) blocked across ALL 4 channels
+    const snils = '123-456-78901';
+    const snilsStemDoc = moodleDoc(`<div id="question-80-1" class="que shortanswer"><div class="formulation"><div class="qtext">ID ${snils}</div><input type="text"></div></div>`);
+    const [qSnilsStem] = await parser.parseQuestions(snilsStemDoc);
+    assert.equal(qSnilsStem.unknown?.reason, 'parse_pii_stem', 'SNILS in stem must block');
+
+    const snilsOptDoc = moodleDoc(`<div id="question-80-2" class="que multichoice"><div class="formulation"><div class="qtext">Choose</div><div class="answer"><div class="r0"><input type="radio" name="a" id="a1"><label for="a1">${snils}</label></div><div class="r1"><input type="radio" name="a" id="a2"><label for="a2">Safe</label></div></div></div></div>`);
+    const [qSnilsOpt] = await parser.parseQuestions(snilsOptDoc);
+    assert.equal(qSnilsOpt.unknown?.reason, 'parse_pii_option', 'SNILS in option must block');
+
+    const snilsSelectedDoc = moodleDoc(`<div id="question-80-3" class="que shortanswer correct"><div class="info"><div class="grade">1 / 1</div></div><div class="formulation"><div class="qtext">Safe Q</div><input type="text" value="${snils}"></div></div>`, 'review');
+    const [qSnilsSel] = await parser.parseQuestions(snilsSelectedDoc);
+    assert.equal(qSnilsSel.selected, null, 'SNILS in selected input must reject');
+
+    const snilsFbDoc = moodleDoc(`
+        <div id="question-80-4" class="que multianswer deferredfeedback partiallycorrect">
+            <div class="info"><div class="grade">0.5 / 1</div></div>
+            <div class="formulation"><div class="qtext">
+                <span class="subquestion"><input class="correct" type="text" name="q80:4_sub1" value="ok"></span>
+                <span class="subquestion"><input class="incorrect" type="text" name="q80:4_sub2" value="bad"><span class="feedbackspan">Correct answer: ${snils}</span></span>
+            </div></div>
+        </div>
+    `, 'review');
+    const [qSnilsFb] = await parser.parseQuestions(snilsFbDoc);
+    assert.equal(parser.extractReviewEvidence(qSnilsFb).some((e) => e.kind === 'rightanswer'), false, 'SNILS in Cloze feedback must reject');
+
+    // 3. P0-3: Root-relative, scheme-less (//host/...), bare relative, and residual tokenpluginfile/draftfile URLs
+    const relSameHostDoc = moodleDoc(`<div id="question-81-1" class="que shortanswer"><div class="formulation"><div class="qtext">Q /tokenpluginfile.php/EXAMPLE/123/question/file/a.mp3</div><input type="text"></div></div>`);
+    const [qRelSame] = await parser.parseQuestions(relSameHostDoc);
+    assert.ok(!qRelSame.unknown);
+    assert.equal(qRelSame.question.segments[0], 'Q [audio:/pluginfile.php/123/question/file/a.mp3]');
+    assert.ok(!qRelSame.question.segments[0].includes('EXAMPLE'), 'token must never survive in segments');
+
+    for (const [label, rawText] of [
+        ['protocol-relative foreign token', 'Q //cdn.example.org/tokenpluginfile.php/EXAMPLE/123/question/file/a.mp3'],
+        ['root-relative non-question token', 'Q /tokenpluginfile.php/EXAMPLE/123/user/icon/f1.png'],
+        ['root-relative draftfile', 'Q /draftfile.php?file=/123/a.png'],
+        ['bare relative non-question token', 'Q tokenpluginfile.php/EXAMPLE/123/user/a.mp3'],
+        ['residual attached token', 'Q prefix:/tokenpluginfile.php/EXAMPLE/123/question/file/a.mp3'],
+    ]) {
+        const d = moodleDoc(`<div id="question-81-x" class="que shortanswer"><div class="formulation"><div class="qtext">${rawText}</div><input type="text"></div></div>`);
+        const [qBadUrl] = await parser.parseQuestions(d);
+        assert.equal(qBadUrl.unknown?.reason, 'parse_pii_stem', `must reject ${label}`);
+    }
+
+    // 4. P1-2: Cloze .feedbackspan with lowercase trailing prose MUST NOT fabricate group/rightanswer/correct
+    const lowerProseDoc = moodleDoc(`
+        <div id="question-82-1" class="que multianswer deferredfeedback partiallycorrect">
+            <div class="info"><div class="grade">0.5 / 1</div></div>
+            <div class="formulation"><div class="qtext">
+                <span class="subquestion"><input class="correct" type="text" name="q82:1_sub1" value="ok"></span>
+                <span class="subquestion"><input class="incorrect" type="text" name="q82:1_sub2" value="bad"><span class="feedbackspan">Correct answer: apple. this is a fruit</span></span>
+            </div></div>
+        </div>
+    `, 'review');
+    const [qLowerProse] = await parser.parseQuestions(lowerProseDoc);
+    assert.equal(parser.extractReviewEvidence(qLowerProse).some((e) => e.kind === 'rightanswer'), false);
+
+    // 5. P1-3: Contradictory grade_partiallycorrect / grade_incorrect icon inside .outcome MUST block state/correct
+    const outcomeIconDoc = moodleDoc(`
+        <div id="question-83-1" class="que shortanswer correct">
+            <div class="formulation"><div class="qtext">Q</div><input type="text" value="ans"></div>
+            <div class="outcome"><div class="feedback"><img src="/theme/image.php/core/grade_partiallycorrect" alt="Partially correct"></div></div>
+        </div>
+        <div id="question-83-2" class="que shortanswer correct">
+            <div class="formulation"><div class="qtext">Q2</div><input type="text" value="ans"></div>
+            <div class="outcome"><div class="feedback"><i class="icon fa fa-times" title="Incorrect"></i></div></div>
+        </div>
+    `, 'review');
+    const [qOut1, qOut2] = await parser.parseQuestions(outcomeIconDoc);
+    assert.deepEqual(parser.extractReviewEvidence(qOut1), []);
+    assert.deepEqual(parser.extractReviewEvidence(qOut2), []);
+
+    // 6. P1-4: ordering hidden input without `name` OR outside <form> MUST stay manual_only
+    const ordNoNameDoc = moodleDoc(`
+        <form id="responseform">
+            <div id="question-84-1" class="que ordering"><div class="formulation">
+                <div class="qtext">Ord</div>
+                <ul class="sortablelist"><li id="i1">A</li><li id="i2">B</li></ul>
+                <input type="hidden" id="q_response_1" value="i1,i2">
+            </div></div>
+        </form>
+    `);
+    const [qOrdNoName] = await parser.parseQuestions(ordNoNameDoc);
+    assert.equal(parser.isQuestionManualOnly(qOrdNoName), true);
+    assert.equal((await parser.applyMoodleAnswer(qOrdNoName, ['B', 'A'])).reason, 'manual_only');
+
+    const ordWrongFormDoc = moodleDoc(`
+        <form id="otherform"></form>
+        <form id="responseform">
+            <div id="question-84-2" class="que ordering"><div class="formulation">
+                <div class="qtext">Ord2</div>
+                <ul class="sortablelist"><li id="i1">A</li><li id="i2">B</li></ul>
+                <input type="hidden" name="q84:2_response_1" form="otherform" value="i1,i2">
+            </div></div>
+        </form>
+    `);
+    const [qOrdWrongForm] = await parser.parseQuestions(ordWrongFormDoc);
+    assert.equal(parser.isQuestionManualOnly(qOrdWrongForm), true);
+    assert.equal((await parser.applyMoodleAnswer(qOrdWrongForm, ['B', 'A'])).reason, 'manual_only');
+
+    // 7. P1-5: ddwtos input without group* + .drop.place1.group2 + .draghome.choice1.group1 MUST refuse conflict (parse + post-parse apply)
+    const ddConflictDoc = moodleDoc(`
+        <form id="responseform">
+            <div id="question-85-1" class="que ddwtos"><div class="formulation">
+                <div class="qtext">Word <span class="drop place1 group2"></span></div>
+                <span class="draghome choice1 group1">Alpha</span>
+                <input type="hidden" class="placeinput place1" name="q1:1_p1" value="0">
+            </div></div>
+        </form>
+    `);
+    const [qDdConflict] = await parser.parseQuestions(ddConflictDoc);
+    assert.equal(qDdConflict.unknown?.reason, 'parse_no_options', 'conflicting drop group2 vs home group1 must not parse');
+
+    // Post-parse DOM mutation introducing group conflict before apply MUST also refuse without mutating input
+    const ddMutatedDoc = moodleDoc(`
+        <form id="responseform">
+            <div id="question-85-2" class="que ddwtos"><div class="formulation">
+                <div class="qtext">Word <span class="drop place1"></span></div>
+                <span class="draghome choice1 group1">Alpha</span>
+                <input type="hidden" class="placeinput place1" name="q1:1_p1" value="0">
+            </div></div>
+        </form>
+    `);
+    const [qDdMut] = await parser.parseQuestions(ddMutatedDoc);
+    assert.ok(!qDdMut.unknown);
+    ddMutatedDoc.querySelector('.drop.place1').classList.add('group2');
+    const mutApply = await parser.applyMoodleAnswer(qDdMut, { p1: 'Alpha' });
+    assert.equal(mutApply.status, 'failed');
+    assert.equal(mutApply.reason, 'incompatible');
+    assert.equal(ddMutatedDoc.querySelector('input.placeinput').value, '0');
+
+    // 8. P1-6: Complete collision-free separation of NBSP blank option vs literal ∅ and literal [blank]
+    const mkClozeSelect = (optsHtml) =>
+        new JSDOM(
+            `<!doctype html><html><body class="course-1 cmid-1"><div id="question-1-1" class="que multianswer"><div class="formulation"><div class="qtext">Q <select name="q1:1_sub1">${optsHtml}</select></div></div></div></body></html>`,
+            { url: 'https://campus.test/mod/quiz/attempt.php?attempt=1' },
+        ).window.document;
+    const [qMathOnly] = await parser.parseQuestions(mkClozeSelect('<option value="0">Choose</option><option value="1">A</option><option value="2">∅</option>'));
+    const [qLitBlank] = await parser.parseQuestions(mkClozeSelect('<option value="0">Choose</option><option value="1">A</option><option value="2">[blank]</option>'));
+    const [qNbspOnly] = await parser.parseQuestions(mkClozeSelect('<option value="0">Choose</option><option value="1">A</option><option value="2">&nbsp;</option>'));
+    const coexistDoc = mkClozeSelect('<option value="0">Choose</option><option value="1">A</option><option value="2">&nbsp;</option><option value="3">[blank]</option>');
+    const [qCoexist] = await parser.parseQuestions(coexistDoc);
+
+    // 8a/8b/8d: Distinct keys across all three; math ∅ preserves legacy mq2_74899880... key; literal [blank] preserves legacy mq2_746fff6e... key
+    assert.ok(qMathOnly.question.questionKey.startsWith('mq2_74899880'), `math key drift: ${qMathOnly.question.questionKey}`);
+    assert.ok(qLitBlank.question.questionKey.startsWith('mq2_746fff6e'), `literal [blank] key drift: ${qLitBlank.question.questionKey}`);
+    assert.notEqual(qNbspOnly.question.questionKey, qMathOnly.question.questionKey, 'NBSP vs ∅ must differ');
+    assert.notEqual(qNbspOnly.question.questionKey, qLitBlank.question.questionKey, 'NBSP vs literal [blank] must differ');
+
+    // 8c: NBSP + literal [blank] in the SAME <select> parse cleanly (no parse_dup_options), apply to exact option.value, and Undo cleanly
+    assert.ok(!qCoexist.unknown, `expected coexist parse, got ${qCoexist.unknown?.reason}`);
+    assert.deepEqual(qCoexist.question.options, ['A', '[blank#1]', '[blank]']);
+    const [qLitBoth] = await parser.parseQuestions(mkClozeSelect('<option value="0">Choose</option><option value="1">A</option><option value="2">[blank#1]</option><option value="3">[blank]</option>'));
+    assert.notEqual(qCoexist.question.questionKey, qLitBoth.question.questionKey, 'blank marker in schema must prevent collision with literal [blank#1]');
+    const selectEl = coexistDoc.querySelector('select');
+    const resLit = await parser.applyMoodleAnswer(qCoexist, { p1: '[blank]' });
+    assert.equal(resLit.status, 'full');
+    assert.equal(selectEl.value, '3', 'literal [blank] must select value=3');
+    assert.equal(resLit.undo(), true);
+    assert.equal(selectEl.value, '0');
+    const resNbsp = await parser.applyMoodleAnswer(qCoexist, { p1: '[blank#1]' });
+    assert.equal(resNbsp.status, 'full');
+    assert.equal(selectEl.value, '2', 'NBSP option must select value=2');
+    assert.equal(resNbsp.undo(), true);
+    assert.equal(selectEl.value, '0');
+});
