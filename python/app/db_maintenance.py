@@ -125,9 +125,10 @@ async def breakdown(conn, table, dimensions):
 class ShortReads:
     """Return each page to the caller only after the connection is back in the pool."""
 
-    async def fetch(self, sql, *args):
+    async def fetch(self, sql, *args, log_aggregate=False):
         async with database.pool.acquire(timeout=3) as conn, conn.transaction(readonly=True):
-            await conn.execute("SET LOCAL lock_timeout='500ms'; SET LOCAL statement_timeout='15s'")
+            timeout = '30s' if log_aggregate else '15s'
+            await conn.execute(f"SET LOCAL lock_timeout='500ms'; SET LOCAL statement_timeout='{timeout}'")
             return await conn.fetch(sql, *args)
 
     async def fetchval(self, sql, *args):
@@ -368,14 +369,14 @@ LMS_ROWS = """
 
 
 def classify_page(rows):
-    return [(row, *moodle.classify(row)) for row in rows]
+    return [(row, *moodle.classify_with_reason(row)) for row in rows]
 
 
 async def classified_rows(conn, moodle_only):
     sql = LMS_ROWS.format(platform="AND platform='moodle'" if moodle_only else '')
     async for rows in pages(conn, sql):
         classified = await asyncio.to_thread(classify_page, rows)
-        candidates = [(row, plan) for row, _, _, plan in classified if plan]
+        candidates = [(row, plan) for row, _, _, plan, _ in classified if plan]
         targets = {}
         if candidates:
             # One indexed, scope-aware join for all destinations in this page.
@@ -391,8 +392,8 @@ async def classified_rows(conn, moodle_only):
                 [plan['question_key'] for _, plan in candidates],
             )
             targets = {r['src']: r for r in hits}
-        for row, kind, reasons, plan in classified:
-            yield row, kind, reasons, plan, targets.get(row['id'])
+        for row, kind, reasons, plan, review_reason in classified:
+            yield row, kind, reasons, plan, review_reason, targets.get(row['id'])
 
 
 async def fill_last_hits(conn, items):
@@ -418,8 +419,9 @@ async def lms_questions(conn, batch=None):
     groups = defaultdict(Counter)
     classes = {name: Counter(has_verified=0, zero_verified=0) for name in LMS_TYPES}
     examples, flags = defaultdict(list), Counter()
+    review_reasons, review_flags, rehash_skips = Counter(), Counter(), Counter()
     collisions = total = 0
-    async for row, kind, reasons, plan, target in classified_rows(conn, batch is not None):
+    async for row, kind, reasons, plan, review_reason, target in classified_rows(conn, batch is not None):
         total += 1
         status = 'has_verified' if row['verified_count'] else 'zero_verified'
         groups[safe(row['platform']), safe(row['qtype'])][status] += 1
@@ -429,6 +431,10 @@ async def lms_questions(conn, batch=None):
             continue
         item = sample(row, 'id', 'platform', 'site_host', 'qtype', 'verified_count', 'updated_at')
         item.update(classification=kind, flags=reasons, dead_unrehashable=kind == 'dead_unmatchable')
+        if kind == 'review':
+            item['review_reason'] = review_reason
+            review_reasons[review_reason] += 1
+            review_flags.update(reasons)
         body = json.loads(row['body'])
         if isinstance(body, dict):
             segments = body.get('segments')
@@ -444,9 +450,12 @@ async def lms_questions(conn, batch=None):
                 collision=bool(target),
                 compatible=not target or moodle.compatible(row, target, plan),
             )
+        can_rehash = plan and item['compatible']
+        if row['platform'] == 'moodle' and not can_rehash:
+            rehash_skips[review_reason or ('incompatible_target' if plan else kind)] += 1
         if batch:
             if batch.action == 'rehash_moodle_dirty_verifiable':
-                eligible = plan and item['compatible']
+                eligible = can_rehash
             else:
                 eligible = kind == 'dead_unmatchable' and (
                     not batch.params.only_zero_verified or not row['verified_count']
@@ -476,6 +485,9 @@ async def lms_questions(conn, batch=None):
             for (p, q), c in groups.items()
         ],
         'classifications': classes,
+        'review_by_reason': review_reasons,
+        'review_by_flag': review_flags,
+        'rehash_skipped_by_reason': rehash_skips,
         'flags': flags,
         'collisions': collisions,
         'samples': examples,
@@ -518,10 +530,7 @@ async def diagnostics(conn, table, column, stamp):
     return stats
 
 
-async def audit(conn):
-    tables, legacy = await inventory(conn)
-    openedu = await questions(conn)
-    openedu['legacy'] = legacy
+async def openedu_unknown_tasks(conn):
     unknown = await breakdown(
         conn,
         'openedu_v2_unknown_tasks',
@@ -541,27 +550,74 @@ async def audit(conn):
                occurrence_count AS occurrences,prompt_preview FROM openedu_v2_unknown_tasks
         ORDER BY occurrence_count DESC,last_seen_at DESC LIMIT 15""")
     ]
-    logs = await breakdown(
-        conn, 'client_logs', {'kind': 'kind', 'level': 'severity', 'age': age('created_at', True)}
+    return unknown
+
+
+async def client_logs(conn):
+    rows = await conn.fetch(
+        f"""
+        SELECT kind, severity AS level, {age('created_at', True)} AS age, count(*) AS n
+        FROM client_logs GROUP BY 1, 2, 3
+    """,
+        log_aggregate=True,
     )
-    logs['total_bytes'] = await conn.fetchval("SELECT pg_total_relation_size('client_logs')")
-    logs['top'] = [
-        sample(r, *r.keys())
-        for r in await conn.fetch("""
-        SELECT kind,severity AS level,count(*) AS count FROM client_logs
-        GROUP BY 1,2 ORDER BY count(*) DESC LIMIT 10""")
-    ]
+    by_kind, by_level, by_age, pairs = Counter(), Counter(), Counter(), Counter()
+    for row in rows:
+        kind, level, n = safe(row['kind']), safe(row['level']), row['n']
+        by_kind[kind] += n
+        by_level[level] += n
+        by_age[row['age']] += n
+        pairs[kind, level] += n
+    top = [{'kind': kind, 'level': level, 'count': count} for (kind, level), count in pairs.most_common(10)]
     return {
-        'tables': tables,
-        'database_bytes': await conn.fetchval('SELECT pg_database_size(current_database())'),
-        'openedu_quarantine': await quarantine(conn),
-        'openedu_questions': openedu,
-        'openedu_unknown_tasks': unknown,
-        'moodle_lms_questions': await lms_questions(conn),
-        'lms_unknown_tasks': await diagnostics(conn, 'lms_unknown_tasks', 'sample', 'last_seen'),
-        'lms_quarantine': await diagnostics(conn, 'lms_quarantine', 'payload', 'updated_at'),
-        'client_logs': logs,
+        'total': sum(by_age.values()),
+        'total_bytes': await conn.fetchval("SELECT pg_total_relation_size('client_logs')"),
+        'by_kind': by_kind,
+        'by_level': by_level,
+        'by_age': by_age,
+        'top': top,
+        'top_kind_level': top,
     }
+
+
+SECTIONS = frozenset(
+    {
+        'tables',
+        'database_bytes',
+        'openedu_quarantine',
+        'openedu_questions',
+        'openedu_unknown_tasks',
+        'moodle_lms_questions',
+        'lms_unknown_tasks',
+        'lms_quarantine',
+        'client_logs',
+    }
+)
+
+
+async def audit(conn, sections=SECTIONS):
+    result = {}
+    if sections & {'tables', 'openedu_questions'}:
+        tables, legacy = await inventory(conn)
+        if 'tables' in sections:
+            result['tables'] = tables
+        if 'openedu_questions' in sections:
+            result['openedu_questions'] = {**await questions(conn), 'legacy': legacy}
+    if 'database_bytes' in sections:
+        result['database_bytes'] = await conn.fetchval('SELECT pg_database_size(current_database())')
+    if 'openedu_quarantine' in sections:
+        result['openedu_quarantine'] = await quarantine(conn)
+    if 'openedu_unknown_tasks' in sections:
+        result['openedu_unknown_tasks'] = await openedu_unknown_tasks(conn)
+    if 'moodle_lms_questions' in sections:
+        result['moodle_lms_questions'] = await lms_questions(conn)
+    if 'lms_unknown_tasks' in sections:
+        result['lms_unknown_tasks'] = await diagnostics(conn, 'lms_unknown_tasks', 'sample', 'last_seen')
+    if 'lms_quarantine' in sections:
+        result['lms_quarantine'] = await diagnostics(conn, 'lms_quarantine', 'payload', 'updated_at')
+    if 'client_logs' in sections:
+        result['client_logs'] = await client_logs(conn)
+    return result
 
 
 class Batch:
@@ -775,16 +831,19 @@ async def run_action(action, request):
 
 
 @router.get('/audit')
-async def maintenance_audit(request: Request):
+async def maintenance_audit(request: Request, sections: str | None = None):
     cookie_auth(request)
-    return await read_audit()
+    selected = SECTIONS if sections is None else frozenset(name.strip() for name in sections.split(','))
+    if len(request.query_params.getlist('sections')) > 1 or not selected <= SECTIONS:
+        raise HTTPException(422, 'Invalid audit sections')
+    return await read_audit(selected)
 
 
 @limited_admin_query
-async def read_audit():
+async def read_audit(sections):
     try:
-        async with asyncio.timeout(60):
-            return await audit(ShortReads())
+        async with asyncio.timeout(90):
+            return await audit(ShortReads(), sections)
     except (TimeoutError, asyncpg.QueryCanceledError, asyncpg.LockNotAvailableError):
         raise HTTPException(503, 'Audit timed out') from None
 

@@ -87,11 +87,16 @@ def normalize_segment(segment, host, cloze):
 
 
 def classify(row):
+    kind, flags, plan, _ = classify_with_reason(row)
+    return kind, flags, plan
+
+
+def classify_with_reason(row):
     """Distinguish ambiguous textual hints from evidence strong enough to purge."""
     body = json.loads(row['body'])
     segments = body.get('segments') if isinstance(body, dict) else None
     if not isinstance(segments, list) or not all(isinstance(s, str) for s in segments):
-        return 'review', ['degenerate'], None
+        return 'review', ['degenerate'], None, 'invalid_segments'
     text = ' '.join(segments)
     cloze = row['qtype'] == 'multianswer'
     flags = signals(text, cloze)
@@ -100,11 +105,11 @@ def classify(row):
     options = body.get('options')
     if isinstance(options, list) and any(signals(o, False) for o in options if isinstance(o, str)):
         # Labels also occur in responses and slot-specific control schemas.
-        return 'review', flags + ['dirty_options'], None
+        return 'review', flags + ['dirty_options'], None, 'dirty_options'
     if not flags:
-        return 'clean', [], None
+        return 'clean', [], None, None
     if row['platform'] != 'moodle' or body.get('profile') != 'moodle-v2':
-        return 'review', flags, None
+        return 'review', flags, None, 'unsupported_profile'
     try:
         q = Question(
             qtype=row['qtype'],
@@ -113,20 +118,23 @@ def classify(row):
             fingerprint=row['fingerprint'],
             **{k: body[k] for k in ('segments', 'slots', 'options', 'multi')},
         )
+    except (ValueError, KeyError, TypeError):
+        return 'review', flags, None, 'invalid_question_fields'
+    try:
         clean = [normalize_segment(s, row['site_host'], cloze) for s in segments]
     except (ValueError, KeyError, TypeError):
-        return 'review', flags, None
-    if (
-        clean == segments
-        or not all(clean)
-        or signals(' '.join(clean), cloze)
-        or any(len(s.encode('utf-16-le')) > 8192 for s in clean)
-    ):
-        # Splitting a long stem into chunks requires distinguishing it from field contexts.
-        return 'review', flags, None
+        return 'review', flags, None, 'ambiguous_resource'
+    if clean == segments:
+        return 'review', flags, None, 'unchanged_after_normalization'
+    if not all(clean):
+        return 'review', flags, None, 'empty_clean_segment'
+    if signals(' '.join(clean), cloze):
+        return 'review', flags, None, 'residual_noise'
+    if any(len(s.encode('utf-16-le')) > 8192 for s in clean):
+        return 'review', flags, None, 'overlong_segment'
     # A matching variant alone cannot recover a missing bankId or repair a different profile.
     if identity(q, 'moodle-v2') != (body, q.fingerprint, q.questionKey):
-        return 'review', flags, None
+        return 'review', flags, None, 'identity_mismatch'
     if q.qtype in {'match', 'randomsamatch', 'ddmatch'}:
         # The client sorts contexts before assigning slots. Never relabel stored answers.
         contexts = clean[1:]
@@ -135,17 +143,17 @@ def classify(row):
             or contexts != sorted(set(contexts))
             or segments[1:] != sorted(set(segments[1:]))
         ):
-            return 'review', flags, None
+            return 'review', flags, None, 'unsafe_context_order'
     elif len(segments) > 1:
-        return 'review', flags, None
+        return 'review', flags, None, 'multiple_segments'
     if 'player' in flags:
         # Old players often emitted controls but no <source> URL. The schema
         # hash alone cannot distinguish recordings with identical instructions.
         for old, new in zip(segments, clean, strict=True):
             if PLAYER.search(old) and not MEDIA.search(new):
-                return 'dead_unmatchable', flags, None
+                return 'dead_unmatchable', flags, None, None
             if len(CHROME.findall(old)) > len(MEDIA.findall(new)):
-                return 'review', flags, None
+                return 'review', flags, None, 'missing_media_tokens'
     labels = sorted(q.options)
     for kind in ('text', 'number', 'radio', 'checkbox', 'select-one', 'drag', 'order'):
         schema = [[kind, labels]] * (len(q.slots) or 1)
@@ -156,7 +164,7 @@ def classify(row):
         new_body, fp, key = identity(q, 'moodle-v2')
         q.fingerprint, q.questionKey = fp, key
         if invalid_question(q, fp, key):
-            return 'review', flags, None
+            return 'review', flags, None, 'invalid_new_identity'
         return (
             'rehash_verifiable',
             flags,
@@ -167,8 +175,9 @@ def classify(row):
                 'question_key': key,
                 'prompt_hash': digest(clean),
             },
+            None,
         )
-    return 'dead_unmatchable', flags, None
+    return 'dead_unmatchable', flags, None, None
 
 
 async def target_for(conn, row, plan, lock=False):

@@ -576,9 +576,9 @@ async def test_inventory_and_hash_samples(pg, monkeypatch):
     queries = []
     original = maintenance.ShortReads.fetch
 
-    async def record(self, sql, *args):
+    async def record(self, sql, *args, **kwargs):
         queries.append(sql)
-        return await original(self, sql, *args)
+        return await original(self, sql, *args, **kwargs)
 
     monkeypatch.setattr(maintenance.ShortReads, 'fetch', record)
     data = (await client.get(API + '/audit')).json()
@@ -662,11 +662,11 @@ async def test_paged_audit_loop_lag_and_destinations(pg, monkeypatch):
         monkeypatch.setattr(maintenance, name, monitor(getattr(maintenance, name)))
     original = maintenance.ShortReads.fetch
 
-    async def record(self, sql, *args):
+    async def record(self, sql, *args, **kwargs):
         if 'AS pairs(src,new_key)' in sql:
             calls.append('targets')
             assert len(args[0]) == 2
-        return await original(self, sql, *args)
+        return await original(self, sql, *args, **kwargs)
 
     monkeypatch.setattr(maintenance.ShortReads, 'fetch', record)
     loop = asyncio.get_running_loop()
@@ -686,3 +686,97 @@ async def test_paged_audit_loop_lag_and_destinations(pg, monkeypatch):
     assert calls.count('scan_questions') == 3 and calls.count('validate_reports') == 9
     print(f'20ms ticker, {len(lag)} ticks, max lag {max(lag) * 1000:.1f} ms')
     assert len(lag) >= 5 and max(lag) < 0.150
+
+
+@pytest.mark.asyncio
+async def test_audit_sections_are_lazy_and_strict(pg, monkeypatch):
+    pool, client = pg
+    await seed(pool)
+    assert set((await client.get(API + '/audit')).json()) == maintenance.SECTIONS
+    queries = []
+    original = maintenance.ShortReads.fetch
+
+    async def record(self, sql, *args, **kwargs):
+        queries.append(sql)
+        return await original(self, sql, *args, **kwargs)
+
+    monkeypatch.setattr(maintenance.ShortReads, 'fetch', record)
+    for query in ('bogus', 'tables,unknown', 'tables,', '', 'tables&sections=bogus', 'bad&sections=tables'):
+        assert (await client.get(API + '/audit?sections=' + query)).status_code == 422
+    assert not queries
+    selected = 'tables,openedu_questions,moodle_lms_questions'
+    response = await client.get(API + '/audit?sections=' + selected)
+    assert response.status_code == 200
+    assert set(response.json()) == set(selected.split(','))
+    assert not any('client_logs' in sql or 'parse_reports' in sql for sql in queries)
+    for name in maintenance.SECTIONS:
+        assert set((await client.get(API + '/audit?sections=' + name)).json()) == {name}
+
+
+@pytest.mark.asyncio
+async def test_client_logs_single_scan(pg, monkeypatch):
+    pool, client = pg
+    await pool.execute("""INSERT INTO client_logs(kind,severity,created_at)
+        VALUES ('a','warn',now()),('a','warn',now()-interval '10 days'),
+               ('a','warn',now()-interval '18 days'),('a','error',now()-interval '31 days'),
+               ('b','error',now()),('b','error',now()-interval '12 days')""")
+    scans = []
+    original = maintenance.ShortReads.fetch
+
+    async def record(self, sql, *args, **kwargs):
+        if 'FROM client_logs' in sql:
+            scans.append(sql)
+            assert kwargs['log_aggregate']
+        return await original(self, sql, *args, **kwargs)
+
+    monkeypatch.setattr(maintenance.ShortReads, 'fetch', record)
+    response = await client.get(API + '/audit?sections=client_logs')
+    assert response.status_code == 200
+    assert len(scans) == 1 and 'GROUP BY 1, 2, 3' in scans[0] and 'GROUPING SETS' not in scans[0]
+    logs = response.json()['client_logs']
+    assert logs['total'] == 6 and logs['total_bytes'] > 0
+    assert logs['by_kind'] == {'a': 4, 'b': 2}
+    assert logs['by_level'] == {'warn': 3, 'error': 3}
+    assert logs['by_age'] == {'<7d': 2, '7-14d': 2, '14-30d': 1, '>30d': 1}
+    assert (
+        logs['top']
+        == logs['top_kind_level']
+        == [
+            {'kind': 'a', 'level': 'warn', 'count': 3},
+            {'kind': 'b', 'level': 'error', 'count': 2},
+            {'kind': 'a', 'level': 'error', 'count': 1},
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_moodle_review_reconciles_rehash_skips(pg):
+    pool, client = pg
+    await insert_question(pool)
+    await insert_question(pool, 'Video Player is loading. Question follows □')
+    await insert_question(pool, STEM + ' captions settings')
+    await insert_question(pool, 'Mixed □ Баллов: 1 из 1 □', mixed=True)
+    await insert_question(pool, STEM.replace('audio.mp3', 'conflict.mp3'))
+    target = await insert_question(
+        pool, maintenance.moodle.normalize_segment(STEM, 'a.edu', True).replace('audio.mp3', 'conflict.mp3')
+    )
+    await pool.execute("UPDATE lms_questions SET variant='' WHERE id=$1", target)
+    stepik = await insert_question(pool, 'Stepik □ Баллов: 1 из 1')
+    await pool.execute("UPDATE lms_questions SET platform='stepik' WHERE id=$1", stepik)
+    data = (await client.get(API + '/audit?sections=moodle_lms_questions')).json()['moodle_lms_questions']
+    assert data['review_by_reason'] == {
+        'unchanged_after_normalization': 1,
+        'residual_noise': 1,
+        'unsupported_profile': 1,
+    }
+    assert data['review_by_flag'] == {'player': 2, 'personal_url': 1, 'cloze_review': 1}
+    assert {s['review_reason'] for s in data['samples']['review_has_verified']} == set(data['review_by_reason'])
+    assert data['rehash_skipped_by_reason'] == {
+        'unchanged_after_normalization': 1,
+        'residual_noise': 1,
+        'dead_unmatchable': 1,
+        'incompatible_target': 1,
+    }
+    action = 'rehash_moodle_dirty_verifiable'
+    result = (await cleanup(client, [action]))['results'][action]
+    assert result['matched'] == 1 and result['skipped'] == sum(data['rehash_skipped_by_reason'].values())
