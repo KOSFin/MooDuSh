@@ -406,16 +406,16 @@ EN_PLAYER = (
 )
 
 
-def dirty_row(segments, qtype='multianswer'):
+def dirty_row(segments, qtype='multianswer', *, slots=None, host='a.edu'):
     matching = qtype in ('match', 'randomsamatch', 'ddmatch')
     labels = ['Blue', 'Red'] if matching else []
-    slots = ['p1', 'p2'] if matching else ['p1']
+    slots = slots or (['p1', 'p2'] if matching else ['p1'])
     schema = [['select-one' if matching else 'text', labels]] * len(slots)
     variant = digest([segments, schema])
     fp = digest(['moodle-v2', qtype, segments, slots, labels, variant])
     return {
         'platform': 'moodle',
-        'site_host': 'a.edu',
+        'site_host': host,
         'qtype': qtype,
         'fingerprint': fp,
         'variant': variant,
@@ -765,18 +765,146 @@ async def test_moodle_review_reconciles_rehash_skips(pg):
     await pool.execute("UPDATE lms_questions SET platform='stepik' WHERE id=$1", stepik)
     data = (await client.get(API + '/audit?sections=moodle_lms_questions')).json()['moodle_lms_questions']
     assert data['review_by_reason'] == {
-        'unchanged_after_normalization': 1,
-        'residual_noise': 1,
+        'residual_noise': 2,
         'unsupported_profile': 1,
     }
     assert data['review_by_flag'] == {'player': 2, 'personal_url': 1, 'cloze_review': 1}
     assert {s['review_reason'] for s in data['samples']['review_has_verified']} == set(data['review_by_reason'])
     assert data['rehash_skipped_by_reason'] == {
-        'unchanged_after_normalization': 1,
-        'residual_noise': 1,
+        'residual_noise': 2,
         'dead_unmatchable': 1,
         'incompatible_target': 1,
     }
     action = 'rehash_moodle_dirty_verifiable'
     result = (await cleanup(client, [action]))['results'][action]
     assert result['matched'] == 1 and result['skipped'] == sum(data['rehash_skipped_by_reason'].values())
+
+
+KET_HOST = 'exam1.urfu.ru'
+KET_PATH = '/pluginfile.php/100177/question/questiontext/'
+KET_URL = f'https://{KET_HOST}{KET_PATH}6138597/1/16471237/KET-Test3_1-'
+RU_BAR = (
+    'Видеоплеер загружается. Текущее время 0:00 Продолжительность 0:32 Загрузка: 15.11% '
+    'Тип потока ПРЯМОЙ ЭФИР Оставшееся время 0:32 1x 2x 1.75x 1.5x 1.25x 1x, выбрано 0.75x 0.5x '
+    'Главы Отключить описания, выбрано настройки субтитров, откроется диалог настройки субтитров '
+    'Субтитры выкл., выбрано'
+)
+EN_BAR = (
+    'Video Player is loading. Current Time 0:00 Duration 0:32 Loaded: 15.11% Stream Type LIVE '
+    'Remaining Time 0:32 1x Chapters captions settings, opens captions settings dialog captions off, selected'
+)
+RU_MODAL = ' Это модальное окно. Начало диалогового окна. Готово Закрыть модальное окно. Конец диалогового окна.'
+EN_MODAL = ' This is a modal window. Beginning of dialog window. Done Close Modal Dialog. End of dialog window.'
+
+
+@pytest.mark.parametrize(
+    ('first', 'second'),
+    [
+        (RU_BAR, RU_BAR.replace('0:32', '0:28').replace('15.11%', '23.76%')),
+        (EN_BAR, EN_BAR + ' Fullscreen'),
+        (RU_BAR.replace('0:32', '-:-').replace('15.11%', '0%'), RU_BAR + ' Полноэкранный режим' + RU_MODAL),
+        (EN_BAR, EN_BAR + ' Fullscreen' + EN_MODAL),
+    ],
+    ids=['ru-live', 'en-no-modal', 'ru-second-modal', 'en-second-modal'],
+)
+def test_ket_two_recordings_match_real_parser(first, second):
+    script = """
+    const {JSDOM}=require('jsdom');
+    const parser=require('./js/adapters/moodle_v2_parser');
+    const parts=JSON.parse(process.argv[1]);
+    const html=parts.map(({url,bar,img,prompt},i)=>`
+        <div class="video-js vjs-audio">
+          <audio><source src="${url}" type="audio/mpeg"><a href="${url}">${url}</a></audio>
+          <div class="vjs-control-bar">${bar}</div>
+        </div>
+        <img src="${img}">
+        <p>${prompt} <span class="subquestion"><input type="text" name="q6138597:1_sub${i+1}"></span></p>
+    `).join('');
+    const dom=new JSDOM(`<body class="course-1016 cmid-24510">
+       <div id="question-6138597-1" class="que multianswer deferredfeedback notyetanswered">
+       <div class="content"><div class="formulation"><div class="qtext">${html}</div></div></div></div>
+       </body>`,{url:'https://exam1.urfu.ru/mod/quiz/attempt.php?attempt=777&cmid=24510'});
+    parser.parseQuestions(dom.window.document).then(([q])=>console.log(JSON.stringify(q.question||q.reason)));
+    """
+    parts = [
+        {
+            'url': f'{KET_URL}{number}.mp3',
+            'bar': bar,
+            'img': f'{KET_PATH}16471237/image%20%28{number + 1}%29.png',
+            'prompt': prompt,
+        }
+        for number, bar, prompt in (
+            (3, first, '3. Which postcard does the woman choose?'),
+            (5, second, "5. What did the girl leave at Ben's flat?"),
+        )
+    ]
+    expected = json.loads(
+        subprocess.check_output(['node', '-e', script, json.dumps(parts, ensure_ascii=False)], cwd=ROOT, text=True)
+    )
+    stem = ' '.join('{url} {bar} [img:{img}] {prompt} □'.format(**part) for part in parts)
+    row = dirty_row([stem], slots=['p1', 'p2'], host=KET_HOST)
+    kind, _, plan, reason = maintenance.moodle.classify_with_reason(row)
+    assert kind == 'rehash_verifiable', reason
+    assert plan['body']['segments'] == expected['segments']
+    assert plan['variant'] == expected['variant']
+    assert plan['fingerprint'] == expected['fingerprint']
+    assert plan['question_key'] == expected['questionKey']
+    (clean,) = plan['body']['segments']
+    assert clean.count('[audio:') == clean.count('[img:') == clean.count('□') == 2
+    assert all(part['prompt'] in clean for part in parts)
+
+
+@pytest.mark.parametrize(
+    'bar',
+    [
+        RU_BAR,
+        EN_BAR,
+        RU_BAR + ' Полноэкранный режим Субтитры выкл. Аудиодорожки',
+        EN_BAR + ' Fullscreen' + EN_MODAL,
+        RU_BAR + RU_MODAL,
+    ],
+)
+@pytest.mark.parametrize(
+    'suffix', ['[img:/pluginfile.php/1/question/questiontext/3/a.png]', ' Look at the six sentences... □']
+)
+def test_control_bar_boundary(bar, suffix):
+    cleaned = maintenance.moodle.normalize_segment(f'{KET_URL}3.mp3 {bar}{suffix}', KET_HOST, True)
+    assert cleaned == f'[audio:{KET_PATH}16471237/KET-Test3_1-3.mp3] {suffix.strip()}'
+
+
+def test_second_dialog_cannot_consume_first_question():
+    # No image or blank to stop a loose regex, and the second player lost its URL.
+    stem = f'{KET_URL}3.mp3 {RU_BAR} Look at the six sentences... {RU_BAR}{RU_MODAL} Answer □'
+    bars = maintenance.moodle.CHROME.findall(stem)
+    assert bars == [RU_BAR, RU_BAR + RU_MODAL]
+    for prefix in ('', f'{KET_URL}5.mp3 '):
+        row = dirty_row([prefix + stem], host=KET_HOST)
+        kind, _, plan, why = maintenance.moodle.classify_with_reason(row)
+        assert (kind, plan, why) == ('review', None, 'missing_media_tokens')
+
+
+@pytest.mark.parametrize('fragment', ['[img:/exam.png]', '□', 'captions settings', 'Это модальное окно.'])
+def test_malformed_bar_is_review_only(fragment):
+    bar = RU_BAR.replace('Главы', fragment) if fragment.startswith(('[', '□')) else RU_BAR + ' ' + fragment
+    row = dirty_row([f'{KET_URL}3.mp3 {bar} Question □'], host=KET_HOST)
+    kind, _, plan, why = maintenance.moodle.classify_with_reason(row)
+    assert (kind, plan, why) == ('review', None, 'residual_noise')
+
+
+def test_control_bar_still_requires_matching_old_schema():
+    stem = f'{KET_URL}3.mp3 {RU_BAR} Question □'
+    row = dirty_row([stem], host=KET_HOST)
+    row['variant'] = digest([[stem], [['text', [], {'blank': 'lost'}]]])
+    row['fingerprint'] = digest(['moodle-v2', 'multianswer', [stem], ['p1'], [], row['variant']])
+    row['question_key'] = 'mq2_' + digest([row['fingerprint'], None])
+    assert maintenance.moodle.classify(row)[0] == 'dead_unmatchable'
+
+
+@pytest.mark.parametrize(('bar', 'modal'), [(RU_BAR, RU_MODAL), (EN_BAR, EN_MODAL)])
+def test_dialog_after_question_text_is_not_part_of_bar(bar, modal):
+    stem = f'{KET_URL}3.mp3 {bar} Look at the six sentences...{modal} Answer □'
+    assert maintenance.moodle.CHROME.findall(stem) == [bar]
+    cleaned = maintenance.moodle.normalize_segment(stem, KET_HOST, True)
+    assert 'Look at the six sentences...' in cleaned
+    kind, _, plan, why = maintenance.moodle.classify_with_reason(dirty_row([stem], host=KET_HOST))
+    assert (kind, plan, why) == ('review', None, 'residual_noise')

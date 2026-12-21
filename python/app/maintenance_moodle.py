@@ -13,21 +13,35 @@ USAGE = re.compile(f'({AREA})' + r'[0-9]+/[0-9]+/(?=[0-9]+/.+)', re.ASCII)
 TOKEN = re.compile(r'/tokenpluginfile\.php/[^/\s]+/(?=[0-9]+/(?:question|qtype_[\w-]+)/)', re.ASCII)
 URL = re.compile(r"""(?:https?://[^\s<>"'\])]+|(?:/[\w.%-]+)*/(?:token)?pluginfile\.php/[^\s<>"'\])]+)""")
 MEDIA = re.compile(r'\[(?:audio|video|media):/(?:[\w.%-]+/)*pluginfile\.php/[^\s\[\]]+\]')
+_MEDIA_BEFORE_BAR = re.compile(MEDIA.pattern + r'\s*')
 PLAYER = re.compile(
     r'Видеоплеер загружается|Video Player is loading|Тип потока ПРЯМОЙ ЭФИР|'
     r'Текущее время \d+:|mediaelement|mejs[-_]+controls|video\.js|'
     r'модальное окно|диалогового окна|Сбросить все настройки|Полноэкранный режим|'
     r'настройки субтитров|modal window|dialog window|Close Modal Dialog|End of dialog|'
-    r'Reset restore all settings|captions settings',
+    r'Reset restore all settings|captions settings|captions off, selected|Субтитры выкл\.|'
+    r'\bFullscreen\b|\bАудиодорожки\b',
     re.IGNORECASE,
 )
-# Control-bar and reset labels are internal to the player. Consume a complete
-# closing sequence, including the optional final screen-reader announcement.
+_PLAYER_START = r'(?:Видеоплеер загружается\.|Video Player is loading\.|MediaElement(?:\.js)?)'
+# Neither a control bar nor a dialog can span a resource, blank or another player.
+_PLAYER_TEXT = rf'(?:(?!{_PLAYER_START})[^□\[\]]){{0,4096}}?'
+_RU_CLOSE = r'(?:Закрыть модальное окно\.?(?:\s*Конец диалогового окна\.?)?|Конец диалогового окна\.?)'
+_EN_CLOSE = r'(?:Close Modal Dialog\.?(?:\s*End of dialog window\.?)?|End of dialog window\.?)'
+# Stop at the first selection announcement. A dialog belongs to this bar only
+# when its opening follows immediately, apart from known control labels.
+_RU_BAR = (
+    r'настройки субтитров, откроется диалог настройки субтитров Субтитры выкл\., выбрано\b'
+    r'(?:\s+(?:Полноэкранный режим\b|Субтитры выкл\.|Аудиодорожки\b)){0,3}'
+    rf'(?:\s+Это модальное окно\.{_PLAYER_TEXT}{_RU_CLOSE})?'
+)
+_EN_BAR = (
+    r'captions settings, opens captions settings dialog captions off, selected\b'
+    r'(?:\s+Fullscreen\b)?'
+    rf'(?:\s+This is a modal window\.{_PLAYER_TEXT}{_EN_CLOSE})?'
+)
 CHROME = re.compile(
-    r'(?:Видеоплеер загружается\.|Video Player is loading\.|MediaElement(?:\.js)?)'
-    r'[^□\[\]]{0,4096}?(?:Закрыть модальное окно\.?(?:\s*Конец диалогового окна\.?)?|'
-    r'Конец диалогового окна\.?|Close Modal Dialog\.?(?:\s*End of dialog window\.?)?|'
-    r'End of dialog window\.?)',
+    rf'{_PLAYER_START}{_PLAYER_TEXT}(?:{_RU_BAR}|{_EN_BAR}|{_RU_CLOSE}|{_EN_CLOSE})',
     re.IGNORECASE,
 )
 GRADE = re.compile(
@@ -48,6 +62,10 @@ def signals(text, cloze):
     if cloze and (GRADE.search(text) or FEEDBACK.search(text)):
         flags.append('cloze_review')
     return flags
+
+
+class MissingMediaToken(ValueError):
+    """Flattened controls cannot be associated with an individual recording."""
 
 
 def normalize_segment(segment, host, cloze):
@@ -80,7 +98,13 @@ def normalize_segment(segment, host, cloze):
     if re.search(r'(?<!:)//[^/\s]+/[^\s]*pluginfile[.]php/', segment):
         raise ValueError('ambiguous host')
     text = URL.sub(media, segment)
-    text = CHROME.sub(' ', text)
+    if PLAYER.search(text):
+        # Count alone is insufficient: two URLs before player one cannot
+        # supply the missing source of player two.
+        media_ends = {token.end() for token in _MEDIA_BEFORE_BAR.finditer(text)}
+        if media_ends and any(bar.start() not in media_ends for bar in CHROME.finditer(text)):
+            raise MissingMediaToken
+        text = CHROME.sub(' ', text)
     if cloze:
         text = INLINE.sub(r'\1', text)
     return ' '.join(unicodedata.normalize('NFC', text).split())
@@ -122,8 +146,12 @@ def classify_with_reason(row):
         return 'review', flags, None, 'invalid_question_fields'
     try:
         clean = [normalize_segment(s, row['site_host'], cloze) for s in segments]
+    except MissingMediaToken:
+        return 'review', flags, None, 'missing_media_tokens'
     except (ValueError, KeyError, TypeError):
         return 'review', flags, None, 'ambiguous_resource'
+    if any(PLAYER.search(s) for s in clean):
+        return 'review', flags, None, 'residual_noise'
     if clean == segments:
         return 'review', flags, None, 'unchanged_after_normalization'
     if not all(clean):
