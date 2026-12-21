@@ -79,22 +79,26 @@ def _trusted(value):
     return tuple(ipaddress.ip_network(s.strip(), strict=False) for s in value.split(',') if s.strip())
 
 
+def _parse_ip(raw):
+    ip = ipaddress.ip_address(raw.strip())
+    return getattr(ip, 'ipv4_mapped', None) or ip
+
+
 def subnet_hash(request):
     if not request.client:
         return None
     trusted = _trusted(settings.trusted_proxy_cidrs)
-    ip = ipaddress.ip_address(request.client.host)
+    ip = _parse_ip(request.client.host)
     if any(ip in net for net in trusted):
         chain = request.headers.getlist('x-forwarded-for') or request.headers.getlist('x-real-ip')
         for part in reversed(','.join(chain).split(',')):
             if not part.strip():
                 return None
-            ip = ipaddress.ip_address(part.strip())
+            ip = _parse_ip(part)
             if not any(ip in net for net in trusted):
                 break
         else:
             return None
-    ip = getattr(ip, 'ipv4_mapped', None) or ip
     network = ipaddress.ip_network((ip, 24 if ip.version == 4 else 48), strict=False)
     secret = settings.admin_secret_key
     if not secret or secret == 'change-me-admin-secret':

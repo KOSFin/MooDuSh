@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     database_max_connections: int = Field(default=40, alias='DATABASE_MAX_CONNECTIONS')
     database_repair_interval_seconds: int = Field(default=300, alias='DATABASE_REPAIR_INTERVAL_SECONDS')
 
-    trusted_proxy_cidrs: str = Field('10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32', alias='TRUSTED_PROXY_CIDRS')
+    trusted_proxy_cidrs: str = Field('10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32,::1/128', alias='TRUSTED_PROXY_CIDRS')
     api_bearer_token: str = Field(default='', alias='API_BEARER_TOKEN')
     api_token: str = Field(default='', alias='API_TOKEN')
     admin_token: str = Field(default='changeme-admin-token', alias='ADMIN_TOKEN')

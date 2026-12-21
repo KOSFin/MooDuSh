@@ -122,8 +122,9 @@ summary,.answer-item {padding:9px 0}
 .catalog .answer-item {padding:6px 0 0}
 .catalog .answer-stats {font-size:12px}
 .catalog .answer-stats small {margin:0}
-.search-row input {width:168px}
-.search-row input:only-of-type {width:330px}
+.search-row input:not([type=checkbox]) {width:168px}
+.search-row input:not([type=checkbox]):only-of-type {width:330px}
+.search-row input[type=checkbox] {width:auto; padding:0}
 .tree-toolbar {padding:0 14px 14px}
 .tree-search {width:340px}
 tbody th {position:static}

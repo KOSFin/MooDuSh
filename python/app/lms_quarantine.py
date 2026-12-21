@@ -8,12 +8,12 @@ from pydantic import AliasChoices, Field, StrictInt
 from starlette.concurrency import run_in_threadpool
 
 from . import lms_runtime, lms_v3_service as service
-from .lms_privacy import redact
+from .lms_privacy import PRIVATE_IDENTIFIER, redact
 from .lms_v3_schemas import (
     Attempt, Batch, Code, Diagnostic, Digest, Key, Model, Question, ResponseValue, Values, Version, normalize,
 )
 
-Stem = Annotated[str, Field(max_length=24000)]
+Stem = Annotated[str, Field(max_length=lms_runtime.MAX_STEM_LENGTH)]
 Controls = Annotated[list[tuple[Code, Values]], Field(max_length=128)]
 
 
@@ -59,7 +59,7 @@ def map_strings(obj, transform):
 
 def sanitized(item, client):
     raw = item.model_dump(mode='json', exclude_none=True,
-                          exclude={'ref', 'attemptRef', 'qtype', 'reason', 'domSkeleton', 'variant'})
+                          exclude={'ref', 'attemptRef', 'qtype', 'reason', 'domSkeleton', 'variant', 'bankId'})
     raw['profile'] = item.profile or client.profileVersion
     for name in ('selectedRaw', 'rightAnswerRaw'):
         response = raw.get(name)
@@ -68,6 +68,8 @@ def sanitized(item, client):
     data = map_strings(raw, redact)
     if data != raw:
         data['redacted'] = True
+    if item.bankId:
+        data['bankId'] = item.bankId
     if item.variant:
         data['variant'] = item.variant
     if item.domSkeleton:
@@ -86,7 +88,8 @@ async def intake(pool, batch, user_id):
     rows = []
     for item in batch.items:
         data = await run_in_threadpool(sanitized, item, batch.client)
-        if not data or any(redact(v) != v for v in (*scope, item.qtype, item.reason)):
+        identifiers = (*scope, item.qtype, item.reason, item.bankId or '')
+        if not data or any(PRIVATE_IDENTIFIER.search(value) for value in identifiers):
             result['skipped'] += 1
             continue
         attempt = service.digest([actor, item.attemptRef]) if item.attemptRef else 'recovery'
@@ -122,7 +125,7 @@ def rebuild(row, doc):
             value = re.sub(pattern, '', value)
         for rule in urls:
             value = re.sub(rule['pattern'], rule['replace'], value)
-            if len(value) > 24000:
+            if len(value) > lms_runtime.MAX_STEM_LENGTH:
                 raise ValueError('still_invalid')
         return normalize(re.sub(r'[\s\ufeff]+', ' ', value).strip())
 

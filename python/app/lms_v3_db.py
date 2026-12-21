@@ -254,7 +254,9 @@ UNKNOWN_SUMMARY = f"""
 UNKNOWN_ITEMS = f"""
     SELECT id, platform, site_host, qtype, reason, status, hits AS occurrences,
            first_seen AS first_seen_at, last_seen AS last_seen_at,
-           CASE WHEN octet_length(sample::text) <= 2048 THEN sample END AS sample
+           CASE WHEN jsonb_typeof(sample) <> 'object' THEN NULL
+                WHEN octet_length((sample - 'domSkeleton')::text) <= 2048
+                THEN sample - 'domSkeleton' END AS sample
     {_UNKNOWN_FILTER}
     ORDER BY hits DESC, last_seen DESC, id DESC LIMIT $7
 """

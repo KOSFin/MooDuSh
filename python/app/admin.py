@@ -840,7 +840,8 @@ async def _lms_editor(request, raw=None, error=None):
     return await _render(
         request=request, name='admin_rules.html', status_code=400 if error else 200,
         context=_admin_context(request, 'rules', lms=True, rules_version=doc['version'],
-            updated_at=updated or '—', updated_by='Система' if doc['version'] == 1 else 'Администратор', etag=etag,
+            updated_at=updated.strftime('%d.%m.%Y %H:%M') if updated else '—',
+            updated_by='Система' if doc['version'] == 1 else 'Администратор', etag=etag,
             rules_json_text=raw if raw is not None else json.dumps(doc, ensure_ascii=False, indent=2),
             default_rules_json=json.dumps(lms_runtime.baseline(), ensure_ascii=False, indent=2),
             saved=not error and request.query_params.get('saved') == '1', error=error),
@@ -1025,8 +1026,11 @@ async def _quarantine_page(request, values, page=1, report=None):
 @admin_router.post('/admin/lms/quarantine/recover')
 @admin_router.post('/api/admin/lms/quarantine/recover')
 async def admin_lms_recover(request: Request):
-    _require_admin_or_login(request)
     api = request.url.path.startswith('/api/')
+    if api:
+        require_admin_session(request)
+    else:
+        _require_admin_or_login(request)
     try:
         values = await request.json() if api else dict(await request.form())
         if not isinstance(values, dict):

@@ -14,7 +14,7 @@ from starlette.requests import Request
 from app import devices, lms_runtime, lms_v3_db, lms_v3_service as svc, security
 from app.config import settings
 from app.database import database
-from app.lms_privacy import skeleton
+from app.lms_privacy import redact, skeleton
 from app.main import create_app
 from test_lms_v3 import payload, unknown, question
 
@@ -98,7 +98,7 @@ async def test_sanitized_unknown(live):
     api, pool, _ = live
     dom = dict(tag='input', type='radio', value='secret', classes=['answer'], label='mail@school.edu',
                children=[dict(tag='span', label=v) for v in ['+7 (900) 123-45-67', 'sesskey=abc',
-                         'eyJabc.def.ghijklmnop', '/x?userid=123']])
+                         'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.abcdefghij', '/x?userid=123']])
     for extra in [dict(dom_skeleton=json.dumps(dom)), {}]:
         response = await api.post('/api/v3/lms/unknown-tasks', json=payload(dict(unknown(), **extra)))
         assert response.status_code == 200
@@ -190,13 +190,16 @@ async def test_analytics(live, monkeypatch):
 async def test_rules_override_and_stepik(live):
     api, pool, csrf = live
     doc = lms_runtime.baseline()
-    doc['siteOverrides']['a.edu'] = dict(stripTextPatterns=['Noise'], limits=dict(maxOptions=2))
+    doc['siteOverrides']['a.edu'] = dict(
+        stripTextPatterns=['Noise'], limits=dict(maxOptions=2),
+        urlNormalizers=[dict(pattern=r'pluginfile\.php/\d+/', replace='pluginfile.php/')],
+    )
     await lms_runtime.save(pool, doc)
     item = dict(qtype='multichoice', reason='noise', rawStem=['Noise /pluginfile.php/123/x', 'More'],
                 rawOptions=['A','B'], selectedRaw='A', fieldSchema=[['radio',['A','B']]])
     bad = dict(item, rawOptions=['A','B','C'], fieldSchema=[['radio',['A','B','C']]])
     assert (await api.post(SEND, json=payload(item, bad))).json()['accepted'] == 2
-    data = payload(dict(item, reason='stepik', bankId='step_123', variant='b'*64, rawStem='Question'))
+    data = payload(dict(item, reason='stepik', bankId='step_2345678', variant='b'*64, rawStem='Question'))
     data['scope']['platform'] = 'stepik'
     data['client']['profileVersion'] = 'stepik.1'
     assert (await api.post(SEND, json=data)).json()['accepted'] == 1
@@ -209,7 +212,7 @@ async def test_rules_override_and_stepik(live):
     assert (await api.post(RECOVER, json=dict(form, reason='stepik'))).json()['recovered'] == 1
     fp = svc.digest(['stepik.1','multichoice',['Question'],[],['A','B'],'b'*64])
     assert await pool.fetchval("SELECT question_key FROM lms_questions WHERE platform='stepik'") == (
-        'mq2_' + svc.digest([fp,'step_123']))
+        'mq2_' + svc.digest([fp,'step_2345678']))
 
 
 @pytest.mark.asyncio
@@ -247,3 +250,128 @@ async def test_network_filter_for_legacy_users(live):
     assert '— · 5 сет.' in (await api.get('/admin/users?suspicious=1&q=old-browser')).text
     await pool.execute("UPDATE user_subnet_daily SET metric_date=metric_date-7")
     assert not (await database.get_admin_users_page(suspicious=True))['total']
+
+
+def test_moodle_defaults_preserve_player_and_media_path():
+    rules = lms_runtime.baseline()['platforms']['moodle']
+    assert rules['urlNormalizers'] == []
+    assert set(rules['stripSelectors']) == {
+        '.vjs-control-bar', '.vjs-modal-dialog', '.vjs-text-track-display', '.vjs-loading-spinner',
+        '.vjs-error-display', '.vjs-poster', '.vjs-big-play-button', '.vjs-control-text',
+        '.mejs-controls', '.mejs__controls', '.mejs-layers', '.mejs__layers', '.feedbackspan',
+    }
+
+
+@pytest.mark.parametrize('safe', [
+    'lms.academy.eltex-co.ru', 'cm:1234567', 'step_2345678', 'java.util.ArrayList',
+    'A1_Countries_and_nationalities_2.mp3', 'Вычислите 1000000 + 2', '6132203',
+    'https://exam1.urfu.ru/pluginfile.php/100177/question/questiontext/6132203/2/249667/file.mp3',
+    '[audio:/pluginfile.php/100177/question/questiontext/249667/A1_Countries_and_nationalities_2_extended.mp3]',
+])
+def test_redaction_preserves_question_content(safe):
+    assert redact(safe) == safe
+
+
+@pytest.mark.parametrize('secret', [
+    'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.abcdefghij', 'sesskey=hidden', 'student@example.edu',
+    '+7 (999) 123-45-67', '+12025550123', '89991234567', '999 123-45-67', 'abCD1234' * 6,
+])
+def test_redaction_still_masks_secrets(secret):
+    assert redact(f'prefix {secret} suffix') == 'prefix [redacted] suffix'
+
+
+@pg
+@pytest.mark.asyncio
+async def test_real_moodle_host_media_and_technical_ids(live):
+    api, pool, csrf = live
+    segments = ['java.util.ArrayList 1000000',
+                '[audio:/pluginfile.php/100177/question/questiontext/249667/A1_Countries_and_nationalities_2.mp3]']
+    controls = [['radio', ['A', 'B']]]
+    variant = svc.digest([segments, controls])
+    item = dict(qtype='multichoice', reason='noise', rawStem=segments, rawOptions=['A', 'B'],
+                selectedRaw='A', fieldSchema=controls, variant=variant)
+    batch = payload(item, dict(item, bankId='password123'), dict(item, reason='sesskey'),
+                    host='lms.academy.eltex-co.ru')
+    batch['scope'].update(courseKey='/learn|course:1234567', testKey='cm:1234567')
+    assert (await api.post(SEND, json=batch)).json() == dict(accepted=1, skipped=2, deduplicated=0)
+    report = (await api.post(RECOVER, json=dict(csrf_token=csrf, dry_run=False))).json()
+    assert report['recovered'] == 1
+    fp = svc.digest(['moodle-v2', item['qtype'], segments, [], ['A', 'B'], variant])
+    assert await pool.fetchval('SELECT question_key FROM lms_questions') == 'mq2_' + svc.digest([fp, None])
+
+
+@pg
+@pytest.mark.asyncio
+async def test_parser_segments_at_aggregate_limit(live):
+    api, pool, csrf = live
+    doc = (await api.get(RULES)).json()
+    assert doc['defaults']['limits']['maxStemLength'] == 24576
+    doc['defaults']['limits']['maxStemLength'] += 1
+    with pytest.raises(ValueError):
+        lms_runtime.validate(json.dumps(doc))
+    segments = ['abc ' * 1023 + 'test'] * 6
+    controls = [['text', []]]
+    item = dict(qtype='shortanswer', reason='length', rawStem=segments, selectedRaw='yes', fieldSchema=controls)
+    assert (await api.post(SEND, json=payload(item, dict(item, rawStem=segments+['x'])))).json()['accepted'] == 2
+    report = (await api.post(RECOVER, json=dict(csrf_token=csrf, dry_run=False))).json()
+    assert report['recovered'] == 1 and report['skipped'] == 1
+    assert await pool.fetchval("SELECT recovery_error FROM lms_quarantine WHERE status='new'") == 'limit_exceeded'
+    assert await pool.fetchval('SELECT variant FROM lms_questions') == svc.digest([segments, controls])
+
+
+def test_trust_ipv4_mapped_proxies_and_loopback(monkeypatch):
+    from app.config import Settings
+    monkeypatch.setattr(settings, 'trusted_proxy_cidrs', Settings.model_fields['trusted_proxy_cidrs'].default)
+    target = devices.subnet_hash(req('203.0.113.1'))
+    chain = '8.8.8.8, ::ffff:203.0.113.9, ::ffff:172.18.0.2'
+    assert devices.subnet_hash(req('::ffff:10.0.1.27', x_forwarded_for=chain)) == target
+    assert devices.subnet_hash(req('::1', x_real_ip='::ffff:203.0.113.7')) == target
+    assert devices.subnet_hash(req('::ffff:203.0.113.1', x_forwarded_for='8.8.8.8')) == target
+
+
+@pg
+@pytest.mark.asyncio
+async def test_admin_summary_excludes_large_skeleton(live):
+    api, pool, _ = live
+    dom = [dict(tag='input', type='radio', classes=['answer']) for _ in range(60)]
+    data = payload(dict(unknown(), domSkeleton=dom))
+    assert (await api.post('/api/v3/lms/unknown-tasks', json=data)).status_code == 200
+    assert await pool.fetchval("SELECT octet_length((sample->'domSkeleton')::text) FROM lms_unknown_tasks") > 2048
+    item = (await api.get('/admin/api/v3/unknown-tasks')).json()['items'][0]
+    assert item['sample_summary']['radio'] == 2
+    assert item['extension_version'] == data['client']['extensionVersion']
+    assert item['parser_version'] == data['client']['parserVersion']
+    assert 'domSkeleton' not in json.dumps(item)
+
+
+@pg
+@pytest.mark.asyncio
+async def test_admin_controls_spacing_and_timestamp(live):
+    api, pool, csrf = live
+    await pool.execute("UPDATE lms_runtime_rules SET updated_at='2026-12-21 09:08:07.123456+00'")
+    editor = (await api.get(EDITOR)).text
+    assert '21.12.2026 09:08' in editor and '07.123456' not in editor
+    users = (await api.get('/admin/users')).text
+    assert '.search-row input:not([type=checkbox]) {width:168px}' in users
+    assert '.search-row input[type=checkbox] {width:auto; padding:0}' in users
+    assert '.search-row input:only-of-type' not in users
+    report = (await api.post(RECOVER[4:], data={'csrf_token': csrf})).text
+    assert 'method="post" class="search-row padded"' in report and '<details class="padded" open>' in report
+
+
+@pg
+@pytest.mark.asyncio
+async def test_admin_auth_and_missing_rules_row(live):
+    api, pool, csrf = live
+    doc = (await api.get(RULES)).json()
+    await pool.execute('DELETE FROM lms_runtime_rules')
+    doc['version'] = 999
+    doc['siteOverrides']['a.edu'] = dict(stripSelectors=['.dust'])
+    form = dict(csrf_token=csrf, rules_json=json.dumps(doc))
+    for version in (1, 2):
+        assert (await api.post(EDITOR, data=form)).status_code == 303
+        assert (await api.get(RULES)).json() == dict(doc, version=version)
+        assert await pool.fetchval('SELECT version FROM lms_runtime_rules WHERE id=1') == version
+    api.cookies.clear()
+    assert (await api.post(RECOVER, json={})).status_code == 401
+    assert (await api.post(RECOVER[4:], data={})).status_code == 303

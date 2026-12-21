@@ -6,15 +6,22 @@ from html.parser import HTMLParser
 _SECRET = re.compile(
     r'(?i)(?:sesskey|csrf|cookie|password|authorization|(?:access[_-]?|refresh[_-]?)?token|api[_-]?key)'
     r'["\s]*[:=]["\s]*(?:bearer\s+)?[^\s,;]+|bearer\s+\S+|'
-    r'[\w+-]{3,128}\.[\w-]{3,128}\.[\w-]{8,}|[A-Za-z0-9_-]{32,}|'
-    r'[^\s<>@]{1,128}@[^\s<>@]+|\+?\d(?:[ ().-]*\d){6,}|[?&][\w.-]+=[^\s<>]*|'
+    r'eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{8,}|'
+    # Do not mistake a media filename or an ordinary word for an opaque token.
+    r'(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{40,}'
+    r'(?![A-Za-z0-9_-]|\.(?:mp3|mp4|ogg|wav|webm|m4a|png|jpe?g|gif|webp|svg)\b)|'
+    r'[^\s<>@]{1,128}@[^\s<>@]+|[?&][\w.-]+=[^\s<>]*|'
+    # A local number needs phone separators or the Russian trunk prefix.
+    r'(?<!\w)(?:\+\d(?:[ ().-]*\d){8,14}|8\d{10}|'
+    r'(?=\d{1,10}[ ().-])\d(?:[ ().-]*\d){9,10})(?!\w)|'
     r'[\x00-\x08\x0b\x0c\x0e-\x1f]'
 )
 _TAGS = set('form section article fieldset legend div span label p b i em strong br input button select option '
             'optgroup textarea img video audio source canvas ul ol li table tr th td tbody thead h1 h2 h3 h4 a '
             'math svg pre code sub sup details summary'.split())
 _NAME = re.compile(r'[a-zA-Z_][a-zA-Z0-9_-]{0,30}')
-_PRIVATE = re.compile(r'(?i)sesskey|csrf|token|password|cookie|secret|hidden|userid|\d{5}')
+PRIVATE_IDENTIFIER = re.compile(r'sesskey|csrf|token|password|cookie|secret|api[_-]?key|authorization', re.I)
+_PRIVATE = re.compile(PRIVATE_IDENTIFIER.pattern + r'|hidden|userid|\d{5}', re.I)
 
 
 def redact(text):

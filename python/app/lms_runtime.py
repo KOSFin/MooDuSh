@@ -65,8 +65,11 @@ class Normalizer(Strict):
     replace: str = Field(max_length=64, pattern=r'^[^$\\\x00-\x1f]*$')
 
 
+MAX_STEM_LENGTH = 24576
+
+
 class Limits(Strict):
-    maxStemLength: int = Field(16000, ge=1, le=16000)
+    maxStemLength: int = Field(MAX_STEM_LENGTH, ge=1, le=MAX_STEM_LENGTH)
     maxOptions: int = Field(128, ge=1, le=128)
     maxSubquestions: int = Field(128, ge=1, le=128)
 
@@ -118,9 +121,15 @@ class Document(Strict):
 
 def baseline():
     moodle = Layer(
-        stripSelectors=['.video-js', '.vjs-control-bar', '.vjs-modal-dialog', '.feedbackspan', '.mejs-container'],
+        # Media elements inside the player wrappers contribute to question identity.
+        stripSelectors=[
+            '.vjs-control-bar', '.vjs-modal-dialog', '.vjs-text-track-display', '.vjs-loading-spinner',
+            '.vjs-error-display', '.vjs-poster', '.vjs-big-play-button', '.vjs-control-text',
+            '.mejs-controls', '.mejs__controls', '.mejs-layers', '.mejs__layers', '.feedbackspan',
+        ],
         stripTextPatterns=[r'Баллов:\s*[\d,.]+\s*из\s*[\d,.]+', r'Mark\s+[\d,.]+\s+out\s+of\s+[\d,.]+'],
-        urlNormalizers=[Normalizer(pattern=r'pluginfile\.php/\d+/', replace='pluginfile.php/')],
+        # The parser already canonicalizes pluginfile paths and preserves context IDs.
+        urlNormalizers=[],
     )
     return dict(schemaVersion=1, version=1, defaults=Layer().model_dump(),
                 platforms=dict(moodle=moodle.model_dump(exclude_unset=True), stepik={}), siteOverrides={})
@@ -159,8 +168,9 @@ async def save(pool, doc):
     async with _lock:
         async with pool.acquire(timeout=2) as conn:
             await conn.execute("""
-                UPDATE lms_runtime_rules SET version=version+1, updated_at=now(),
-                    rules_json=jsonb_set($1::jsonb, '{version}', to_jsonb(version+1))
-                WHERE id=1
+                INSERT INTO lms_runtime_rules AS r (id, version, rules_json)
+                VALUES (1, 1, jsonb_set($1::jsonb, '{version}', '1'::jsonb))
+                ON CONFLICT (id) DO UPDATE SET version=r.version+1, updated_at=now(),
+                    rules_json=jsonb_set(EXCLUDED.rules_json, '{version}', to_jsonb(r.version+1))
             """, json.dumps(doc))
         _cache = None

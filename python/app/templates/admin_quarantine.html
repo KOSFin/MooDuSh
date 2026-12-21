@@ -20,7 +20,7 @@
 {% if filters.status in ('','new') %}
 <section class="panel">
 <div class="panel-head"><h2>Восстановление новых записей</h2><small>За 45 дней по выбранным фильтрам со всех страниц</small></div>
-<form method="post" class="search-row" action="/admin/lms/quarantine/recover">
+<form method="post" class="search-row padded" action="/admin/lms/quarantine/recover">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 {% for key,value in filters.items() %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}
 <label>До <input type="number" name="limit" value="50" min="1" max="200" required> записей</label>
@@ -28,7 +28,7 @@
 <button class="btn" name="dry_run" value="false">Восстановить в базу</button>
 </form>
 {% if report %}
-<details open><summary>{{ 'Проверка без записи' if report.dry_run else 'Восстановление' }} · обработано {{ report.processed }} · пропущено {{ report.skipped }} · записано {{ report.recovered }}</summary>
+<details class="padded" open><summary>{{ 'Проверка без записи' if report.dry_run else 'Восстановление' }} · обработано {{ report.processed }} · пропущено {{ report.skipped }} · записано {{ report.recovered }}</summary>
 {% for r in report.results %}<p>#{{ r.id }} · {{ r.get('skip_reason') or r.get('question_key') }}</p>{% endfor %}
 </details>
 {% endif %}
