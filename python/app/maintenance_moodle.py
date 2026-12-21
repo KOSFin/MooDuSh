@@ -1,0 +1,285 @@
+"""Conservative backfill for the flattened moodle-v2 wire format."""
+
+import json
+import re
+import unicodedata
+from urllib.parse import quote, urlsplit
+
+from .lms_v3_schemas import Question
+from .lms_v3_service import canonical, digest, identity, invalid_question
+
+AREA = r'/pluginfile\.php/[0-9]+/(?:question|qtype_[\w-]+)/[\w-]+/'
+USAGE = re.compile(f'({AREA})' + r'[0-9]+/[0-9]+/(?=[0-9]+/.+)', re.ASCII)
+TOKEN = re.compile(r'/tokenpluginfile\.php/[^/\s]+/(?=[0-9]+/(?:question|qtype_[\w-]+)/)', re.ASCII)
+URL = re.compile(r"""(?:https?://[^\s<>"'\])]+|/(?:token)?pluginfile\.php/[^\s<>"'\])]+)""")
+PLAYER = re.compile(
+    r'Видеоплеер загружается|Video Player is loading|Тип потока ПРЯМОЙ ЭФИР|'
+    r'Текущее время \d+:|mediaelement|mejs[-_]+controls|video\.js',
+    re.IGNORECASE,
+)
+CHROME = re.compile(
+    r'(?:Видеоплеер загружается\.|Video Player is loading\.|MediaElement(?:\.js)?)'
+    r'[^□\[\]]{0,4096}?(?:Закрыть модальное окно\.|Конец диалогового окна\.|'
+    r'настройки субтитров, откроется диалог|Сбросить все настройки к значениям по умолчанию|'
+    r'Close Modal Dialog|End of dialog window\.|Reset restore all settings to the default values)',
+    re.IGNORECASE,
+)
+GRADE = re.compile(
+    r'(?:Баллов|Баллы|Оценка)\s*:\s*\d+(?:[.,]\d+)?\s+(?:из|з)\s+\d+(?:[.,]\d+)?'
+    r'|Mark\s+\d+(?:[.,]\d+)?\s+out of\s+\d+(?:[.,]\d+)?',
+    re.IGNORECASE,
+)
+INLINE = re.compile(r'□\s*(?:' + GRADE.pattern + ')', re.IGNORECASE)
+FEEDBACK = re.compile(r'Отзыв\s*:', re.IGNORECASE)
+
+
+def signals(text, cloze):
+    flags = []
+    if PLAYER.search(text):
+        flags.append('player')
+    if TOKEN.search(text) or USAGE.search(text):
+        flags.append('personal_url')
+    if cloze and (GRADE.search(text) or FEEDBACK.search(text)):
+        flags.append('cloze_review')
+    return flags
+
+
+def normalize_segment(segment, host, cloze):
+    def media(match):
+        value = match[0]
+        if 'pluginfile.php/' not in value:
+            return value
+        url = urlsplit(value)
+        if url.netloc and url.netloc.lower() != host.lower():
+            raise ValueError('foreign host')
+        path = USAGE.sub(r'\1', TOKEN.sub('/pluginfile.php/', url.path, count=1), count=1)
+        if (
+            not re.search(AREA, path)
+            or '..' in path
+            or '\\' in path
+            or re.search(r'/(?:tokenpluginfile[.]php|draftfile[.]php|sesskey|user)(?:/|$)', path, re.IGNORECASE)
+        ):
+            raise ValueError('ambiguous resource')
+        path = quote(path, safe="/!$&'()*+,;=:@-._~%")
+        if re.search(r'\[(?:audio|video|media|img):(?:/[\w.-]+)*$', segment[: match.start()]):
+            return path
+        kind = 'media'
+        if re.search(r'\.(?:mp3|ogg|oga|wav|m4a|aac|flac|opus)$', path, re.IGNORECASE):
+            kind = 'audio'
+        elif re.search(r'\.(?:mp4|webm|ogv|mov|mkv|m4v)$', path, re.IGNORECASE):
+            kind = 'video'
+        return f'[{kind}:{path}]'
+
+    # A scheme-relative URL must still undergo the same-host check.
+    if re.search(r'(?<!:)//[^/\s]+/[^\s]*pluginfile[.]php/', segment):
+        raise ValueError('ambiguous host')
+    text = URL.sub(media, segment)
+    text = CHROME.sub(' ', text)
+    if cloze:
+        text = INLINE.sub('□', text)
+    return ' '.join(unicodedata.normalize('NFC', text).split())
+
+
+def classify(row):
+    """Distinguish ambiguous textual hints from evidence strong enough to purge."""
+    body = json.loads(row['body'])
+    segments = body.get('segments') if isinstance(body, dict) else None
+    if not isinstance(segments, list) or not all(isinstance(s, str) for s in segments):
+        return 'review', ['degenerate'], None
+    text = ' '.join(segments)
+    cloze = row['qtype'] == 'multianswer'
+    flags = signals(text, cloze)
+    if not re.search(r'\w', text):
+        flags.append('degenerate')
+    options = body.get('options')
+    if isinstance(options, list) and any(signals(o, False) for o in options if isinstance(o, str)):
+        # Labels also occur in responses and slot-specific control schemas.
+        return 'review', flags + ['dirty_options'], None
+    if not flags:
+        return 'clean', [], None
+    if row['platform'] != 'moodle' or body.get('profile') != 'moodle-v2':
+        return 'review', flags, None
+    try:
+        q = Question(
+            qtype=row['qtype'],
+            variant=row['variant'],
+            questionKey=row['question_key'],
+            fingerprint=row['fingerprint'],
+            **{k: body[k] for k in ('segments', 'slots', 'options', 'multi')},
+        )
+        clean = [normalize_segment(s, row['site_host'], cloze) for s in segments]
+    except (ValueError, KeyError, TypeError):
+        return 'review', flags, None
+    if (
+        clean == segments
+        or not all(clean)
+        or signals(' '.join(clean), cloze)
+        or any(len(s.encode('utf-16-le')) > 8192 for s in clean)
+    ):
+        # Splitting a long stem into chunks requires distinguishing it from field contexts.
+        return 'review', flags, None
+    # A matching variant alone cannot recover a missing bankId or repair a different profile.
+    if identity(q, 'moodle-v2') != (body, q.fingerprint, q.questionKey):
+        return 'review', flags, None
+    labels = sorted(q.options)
+    for kind in ('text', 'number', 'radio', 'checkbox', 'select-one', 'drag', 'order'):
+        schema = [[kind, labels]] * (len(q.slots) or 1)
+        if digest([segments, schema]) != q.variant:
+            continue
+        q.segments = clean
+        q.variant = digest([clean, schema])
+        new_body, fp, key = identity(q, 'moodle-v2')
+        q.fingerprint, q.questionKey = fp, key
+        if invalid_question(q, fp, key):
+            return 'review', flags, None
+        return (
+            'rehash_verifiable',
+            flags,
+            {
+                'body': new_body,
+                'variant': q.variant,
+                'fingerprint': fp,
+                'question_key': key,
+                'prompt_hash': digest(clean),
+            },
+        )
+    return 'dead_unmatchable', flags, None
+
+
+async def target_for(conn, row, plan, lock=False):
+    return await conn.fetchrow(
+        """
+        SELECT id, qtype, variant, fingerprint, body FROM lms_questions
+        WHERE platform=$1 AND site_host=$2 AND course_key=$3 AND test_key=$4 AND question_key=$5
+    """
+        + (' FOR UPDATE' if lock else ''),
+        row['platform'],
+        row['site_host'],
+        row['course_key'],
+        row['test_key'],
+        plan['question_key'],
+    )
+
+
+def compatible(row, target, plan):
+    return (
+        target['qtype'] == row['qtype']
+        and target['variant'] == plan['variant']
+        and target['fingerprint'] == plan['fingerprint']
+        and json.loads(target['body']) == plan['body']
+    )
+
+
+async def rekey(conn, row, plan, target):
+    """Caller holds source and target row locks. Attempts retain their historical dedup hashes."""
+    src = row['id']
+    dst = target['id'] if target else src
+    answers = await conn.fetch('SELECT * FROM lms_answers WHERE qid=$1 FOR UPDATE', src)
+    keys = {a['answer_key']: digest([row['qtype'], plan['variant'], json.loads(a['response'])]) for a in answers}
+    states = await conn.fetch('SELECT * FROM lms_participant_state WHERE qid=$1 FOR UPDATE', src)
+    # A newer revision replaces the same actor's earlier votes. Subtract the loser
+    # once so later observations can still reverse each participant's contribution.
+    overlap = 0
+    removed = []
+    others = {}
+    if target and states:
+        others = {
+            r['actor_hash']: r
+            for r in await conn.fetch(
+                """
+            SELECT actor_hash, revision, updated_at, contribution FROM lms_participant_state
+            WHERE qid=$1 AND actor_hash=ANY($2::varchar[]) FOR UPDATE
+        """,
+                dst,
+                [r['actor_hash'] for r in states],
+            )
+        }
+    pending = []
+    for state in states:
+        votes = {}
+        for key, vote in json.loads(state['contribution']).items():
+            # A zero-delta vote may never have created an answer row.
+            if key not in keys:
+                response = json.loads(vote['response'])
+                if digest([row['qtype'], row['variant'], response]) != key:
+                    raise ValueError('inconsistent observation')
+                keys[key] = digest([row['qtype'], plan['variant'], response])
+            votes[keys[key]] = vote
+        other = others.get(state['actor_hash'])
+        if other:
+            overlap += 1
+            if (other['revision'], other['updated_at']) >= (state['revision'], state['updated_at']):
+                removed.append(votes)
+                continue
+            removed.append(json.loads(other['contribution']))
+        pending.append((dst, state['actor_hash'], state['revision'], canonical(votes), state['updated_at']))
+    await conn.executemany(
+        """
+            INSERT INTO lms_participant_state(qid,actor_hash,revision,contribution,updated_at)
+            VALUES ($1,$2,$3,$4,$5) ON CONFLICT(qid,actor_hash) DO UPDATE SET
+            revision=excluded.revision, contribution=excluded.contribution, updated_at=excluded.updated_at
+        """,
+        pending,
+    )
+    await conn.execute('DELETE FROM lms_answers WHERE qid=$1', src)
+    await conn.executemany(
+        """
+        INSERT INTO lms_answers AS a(qid,answer_key,response,verified,incorrect,selected,conflicts,updated_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(qid,answer_key) DO UPDATE SET
+        verified=a.verified+excluded.verified, incorrect=a.incorrect+excluded.incorrect,
+        selected=a.selected+excluded.selected, conflicts=a.conflicts+excluded.conflicts,
+        updated_at=greatest(a.updated_at,excluded.updated_at)
+    """,
+        [
+            (
+                dst,
+                keys[a['answer_key']],
+                a['response'],
+                a['verified'],
+                a['incorrect'],
+                a['selected'],
+                a['conflicts'],
+                a['updated_at'],
+            )
+            for a in answers
+        ],
+    )
+    if not target:
+        await conn.execute(
+            """
+            UPDATE lms_questions SET question_key=$2, variant=$3, fingerprint=$4, prompt_hash=$5,
+                body=$6, updated_at=now() WHERE id=$1
+        """,
+            src,
+            plan['question_key'],
+            plan['variant'],
+            plan['fingerprint'],
+            plan['prompt_hash'],
+            canonical(plan['body']),
+        )
+        return
+    await conn.executemany(
+        """
+        UPDATE lms_answers SET verified=greatest(0,verified-$3), incorrect=greatest(0,incorrect-$4),
+            selected=greatest(0,selected-$5), conflicts=greatest(0,conflicts-$6)
+        WHERE qid=$1 AND answer_key=$2
+    """,
+        [
+            (dst, key, v['verified'], v['incorrect'], v['selected'], v['conflicts'])
+            for votes in removed
+            for key, v in votes.items()
+        ],
+    )
+    for table in ('lms_attempts', 'lms_apply_events'):
+        await conn.execute(f'UPDATE {table} SET qid=$2 WHERE qid=$1', src, dst)
+    await conn.execute(
+        """
+        UPDATE lms_questions SET completed_count=completed_count+$2, updated_at=now(),
+            created_at=least(created_at,$3), prompt_hash=$4 WHERE id=$1
+    """,
+        dst,
+        max(0, row['completed_count'] - overlap),
+        row['created_at'],
+        plan['prompt_hash'],
+    )
+    await conn.execute('DELETE FROM lms_questions WHERE id=$1', src)

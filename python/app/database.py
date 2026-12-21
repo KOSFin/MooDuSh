@@ -5677,6 +5677,61 @@ class Database:
             'available_reasons': [str(r['reason']) for r in reasons_rows if r['reason']],
         }
 
+    def prepare_quarantine_recovery(self, row):
+        """Shared eligibility check. Never classify by the historical reason alone."""
+        test_key = str(row['test_key'] or '').strip()
+        payload_obj = self._parse_json_obj(row['payload'])
+        raw_q = payload_obj.get('question')
+        client = payload_obj.get('client') if isinstance(payload_obj.get('client'), dict) else {}
+        if not test_key or not isinstance(raw_q, dict):
+            return 'invalid_payload', None
+
+        question = dict(raw_q)
+        question_key = str(question.get('questionKey') or row['question_key'] or '').strip()
+        if not question_key:
+            return 'missing_question_key', None
+        question['questionKey'] = question_key
+
+        course = dict(question.get('course') or {}) if isinstance(question.get('course'), dict) else {}
+        if not course.get('courseId') and row['course_id']:
+            course['courseId'] = str(row['course_id'])
+        if not course.get('verticalId') and row['vertical_id']:
+            course['verticalId'] = str(row['vertical_id'])
+        question['course'] = course
+
+        raw_answer_entries = self._dedupe_v2_answer_entries(
+            question.get('answers') or [],
+            self._pick_answer_text,
+        )
+        selected_or_correct = [
+            entry for entry in raw_answer_entries
+            if entry['selected'] or entry['correct']
+        ]
+        if not selected_or_correct:
+            return 'no_selected_answers', None
+
+        completed_hint = bool(question.get('isCorrect') or question.get('verified'))
+        prepared_q = self._prepare_v2_question_for_storage(
+            question,
+            raw_answer_entries,
+            completed=completed_hint,
+        )
+        question['prompt'] = prepared_q['prompt_raw']
+        question['questionType'] = prepared_q['question_type']
+
+        q_reason = self._v2_question_quarantine_reason(
+            question,
+            prepared_q['answer_texts'],
+            prompt_synthesized=prepared_q['prompt_synthesized'],
+            completed=completed_hint,
+        )
+        if q_reason:
+            key = f'still_quarantined:{q_reason}'
+            return key, None
+
+        return '', (test_key, payload_obj, client, question, question_key, course,
+                    raw_answer_entries, selected_or_correct, prepared_q)
+
     async def recover_v2_quarantine(
         self,
         *,
@@ -5735,60 +5790,12 @@ class Database:
             for row in rows:
                 await asyncio.sleep(0)
                 row_id = int(row['id'])
-                test_key = str(row['test_key'] or '').strip()
-                payload_obj = self._parse_json_obj(row['payload'])
-                raw_q = payload_obj.get('question')
-                client = payload_obj.get('client') if isinstance(payload_obj.get('client'), dict) else {}
-                if not test_key or not isinstance(raw_q, dict):
-                    skipped_by_reason['invalid_payload'] = skipped_by_reason.get('invalid_payload', 0) + 1
+                reason, prepared = self.prepare_quarantine_recovery(row)
+                if reason:
+                    skipped_by_reason[reason] = skipped_by_reason.get(reason, 0) + 1
                     continue
-
-                question = dict(raw_q)
-                question_key = str(question.get('questionKey') or row['question_key'] or '').strip()
-                if not question_key:
-                    skipped_by_reason['missing_question_key'] = skipped_by_reason.get('missing_question_key', 0) + 1
-                    continue
-                question['questionKey'] = question_key
-
-                course = dict(question.get('course') or {}) if isinstance(question.get('course'), dict) else {}
-                if not course.get('courseId') and row['course_id']:
-                    course['courseId'] = str(row['course_id'])
-                if not course.get('verticalId') and row['vertical_id']:
-                    course['verticalId'] = str(row['vertical_id'])
-                question['course'] = course
-
-                raw_answer_entries = self._dedupe_v2_answer_entries(
-                    question.get('answers') or [],
-                    self._pick_answer_text,
-                )
-                selected_or_correct = [
-                    entry for entry in raw_answer_entries
-                    if entry['selected'] or entry['correct']
-                ]
-                if not selected_or_correct:
-                    skipped_by_reason['no_selected_answers'] = skipped_by_reason.get('no_selected_answers', 0) + 1
-                    continue
-
-                completed_hint = bool(question.get('isCorrect') or question.get('verified'))
-                prepared_q = self._prepare_v2_question_for_storage(
-                    question,
-                    raw_answer_entries,
-                    completed=completed_hint,
-                )
-                question['prompt'] = prepared_q['prompt_raw']
-                question['questionType'] = prepared_q['question_type']
-
-                q_reason = self._v2_question_quarantine_reason(
-                    question,
-                    prepared_q['answer_texts'],
-                    prompt_synthesized=prepared_q['prompt_synthesized'],
-                    completed=completed_hint,
-                )
-                if q_reason:
-                    key = f'still_quarantined:{q_reason}'
-                    skipped_by_reason[key] = skipped_by_reason.get(key, 0) + 1
-                    continue
-
+                (test_key, payload_obj, client, question, question_key, course,
+                 raw_answer_entries, selected_or_correct, prepared_q) = prepared
                 actor_hash_stored = str(payload_obj.get('actorHash') or '').strip()
                 client_id_raw = str(client.get('clientId') or '').strip()
                 session_id_raw = str(client.get('sessionId') or '').strip()
@@ -6118,6 +6125,7 @@ class Database:
         *,
         dry_run: bool = True,
         include_tables: bool = True,
+        batch_limit: int | None = None,
     ) -> dict[str, Any]:
         assert self.pool is not None
         target_types = (
@@ -6125,8 +6133,10 @@ class Database:
             if include_tables
             else ['multiple_choice']
         )
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self.pool.acquire() as conn, conn.transaction(readonly=dry_run):
             await conn.execute("SET LOCAL statement_timeout = '60000ms'")
+            if batch_limit is not None:
+                await conn.execute("SET LOCAL lock_timeout='500ms'; SET LOCAL statement_timeout='10s'")
             summary_rows = await conn.fetch(
                 """
                 SELECT q.question_type,
@@ -6179,17 +6189,26 @@ class Database:
             if not dry_run and candidate_answers > 0:
                 res = await conn.execute(
                     """
+                    WITH batch AS (
+                        SELECT a.ctid FROM openedu_v2_answers a
+                        JOIN openedu_v2_questions q USING (test_key, question_key)
+                        WHERE q.question_type = ANY($1::text[])
+                          AND a.verified_count > 0 AND a.incorrect_count > 0
+                        ORDER BY a.test_key, a.question_key, a.answer_key
+                        LIMIT $2 FOR UPDATE OF a
+                    )
                     UPDATE openedu_v2_answers a
                     SET incorrect_count = 0,
                         updated_at = NOW()
                     FROM openedu_v2_questions q
-                    WHERE q.test_key = a.test_key
+                    WHERE a.ctid IN (SELECT ctid FROM batch)
+                      AND q.test_key = a.test_key
                       AND q.question_key = a.question_key
                       AND q.question_type = ANY($1::text[])
                       AND a.verified_count > 0
                       AND a.incorrect_count > 0
                     """,
-                    target_types,
+                    target_types, batch_limit,
                 )
                 updated_answers = self._command_count(res)
 
