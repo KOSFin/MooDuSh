@@ -1425,8 +1425,8 @@
         if (!input || !qNode || !qNode.contains(input)) return false;
         if (!String(input.name || '').trim()) return false;
         if (input.disabled || input.matches(':disabled,[readonly],[aria-disabled=true]')) return false;
-        const form = qNode.closest('form') || null;
-        if ((input.form || null) !== form) return false;
+        const form = qNode.closest('form');
+        if (!form || input.form !== form) return false;
         return true;
     }
     function resolveOrderingHiddenBinding(box, items, qNode = box) {

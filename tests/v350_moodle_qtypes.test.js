@@ -73,8 +73,8 @@ function markup(i, filled = false, graded = filled) {
         <span class="profile"><math><mi>PRIVATE</mi></math></span><span data-userid="12">PRIVATE</span></div>
         ${answer()}</div></div>`;
 }
-const html = (filled, graded = filled) => '<!doctype html><body class="course-42 cmid-731" data-userid="12">' +
-    types.map((_, i) => markup(i, filled, graded)).join('') + '</body>';
+const html = (filled, graded = filled) => '<!doctype html><body class="course-42 cmid-731" data-userid="12"><form id="responseform">' +
+    types.map((_, i) => markup(i, filled, graded)).join('') + '</form></body>';
 function doc(stage, body = html(stage === 'review')) {
     const d = new JSDOM(body, { url: url(stage) }).window.document;
     d.querySelector('[role=checkbox]')?.addEventListener('click', ({ target }) =>

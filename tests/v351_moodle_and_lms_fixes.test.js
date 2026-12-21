@@ -158,20 +158,23 @@ test('v3.5.1 Moodle #3: ddwtos & ordering real auto-apply + visual/hidden sync +
     assert.equal(ddDoc.querySelector('.place1.placeinput').value, '0');
     assert.equal(ddDoc.querySelector('.drop.place1 [data-moodush-ddwtos-placed]'), null);
 
-    // 3B. ordering with Moodle response_ hidden input
+    // 3B. ordering with Moodle response_ hidden input inside <form>
     const ordDoc = moodleDoc(`
-        <div id="question-10-2" class="que ordering deferredfeedback notyetanswered">
-            <div class="formulation">
-                <div class="qtext">Order chronologically</div>
-                <ul class="sortablelist">
-                    <li id="item_b" class="sortableitem">Second</li>
-                    <li id="item_c" class="sortableitem">Third</li>
-                    <li id="item_a" class="sortableitem">First</li>
-                </ul>
-                <input type="hidden" name="q10:2_response_55" value="item_b,item_c,item_a">
+        <form id="responseform">
+            <div id="question-10-2" class="que ordering deferredfeedback notyetanswered">
+                <div class="formulation">
+                    <div class="qtext">Order chronologically</div>
+                    <ul class="sortablelist">
+                        <li id="item_b" class="sortableitem">Second</li>
+                        <li id="item_c" class="sortableitem">Third</li>
+                        <li id="item_a" class="sortableitem">First</li>
+                    </ul>
+                    <input type="hidden" name="q10:2_response_55" value="item_b,item_c,item_a">
+                </div>
             </div>
-        </div>
+        </form>
     `, 'attempt');
+    const ordForm = ordDoc.querySelector('form#responseform');
     const [ordq] = await parser.parseQuestions(ordDoc);
     const ordRes = await parser.applyMoodleAnswer(ordq, ['First', 'Second', 'Third']);
     assert.equal(ordRes.status, 'full');
@@ -180,8 +183,10 @@ test('v3.5.1 Moodle #3: ddwtos & ordering real auto-apply + visual/hidden sync +
         ['First', 'Second', 'Third'],
     );
     assert.equal(ordDoc.querySelector('input[name="q10:2_response_55"]').value, 'item_a,item_b,item_c');
+    assert.equal(new ordDoc.defaultView.FormData(ordForm).get('q10:2_response_55'), 'item_a,item_b,item_c');
     assert.equal(ordRes.undo(), true);
     assert.equal(ordDoc.querySelector('input[name="q10:2_response_55"]').value, 'item_b,item_c,item_a');
+    assert.equal(new ordDoc.defaultView.FormData(ordForm).get('q10:2_response_55'), 'item_b,item_c,item_a');
     assert.deepEqual(
         Array.from(ordDoc.querySelectorAll('.sortablelist > li'), (li) => li.textContent),
         ['Second', 'Third', 'First'],
@@ -682,7 +687,7 @@ test('v3.5.1 Round-2 P1 regressions: zero golden key drift, Cloze exclusive feed
     assert.equal(parser.isQuestionManualOnly(oeh), true);
     assert.equal((await parser.applyMoodleAnswer(oeh, ['B', 'A'])).reason, 'manual_only');
 
-    const ordExternalEdit = moodleDoc(`<div id="question-62-3" class="que ordering"><div class="formulation"><div class="qtext">Ord</div><ul class="sortablelist"><li id="a">A</li><li id="b">B</li></ul><input type="hidden" name="q62:3_response_1" value="a,b"></div></div>`);
+    const ordExternalEdit = moodleDoc(`<form id="responseform"><div id="question-62-3" class="que ordering"><div class="formulation"><div class="qtext">Ord</div><ul class="sortablelist"><li id="a">A</li><li id="b">B</li></ul><input type="hidden" name="q62:3_response_1" value="a,b"></div></div></form>`);
     const [oee] = await parser.parseQuestions(ordExternalEdit);
     ordExternalEdit.querySelector('input[type=hidden]').value = 'b,a';
     assert.equal((await parser.applyMoodleAnswer(oee, ['B', 'A'])).reason, 'manual_input');
@@ -913,6 +918,18 @@ test('v3.5.1 Round-3 regressions: all 8 Codex Round-2 edge cases (3 P0 + 5 P1)',
     const [qOrdWrongForm] = await parser.parseQuestions(ordWrongFormDoc);
     assert.equal(parser.isQuestionManualOnly(qOrdWrongForm), true);
     assert.equal((await parser.applyMoodleAnswer(qOrdWrongForm, ['B', 'A'])).reason, 'manual_only');
+
+    // ordering with named hidden input but NO enclosing <form> MUST stay manual_only (never full with null===null)
+    const ordWithoutFormDoc = moodleDoc(`
+        <div id="question-84-3" class="que ordering"><div class="formulation">
+            <div class="qtext">Ord3</div>
+            <ul class="sortablelist"><li id="i1">A</li><li id="i2">B</li></ul>
+            <input type="hidden" name="q84:3_response_1" value="i1,i2">
+        </div></div>
+    `);
+    const [qOrdWithoutForm] = await parser.parseQuestions(ordWithoutFormDoc);
+    assert.equal(parser.isQuestionManualOnly(qOrdWithoutForm), true);
+    assert.equal((await parser.applyMoodleAnswer(qOrdWithoutForm, ['B', 'A'])).reason, 'manual_only');
 
     // 7. P1-5: ddwtos input without group* + .drop.place1.group2 + .draghome.choice1.group1 MUST refuse conflict (parse + post-parse apply)
     const ddConflictDoc = moodleDoc(`
