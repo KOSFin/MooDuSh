@@ -1033,21 +1033,72 @@
                     if (!selectBox || !Array.isArray(expected.options)) {
                         return { ok: false, reason: 'fill_blanks_type_mismatch' };
                     }
+                    const isHiddenInSelect = (node, stopAt) => {
+                        let cur = node;
+                        while (cur && cur !== stopAt && cur.nodeType === 1) {
+                            if (
+                                cur.hidden ||
+                                cur.getAttribute?.('aria-hidden') === 'true' ||
+                                cur.classList?.contains('is-disabled')
+                            ) {
+                                return true;
+                            }
+                            cur = cur.parentElement;
+                        }
+                        return false;
+                    };
+                    const isWidgetLockedForEval = Boolean(
+                        selectBox.classList.contains('is-disabled') ||
+                            selectBox.getAttribute('aria-disabled') === 'true' ||
+                            selectBox.closest('[aria-disabled="true"], fieldset:disabled') ||
+                            attemptEl?.querySelector(
+                                '.attempt-wrapper-submission-show[data-status="evaluation"], .attempt-wrapper__body.is-disabled',
+                            ),
+                    );
                     const nativeSelect = selectBox.querySelector('select');
                     let domOpts = [];
                     if (nativeSelect) {
+                        const selectLocked = nativeSelect.disabled || isWidgetLockedForEval;
                         domOpts = Array.from(nativeSelect.options)
-                            .filter((o) => !o.hidden && !(o.disabled && !String(o.value || '').trim()))
-                            .map((o) => clean(o.textContent || ''));
-                    } else {
-                        domOpts = Array.from(selectBox.querySelectorAll('li.select-box__option button'))
-                            .filter((btn) => {
-                                const li = btn.closest('li.select-box__option');
-                                if (li && (li.hidden || li.getAttribute('aria-hidden') === 'true' || li.classList.contains('is-disabled'))) {
-                                    return false;
-                                }
+                            .filter((o) => {
+                                if (isHiddenInSelect(o, nativeSelect)) return false;
+                                if (o.hasAttribute('data-placeholder')) return false;
+                                const hasExplicitVal = o.hasAttribute('value');
+                                const explicitVal = hasExplicitVal ? String(o.getAttribute('value') || '').trim() : null;
+                                if (hasExplicitVal && !explicitVal) return false;
+                                if (!hasExplicitVal && o.index === 0 && o.disabled) return false;
+                                if (o.disabled && !selectLocked) return false;
                                 return true;
                             })
+                            .map((o) => clean(o.textContent || ''));
+                    } else {
+                        const isBtnOrOptionHidden = (btn) => {
+                            const li = btn.closest('li.select-box__option');
+                            if (
+                                btn.hidden ||
+                                btn.getAttribute?.('aria-hidden') === 'true' ||
+                                btn.classList?.contains('is-disabled')
+                            ) {
+                                return true;
+                            }
+                            if (
+                                li &&
+                                (li.hidden ||
+                                    li.getAttribute?.('aria-hidden') === 'true' ||
+                                    li.classList?.contains('is-disabled'))
+                            ) {
+                                return true;
+                            }
+                            return false;
+                        };
+                        const nonHiddenBtns = Array.from(selectBox.querySelectorAll('li.select-box__option button')).filter(
+                            (btn) => !isBtnOrOptionHidden(btn) && !btn.hasAttribute('data-placeholder'),
+                        );
+                        const boxLocked =
+                            isWidgetLockedForEval ||
+                            (nonHiddenBtns.length > 0 && nonHiddenBtns.every((b) => b.disabled));
+                        domOpts = nonHiddenBtns
+                            .filter((btn) => !btn.disabled || boxLocked)
                             .map((btn) => readElementText(btn));
                     }
                     if (!sameSortedSet(domOpts, expected.options.map(clean))) {

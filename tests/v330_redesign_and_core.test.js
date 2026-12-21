@@ -2669,6 +2669,13 @@ test('Round-4 P1-5: composite .que Moodle handles (1) 2 ready checkboxes, (2) 2 
         return { dom, w, api, run, getNextClicks: () => nextClicks };
     }
 
+    const waitForNextClick = async (p, timeoutMs = 7000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (p.getNextClicks() < 1 && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 50));
+        }
+    };
+
     // Run all 3 composite scenarios concurrently so total wall-clock test time stays ~4.2s!
     await Promise.all([
         // Scenario 1: Single .que, 2 checkboxes, BOTH commands already in queue -> [true, true], calls [1, 1], 1 transition
@@ -2684,7 +2691,7 @@ test('Round-4 P1-5: composite .que Moodle handles (1) 2 ready checkboxes, (2) 2 
             p.api.items.push(() => { calls[1] += 1; p.w.document.getElementById('c2').checked = true; });
             try {
                 p.run();
-                await new Promise((r) => setTimeout(r, 3850));
+                await waitForNextClick(p);
                 assert.deepEqual(
                     [p.w.document.getElementById('c1').checked, p.w.document.getElementById('c2').checked],
                     [true, true],
@@ -2711,7 +2718,7 @@ test('Round-4 P1-5: composite .que Moodle handles (1) 2 ready checkboxes, (2) 2 
                 p.run();
                 await new Promise((r) => setTimeout(r, 380));
                 p.api.items.push(() => { calls[1] += 1; p.w.document.getElementById('c2').checked = true; });
-                await new Promise((r) => setTimeout(r, 3600));
+                await waitForNextClick(p);
                 assert.deepEqual(
                     [p.w.document.getElementById('c1').checked, p.w.document.getElementById('c2').checked],
                     [true, true],
@@ -2739,7 +2746,7 @@ test('Round-4 P1-5: composite .que Moodle handles (1) 2 ready checkboxes, (2) 2 
                 await new Promise((r) => setTimeout(r, 380));
                 assert.equal(p.w.document.getElementById('t1').value, 'MANUAL_X', 'Scenario 3: field1 manual value protected even while field2 is empty');
                 p.api.items.push(() => { calls[1] += 1; p.w.document.getElementById('t2').value = 'B'; });
-                await new Promise((r) => setTimeout(r, 4050));
+                await waitForNextClick(p);
                 assert.deepEqual(
                     [p.w.document.getElementById('t1').value, p.w.document.getElementById('t2').value],
                     ['MANUAL_X', 'B'],

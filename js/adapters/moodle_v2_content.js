@@ -411,7 +411,10 @@
                 ui.setQuestions(
                     [...questions.values()].map((q) => {
                         const hit = hits.get(q.ref);
-                        const manual = parser.manualOnly.includes(q.question.qtype);
+                        const manual =
+                            typeof parser.isQuestionManualOnly === 'function'
+                                ? parser.isQuestionManualOnly(q)
+                                : parser.manualOnly.includes(q.question.qtype);
                         const format = (response) => {
                             if (q.question.qtype === 'ddmatch')
                                 return q.fields.map((f) => f.context + ' → ' + response[f.slot]).join(' · ');

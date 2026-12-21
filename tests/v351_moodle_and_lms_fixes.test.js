@@ -187,10 +187,11 @@ test('v3.5.1 Moodle #3: ddwtos & ordering real auto-apply + visual/hidden sync +
         ['Second', 'Third', 'First'],
     );
 
-    // 3C. ordering fails closed when hidden input has unrecognized format
+    // 3C. ordering fails closed as manual_only when hidden input has unrecognized format
     ordDoc.querySelector('input[name="q10:2_response_55"]').value = 'opaque_token_1,opaque_token_2';
     const [badOrd] = await parser.parseQuestions(ordDoc);
-    assert.equal((await parser.applyMoodleAnswer(badOrd, ['First', 'Second', 'Third'])).reason, 'incompatible');
+    assert.equal(parser.isQuestionManualOnly(badOrd), true);
+    assert.equal((await parser.applyMoodleAnswer(badOrd, ['First', 'Second', 'Third'])).reason, 'manual_only');
 
     // 3D. StickUI + moodle_v2_content never sends failed apply_events for manualOnly (ddmatch/ddimageortext)
     const manualDoc = moodleDoc(`
@@ -293,7 +294,7 @@ test('v3.5.1 Moodle #4: fixes all 5 v3.5.0 unknown-tasks causes (dup_options, st
     const [hugeQ] = await parser.parseQuestions(hugeDoc);
     assert.equal(hugeQ.unknown.reason, 'parse_stem_too_long');
 
-    // 4C. parse_no_options in Cloze with zero-article &nbsp; option (exam1.urfu.ru cm:24591)
+    // 4C. parse_no_options in Cloze with zero-article &nbsp; option (exam1.urfu.ru cm:24591) -> distinct [blank] token
     const clozeZeroDoc = moodleDoc(`
         <div id="question-20-3" class="que multianswer deferredfeedback notyetanswered">
             <div class="formulation"><div class="qtext">
@@ -303,17 +304,17 @@ test('v3.5.1 Moodle #4: fixes all 5 v3.5.0 unknown-tasks causes (dup_options, st
     `, 'attempt');
     const [zeroQ] = await parser.parseQuestions(clozeZeroDoc);
     assert.ok(!zeroQ.unknown, 'Cloze zero-article &nbsp; option must not fail with parse_no_options');
-    assert.deepEqual(zeroQ.question.options, ['a', 'the', '∅']);
-    const zeroApply = await parser.applyMoodleAnswer(zeroQ, { p1: '∅' });
+    assert.deepEqual(zeroQ.question.options, ['[blank]', 'a', 'the']);
+    const zeroApply = await parser.applyMoodleAnswer(zeroQ, { p1: '[blank]' });
     assert.equal(zeroApply.status, 'full');
     assert.equal(clozeZeroDoc.querySelector('select').value, '2');
 
-    // 4D. parse_pii_stem false positive on UrFU English exercise emails & colon labels
+    // 4D. parse_pii_stem false positive on UrFU English exercise emails & blank placeholder Password: □
     const engEmailDoc = moodleDoc(`
         <div class="usermenu"><span class="usertext">ivan.student@urfu.me</span></div>
         <div id="question-20-4" class="que multianswer deferredfeedback notyetanswered">
             <div class="formulation"><div class="qtext">
-                Read the hotel email from info@hotel.co.uk to john.smith@example.com. Password: <input type="text" name="q20:4_sub1"> Signature: John Brown.
+                Read the hotel email from info@hotel.co.uk to john.smith@example.com. Password: <input type="text" name="q20:4_sub1">
             </div></div>
         </div>
         <div id="question-20-5" class="que shortanswer deferredfeedback notyetanswered">
@@ -326,12 +327,12 @@ test('v3.5.1 Moodle #4: fixes all 5 v3.5.0 unknown-tasks causes (dup_options, st
     assert.doesNotMatch(engQ.question.segments[0], /info@hotel\.co\.uk|john\.smith@example\.com/);
     assert.equal(ownEmailQ.unknown.reason, 'parse_pii_stem', 'Logged-in student own email must still be blocked');
 
-    // 4E. parse_bad_image false positive on English filename containing 'signature' or 'token' + decorative role=presentation
+    // 4E. parse_bad_image false positive on English filename containing 'signature' or 'token' + 1x1 decorative spacer
     const imgDoc = moodleDoc(`
         <div id="question-20-6" class="que multianswer deferredfeedback notyetanswered">
             <div class="formulation"><div class="qtext">
                 Look at the letter: <img src="https://exam1.urfu.ru/pluginfile.php/100177/question/questiontext/6130001/1/999/email_signature.png">
-                <img role="presentation" alt="" src="https://external-cdn.example/spacer.gif">
+                <img role="presentation" alt="" width="1" height="1" src="https://external-cdn.example/spacer.gif">
                 Name: <input type="text" name="q20:6_sub1">
             </div></div>
         </div>
@@ -520,4 +521,271 @@ test('v3.5.1 OpenEdu & Stepik #6: openassessment noise suppressed; Stepik string
         fbDom.window.document.querySelector('.attempt-wrapper'),
     );
     assert.equal(check.ok, true, 'Disabled fill-blanks select buttons during evaluation must still verify');
+});
+
+test('v3.5.1 Round-2 P0 regressions: review owner isolation, unified secrets across all channels, URL token/draftfile fail-closed', async () => {
+    const revUrl = 'https://campus.test/mod/quiz/review.php?attempt=99';
+    const baseQ = '<div id="question-1-1" class="que shortanswer correct"><div class="formulation"><div class="qtext">Q</div><input type="text" value="ok"></div></div>';
+
+    // P0-1a: #page-header span[data-userid="123"] without body[data-userid] MUST NOT authorize quizreviewsummary link id=123
+    const headerSpoof = new JSDOM(
+        `<!doctype html><html><body><div id="page-header"><span data-userid="123">Reviewed Student</span></div>
+         <table class="quizreviewsummary"><tr><th>Started by</th><td><a href="/user/view.php?id=123">Reviewed Student</a></td></tr></table>${baseQ}</body></html>`,
+        { url: revUrl },
+    ).window.document;
+    assert.equal(parser.matchPage(revUrl, headerSpoof), null);
+
+    // P0-1b: summary with data-userid="123" and plain name (no link/pic) without ownUid MUST be blocked
+    const plainSummary = new JSDOM(
+        `<!doctype html><html><body><table class="quizreviewsummary"><tr><th>Student</th><td data-userid="123">Other Student</td></tr></table>${baseQ}</body></html>`,
+        { url: revUrl },
+    ).window.document;
+    assert.equal(parser.matchPage(revUrl, plainSummary), null);
+
+    // P0-1c: foreign origin, wrong route, or duplicate non-numeric id param MUST be blocked even when body[data-userid] matches
+    for (const badHref of [
+        'https://evil.test/user/view.php?id=123',
+        '/user/index.php?id=123',
+        '/user/view.php?id=123&id=abc',
+    ]) {
+        const d = new JSDOM(
+            `<!doctype html><html><body data-userid="123"><table class="quizreviewsummary"><tr><td><a href="${badHref}">U</a></td></tr></table>${baseQ}</body></html>`,
+            { url: revUrl },
+        ).window.document;
+        assert.equal(parser.matchPage(revUrl, d), null, `must block ${badHref}`);
+    }
+
+    // P0-1d: trusted .usermenu profile link matching same-origin /user/view.php?id=123 in summary IS allowed
+    const ownMenuDoc = new JSDOM(
+        `<!doctype html><html><body><div class="usermenu"><a href="/user/profile.php?id=123">Me</a></div>
+         <table class="quizreviewsummary"><tr><th>Пользователь</th><td><img class="userpicture" src="/u.png"><a href="/user/view.php?id=123">Me</a></td></tr></table>${baseQ}</body></html>`,
+        { url: revUrl },
+    ).window.document;
+    assert.equal(parser.matchPage(revUrl, ownMenuDoc), 'review');
+
+    // P0-2: unified secret check across stem, validInput, options, and feedback
+    for (const secretText of [
+        'password: sample',
+        'token: sample',
+        'Authorization Bearer eyJhbGciOiJIUzI1NiJ9',
+        'api_key=sample',
+        'MoodleSession=abcdef123456',
+        'SNILS 123-456-789-01',
+        '123 456 789 01',
+        'СНИЛС 12345678901',
+    ]) {
+        const d = moodleDoc(`<div id="question-51-1" class="que shortanswer"><div class="formulation"><div class="qtext">${secretText}</div><input type="text" name="q51:1_a"></div></div>`);
+        const [q] = await parser.parseQuestions(d);
+        assert.equal(q.unknown?.reason, 'parse_pii_stem', `stem secret must block: ${secretText}`);
+    }
+    for (const secretInput of ['api_key=sample', 'MoodleSession=xyz123', 'password: secret', 'Bearer token1234', 'student@edu.ru']) {
+        const d = moodleDoc(`<div id="question-51-2" class="que shortanswer correct"><div class="info"><div class="grade">1 / 1</div></div><div class="formulation"><div class="qtext">Safe prompt</div><input type="text" value="${secretInput}"></div></div>`, 'review');
+        const [q] = await parser.parseQuestions(d);
+        assert.equal(q.selected, null, `validInput must reject: ${secretInput}`);
+    }
+
+    // P0-3: external tokenpluginfile audio, <a> wrapping foreign <img>, /draftfile.php?file=..., raw unnormalized tokenpluginfile URL
+    const p03Cases = [
+        ['parse_pii_stem', '<div id="question-52-1" class="que shortanswer"><div class="formulation"><div class="qtext">Listen <audio src="https://cdn.example.org/tokenpluginfile.php/EXAMPLE/123/question/file/a.mp3"></audio></div><input type="text"></div></div>'],
+        ['parse_bad_image', '<div id="question-52-2" class="que shortanswer"><div class="formulation"><div class="qtext"><a href="https://cdn.example.org/tokenpluginfile.php/EXAMPLE/123/a"><img src="https://evil.example/a.png"></a></div><input type="text"></div></div>'],
+        ['parse_bad_image', '<div id="question-52-3" class="que shortanswer"><div class="formulation"><div class="qtext"><img src="https://exam1.urfu.ru/draftfile.php?file=/123/a.png"></div><input type="text"></div></div>'],
+        ['parse_pii_stem', '<div id="question-52-4" class="que shortanswer"><div class="formulation"><div class="qtext">Link https://cdn.example.org/tokenpluginfile.php/SECRET/123/file.mp3</div><input type="text"></div></div>'],
+    ];
+    for (const [reason, html] of p03Cases) {
+        const [q] = await parser.parseQuestions(moodleDoc(html));
+        assert.equal(q.unknown?.reason, reason, `expected ${reason}`);
+    }
+});
+
+test('v3.5.1 Round-2 P1 regressions: zero golden key drift, Cloze exclusive feedback, marks-off contradictions, ordering/ddwtos guards, blank vs ∅', async () => {
+    // P1-1a: shortanswer with pluginfile img role="presentation" alt="" MUST keep exact v3.5.0 key mq2_d2dc7237...
+    const d1 = new JSDOM(
+        `<!doctype html><html><body class="course-1 cmid-1"><div id="question-1-1" class="que shortanswer"><div class="formulation"><div class="qtext">Q <img role="presentation" alt="" src="/pluginfile.php/1/question/questiontext/2/3/4/a.png"></div><input type="text"></div></div></body></html>`,
+        { url: 'https://campus.test/mod/quiz/attempt.php?attempt=1' },
+    ).window.document;
+    const [q1] = await parser.parseQuestions(d1);
+    assert.equal(q1.question.segments[0], 'Q [img:/pluginfile.php/1/question/questiontext/4/a.png]');
+    assert.ok(q1.question.questionKey.startsWith('mq2_d2dc7237'), `got ${q1.question.questionKey}`);
+
+    // P1-1b: multichoice with aria-labelledby="stem a0" and "stem a1" MUST keep exact v3.5.0 key mq2_8379baa2...
+    const d2 = new JSDOM(
+        `<!doctype html><html><body class="course-1 cmid-1"><div id="question-1-1" class="que multichoice"><div class="formulation"><div class="qtext" id="stem">Capital?</div><div class="answer"><div class="r0"><input type="radio" name="a" aria-labelledby="stem a0"><span id="a0">London</span></div><div class="r1"><input type="radio" name="a" aria-labelledby="stem a1"><span id="a1">Paris</span></div></div></div></div></body></html>`,
+        { url: 'https://campus.test/mod/quiz/attempt.php?attempt=1' },
+    ).window.document;
+    const [q2] = await parser.parseQuestions(d2);
+    assert.deepEqual(q2.question.options, ['Capital? London', 'Capital? Paris']);
+    assert.ok(q2.question.questionKey.startsWith('mq2_8379baa2'), `got ${q2.question.questionKey}`);
+
+    // P1-1c: <a href="/pluginfile.php/..."><img src="/pluginfile.php/..."></a> MUST stay [img:...] (not [media:...])
+    const d3 = moodleDoc(
+        `<div id="question-1-3" class="que shortanswer"><div class="formulation"><div class="qtext">Diagram <a href="/pluginfile.php/1/question/questiontext/2/3/4/a.png"><img src="/pluginfile.php/1/question/questiontext/2/3/4/a.png"></a></div><input type="text"></div></div>`,
+    );
+    const [q3] = await parser.parseQuestions(d3);
+    assert.equal(q3.question.segments[0], 'Diagram [img:/pluginfile.php/1/question/questiontext/4/a.png]');
+
+    // P1-2: Shared .qtext feedback, "Incorrect answer:", trailing explanations, and <script> in data-content MUST NOT fabricate group/correct
+    const sharedFbDoc = moodleDoc(`
+        <div id="question-60-1" class="que multianswer deferredfeedback partiallycorrect">
+            <div class="info"><div class="grade">0.5 / 1</div></div>
+            <div class="formulation"><div class="qtext">
+                <input type="text" name="q60:1_sub1" value="a"> <input type="text" name="q60:1_sub2" value="b">
+                <span class="feedbackspan">Correct answer: apple</span>
+            </div></div>
+        </div>
+        <div id="question-60-2" class="que multianswer deferredfeedback partiallycorrect">
+            <div class="info"><div class="grade">0.5 / 1</div></div>
+            <div class="formulation"><div class="qtext">
+                <span class="subquestion"><input class="correct" type="text" name="q60:2_sub1" value="ok"></span>
+                <span class="subquestion"><input class="incorrect" type="text" name="q60:2_sub2" value="bad"><span class="feedbackspan">Incorrect answer: wrongval</span></span>
+            </div></div>
+        </div>
+        <div id="question-60-3" class="que multianswer deferredfeedback partiallycorrect">
+            <div class="info"><div class="grade">0.5 / 1</div></div>
+            <div class="formulation"><div class="qtext">
+                <span class="subquestion"><input class="correct" type="text" name="q60:3_sub1" value="ok"></span>
+                <span class="subquestion"><input class="incorrect" type="text" name="q60:3_sub2" value="bad"><a class="feedbacktrigger" data-content="<script>secret</script>Correct answer: went. Explanation: Past tense required."></a></span>
+            </div></div>
+        </div>
+    `, 'review');
+    const [sf1, sf2, sf3] = await parser.parseQuestions(sharedFbDoc);
+    assert.equal(parser.extractReviewEvidence(sf1).some((e) => e.kind === 'rightanswer'), false);
+    assert.equal(parser.extractReviewEvidence(sf2).some((e) => e.kind === 'rightanswer'), false);
+    assert.equal(parser.extractReviewEvidence(sf3).some((e) => e.kind === 'rightanswer'), false);
+
+    // P1-3: Marks-off .que.correct with local .partiallycorrect or ambiguous single-number .grade MUST return []
+    const partialLocalDoc = moodleDoc(`
+        <div id="question-61-1" class="que shortanswer correct">
+            <div class="formulation"><div class="qtext">Q1</div><input type="text" class="partiallycorrect" value="partial"></div>
+        </div>
+        <div id="question-61-2" class="que shortanswer correct">
+            <div class="info"><div class="grade">Оценка: 0,5</div></div>
+            <div class="formulation"><div class="qtext">Q2</div><input type="text" value="ans"></div>
+        </div>
+        <div id="question-61-3" class="que shortanswer correct">
+            <div class="info"><div class="grade">Отмечено из 1,00</div><div class="state">Верно</div></div>
+            <div class="formulation"><div class="qtext">Q3</div><input type="text" value="ans"></div>
+        </div>
+    `, 'review');
+    const [pl1, pl2, pl3] = await parser.parseQuestions(partialLocalDoc);
+    assert.deepEqual(parser.extractReviewEvidence(pl1), []);
+    assert.deepEqual(parser.extractReviewEvidence(pl2), []);
+    assert.deepEqual(parser.extractReviewEvidence(pl3), [{ scope: 'question', kind: 'state', verdict: 'correct' }]);
+
+    // P1-4: ordering without hidden input OR with empty hidden input MUST be manual_only; external hidden mutation blocks apply/undo
+    const ordNoHidden = moodleDoc(`<div id="question-62-1" class="que ordering"><div class="formulation"><div class="qtext">Ord</div><ul class="sortablelist"><li id="a">A</li><li id="b">B</li></ul></div></div>`);
+    const [onh] = await parser.parseQuestions(ordNoHidden);
+    assert.equal(parser.isQuestionManualOnly(onh), true);
+    assert.equal((await parser.applyMoodleAnswer(onh, ['B', 'A'])).reason, 'manual_only');
+
+    const ordEmptyHidden = moodleDoc(`<div id="question-62-2" class="que ordering"><div class="formulation"><div class="qtext">Ord</div><ul class="sortablelist"><li id="a">A</li><li id="b">B</li></ul><input type="hidden" name="q62:2_response_1" value=""></div></div>`);
+    const [oeh] = await parser.parseQuestions(ordEmptyHidden);
+    assert.equal(parser.isQuestionManualOnly(oeh), true);
+    assert.equal((await parser.applyMoodleAnswer(oeh, ['B', 'A'])).reason, 'manual_only');
+
+    const ordExternalEdit = moodleDoc(`<div id="question-62-3" class="que ordering"><div class="formulation"><div class="qtext">Ord</div><ul class="sortablelist"><li id="a">A</li><li id="b">B</li></ul><input type="hidden" name="q62:3_response_1" value="a,b"></div></div>`);
+    const [oee] = await parser.parseQuestions(ordExternalEdit);
+    ordExternalEdit.querySelector('input[type=hidden]').value = 'b,a';
+    assert.equal((await parser.applyMoodleAnswer(oee, ['B', 'A'])).reason, 'manual_input');
+
+    // P1-5: ddwtos with unknown non-empty value="9" -> manual_input; ddwtos without .drop -> manual_only
+    const ddUnknownVal = moodleDoc(`
+        <div id="question-63-1" class="que ddwtos"><div class="formulation">
+            <div class="qtext">Word <span class="drop place1 group1"></span></div>
+            <span class="draghome choice1 group1">Alpha</span>
+            <input type="hidden" class="placeinput place1 group1" value="9">
+        </div></div>
+    `);
+    const [duv] = await parser.parseQuestions(ddUnknownVal);
+    assert.equal((await parser.applyMoodleAnswer(duv, { p1: 'Alpha' })).reason, 'manual_input');
+    assert.equal(ddUnknownVal.querySelector('input.placeinput').value, '9');
+
+    const ddNoDrop = moodleDoc(`
+        <div id="question-63-2" class="que ddwtos"><div class="formulation">
+            <div class="qtext">Word</div>
+            <span class="draghome choice1 group1">Alpha</span>
+            <input type="hidden" class="placeinput place1 group1" value="0">
+        </div></div>
+    `);
+    const [dnd] = await parser.parseQuestions(ddNoDrop);
+    assert.equal(parser.isQuestionManualOnly(dnd), true);
+    assert.equal((await parser.applyMoodleAnswer(dnd, { p1: 'Alpha' })).reason, 'manual_only');
+
+    // P1-6: blank NBSP option ([blank]) vs literal mathematical ∅ produce DISTINCT keys and coexist in the same select
+    const blankDoc = moodleDoc(`<div id="question-64-1" class="que multianswer"><div class="formulation"><div class="qtext">Q <select><option value="0">Choose</option><option value="1">A</option><option value="2">&nbsp;</option></select></div></div></div>`);
+    const mathEmptyDoc = moodleDoc(`<div id="question-64-2" class="que multianswer"><div class="formulation"><div class="qtext">Q <select><option value="0">Choose</option><option value="1">A</option><option value="2">∅</option></select></div></div></div>`);
+    const bothDoc = moodleDoc(`<div id="question-64-3" class="que multianswer"><div class="formulation"><div class="qtext">Q <select><option value="0">Choose</option><option value="1">A</option><option value="2">&nbsp;</option><option value="3">∅</option></select></div></div></div>`);
+    const [[qb], [qm], [qboth]] = await Promise.all([blankDoc, mathEmptyDoc, bothDoc].map(parser.parseQuestions));
+    assert.notEqual(qb.question.questionKey, qm.question.questionKey);
+    assert.deepEqual(qb.question.options, ['A', '[blank]']);
+    assert.deepEqual(qm.question.options, ['A', '∅']);
+    assert.deepEqual(qboth.question.options, ['A', '[blank]', '∅']);
+});
+
+test('v3.5.1 Round-2 P2 regressions: Stepik aria-hidden/disabled select options & Video.js blob src handling', async () => {
+    // P2-1: native select with disabled aria-hidden="true" option MUST be rejected when select is NOT locked
+    const stepikDom = new JSDOM(`
+        <div class="attempt-wrapper">
+            <div class="fill-blanks-quiz">
+                <div class="fill-blanks-quiz__component">
+                    <div class="fill-blanks-quiz__select">
+                        <select>
+                            <option disabled>Choose...</option>
+                            <option value="1">GET</option>
+                            <option disabled aria-hidden="true" value="2">POST</option>
+                        </select>
+                    </div>
+                </div>
+            </div>
+        </div>
+    `, { url: 'https://stepik.org/lesson/23974/step/3' });
+    const badCheck = stepikParser.verifyDomMatchesDataset(
+        'fill-blanks',
+        stepikDom.window.document.querySelector('.fill-blanks-quiz'),
+        { kind: 'fill-blanks', components: [{ type: 'select', text: '', options: ['GET', 'POST'] }] },
+        stepikDom.window.document.querySelector('.attempt-wrapper'),
+    );
+    assert.equal(badCheck.ok, false, 'aria-hidden/disabled option in unlocked select MUST NOT match');
+
+    // Locked native select during evaluation (excluding aria-hidden and placeholder) DOES match
+    const lockedDom = new JSDOM(`
+        <div class="attempt-wrapper">
+            <div class="fill-blanks-quiz">
+                <div class="fill-blanks-quiz__component">
+                    <div class="fill-blanks-quiz__select">
+                        <select disabled>
+                            <option disabled>Choose...</option>
+                            <option disabled value="1">GET</option>
+                            <option disabled value="2">POST</option>
+                            <optgroup aria-hidden="true"><option value="3">HIDDEN</option></optgroup>
+                        </select>
+                    </div>
+                </div>
+            </div>
+        </div>
+    `, { url: 'https://stepik.org/lesson/23974/step/3' });
+    const lockedCheck = stepikParser.verifyDomMatchesDataset(
+        'fill-blanks',
+        lockedDom.window.document.querySelector('.fill-blanks-quiz'),
+        { kind: 'fill-blanks', components: [{ type: 'select', text: '', options: ['GET', 'POST'] }] },
+        lockedDom.window.document.querySelector('.attempt-wrapper'),
+    );
+    assert.equal(lockedCheck.ok, true);
+
+    // P2-2: Video.js blob: src recovers stable URL from data-setup; without any stable URL fails closed with parse_unresolved_media
+    const blobWithSetup = moodleDoc(`
+        <div id="question-70-1" class="que shortanswer"><div class="formulation"><div class="qtext">
+            Listen <div class="video-js vjs-audio" data-setup='{"sources":[{"src":"https://exam1.urfu.ru/pluginfile.php/100177/question/questiontext/6132203/2/249667/a.mp3"}]}'><audio src="blob:https://exam1.urfu.ru/uuid-1"></audio></div>
+        </div><input type="text"></div></div>
+    `);
+    const [qSetup] = await parser.parseQuestions(blobWithSetup);
+    assert.ok(!qSetup.unknown);
+    assert.equal(qSetup.question.segments[0], 'Listen [audio:/pluginfile.php/100177/question/questiontext/249667/a.mp3]');
+
+    const blobOnly = moodleDoc(`
+        <div id="question-70-2" class="que shortanswer"><div class="formulation"><div class="qtext">
+            Listen <div class="video-js vjs-audio"><audio src="blob:https://exam1.urfu.ru/uuid-2"></audio></div>
+        </div><input type="text"></div></div>
+    `);
+    const [qBlobOnly] = await parser.parseQuestions(blobOnly);
+    assert.equal(qBlobOnly.unknown?.reason, 'parse_unresolved_media');
 });

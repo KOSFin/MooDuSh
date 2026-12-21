@@ -141,47 +141,85 @@
             return null;
         return { origin: u.origin, prefix: m[1], stage: m[2], id: ids[0] };
     }
-    function extractOwnUserId(doc) {
+    const SUMMARY_OWNER_ROW_RE =
+        /^(?:started\s+by|user|student|пользователь|студент|ученик|выполнил|автор)\b/iu;
+    function extractOwnUserId(doc, ctx) {
         const ids = new Set();
         const add = (val) => {
             const s = String(val || '').trim();
-            if (/^\d{1,20}$/.test(s)) ids.add(s);
+            if (!s) return true;
+            if (!/^\d{1,20}$/.test(s)) return false;
+            ids.add(s);
+            return true;
         };
-        add(doc.body?.dataset?.userid);
-        for (const el of all(doc, '.usermenu [data-userid], #page-header [data-userid], nav [data-userid]')) {
-            if (!el.closest('.quizreviewsummary,.quizattemptsummary,.que')) add(el.dataset.userid);
+        if (doc.body?.dataset?.userid !== undefined && !add(doc.body.dataset.userid)) return null;
+        // Strictly trust logged-in account containers only — never arbitrary #page-header or nav nodes
+        // which may belong to the reviewed student on teacher grading pages.
+        for (const el of all(doc, '.usermenu [data-userid], #user-menu-toggle[data-userid], .logininfo [data-userid]')) {
+            if (el.closest('.quizreviewsummary,.quizattemptsummary,.que')) continue;
+            if (!add(el.dataset.userid)) return null;
         }
-        for (const a of all(doc, '.usermenu a[href*="/user/profile.php"], .usermenu a[href*="/user/view.php"], #user-menu-toggle[data-userid]')) {
-            if (a.dataset?.userid) add(a.dataset.userid);
+        for (const a of all(doc, '.usermenu a[href], .logininfo a[href]')) {
+            if (a.closest('.quizreviewsummary,.quizattemptsummary,.que')) continue;
+            let link;
             try {
-                const link = new URL(a.getAttribute('href'), doc.URL);
-                for (const id of link.searchParams.getAll('id')) add(id);
-            } catch {}
+                link = new URL(a.getAttribute('href'), doc.URL);
+            } catch {
+                continue;
+            }
+            if (link.origin !== ctx.origin) continue;
+            if (link.pathname !== ctx.prefix + '/user/profile.php' && link.pathname !== ctx.prefix + '/user/view.php')
+                continue;
+            const rawIds = link.searchParams.getAll('id');
+            if (!rawIds.length) continue;
+            if (rawIds.length !== 1 || !add(rawIds[0])) return null;
         }
         return ids.size === 1 ? [...ids][0] : null;
     }
-    function isForeignReviewSummary(doc) {
+    function isForeignReviewSummary(doc, ctx) {
         const summaries = all(doc, '.quizreviewsummary, .quizattemptsummary');
         if (!summaries.length) return false;
-        const ownUid = extractOwnUserId(doc);
+        const ownUid = extractOwnUserId(doc, ctx);
         for (const summary of summaries) {
             if (summary.querySelector('.otherattempts, a[href*="report.php"]')) return true;
             const userLinks = all(summary, 'a[href*="/user/"]');
             const userPics = all(summary, '.userpicture');
-            if (!userLinks.length && !userPics.length) continue;
-            if (!ownUid || !userLinks.length) return true;
-            const linkIds = new Set();
+            const userIdEls = all(summary, '[data-userid]');
+            const userNameEls = all(summary, '.fullname, .username, .usertext, .userinitials');
+            const hasOwnerRow = all(summary, 'tr').some((tr) => {
+                const header = tr.querySelector('th, td.c0');
+                return header && SUMMARY_OWNER_ROW_RE.test(clean(header.textContent || ''));
+            });
+            const hasAnyOwnerMarker =
+                userLinks.length > 0 ||
+                userPics.length > 0 ||
+                userIdEls.length > 0 ||
+                userNameEls.length > 0 ||
+                hasOwnerRow;
+            if (!hasAnyOwnerMarker) continue;
+            // Any user/owner indicator in quizreviewsummary requires strict proof against ownUid.
+            if (!ownUid || (!userLinks.length && !userIdEls.length)) return true;
+            for (const el of userIdEls) {
+                const uid = String(el.dataset.userid || '').trim();
+                if (!/^\d{1,20}$/.test(uid) || uid !== ownUid) return true;
+            }
             for (const a of userLinks) {
+                let link;
                 try {
-                    const link = new URL(a.getAttribute('href'), doc.URL);
-                    const ids = link.searchParams.getAll('id').filter((v) => /^\d{1,20}$/.test(v));
-                    if (ids.length !== 1) return true;
-                    linkIds.add(ids[0]);
+                    link = new URL(a.getAttribute('href'), doc.URL);
                 } catch {
                     return true;
                 }
+                if (link.origin !== ctx.origin) return true;
+                if (
+                    link.pathname !== ctx.prefix + '/user/profile.php' &&
+                    link.pathname !== ctx.prefix + '/user/view.php'
+                ) {
+                    return true;
+                }
+                const allIds = link.searchParams.getAll('id');
+                if (allIds.length !== 1 || !/^\d{1,20}$/.test(allIds[0]) || allIds[0] !== ownUid) return true;
             }
-            if (linkIds.size !== 1 || !linkIds.has(ownUid)) return true;
         }
         return false;
     }
@@ -192,7 +230,7 @@
             doc.querySelector(
                 'body.preview,body.quizpreview,body.quiz-preview,.quiz-preview,.quizreviewsummary .otherattempts,.quizreviewsummary a[href*="report.php"],.mod_quiz-preview,body.path-mod-quiz-report,.quizpreview,.quizattemptpreview,.mod-quiz-preview,[data-preview="1"],[data-own-attempt="false"],.otherattempt,.otheruser,form[action*="startattempt.php"] [name="forcenew"]',
             ) ||
-            isForeignReviewSummary(doc) ||
+            isForeignReviewSummary(doc, ctx) ||
             !nodes(doc).length
         )
             return null;
@@ -306,26 +344,32 @@
     const MAX_SEGMENT_LEN = 4096;
     const MAX_STEM_TOTAL_LEN = 24576;
     const EMAIL_RE = /[\w.+-]+@[\w.-]+\.[a-z]{2,}/giu;
-    const HARD_SECRET_RE =
-        /[\0]|(?:sesskey|moodlesession|csrftoken|user_?id|auth_?token|access_?token|api_?key|bearer)\s*[:=]|(?:password|cookie|token|signature)\s*=\s*\S+|\b\d{3}-\d{3}-\d{3}\s?\d{2}\b/iu;
-    const PII_SECRET_RE =
-        /[\0]|(?:sesskey|user_?id|password|cookie|token|signature)\s*[:=]|[\w.+-]+@[\w.-]+\.[a-z]{2,}|\b\d{3}-\d{3}-\d{3}\s?\d{2}\b/iu;
+    const EMAIL_TEST_RE = /[\w.+-]+@[\w.-]+\.[a-z]{2,}/iu;
+    // Unified secret detector for ALL channels (stem, options, validInput, rightanswer/feedback).
+    // Allows only blank slot placeholder "Password: □" while rejecting password:/token:/api_key:/Bearer/SNILS.
+    const SECRET_RE =
+        /[\0]|(?:sesskey|moodlesession|csrftoken|user_?id|auth_?token|access_?token|api_?key|password|cookie|token|signature)\s*[:=](?!\s*□(?:\s|$))|(?:^|[\s:(])bearer\s+[A-Za-z0-9._~+/=-]{4,}/iu;
+    const SNILS_RE =
+        /(?:^|[^\d])\d{3}[-\s]?\d{3}[-\s]?\d{3}[-\s]\d{2}(?!\d)|(?:^|[^a-zа-яё0-9])(?:снилс|snils)\s*[:=#-]?\s*\d{3}[-\s]?\d{3}[-\s]?\d{3}[-\s]?\d{2}(?!\d)/iu;
+    const hasSecret = (s) => typeof s === 'string' && (SECRET_RE.test(s) || SNILS_RE.test(s));
     const valid = (s, maxLen = MAX_SEGMENT_LEN) =>
         typeof s === 'string' &&
         !!s.trim() &&
         s.length <= maxLen &&
-        !HARD_SECRET_RE.test(s);
-    // Keep strict PII/secret/email/token/password filtering for student-typed inputs
+        !hasSecret(s);
+    // Strict PII/secret/email/token/password filtering for student-typed inputs and free feedback
     // without rejecting legitimate 3-word academic answers ("Лев Николаевич Толстой").
     const validInput = (s) =>
         typeof s === 'string' &&
         !!s.trim() &&
         s.length <= MAX_SEGMENT_LEN &&
-        !PII_SECRET_RE.test(s);
+        !hasSecret(s) &&
+        !EMAIL_TEST_RE.test(s);
     function extractOwnEmails(doc) {
         const emails = new Set();
         if (!doc) return emails;
-        for (const el of all(doc, '.usermenu,.usertext,.logininfo,#page-header [data-userid],nav [data-userid]')) {
+        // Strictly inspect logged-in account UI only (never #page-header or body).
+        for (const el of all(doc, '.usermenu, .logininfo')) {
             if (el === doc.body || el === doc.documentElement || el.closest('.que') || el.querySelector('.que'))
                 continue;
             const matches = String(el.textContent || '').match(EMAIL_RE);
@@ -369,7 +413,7 @@
         const text = typeof s === 'string' ? s : '';
         if (!text.trim()) return role === 'option' ? 'parse_no_options' : 'parse_no_stem';
         if (text.length > maxLen) return role === 'option' ? 'parse_option_too_long' : 'parse_stem_too_long';
-        if (HARD_SECRET_RE.test(text) || (role === 'option' && PII_SECRET_RE.test(text)))
+        if (hasSecret(text) || (role === 'option' && EMAIL_TEST_RE.test(text)))
             return role === 'option' ? 'parse_pii_option' : 'parse_pii_stem';
         return 'parse_failed';
     }
@@ -382,39 +426,43 @@
     const MEDIA_PLAYER_SELECTOR = '.mediaplugin,.video-js,.mejs-container,.mejs__container,.plyr,audio,video';
     const AUDIO_EXT_RE = /\.(?:mp3|ogg|oga|wav|m4a|aac|flac|opus)(?:$|[?#])/i;
     const VIDEO_EXT_RE = /\.(?:mp4|webm|ogv|mov|mkv|m4v)(?:$|[?#])/i;
-    const PLUGINFILE_URL_RE = /https?:\/\/[^\s<>"']+\/(?:token)?pluginfile\.php\/[^\s<>"']+/gi;
+    const PLUGINFILE_URL_RE = /https?:\/\/[^\s<>"']+\/(?:tokenpluginfile|pluginfile|draftfile)\.php(?:\/[^\s<>"']*|\?[^\s<>"']*)?/gi;
+    const UNSAFE_PATH_SEGMENT_RE = /(?:^|\/)(?:tokenpluginfile\.php|draftfile\.php|sesskey|user)(?:\/|$)/i;
+    const FOREIGN_UNSAFE_PATH_RE = /(?:^|\/)(?:tokenpluginfile\.php|pluginfile\.php|draftfile\.php|sesskey|token|signature|user)(?:\/|$)/i;
     const CLOZE_INLINE_GRADE_RE =
         /(□\s*)(?:(?:Баллов|Баллы|Оценка)\s*:\s*\d+(?:[.,]\d+)?\s+(?:из|з)\s+\d+(?:[.,]\d+)?|Mark\s+\d+(?:[.,]\d+)?\s+out\s+of\s+\d+(?:[.,]\d+)?)/giu;
-    function canonicalMoodleMediaPath(rawUrl, doc, { strictImage = false } = {}) {
+    const MOODLE_DECORATIVE_THEME_ICON_RE =
+        /\/theme\/image\.php\/.*\/(?:grade_(?:correct|incorrect|partiallycorrect)|i\/(?:valid|invalid|checked|unchecked|caution|info|warning)|t\/)/i;
+    function canonicalMoodleMediaPath(rawUrl, doc, { strictImage = false, failReason = null } = {}) {
+        const reject = () => {
+            if (strictImage) failParse('parse_bad_image');
+            if (failReason) failParse(failReason);
+            return null;
+        };
         let path;
         try {
             path = new URL(rawUrl, doc.URL);
         } catch {
-            if (strictImage) failParse('parse_bad_image');
-            return null;
+            return reject();
         }
-        if (!/^https?:$/.test(path.protocol)) {
-            if (strictImage) failParse('parse_bad_image');
-            return null;
+        if (!/^https?:$/.test(path.protocol) || path.username || path.password) {
+            return reject();
         }
         const sameHost = path.host === doc.location.host;
         if (!sameHost) {
-            if (strictImage) failParse('parse_bad_image');
-            // For non-image external audio/video embeds, keep only host + clean pathname (no query/credentials).
-            if (path.username || path.password) return null;
+            if (strictImage) return reject();
+            if (UNSAFE_PATH_SEGMENT_RE.test(path.pathname) || FOREIGN_UNSAFE_PATH_RE.test(path.pathname)) {
+                return reject();
+            }
             return path.host + path.pathname;
         }
-        // Strip per-user token from Moodle 4.x tokenpluginfile.php/<token>/<ctx>/(question|qtype_*|...)/...
+        // Strip per-user token ONLY from confirmed same-host Moodle 4.x tokenpluginfile.php/<token>/<ctx>/(question|qtype_*)/...
         let sanitizedPath = path.pathname.replace(
             /^((?:.*)\/)tokenpluginfile\.php\/[^/]+\/(\d+\/(?:question|qtype_[a-zA-Z0-9_-]+)\/.+)$/,
             '$1pluginfile.php/$2',
         );
-        if (
-            /(?:^|\/)(?:tokenpluginfile\.php|sesskey|user)(?:\/|$)/i.test(sanitizedPath) ||
-            /\/draftfile\.php\//i.test(sanitizedPath)
-        ) {
-            if (strictImage) failParse('parse_bad_image');
-            return null;
+        if (UNSAFE_PATH_SEGMENT_RE.test(sanitizedPath)) {
+            return reject();
         }
         // Strip attempt-specific <questionusageid>/<slot>/ from BOTH /question/<area>/ and /qtype_<name>/<area>/.
         sanitizedPath = sanitizedPath.replace(
@@ -438,20 +486,53 @@
             return 'video';
         return 'media';
     }
-    function extractMediaTokens(el, doc) {
+    function extractConfigMediaUrls(el) {
+        const urls = [];
+        const nodesWithConfig = [el, ...all(el, '[data-setup],[data-setup-lazy],[data-src],[data-original-src],[data-media-src]')];
+        for (const node of nodesWithConfig) {
+            for (const attr of ['data-src', 'data-original-src', 'data-media-src']) {
+                const v = String(node.getAttribute?.(attr) || '').trim();
+                if (v) urls.push(v);
+            }
+            for (const attr of ['data-setup', 'data-setup-lazy']) {
+                const raw = String(node.getAttribute?.(attr) || '').trim();
+                if (!raw || raw[0] !== '{') continue;
+                try {
+                    const cfg = JSON.parse(raw);
+                    if (typeof cfg?.src === 'string') urls.push(cfg.src);
+                    if (Array.isArray(cfg?.sources)) {
+                        for (const s of cfg.sources) {
+                            if (typeof s === 'string') urls.push(s);
+                            else if (typeof s?.src === 'string') urls.push(s.src);
+                        }
+                    }
+                } catch {}
+            }
+        }
+        return urls;
+    }
+    function extractMediaTokens(el, doc, role = 'stem') {
         const rawUrls = [];
+        let sawBlob = false;
         const addUrl = (u) => {
             const s = String(u || '').trim();
-            if (s && !/^blob:|^data:/i.test(s)) rawUrls.push(s);
+            if (!s) return;
+            if (/^blob:/i.test(s)) {
+                sawBlob = true;
+                return;
+            }
+            if (!/^data:/i.test(s)) rawUrls.push(s);
         };
         if (el.matches('audio,video')) addUrl(el.getAttribute('src'));
-        for (const node of all(el, 'audio[src],video[src],source[src],a.mediafallbacklink[href],a[href*="pluginfile.php"]')) {
+        for (const node of all(el, 'audio[src],video[src],source[src],a.mediafallbacklink[href],a[href*="pluginfile.php"],a[href*="draftfile.php"]')) {
             addUrl(node.getAttribute('src') || node.getAttribute('href'));
         }
+        for (const cfgUrl of extractConfigMediaUrls(el)) addUrl(cfgUrl);
         const tokens = [];
         const seen = new Set();
+        const failReason = role === 'option' ? 'parse_pii_option' : 'parse_pii_stem';
         for (const rawUrl of rawUrls) {
-            const canon = canonicalMoodleMediaPath(rawUrl, doc, { strictImage: false });
+            const canon = canonicalMoodleMediaPath(rawUrl, doc, { strictImage: false, failReason });
             if (!canon) continue;
             const kind = mediaKindFor(el, rawUrl);
             const token = '[' + kind + ':' + canon + ']';
@@ -460,12 +541,17 @@
                 tokens.push(token);
             }
         }
+        if (sawBlob && !tokens.length) {
+            // Do not silently drop media when Video.js replaced src with blob: and no stable URL remains;
+            // otherwise distinct listening prompts with identical text would collide.
+            failParse('parse_unresolved_media');
+        }
         return tokens;
     }
-    function sanitizeRawPluginfileUrls(text, doc) {
+    function sanitizeRawPluginfileUrls(text, doc, role = 'stem') {
+        const failReason = role === 'option' ? 'parse_pii_option' : 'parse_pii_stem';
         return text.replace(PLUGINFILE_URL_RE, (match) => {
-            const canon = canonicalMoodleMediaPath(match, doc, { strictImage: false });
-            if (!canon) return match;
+            const canon = canonicalMoodleMediaPath(match, doc, { strictImage: false, failReason });
             const kind = mediaKindFor(null, match);
             return '[' + kind + ':' + canon + ']';
         });
@@ -693,34 +779,44 @@
                     (!n.querySelector('select,input:not([type=hidden]),textarea') &&
                         n.querySelector('audio,video,.video-js,.mejs-container,.mejs__container,a.mediafallbacklink,a[href*="pluginfile.php"]')))
             ) {
-                const tokens = extractMediaTokens(n, doc);
+                const tokens = extractMediaTokens(n, doc, role);
                 return tokens.length ? ' ' + tokens.join(' ') + ' ' : '';
             }
-            if (n.matches('a[href]')) {
+            // Never intercept <a> wrapping <img>: let the strict <img> branch handle images without key drift or token bypass.
+            if (n.matches('a[href]') && !n.querySelector('img')) {
                 const href = String(n.getAttribute('href') || '').trim();
                 const linkText = clean(n.textContent || '');
                 if (
                     n.matches('.mediafallbacklink') ||
-                    (/\/(?:token)?pluginfile\.php\//i.test(href) &&
-                        (!linkText || /pluginfile\.php/i.test(linkText) || AUDIO_EXT_RE.test(href) || VIDEO_EXT_RE.test(href)))
+                    (/\/(?:tokenpluginfile|pluginfile|draftfile)\.php(?:\/|\?|$)/i.test(href) &&
+                        (!linkText ||
+                            /(?:tokenpluginfile|pluginfile|draftfile)\.php/i.test(linkText) ||
+                            AUDIO_EXT_RE.test(href) ||
+                            VIDEO_EXT_RE.test(href)))
                 ) {
-                    const canon = canonicalMoodleMediaPath(href, doc, { strictImage: false });
+                    const failReason = role === 'option' ? 'parse_pii_option' : 'parse_pii_stem';
+                    const canon = canonicalMoodleMediaPath(href, doc, { strictImage: false, failReason });
                     if (canon) return ' [' + mediaKindFor(n, href) + ':' + canon + '] ';
                 }
             }
             if (n.matches('img')) {
-                if (
-                    n.getAttribute('role') === 'presentation' &&
-                    !clean(n.getAttribute('alt') || '')
-                ) {
-                    return '';
-                }
                 const rawSrc = String(n.getAttribute('src') || '').trim();
                 if (!rawSrc) {
                     const alt = clean(n.getAttribute('alt') || '');
                     return alt ? ' ' + alt + ' ' : '';
                 }
-                if (/\/theme\/image\.php\/.*\/grade_(?:correct|incorrect|partiallycorrect)/i.test(rawSrc)) {
+                // Strip ONLY known Moodle decorative theme/grading icons and 1x1 spacers —
+                // NEVER drop /pluginfile.php/ content illustrations even when role="presentation" alt="".
+                if (MOODLE_DECORATIVE_THEME_ICON_RE.test(rawSrc)) {
+                    return '';
+                }
+                if (
+                    n.getAttribute('role') === 'presentation' &&
+                    !clean(n.getAttribute('alt') || '') &&
+                    !/\/(?:tokenpluginfile|pluginfile|draftfile)\.php/i.test(rawSrc) &&
+                    (/\/theme\/image\.php\/|\/pix\//i.test(rawSrc) ||
+                        (Number(n.getAttribute('width')) === 1 && Number(n.getAttribute('height')) === 1))
+                ) {
                     return '';
                 }
                 if (/^data:image\//i.test(rawSrc)) {
@@ -794,13 +890,17 @@
             return n.matches('p,br,div,li,tr') ? ' ' + text + ' ' : text;
         }
         let result = clean(walk(node)).replace(/\u0001(\d+)\u0002/g, (_, i) => '\\(' + atoms[i] + '\\)');
-        result = sanitizeRawPluginfileUrls(result, doc);
+        result = sanitizeRawPluginfileUrls(result, doc, role);
+        // Run unified secret detection BEFORE any [email] masking across all channels.
+        if (hasSecret(result)) {
+            failParse(role === 'option' ? 'parse_pii_option' : 'parse_pii_stem');
+        }
         if (role === 'stem') {
             result = clean(result.replace(CLOZE_INLINE_GRADE_RE, '$1'));
             result = sanitizeStemEmails(result, doc);
             if (!valid(result, MAX_STEM_TOTAL_LEN)) failParse(textFailureReason(result, role, MAX_STEM_TOTAL_LEN));
         } else {
-            if (!valid(result, MAX_SEGMENT_LEN) || PII_SECRET_RE.test(result))
+            if (!valid(result, MAX_SEGMENT_LEN) || EMAIL_TEST_RE.test(result))
                 failParse(textFailureReason(result, role, MAX_SEGMENT_LEN));
         }
         return result;
@@ -808,16 +908,22 @@
     function isHardMediaOrPiiError(err) {
         return (
             err instanceof ParseError &&
-            ['parse_bad_image', 'parse_bad_math', 'parse_pii_stem', 'parse_pii_option', 'parse_stem_too_long', 'parse_option_too_long'].includes(
-                err.reason,
-            )
+            [
+                'parse_bad_image',
+                'parse_bad_math',
+                'parse_unresolved_media',
+                'parse_pii_stem',
+                'parse_pii_option',
+                'parse_stem_too_long',
+                'parse_option_too_long',
+            ].includes(err.reason)
         );
     }
     function tryReadLabelText(node, boundary) {
         if (!node) return '';
         try {
             const text = readText(node, null, 'option', boundary).replace(/^□\s*/, '').replace(/\s*□$/, '').trim();
-            return valid(text) ? text : '';
+            return valid(text) && !EMAIL_TEST_RE.test(text) ? text : '';
         } catch (err) {
             if (isHardMediaOrPiiError(err)) throw err;
             return '';
@@ -829,12 +935,14 @@
         const controlsInNode = all(node, 'input[type=radio],input[type=checkbox]').filter((n) => n.value !== '-1');
         return controlsInNode.length === 0 || (controlsInNode.length === 1 && controlsInNode[0] === el);
     }
-    function labelOf(el, box) {
+    // Two-pass label resolution: strictRecovery=false preserves exact v3.5.0 keys on all clean DOMs;
+    // strictRecovery=true activates ONLY when pass 1 fails or collides (parse_dup_options / parse_no_options).
+    function labelOf(el, box, strictRecovery = false) {
+        const acceptNode = (n) =>
+            Boolean(n && box.contains(n) && !isExcludedTextRoot(n, box) && (!strictRecovery || isOwnChoiceLabelNode(n, el)));
         const ids = (el.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean);
         if (ids.length) {
-            const ariaNodes = ids
-                .map((k) => el.ownerDocument.getElementById(k))
-                .filter((n) => n && box.contains(n) && !isExcludedTextRoot(n, box) && isOwnChoiceLabelNode(n, el));
+            const ariaNodes = ids.map((k) => el.ownerDocument.getElementById(k)).filter(acceptNode);
             const parts = [];
             for (const node of ariaNodes) {
                 if (ariaNodes.some((other) => other !== node && other.contains(node))) continue;
@@ -846,13 +954,7 @@
 
         const candidates = [];
         const addCandidate = (n) => {
-            if (
-                n &&
-                box.contains(n) &&
-                !isExcludedTextRoot(n, box) &&
-                isOwnChoiceLabelNode(n, el) &&
-                !candidates.includes(n)
-            ) {
+            if (acceptNode(n) && !candidates.includes(n)) {
                 candidates.push(n);
             }
         };
@@ -862,14 +964,18 @@
                 if (lbl.getAttribute('for') === el.id) addCandidate(lbl);
             }
         }
-        const parentControls = el.parentElement
-            ? all(el.parentElement, 'input[type=radio],input[type=checkbox]').filter((n) => n.value !== '-1')
-            : [];
-        if (parentControls.length <= 1) {
+        if (!strictRecovery) {
             addCandidate(el.parentElement?.querySelector('[data-region="answer-label"],.flex-fill'));
         } else {
-            const nextSib = el.nextElementSibling;
-            if (nextSib && !nextSib.matches?.('input,select,textarea')) addCandidate(nextSib);
+            const parentControls = el.parentElement
+                ? all(el.parentElement, 'input[type=radio],input[type=checkbox]').filter((n) => n.value !== '-1')
+                : [];
+            if (parentControls.length <= 1) {
+                addCandidate(el.parentElement?.querySelector('[data-region="answer-label"],.flex-fill'));
+            } else {
+                const nextSib = el.nextElementSibling;
+                if (nextSib && !nextSib.matches?.('input,select,textarea')) addCandidate(nextSib);
+            }
         }
         // Cloze vertical/horizontal radio tables put <input> in <td class="c0"> and label in sibling <td class="c1">
         const td = el.closest('td');
@@ -906,11 +1012,12 @@
         if (/^(false|неверно|неправильно|ложь|ложно|нет)$/iu.test(trimmed)) return 'false';
         return null;
     }
+    const BLANK_CLOZE_OPTION_TOKEN = '[blank]';
     function field(elements, box, type) {
         const el = elements[0];
         ensure(el, 'parse_no_controls');
         const kind = el.type;
-        const entries = [];
+        let entries = [];
         if (el.tagName === 'SELECT') {
             ensure(!el.multiple, 'parse_bad_control');
             for (const o of el.options) {
@@ -927,28 +1034,53 @@
                     continue;
                 if (!rawText) {
                     if (o.index === 0) continue;
-                    // Intentional empty / zero-article selectable option in Cloze (e.g., <option value="3">&nbsp;</option>)
+                    // Distinct encoding for intentional empty/NBSP zero-article option in Cloze so it never
+                    // collides with literal mathematical '∅' options or shifts math question keys.
                     if (type === 'multianswer') {
-                        entries.push(['∅', o]);
+                        entries.push([BLANK_CLOZE_OPTION_TOKEN, o]);
                     }
                     continue;
                 }
                 entries.push([readText(o, null, 'option', box), o]);
             }
         } else if (['radio', 'checkbox'].includes(kind)) {
-            for (const input of elements) {
-                ensure(input.type === kind, 'parse_bad_control');
-                const label = labelOf(input, box);
-                const normalized = type === 'truefalse' ? boolean(label) : label;
-                if (type === 'truefalse') ensure(normalized !== null, 'parse_bad_control');
-                entries.push([normalized, input]);
+            const resolveChoiceEntries = (strictRecovery) => {
+                const out = [];
+                for (const input of elements) {
+                    ensure(input.type === kind, 'parse_bad_control');
+                    const label = labelOf(input, box, strictRecovery);
+                    const normalized = type === 'truefalse' ? boolean(label) : label;
+                    if (type === 'truefalse') ensure(normalized !== null, 'parse_bad_control');
+                    out.push([normalized, input]);
+                }
+                return out;
+            };
+            let pass1Error = null;
+            try {
+                entries = resolveChoiceEntries(false);
+            } catch (err) {
+                if (isHardMediaOrPiiError(err)) throw err;
+                pass1Error = err;
             }
+            const pass1Invalid = Boolean(pass1Error) || new Map(entries).size !== entries.length;
+            if (pass1Invalid) {
+                try {
+                    const recovered = resolveChoiceEntries(true);
+                    if (new Map(recovered).size === recovered.length) {
+                        entries = recovered;
+                        pass1Error = null;
+                    }
+                } catch (err) {
+                    if (isHardMediaOrPiiError(err)) throw err;
+                }
+            }
+            if (pass1Error) throw pass1Error;
         } else ensure(['number', 'text', 'textarea'].includes(kind), 'parse_bad_control');
         const options = new Map(entries);
         ensure(entries.length || ['number', 'text', 'textarea'].includes(kind), 'parse_no_options');
         ensure(entries.length === options.size, 'parse_dup_options');
         for (const [s] of entries) {
-            if (!valid(s) || PII_SECRET_RE.test(s)) failParse(textFailureReason(s, 'option'));
+            if (!valid(s) || EMAIL_TEST_RE.test(s)) failParse(textFailureReason(s, 'option'));
         }
         return { el, elements, kind, options };
     }
@@ -1174,9 +1306,14 @@
             ensure(new Set(fields.map((f) => f.context)).size === fields.length, 'parse_dup_rows');
         } else if (type === 'ddwtos') {
             const homes = visible('.draghome[class*="choice"]:not(.dragplaceholder)', excludedDragInside);
+            const homeGroups = new Set(
+                homes.map((h) => [...h.classList].find((c) => /^group\d+$/.test(c))).filter(Boolean),
+            );
             for (const el of visible('input.placeinput', excludedDragInside)) {
                 const options = new Map();
-                const group = [...el.classList].find((c) => /^group\d+$/.test(c));
+                const group = [...el.classList].find((c) => /^group\d+$/.test(c)) || null;
+                const placeClass = [...el.classList].find((c) => /^place[1-9]\d*$/.test(c)) || null;
+                ensure(group || homeGroups.size <= 1, 'parse_no_slot');
                 for (const home of homes) {
                     if (group && !home.classList.contains(group)) continue;
                     const id = home.className.match(/\bchoice(\d+)\b/)?.[1];
@@ -1187,15 +1324,24 @@
                 }
                 ensure(options.size, 'parse_no_options');
                 ensure(new Set(options.values()).size === options.size, 'parse_dup_options');
-                fields.push({ kind: 'drag', el, options, elements: [el] });
+                fields.push({ kind: 'drag', el, options, elements: [el], placeClass, groupClass: group });
             }
         } else if (type === 'ordering') {
             const el = box.querySelector('.sortablelist');
             ensure(el && !hasExcludedAncestorInsideBox(el, box, EXCLUDED_TEXT_ANCESTOR_SELECTOR), 'parse_no_controls');
-            const entries = all(el, ':scope > li').map((li) => [readText(li, null, 'option', box), li]);
+            const items = all(el, ':scope > li');
+            const entries = items.map((li) => [readText(li, null, 'option', box), li]);
             ensure(entries.length > 1, 'parse_no_options');
             ensure(new Map(entries).size === entries.length, 'parse_dup_options');
-            fields.push({ kind: 'order', el, elements: [el], options: new Map(entries) });
+            const binding = resolveOrderingHiddenBinding(box, items);
+            fields.push({
+                kind: 'order',
+                el,
+                elements: [el],
+                options: new Map(entries),
+                orderInput: binding?.input || null,
+                orderIdMode: binding?.idMode || null,
+            });
         } else {
             const inputs = visible(
                 type === 'gapselect'
@@ -1236,13 +1382,37 @@
             structureHash,
         }));
     }
+    function resolveOrderingHiddenBinding(box, items) {
+        if (!box || !items?.length) return null;
+        const hiddenInputs = all(
+            box,
+            'input[type=hidden][name*="_response_"],input[type=hidden][id*="_response_"]',
+        ).filter((inp) => !inp.matches(':disabled,[readonly],[aria-disabled=true]'));
+        if (hiddenInputs.length !== 1) return null;
+        const input = hiddenInputs[0];
+        const raw = String(input.value || '').trim();
+        if (!raw) return null;
+        const tokens = raw.split(',').map((s) => s.trim());
+        if (tokens.length !== items.length || tokens.some((t) => !t) || new Set(tokens).size !== tokens.length) {
+            return null;
+        }
+        const domIds = items.map((li) => String(li.id || '').trim());
+        if (domIds.every(Boolean) && new Set(domIds).size === items.length && same(tokens, domIds)) {
+            return { input, idMode: 'id' };
+        }
+        const domDataIds = items.map((li) => String(li.dataset?.id || '').trim());
+        if (domDataIds.every(Boolean) && new Set(domDataIds).size === items.length && same(tokens, domDataIds)) {
+            return { input, idMode: 'data-id' };
+        }
+        return null;
+    }
     function snapshot(q) {
         return q.fields.flatMap((f) =>
             f.elements.map((el) =>
                 ['checkbox', 'radio'].includes(f.kind)
                     ? checked(el)
                     : f.kind === 'order'
-                      ? valueOf(f)
+                      ? [valueOf(f), f.orderInput ? f.orderInput.value : null]
                       : el.value,
             ),
         );
@@ -1428,74 +1598,133 @@
         visit(text, new Set(), {});
         return budget >= 0 && solutions.length === 1 ? solutions[0] : null;
     }
-    function extractClozeSlotRightAnswer(field, doc) {
-        const sub =
-            field.el.closest('.subquestion,.subq,.answerfield') ||
-            field.el.closest('tr') ||
-            field.el.parentElement;
-        if (!sub) return null;
-        const rawSources = [];
+    function isExclusiveFieldContainer(container, field, box) {
+        if (!container || container === box || container.matches?.('.qtext,.formulation')) return false;
+        const ctrls = all(container, 'select,input:not([type=hidden]),textarea');
+        return ctrls.length > 0 && ctrls.every((el) => field.elements.includes(el));
+    }
+    function findExclusiveClozeContainer(field, box) {
+        const candidates = [
+            field.el.closest('.subquestion,.subq,.answerfield'),
+            field.el.closest('td'),
+            field.el.parentElement,
+        ].filter(Boolean);
+        for (const cand of candidates) {
+            if (isExclusiveFieldContainer(cand, field, box)) return cand;
+        }
+        return null;
+    }
+    function extractFeedbackLinesFromHtml(html, doc) {
+        try {
+            const tpl = doc.createElement('template');
+            tpl.innerHTML = html;
+            all(
+                tpl.content,
+                'script,style,noscript,.grade,.info,.accesshide,.sr-only,.visually-hidden',
+            ).forEach((el) => el.remove());
+            for (const br of all(tpl.content, 'br')) br.replaceWith('\n');
+            for (const blk of all(tpl.content, 'p,div,li,tr')) {
+                blk.prepend('\n');
+                blk.append('\n');
+            }
+            return String(tpl.content.textContent || '')
+                .split(/\r?\n/)
+                .map((line) => clean(line))
+                .filter(Boolean);
+        } catch {
+            return [];
+        }
+    }
+    function extractFeedbackLinesFromNode(node, doc) {
+        try {
+            return extractFeedbackLinesFromHtml(node.innerHTML || '', doc);
+        } catch {
+            const t = clean(node.textContent || '');
+            return t ? [t] : [];
+        }
+    }
+    const CLOZE_SLOT_RIGHT_LINE_RE =
+        /^(?:(?:the\s+)?correct\s+answer(?:\s+is)?|(?:правильный|верный)\s+ответ|правильна\s+відповідь|дұрыс\s+жауап)\s*:\s*(.+)$/iu;
+    function extractClozeSlotRightAnswer(field, sub, doc) {
+        if (!sub || field.kind === 'checkbox') return null;
+        const lineSources = [];
         for (const fb of all(sub, '.feedbackspan,.rightanswer')) {
-            const t = clean(fb.textContent || '');
-            if (t) rawSources.push(t);
+            const lines = extractFeedbackLinesFromNode(fb, doc);
+            if (lines.length) lineSources.push(lines);
         }
         for (const trig of all(sub, '[data-content],[data-bs-content]')) {
             const html = trig.getAttribute('data-content') || trig.getAttribute('data-bs-content') || '';
             if (!html) continue;
-            try {
-                const tpl = doc.createElement('template');
-                tpl.innerHTML = html;
-                const t = clean(tpl.content.textContent || '');
-                if (t) rawSources.push(t);
-            } catch {}
+            const lines = extractFeedbackLinesFromHtml(html, doc);
+            if (lines.length) lineSources.push(lines);
         }
-        for (const src of rawSources) {
-            const m = src.match(
-                /(?:(?:the\s+)?correct\s+answer(?:\s+is)?|(?:правильный|верный)\s+ответ|правильна\s+відповідь|дұрыс\s+жауап)\s*:\s*([^\n]+)/iu,
-            );
-            if (!m) continue;
-            let ans = clean(m[1])
-                .replace(/\s*(?:Баллов|Баллы|Оценка)\s*:\s*\d+(?:[.,]\d+)?\s+(?:из|з)\s+\d+(?:[.,]\d+)?.*$/iu, '')
-                .replace(/\s*Mark\s+\d+(?:[.,]\d+)?\s+out\s+of\s+\d+(?:[.,]\d+)?.*$/iu, '')
-                .trim();
-            if (!ans) continue;
-            if (field.kind === 'checkbox') return null;
-            if (field.options.size) {
-                if (field.options.has(ans)) return ans;
-                const noDot = ans.replace(/\.$/, '').trim();
-                if (noDot && field.options.has(noDot)) return noDot;
-                return null;
+        const candidates = new Set();
+        for (const lines of lineSources) {
+            for (const line of lines) {
+                if (/\bincorrect\s+answer\b/iu.test(line)) continue;
+                const m = line.match(CLOZE_SLOT_RIGHT_LINE_RE);
+                if (!m) continue;
+                let ans = clean(m[1])
+                    .replace(/\s*(?:Баллов|Баллы|Оценка)\s*:\s*\d+(?:[.,]\d+)?\s+(?:из|з)\s+\d+(?:[.,]\d+)?.*$/iu, '')
+                    .replace(/\s*Mark\s+\d+(?:[.,]\d+)?\s+out\s+of\s+\d+(?:[.,]\d+)?.*$/iu, '')
+                    .trim();
+                if (!ans || hasSecret(ans)) return null;
+                if (field.options.size) {
+                    if (field.options.has(ans)) {
+                        candidates.add(ans);
+                        continue;
+                    }
+                    const noDot = ans.replace(/\.$/, '').trim();
+                    if (noDot && field.options.has(noDot)) {
+                        candidates.add(noDot);
+                        continue;
+                    }
+                    return null;
+                }
+                // Free-text Cloze answer: reject multi-sentence prose/explanations, secrets, emails, wildcards.
+                if (/[*\n]|[.!?]\s+[A-ZА-ЯЁ]/u.test(ans) || !validInput(ans)) return null;
+                candidates.add(ans);
             }
-            if (validInput(ans) && !/[*\n]/.test(ans)) return ans;
         }
-        return null;
+        return candidates.size === 1 ? [...candidates][0] : null;
     }
     function extractClozeCompleteReference(q) {
         if (q.question.qtype !== 'multianswer' || !q.fields.length) return null;
         const doc = q.node.ownerDocument;
+        const box = q.node.querySelector('.formulation');
+        if (!box) return null;
         const map = {};
+        const usedContainers = new Set();
         let usedSubRightAnswer = false;
         for (const f of q.fields) {
             if (!f.slot) return null;
-            const row =
-                f.el.closest('tr') ||
-                f.el.closest('.control,.subquestion,.subq,.answerfield,.feedbackspan,.dropzone');
-            const isIncorrect =
-                f.el.matches('.incorrect') ||
-                Boolean(row?.matches('.incorrect')) ||
-                Boolean(row?.querySelector('.incorrect,.feedbackspan.incorrect,.icon.text-danger'));
+            const sub = findExclusiveClozeContainer(f, box);
+            if (!sub || usedContainers.has(sub)) return null;
+            usedContainers.add(sub);
+            const isNonCorrect =
+                f.el.matches('.incorrect,.partiallycorrect,.notanswered,.notyetanswered,.invalid') ||
+                Boolean(sub.matches('.incorrect,.partiallycorrect,.notanswered,.notyetanswered,.invalid')) ||
+                Boolean(
+                    sub.querySelector(
+                        '.incorrect,.partiallycorrect,.notanswered,.invalid,.feedbackspan.incorrect,.icon.text-danger,.icon.text-warning,img[src*="/grade_incorrect"],img[src*="/grade_partiallycorrect"]',
+                    ),
+                );
             const isCorrect =
-                !isIncorrect &&
+                !isNonCorrect &&
                 (f.el.matches('.correct') ||
-                    Boolean(row?.matches('.correct')) ||
-                    Boolean(row?.querySelector('.feedbackspan.correct,.feedbackspan .correct,.icon.text-success')) ||
+                    Boolean(sub.matches('.correct')) ||
+                    Boolean(
+                        sub.querySelector(
+                            '.feedbackspan.correct,.feedbackspan .correct,.icon.text-success,img[src*="/grade_correct"]',
+                        ),
+                    ) ||
                     Boolean(f.el.nextElementSibling?.matches('.feedbackspan.correct')));
             const val = valueOf(f);
             if (isCorrect && val != null) {
                 map[f.slot] = val;
                 continue;
             }
-            const refVal = extractClozeSlotRightAnswer(f, doc);
+            const refVal = extractClozeSlotRightAnswer(f, sub, doc);
             if (refVal != null) {
                 map[f.slot] = refVal;
                 usedSubRightAnswer = true;
@@ -1598,6 +1827,8 @@
         return /[*\n]/.test(text) ? null : text;
     }
     const GRADE_RATIO_SEP_RE = /(?:из|out of|\/|of|\bз\b|ішінен|ден|дан|von|sur|\bde\b)/iu;
+    const GRADE_HIDDEN_MARKS_RE =
+        /^(?:marked\s+out\s+of|отмечено\s+из|макс\.?\s*балл|балл(?:ов|ы)?\s+из|из\s+макс)/iu;
     const STATE_NEGATIVE_RE = /(?:неверно|неправильно|incorrect|wrong|частично|partially|не заверш|not yet|not answered|ответ сохранен|answer saved|требует оценки|requires grading)/iu;
     function extractReviewEvidence(q) {
         const { node, question, selected } = q;
@@ -1622,24 +1853,33 @@
         const marks = ['correct', 'incorrect', 'partiallycorrect'].filter((c) => node.classList.contains(c));
         if (marks.length > 1) return [];
         const gradeEl = node.querySelector('.info .grade');
-        const nums = gradeEl?.textContent
-            .match(/[-+−]?\d+(?:[.,]\d+)?/g)
-            ?.map((s) => Number(s.replace(',', '.').replace('−', '-')));
-        if (nums?.length === 2 && !GRADE_RATIO_SEP_RE.test(gradeEl.textContent)) return [];
+        const gradeText = clean(gradeEl?.textContent || '');
+        const nums = gradeText
+            ? gradeText
+                  .match(/[-+−]?\d+(?:[.,]\d+)?/g)
+                  ?.map((s) => Number(s.replace(',', '.').replace('−', '-')))
+            : null;
+        if (nums?.length === 2 && !GRADE_RATIO_SEP_RE.test(gradeText)) return [];
         if (nums?.length > 2 || (nums?.length === 2 && (nums[1] <= 0 || nums[0] < 0 || nums[0] > nums[1])))
             return [];
         const grade = nums?.length === 2 ? nums[0] / nums[1] : null;
         const [state] = marks;
         const expected = grade === 1 ? 'correct' : grade === 0 ? 'incorrect' : 'partiallycorrect';
         if (grade !== null && state && state !== expected) return [];
-        if (
-            state === 'correct' &&
-            node.querySelector('.formulation :is(input,select,.control,.feedbackspan,.subquestion).incorrect')
-        )
-            return [];
+        const hasLocalNonCorrectSignal = Boolean(
+            node.querySelector(
+                '.formulation :is(.incorrect,.partiallycorrect,.notanswered,.notyetanswered,.invalid,.text-danger,.text-warning,img[src*="/grade_incorrect"],img[src*="/grade_partiallycorrect"])',
+            ) || node.querySelector('.outcome :is(.incorrect,.partiallycorrect)'),
+        );
+        if (state === 'correct' && hasLocalNonCorrectSignal) return [];
+        const marksGenuinelyHidden =
+            !gradeText || (nums?.length === 1 && GRADE_HIDDEN_MARKS_RE.test(gradeText));
         const stateText = clean(node.querySelector('.info .state')?.textContent || '');
         const hasAuthoritativeCorrectState =
-            state === 'correct' && grade === null && (!stateText || !STATE_NEGATIVE_RE.test(stateText));
+            state === 'correct' &&
+            grade === null &&
+            marksGenuinelyHidden &&
+            (!stateText || !STATE_NEGATIVE_RE.test(stateText));
         if (state === 'correct' && grade !== 1 && !hasAuthoritativeCorrectState && !refs.length) return [];
         const scope =
             question.multi || question.slots.length || question.qtype === 'ordering' ? 'group' : 'question';
@@ -1782,31 +2022,58 @@
         };
     }
     const same = (a, b) => canonical(a) === canonical(b);
-    function findOrderingHiddenInput(q) {
+    function resolveDdwtosDrop(q, field) {
         const box = q.node.querySelector('.formulation');
-        if (!box) return null;
-        return (
-            box.querySelector('input[type=hidden][name*="_response_"]') ||
-            box.querySelector('input[type=hidden][id*="_response_"]') ||
-            null
+        if (!box || !field.placeClass) return null;
+        const drops = all(box, '.drop.' + field.placeClass).filter(
+            (d) => !field.groupClass || d.classList.contains(field.groupClass),
+        );
+        return drops.length === 1 ? drops[0] : null;
+    }
+    function hasDdwtosHomeForChoice(q, field, choiceId) {
+        const box = q.node.querySelector('.formulation');
+        if (!box || !choiceId) return false;
+        return all(box, '.draghome.choice' + choiceId + ':not(.dragplaceholder)').some(
+            (h) => !field.groupClass || h.classList.contains(field.groupClass),
         );
     }
+    function isQuestionManualOnly(q) {
+        if (!q?.question) return true;
+        const qtype = q.question.qtype;
+        if (manualOnly.includes(qtype)) return true;
+        if (qtype === 'ordering') {
+            const f = q.fields?.[0];
+            return !(f?.orderInput && f?.orderIdMode);
+        }
+        if (qtype === 'ddwtos') {
+            return !q.fields?.length || q.fields.some((f) => !resolveDdwtosDrop(q, f));
+        }
+        return false;
+    }
     function syncDdwtosDropVisual(q, field, choiceId) {
-        const box = q.node.querySelector('.formulation');
-        if (!box) return;
-        const placeClass = [...field.el.classList].find((c) => /^place\d+$/.test(c));
-        const drop = placeClass ? box.querySelector('.drop.' + placeClass) : null;
-        if (!drop) return;
+        const drop = resolveDdwtosDrop(q, field);
+        if (!drop) return false;
         const prev = drop.querySelector('[data-moodush-ddwtos-placed]');
         if (prev) prev.remove();
-        const label = choiceId ? field.options.get(String(choiceId)) : null;
-        if (label && !drop.querySelector('.placed:not([data-moodush-ddwtos-placed])')) {
+        const normalizedId = String(choiceId || '').trim();
+        if (!normalizedId || normalizedId === '0') return true;
+        const label = field.options.get(normalizedId);
+        if (!label) return false;
+        if (!drop.querySelector('.placed:not([data-moodush-ddwtos-placed])')) {
             const chip = q.node.ownerDocument.createElement('span');
             chip.setAttribute('data-moodush-ddwtos-placed', '1');
             chip.className = 'placed moodush-ddwtos-placed';
             chip.textContent = label;
             drop.appendChild(chip);
         }
+        return true;
+    }
+    function reconcileDdwtosNativeVisual(q, field) {
+        const drop = resolveDdwtosDrop(q, field);
+        if (!drop) return;
+        const nativePlaced = drop.querySelector('.placed:not([data-moodush-ddwtos-placed])');
+        const ownChip = drop.querySelector('[data-moodush-ddwtos-placed]');
+        if (nativePlaced && ownChip) ownChip.remove();
     }
     function plan(q, response) {
         let parts = [response];
@@ -1879,6 +2146,16 @@
         const total = q.fields.length;
         const f = q.fields[0];
         const listEl = f.el;
+        const hiddenInput = f.orderInput;
+        const idMode = f.orderIdMode;
+        if (!hiddenInput || !idMode) {
+            return fail('manual_only');
+        }
+        const hiddenLive = () =>
+            live() &&
+            q.node.contains(hiddenInput) &&
+            !hiddenInput.matches(':disabled,[readonly],[aria-disabled=true]');
+        if (!hiddenLive()) return fail('unavailable');
         const win = listEl.ownerDocument.defaultView;
         const beforeItems = all(listEl, ':scope > li');
         const beforeLabels = beforeItems.map(readText);
@@ -1891,52 +2168,44 @@
         ) {
             return fail('incompatible');
         }
-        const hiddenInput = findOrderingHiddenInput(q);
-        const beforeHiddenVal = hiddenInput ? hiddenInput.value : null;
-        let idMode = null;
-        if (hiddenInput) {
-            const tokens = beforeHiddenVal ? beforeHiddenVal.split(',').map((s) => s.trim()).filter(Boolean) : [];
-            const domIds = beforeItems.map((li) => String(li.id || '').trim());
-            const domDataIds = beforeItems.map((li) => String(li.dataset?.id || '').trim());
-            if (tokens.length === beforeItems.length) {
-                if (domIds.every(Boolean) && same(tokens, domIds)) idMode = 'id';
-                else if (domDataIds.every(Boolean) && same(tokens, domDataIds)) idMode = 'data-id';
-                else return fail('incompatible');
-            } else if (!tokens.length) {
-                if (domIds.every(Boolean)) idMode = 'id';
-                else if (domDataIds.every(Boolean)) idMode = 'data-id';
-                else return fail('incompatible');
-            } else {
-                return fail('incompatible');
-            }
+        const beforeHiddenVal = hiddenInput.value;
+        const expectedBeforeHidden = beforeItems
+            .map((li) => String(idMode === 'id' ? li.id : li.dataset?.id || '').trim())
+            .join(',');
+        if (!beforeHiddenVal || beforeHiddenVal !== expectedBeforeHidden) {
+            return fail('changed');
         }
         const targetItems = response.map((label) => byLabel.get(label));
-        const targetHiddenVal =
-            hiddenInput && idMode
-                ? targetItems.map((li) => (idMode === 'id' ? li.id : li.dataset.id)).join(',')
-                : null;
+        const targetHiddenVal = targetItems
+            .map((li) => String(idMode === 'id' ? li.id : li.dataset?.id || '').trim())
+            .join(',');
+        if (!targetHiddenVal) return fail('incompatible');
         const applyOrder = (items, hiddenVal) => {
             for (const li of items) listEl.appendChild(li);
-            if (hiddenInput && hiddenVal !== null) {
-                Object.getOwnPropertyDescriptor(Object.getPrototypeOf(hiddenInput), 'value').set.call(
-                    hiddenInput,
-                    hiddenVal,
-                );
-                for (const name of ['input', 'change'])
-                    hiddenInput.dispatchEvent(new win.Event(name, { bubbles: true }));
-            } else {
-                for (const name of ['input', 'change'])
-                    listEl.dispatchEvent(new win.Event(name, { bubbles: true }));
-            }
+            Object.getOwnPropertyDescriptor(Object.getPrototypeOf(hiddenInput), 'value').set.call(
+                hiddenInput,
+                hiddenVal,
+            );
+            for (const name of ['input', 'change'])
+                hiddenInput.dispatchEvent(new win.Event(name, { bubbles: true }));
         };
         applyOrder(targetItems, targetHiddenVal);
         await new Promise((resolve) => setTimeout(resolve, 0));
-        if (
-            !live() ||
-            !same(valueOf(f), response) ||
-            (hiddenInput && targetHiddenVal !== null && hiddenInput.value !== targetHiddenVal)
-        ) {
-            if (live()) applyOrder(beforeItems, beforeHiddenVal);
+        if (!hiddenLive() || !same(valueOf(f), response) || hiddenInput.value !== targetHiddenVal) {
+            // Only revert elements still carrying the exact values written by this operation.
+            if (hiddenLive()) {
+                if (same(valueOf(f), response)) {
+                    for (const li of beforeItems) listEl.appendChild(li);
+                }
+                if (hiddenInput.value === targetHiddenVal) {
+                    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(hiddenInput), 'value').set.call(
+                        hiddenInput,
+                        beforeHiddenVal,
+                    );
+                    for (const name of ['input', 'change'])
+                        hiddenInput.dispatchEvent(new win.Event(name, { bubbles: true }));
+                }
+            }
             return fail('verification');
         }
         return {
@@ -1945,13 +2214,11 @@
             applied: total,
             total,
             undo: () => {
-                if (!live() || !same(valueOf(f), response)) return false;
-                if (hiddenInput && targetHiddenVal !== null && hiddenInput.value !== targetHiddenVal) return false;
+                if (!hiddenLive() || !same(valueOf(f), response) || hiddenInput.value !== targetHiddenVal) {
+                    return false;
+                }
                 applyOrder(beforeItems, beforeHiddenVal);
-                return (
-                    same(valueOf(f), beforeLabels) &&
-                    (!hiddenInput || hiddenInput.value === beforeHiddenVal)
-                );
+                return same(valueOf(f), beforeLabels) && hiddenInput.value === beforeHiddenVal;
             },
         };
     }
@@ -1966,9 +2233,14 @@
             elements.every((el) => q.node.contains(el) && !el.matches(':disabled,[readonly],[aria-disabled=true]'));
         if (!live() || matchPage(q.node.ownerDocument.URL, q.node.ownerDocument) !== 'attempt')
             return fail('unavailable');
-        if (manualOnly.includes(q.question.qtype)) return fail('manual_only');
+        if (isQuestionManualOnly(q)) return fail('manual_only');
         const isFieldPopulated = (f) => {
             if (f.kind === 'order') return false;
+            if (f.kind === 'drag') {
+                // Only explicitly empty ("") or "0" is blank; any unknown non-empty value (e.g. "9") is populated.
+                const raw = String(f.el.value || '').trim();
+                return Boolean(f.placed) || (raw !== '' && raw !== '0');
+            }
             return !f.options.size ? String(f.el.value || '').trim() !== '' : valueOf(f) !== null;
         };
         if (!same(q.initial, snapshot(q)) || q.fields.some(isFieldPopulated))
@@ -1984,6 +2256,18 @@
         }
         const before = snapshot(q);
         const isDdwtos = q.question.qtype === 'ddwtos';
+        if (isDdwtos) {
+            for (const [i, f] of q.fields.entries()) {
+                const drop = resolveDdwtosDrop(q, f);
+                if (
+                    !drop ||
+                    drop.querySelector('.placed:not([data-moodush-ddwtos-placed])') ||
+                    !hasDdwtosHomeForChoice(q, f, target[i])
+                ) {
+                    return fail('incompatible');
+                }
+            }
+        }
         // Only revert controls still carrying the values written by this operation.
         // Reactive handlers may replace controls or write independent values.
         function rollback() {
@@ -1995,6 +2279,13 @@
                     if (isDdwtos) syncDdwtosDropVisual(q, q.fields[i], before[i]);
                 }
             }
+            if (isDdwtos) {
+                try {
+                    q.node.ownerDocument.defaultView?.dispatchEvent(
+                        new q.node.ownerDocument.defaultView.Event('resize'),
+                    );
+                } catch {}
+            }
         }
         function restore() {
             if (!live()) return false;
@@ -2002,6 +2293,13 @@
                 write(el, before[i]);
                 if (isDdwtos) syncDdwtosDropVisual(q, q.fields[i], before[i]);
             });
+            if (isDdwtos) {
+                try {
+                    q.node.ownerDocument.defaultView?.dispatchEvent(
+                        new q.node.ownerDocument.defaultView.Event('resize'),
+                    );
+                } catch {}
+            }
             return same(snapshot(q), before);
         }
         for (const [i, el] of elements.entries()) {
@@ -2010,7 +2308,10 @@
                 return fail('changed');
             }
             write(el, target[i]);
-            if (isDdwtos) syncDdwtosDropVisual(q, q.fields[i], target[i]);
+            if (isDdwtos && !syncDdwtosDropVisual(q, q.fields[i], target[i])) {
+                rollback();
+                return fail('incompatible');
+            }
             if (!live() || snapshot(q)[i] !== target[i]) {
                 rollback();
                 return fail('rejected');
@@ -2022,6 +2323,9 @@
             } catch {}
         }
         await new Promise((resolve) => setTimeout(resolve, 0));
+        if (isDdwtos) {
+            for (const f of q.fields) reconcileDdwtosNativeVisual(q, f);
+        }
         if (!live() || !same(snapshot(q), target) || !same(selectedOf(q), response)) {
             rollback();
             return fail('verification');
@@ -2055,6 +2359,7 @@
         applyEvent,
         batch,
         applyMoodleAnswer,
+        isQuestionManualOnly,
         uuid,
         typeOf,
         nodes,

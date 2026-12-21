@@ -117,6 +117,11 @@ for (const version of versions)
                 for (const e of ['input', 'change', 'click'])
                     q.node.addEventListener(e, () => events.push(e));
                 const result = await content.applyMoodleAnswer(q, graded.selected);
+                if (q.question.qtype === 'ordering' && !q.fields[0]?.orderInput) {
+                    assert.equal(result.reason, 'manual_only');
+                    assert.deepEqual((await parser.parseQuestion(q.node)).selected, q.selected);
+                    continue;
+                }
                 assert.equal(result.status, 'full', q.question.qtype);
                 assert.ok(events.includes('input') && events.includes('change'));
                 if (q.fields[0].kind === 'radio') assert.ok(events.includes('click'));
@@ -498,7 +503,8 @@ test('auto is shadow for base and mixed, exclusive UI for advanced, disabled and
     first.classList.replace('notyetanswered', 'correct');
     first.querySelector('.grade').textContent = '1 / 1';
     first.querySelector('input[type=radio]').checked = true;
-    await pause(300);
+    const deadline = Date.now() + 2500;
+    while (hybrid.ops.length < 2 && Date.now() < deadline) await pause(30);
     assert.deepEqual(
         hybrid.ops.map((o) => o.op),
         ['query', 'attempts'],

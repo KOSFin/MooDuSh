@@ -42,8 +42,10 @@ function markup(i, filled = false, graded = filled) {
             case 'gapselect': return select;
             case 'shortanswer':
             case 'multianswer': return `<input type="text" value="${value('sky')}">`;
-            case 'ddwtos': return `<span class="draghome choice1">Blue</span><input type="hidden" class="placeinput" value="${value(1)}">`;
-            case 'ordering': return '<ul class="sortablelist"><li>Blue</li><li>Red</li></ul>';
+            case 'ddwtos': return `<span class="drop place1 group1"></span><span class="draghome choice1 group1">Blue</span><input type="hidden" class="placeinput place1 group1" value="${value(1)}">`;
+            case 'ordering': return filled
+                ? '<ul class="sortablelist"><li id="ord1">Blue</li><li id="ord2">Red</li></ul><input type="hidden" name="q2:8_response_1" value="ord1,ord2">'
+                : '<ul class="sortablelist"><li id="ord2">Red</li><li id="ord1">Blue</li></ul><input type="hidden" name="q2:8_response_1" value="ord2,ord1">';
             case 'ddmatch': {
                 const sky = `<tr><td class="c0">Sky</td><td class="c1"><input type="hidden" name="q2:13_sub1" value="${value(1)}"></td></tr>`;
                 const rose = `<tr><td class="text">Rose</td><td class="control">${value('<div class="matchdrag">Red</div>')}</td></tr>`;

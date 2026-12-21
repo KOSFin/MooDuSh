@@ -3945,15 +3945,15 @@ a:focus-visible {
         }
 
         function getBulkApplyTargetQuestions() {
-            return questions.filter((q) => !q.validationError && q.canApplyEmpty && getQuestionVerifiedAnswers(q).length > 0);
+            return questions.filter((q) => !q.validationError && !q.manualOnly && q.canApplyEmpty && getQuestionVerifiedAnswers(q).length > 0);
         }
 
         function getReplaceableFilledQuestions() {
-            return questions.filter((q) => !q.validationError && q.canReplaceFilled && getQuestionVerifiedAnswers(q).length > 0);
+            return questions.filter((q) => !q.validationError && !q.manualOnly && q.canReplaceFilled && getQuestionVerifiedAnswers(q).length > 0);
         }
 
         function getAllReplaceableVerifiedQuestions() {
-            return questions.filter((q) => !q.validationError && (q.canApplyEmpty || q.canReplaceFilled) && getQuestionVerifiedAnswers(q).length > 0);
+            return questions.filter((q) => !q.validationError && !q.manualOnly && (q.canApplyEmpty || q.canReplaceFilled) && getQuestionVerifiedAnswers(q).length > 0);
         }
 
         function computeStatsSummary() {
