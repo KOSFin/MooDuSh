@@ -5,7 +5,7 @@
         MAX = 240 * 1024;
     const bytes = (value) => new TextEncoder().encode(JSON.stringify(value)).length;
     const error = (status) => Object.assign(new Error('LMS request failed'), { status });
-    function chunks(batch, oversized = () => {}) {
+    function chunks(batch, oversized = () => {}, limit = 50) {
         const groups = [];
         let part = [],
             size = bytes({ ...batch, items: [] });
@@ -16,7 +16,7 @@
                 oversized(item);
                 continue;
             }
-            if (part.length === 50 || size + length + Number(!!part.length) > MAX) {
+            if (part.length === limit || size + length + Number(!!part.length) > MAX) {
                 groups.push(part);
                 part = [];
                 size = overhead;
@@ -118,13 +118,13 @@
                     return response.data;
                 }
                 const { status } = response;
-                if (status === 401 || (status === 403 && response.authError !== false)) {
+                if (op !== 'quarantine' && (status === 401 || (status === 403 && response.authError !== false))) {
                     stopped = status;
                     port?.disconnect();
                     port = null;
                     deps.onAuthError?.(status);
                 }
-                if ((status !== 429 && status !== 503) || retry >= 2)
+                if (op === 'quarantine' || (status !== 429 && status !== 503) || retry >= 2)
                     throw Object.assign(error(status), response);
                 const wait = Math.max(response.retryAfterMs || 0, 500 * 2 ** retry++) + Math.random() * 250;
                 if (wait > 2147483647) throw error(status);
@@ -135,6 +135,11 @@
             signal.throwIfAborted();
             if (stopped) throw error(stopped);
             if (op === 'rules') return request(op, payload, signal);
+            if (op === 'quarantine') {
+                for (const part of chunks(payload, undefined, 20))
+                    await request(op, { ...payload, items: part }, signal);
+                return [];
+            }
             const persistent = ['attempts', 'unknown_tasks', 'apply_events'].includes(op);
             const sent = persistent ? writes : queries;
             const disk = persistent ? (await storage?.get(CACHE).catch(() => null))?.[CACHE] : null;
@@ -210,6 +215,8 @@
             send(op, payload, { signal } = {}) {
                 const active = signal ? AbortSignal.any([signal, life.signal]) : life.signal;
                 if (active.aborted) return Promise.reject(active.reason);
+                // Diagnostics have no shared write cache and must not hold up lookups.
+                if (op === 'quarantine') return run(op, payload, active);
                 const call = tail.then(() => run(op, payload, active));
                 tail = call.catch(() => {});
                 // A queued call must also settle immediately if its caller navigates away.

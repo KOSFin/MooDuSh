@@ -756,6 +756,44 @@
         });
     }
 
+    // Only the worker creates IDs, including when several tabs and the popup start together.
+    let installPromise;
+    async function getInstallId() {
+        if (!isRunningInServiceWorker()) {
+            const result = await mutateViaWorkerPort('getInstallId', {}, 1500);
+            return result.installId;
+        }
+        if (!installPromise) installPromise = (async () => {
+            const storage = global.chrome.storage.local;
+            const { moodushInstallId } = await storage.get('moodushInstallId');
+            if (typeof moodushInstallId === 'string' && /^[A-Za-z0-9_-]{32}$/.test(moodushInstallId))
+                return moodushInstallId;
+            const bytes = global.crypto.getRandomValues(new Uint8Array(24));
+            const id = global.btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_');
+            await storage.set({ moodushInstallId: id });
+            return id;
+        })().catch(error => { installPromise = null; throw error; });
+        return installPromise;
+    }
+
+    async function installHeaders(url, headers = {}) {
+        const result = {};
+        let authorized = false;
+        for (const [name, value] of Object.entries(headers || {})) {
+            if (/^x-install-id$/i.test(name)) continue;
+            if (/^(authorization|x-api-token)$/i.test(name) && value) authorized = true;
+            result[name] = value;
+        }
+        try {
+            const trusted = new URL(global.ParamExtBuildConfig?.openeduApiBaseUrl || 'https://paramext.ruka.me');
+            if (authorized && trusted.protocol === 'https:' && new URL(url).origin === trusted.origin) {
+                const id = await getInstallId();
+                if (typeof id === 'string' && /^[A-Za-z0-9_-]{32}$/.test(id)) result['X-Install-Id'] = id;
+            }
+        } catch { /* Optional device statistics must never block the request. */ }
+        return result;
+    }
+
     function isRunningInServiceWorker() {
         return Boolean(
             (global && global.__MOODUSH_SETTINGS_WORKER__ === true)
@@ -1993,6 +2031,9 @@
 
     return {
         STORAGE_KEY,
+        getInstallId,
+        getLmsRuntimeRules: async platform => (await mutateViaWorkerPort('getLmsRuntimeRules', { platform }, 4000)).rules,
+        installHeaders,
         LEGACY_KEY,
         SETTINGS_PORT_NAME,
         PRIVATE_OPENEDU_CACHE_KEYS,

@@ -34,6 +34,7 @@ test('v3.4.0 integration #1: manifest.json wires Moodle V2 content scripts, web_
         'js/core/settings_facade.js',
         'js/platform_settings.js',
         'js/telemetry.js',
+        'js/core/lms_runtime.js',
         'js/core/lms_v3_client.js',
         'js/adapters/moodle_v2_parser.js',
         'js/adapters/moodle_legacy_gate.js',

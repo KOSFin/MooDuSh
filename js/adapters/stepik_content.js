@@ -15,6 +15,8 @@
  */
 (function (root) {
     'use strict';
+    const runtime = typeof module !== 'undefined' ? require('../core/lms_runtime.js') : root.MoodushLmsRuntime;
+
 
     const common = typeof module !== 'undefined' && module.exports;
     const parser = common ? require('./stepik_parser.js') : root.MoodushStepikParser;
@@ -330,6 +332,8 @@
         let deniedRevision = -1;
         let consentGeneration = 0;
         let activeRun = null;
+        let configuration;
+        const diagnostics = new Set();
         const staleRouteRoots = new WeakMap(); // rootEl -> routePath that owned it before navigation
         let evalTimer = null;
         let mutationObserver = null;
@@ -499,7 +503,7 @@
 
             if (resource === 'submissions') {
                 if (!opts.collectAllowed) return;
-                void handleSubmissionsEvent(method, items, data.generation);
+                void handleSubmissionsEvent(method, items, data.generation).catch(() => {});
                 return;
             }
 
@@ -608,6 +612,7 @@
                 submissions,
                 activeRun: run,
                 deferSettle: true,
+                diagnostics: true,
             });
             if (!emitted.length || run !== activeRun || run.controller.signal.aborted || consentGeneration !== eventGen) {
                 return;
@@ -617,6 +622,19 @@
                 return;
             }
             for (const entry of emitted) {
+                const { item } = entry;
+                if (runtime?.documents.get(doc)?.blocked(JSON.stringify(item.selected), false)) continue;
+                const reason = entry.diagnosticReason || run.diagnosticReason;
+                if (reason) {
+                    const key = item.attemptFingerprint;
+                    if (diagnostics.has(key)) continue;
+                    diagnostics.add(key);
+                    joiner.markSettled(entry.submissionId, entry.questionKey, entry.revisionMs);
+                    const dto = runtime.quarantine(item, item.selected, parser.PROFILE, reason, freshRoots.rootEl);
+                    if (dto) run.client.send('quarantine', parser.batch(run.scope, [dto]),
+                        { signal: run.controller.signal }).catch(() => {});
+                    continue;
+                }
                 void sendAttemptWithBusyRetry(run, eventGen, entry);
             }
         }
@@ -1055,6 +1073,11 @@
                 return;
             }
 
+            const generation = consentGeneration;
+            configuration ||= runtime?.configure(doc, 'stepik');
+            if (configuration) await configuration;
+            if (!roots.rootEl.isConnected) return;
+            if (disposed || generation !== consentGeneration || !opts.observeAllowed || win.location.href !== url) return;
             const scopeRes = parser.resolveScope(route, store);
             if (!scopeRes.ready) {
                 if (scopeRes.suspended || scopeRes.excluded) {
@@ -1108,7 +1131,13 @@
                 dataset: attempt.dataset,
                 segments: promptRes.segments,
             });
-            if (disposed || win.location.href !== url) return;
+            if (disposed || generation !== consentGeneration || win.location.href !== url) return;
+            const rules = runtime?.documents.get(doc);
+            if (built.ok && rules && [built.question.options, built.question.segments.slice(promptRes.segments.length)]
+                .flat().some(text => rules.blocked(text, false))) {
+                teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: true });
+                return;
+            }
             if (!built.ok) {
                 if (activeRun) teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: true });
                 return;
@@ -1137,6 +1166,7 @@
                 scope: scopeRes.scope,
                 step,
                 attemptId: attempt.id,
+                diagnosticReason: rules?.failure(built.question),
                 dataset: attempt.dataset,
                 built,
                 roots,
@@ -1166,6 +1196,18 @@
                 },
             });
 
+            if (run.diagnosticReason) {
+                const { qtype, questionKey } = built.question;
+                if (!diagnostics.has(questionKey)) {
+                    diagnostics.add(questionKey);
+                    const item = { ref: built.ref, qtype, reason: run.diagnosticReason, eventId: parser.uuid(),
+                        structureHash: await parser.digest([qtype, built.question.slots.length, built.question.options.length]),
+                        fieldSchema: { options: built.question.options.length },
+                        domSkeleton: runtime.buildDomSkeleton(roots.rootEl) };
+                    if (!signal.aborted) run.client.send('unknown_tasks', parser.batch(run.scope, [item]), { signal }).catch(() => {});
+                }
+                return;
+            }
             mountOrUpdateUi(run, 'loading');
 
             try {
@@ -1231,6 +1273,10 @@
                 next.hotkey !== prev.hotkey
             );
 
+            if (accountChanged || consentChanged) {
+                configuration = null;
+                diagnostics.clear();
+            }
             if (accountChanged) {
                 deniedRevision = -1;
             }

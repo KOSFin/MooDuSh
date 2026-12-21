@@ -86,7 +86,7 @@ function openPrivacyPolicyTabGuarded(url, callback) {
 installPrivacyPolicyTabsGuard();
 self.__MOODUSH_SETTINGS_WORKER__ = true;
 if (typeof importScripts === 'function') {
-    importScripts('build_config.js', 'core/settings_facade.js', 'core/lms_v3_worker_bridge.js');
+    importScripts('build_config.js', 'core/settings_facade.js', 'core/lms_runtime.js', 'core/lms_v3_worker_bridge.js');
     if (
         globalThis.MoodushLmsV3WorkerBridge
         && typeof globalThis.MoodushLmsV3WorkerBridge.registerLmsV3WorkerPort === 'function'
@@ -648,6 +648,20 @@ async function handleWorkerSettingsMutate(message) {
         const payload = (message && message.payload && typeof message.payload === 'object')
             ? message.payload
             : (message || {});
+        if (op === 'getInstallId') {
+            return { ok: true, installId: await facade.getInstallId() };
+        }
+        if (op === 'getLmsRuntimeRules') {
+            const platform = payload.platform;
+            if (!['moodle', 'stepik'].includes(platform)) return { ok: false };
+            const key = facade.STORAGE_KEY;
+            const settings = (await chrome.storage.local.get(key))[key];
+            if (!settings || settings.platforms?.[platform]?.enabled === false ||
+                settings[platform]?.enabled === false || settings[platform]?.collectEnabled === false)
+                return { ok: false };
+            const origin = new URL(ParamExtBuildConfig.openeduApiBaseUrl).origin;
+            return { ok: true, rules: await MoodushLmsRuntime.load(chrome.storage.local, fetch, origin) };
+        }
         if (op === 'patch') {
             const saved = await facade.patchSettingsObject(payload.patch || {});
             return { handledByWorker: true, ok: true, settings: saved };
@@ -962,17 +976,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-    fetch(request.url, {
+    MoodushSettingsFacade.installHeaders(request.url, request.headers).then(headers => fetch(request.url, {
         method: typeof request.method === 'string' ? request.method : 'GET',
-        headers: request.headers && typeof request.headers === 'object' ? request.headers : undefined,
+        headers,
         body: typeof request.body === 'string' ? request.body : undefined,
         mode: 'cors',
         credentials: 'omit',
         cache: 'no-store',
-        redirect: 'follow',
+        redirect: headers['X-Install-Id'] ? 'error' : 'follow',
         referrerPolicy: 'no-referrer',
         signal: controller.signal
-    }).then(async (response) => {
+    })).then(async (response) => {
         let text = '';
         try {
             text = await response.text();

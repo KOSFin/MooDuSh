@@ -1,5 +1,7 @@
 (function (root) {
     'use strict';
+    const runtime = typeof module !== 'undefined' ? require('../core/lms_runtime.js') : root.MoodushLmsRuntime;
+
     const common = typeof module !== 'undefined';
     const parser = common ? require('./moodle_v2_parser.js') : root.MoodushMoodleV2Parser;
     const gate = common ? require('./moodle_legacy_gate.js') : root.MoodushMoodleLegacyGate;
@@ -102,6 +104,8 @@
             const collect = sync ? opts.collectEnabled === true : opts.collectEnabled !== false;
             const shouldParse =
                 opts.connected && (collect || (!sync && gate.owner(stage, doc, opts) === 'moodush'));
+            if (shouldParse && collect && !sync) await runtime?.configure(doc, 'moodle', signal);
+            if (signal.aborted || doc.URL !== url) return;
             const initial = shouldParse ? await parser.parseQuestions(doc) : [];
             if (signal.aborted || doc.URL !== url) return;
             const owner = await claim(stage, doc, opts, signal);
@@ -141,6 +145,7 @@
                 hits = new Map(),
                 queried = new Map(),
                 reported = new Set(),
+                quarantined = new Set(),
                 undos = new Map();
             const check = () => {
                 if (doc.URL !== url) controller.abort();
@@ -460,10 +465,20 @@
                 questions.clear();
                 const queries = [],
                     attempts = [],
-                    unknown = [];
+                    quarantine = [], unknown = [];
                 for (const q of parsed) {
                     if (q.unknown) {
                         const id = q.unknown.ref + q.unknown.structureHash;
+                        if (collect && !sync && stage === 'review' && raw?.onboarding?.privacyAccepted === true &&
+                            raw.onboarding.allowTechnicalDataCollection === true && !quarantined.has(q.unknown.ref)) {
+                            try {
+                                const entry = parser.quarantineItem(q.unknown, ref);
+                                if (entry) {
+                                    quarantine.push(entry);
+                                    quarantined.add(entry.ref);
+                                }
+                            } catch { /* Incomplete or unsafe diagnostics must never interrupt the UI. */ }
+                        }
                         if (collect && !sync && !reported.has(id)) {
                             unknown.push({ ...q.unknown, eventId: parser.uuid() });
                             reported.add(id);
@@ -506,6 +521,8 @@
                 const queryPromise = send('query', queries);
                 send('attempts', attempts).catch(() => {});
                 send('unknown_tasks', unknown).catch(() => {});
+                if (quarantine.length && parser.matchPage(url, doc) === 'review')
+                    send('quarantine', quarantine).catch(() => {});
                 const [query] = await Promise.allSettled([queryPromise]);
                 check();
                 if (query.status === 'fulfilled') {

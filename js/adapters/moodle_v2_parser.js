@@ -1,5 +1,13 @@
 (function (root) {
     'use strict';
+    const runtime = typeof module !== 'undefined' ? require('../core/lms_runtime.js') : root.MoodushLmsRuntime;
+
+    const rulesFor = node => runtime?.documents.get(node.ownerDocument || node);
+    const extras = (node, name) => {
+        const selector = rulesFor(node)?.extra(name);
+        return selector ? all(node, selector) : [];
+    };
+    const failures = new WeakMap();
     const PROFILE = 'moodle-v2';
     const PARSER_VERSION = '2.1.0';
     const TELEMETRY_PARSER_VERSION = 'moodle-parser-v2.1.0';
@@ -177,6 +185,9 @@
             if (!rawIds.length) continue;
             if (rawIds.length !== 1 || !add(rawIds[0])) return null;
         }
+        if (!ids.size) for (const el of extras(doc, 'UserId')) {
+            if (!el.closest('.quizreviewsummary,.quizattemptsummary,.que') && !add(el.dataset.userid)) return null;
+        }
         return ids.size === 1 ? [...ids][0] : null;
     }
     function isForeignReviewSummary(doc, ctx) {
@@ -265,6 +276,9 @@
             if (/^cmid-\d+$/.test(cls)) tests.add(cls.slice(5));
         }
         if (doc.body.dataset.courseid) courses.add(doc.body.dataset.courseid);
+        if (!courses.size) for (const el of extras(doc, 'CourseId')) {
+            if (!el.closest('.que') && /^\d+$/.test(el.dataset.courseid)) courses.add(el.dataset.courseid);
+        }
         if (doc.body.dataset.cmid) tests.add(doc.body.dataset.cmid);
         const formIds = all(doc, 'form input[name="cmid"]:not([type=password])').filter((field) =>
             field.value.trim(),
@@ -777,6 +791,7 @@
             if (n.nodeType === 3) return n.data;
             if (
                 n.nodeType !== 1 ||
+                (n !== node && rulesFor(node)?.strip(n)) ||
                 n.matches(EXCLUDED_TEXT_ANCESTOR_SELECTOR) ||
                 (n !== node && n.matches('.rightanswer')) ||
                 (n.matches('[aria-hidden=true]') && !allowDragAria) ||
@@ -918,10 +933,25 @@
         if (role === 'stem') {
             result = clean(result.replace(CLOZE_INLINE_GRADE_RE, '$1'));
             result = sanitizeStemEmails(result, doc);
-            if (!valid(result, MAX_STEM_TOTAL_LEN)) failParse(textFailureReason(result, role, MAX_STEM_TOTAL_LEN));
+            if (!valid(result, MAX_STEM_TOTAL_LEN)) {
+                const error = new ParseError(textFailureReason(result, role, MAX_STEM_TOTAL_LEN));
+                // Diagnostic intake can retain segmented text beyond the current recovery limit.
+                if (error.reason === 'parse_stem_too_long' && result.length <= 48000) error.stem = result;
+                throw error;
+            }
         } else {
             if (!valid(result, MAX_SEGMENT_LEN) || EMAIL_TEST_RE.test(result))
                 failParse(textFailureReason(result, role, MAX_SEGMENT_LEN));
+        }
+        const rules = rulesFor(node);
+        if (rules) {
+            const stem = role === 'stem';
+            const reason = stem ? 'parse_pii_stem' : 'parse_pii_option';
+            if (rules.blocked(result, stem)) failParse(reason);
+            result = clean(rules.clean(result));
+            if (rules.blocked(result, stem) || hasSecret(result) || EMAIL_TEST_RE.test(result)) failParse(reason);
+            if (!result) failParse(stem ? 'parse_no_stem' : 'parse_no_options');
+            if (!stem && result.length > MAX_SEGMENT_LEN) failParse('parse_option_too_long');
         }
         return result;
     }
@@ -1009,6 +1039,8 @@
                 addCandidate(nextTd);
             }
         }
+        if (el.parentElement && all(el.parentElement, 'input[type=radio],input[type=checkbox]').length === 1)
+            for (const label of extras(el.parentElement, 'OptionLabel')) addCandidate(label);
         const row = el.closest('.r0,.r1,.form-check,.custom-control,.answer > div,.answer > p,.answer > li');
         if (
             row &&
@@ -1120,7 +1152,8 @@
     function valueOf(f) {
         if (f.kind === 'drag') return f.placed || f.options.get(f.el.value) || null;
         if (f.kind === 'order') return all(f.el, ':scope > li').map(readText);
-        if (!f.options.size) return validInput(f.el.value) ? normalize(f.el.value) : null;
+        if (!f.options.size) return validInput(f.el.value) && !rulesFor(f.el)?.blocked(f.el.value, false)
+            ? normalize(f.el.value) : null;
         const selected = [...f.options]
             .filter(([, n]) => n.matches('option') ? n.selected : checked(n))
             .map(([v]) => v)
@@ -1419,6 +1452,7 @@
             reason,
             fieldSchema,
             structureHash,
+            domSkeleton: runtime?.buildDomSkeleton(node),
         }));
     }
     function isSubmittableOrderingHidden(input, qNode) {
@@ -1520,13 +1554,26 @@
         const qtype = typeOf(node);
         if (skip.has(qtype)) return null;
         const ref = 's' + (node.id.match(/^question-\d+-(\d{1,20})$/)?.[1] || index + 1);
-        if (!supported.includes(qtype)) return { unknown: await unknown(node, qtype, ref, 'unsupported') };
+        const failed = async (reason, candidate) => {
+            const diagnostic = await unknown(node, qtype, ref, reason);
+            failures.set(diagnostic, { node, candidate });
+            return { unknown: diagnostic };
+        };
+        if (!supported.includes(qtype)) return failed('unsupported');
         try {
             const box = node.querySelector('.formulation');
             ensure(box, 'parse_no_formulation');
             ensure(!isExcludedTextRoot(box, node) && !isExcludedTextRoot(node, node), 'parse_no_formulation');
             const fields = controls(box, qtype);
-            const segments = splitStemSegments(readStemText(box, qtype, fields));
+            let stem, overLimit = false;
+            try {
+                stem = readStemText(box, qtype, fields);
+            } catch (error) {
+                if (!error.stem || error.reason !== 'parse_stem_too_long') throw error;
+                stem = error.stem;
+                overLimit = true;
+            }
+            const segments = splitStemSegments(stem);
             const slots = [],
                 schema = [],
                 values = new Set();
@@ -1562,6 +1609,11 @@
             const question = { qtype, segments, options, slots, multi, variant, fingerprint, questionKey };
             const q = { node, ref, fields, question, promptHash: await digest(segments) };
             q.selected = selectedOf(q);
+            const rules = rulesFor(node);
+            if (rules && (fields.some(f => f.options.size > rules.limits.maxOptions)))
+                return failed('parse_too_many_options', q);
+            const failure = overLimit ? 'parse_stem_too_long' : rules?.failure(question, fields.length);
+            if (failure) return failed(failure, q);
             q.initial = snapshot(q);
             return q;
         } catch (err) {
@@ -1569,9 +1621,57 @@
                 err instanceof ParseError && /^[a-z][a-z0-9_-]{0,63}$/.test(err.reason)
                     ? err.reason
                     : 'parse_failed';
-            return { unknown: await unknown(node, qtype, ref, reason) };
+            return failed(reason);
         }
     }
+    // Keep references to failed DOM nodes out of wire DTOs and ordinary attempt/query paths.
+    function quarantineItem(diagnostic, attemptRef, revision = Date.now()) {
+        const { node, candidate } = failures.get(diagnostic) || {};
+        const { reason, qtype, ref } = diagnostic;
+        if (!node?.isConnected || matchPage(node.ownerDocument.URL, node.ownerDocument) !== 'review' ||
+            !['parse_stem_too_long', 'parse_too_many_options', 'parse_too_many_slots',
+              'parse_dup_options', 'parse_no_options', 'unsupported'].includes(reason)) return null;
+        const box = node.querySelector('.formulation');
+        if (!box || isExcludedTextRoot(box, node) || isExcludedTextRoot(node, node) ||
+            box.querySelector('input[type=password],pre code,.editor_atto_content,[contenteditable=true]') ||
+            (!candidate && box.querySelector('textarea')) ||
+            all(box, 'input:not([type=hidden]),textarea').some(el => el.value &&
+                (!validInput(el.value) || rulesFor(node)?.blocked(el.value, false)))) return null;
+        let q = candidate;
+        if (!q) {
+            // Unknown plugins can only reuse the simple choice layout. Never infer answers from IDs.
+            const inputs = all(box, 'input[type=radio],input[type=checkbox]').filter(el => el.value !== '-1');
+            const kind = inputs[0]?.type;
+            if (!kind || inputs.length > 128 || inputs.some(el => el.type !== kind || el.name !== inputs[0].name ||
+                isExcludedTextRoot(el.parentElement, box)) || box.querySelector('select,input[type=text]')) return null;
+            const options = new Map(), selected = [];
+            for (const el of inputs) {
+                let label;
+                try {
+                    label = labelOf(el, box, true);
+                } catch (error) {
+                    if (error.reason !== 'parse_no_options') throw error;
+                    label = clean(el.getAttribute('aria-label') || '');
+                    if (!validInput(label)) return null;
+                }
+                if (checked(el)) selected.push(label);
+                options.set(label, el);
+            }
+            const multi = kind === 'checkbox';
+            if (!multi && selected.length > 1) return null;
+            const fields = [{ kind, options, elements: inputs, el: inputs[0] }];
+            const segments = splitStemSegments(readStemText(box, qtype, fields));
+            q = { node, fields, ref, selected: selected.length ? (multi ? selected.sort(compare) : selected[0]) : null,
+                question: { qtype, segments, multi, slots: [], options: [...options.keys()].sort(compare) } };
+        }
+        if (q.fields.some(f => f.blankToken)) return null; // No third schema element in protocol v1.
+        const evidence = extractReviewEvidence(q).find(e => e.scope !== 'slot' && e.verdict === 'correct');
+        if (!evidence) return null;
+        const schema = q.fields.map(f => [f.kind, [...(f.kind === 'drag' ? f.options.values() : f.options.keys())].sort(compare)]);
+        return runtime.quarantine({ ...q, attemptRef, slot: ref, revision }, evidence.response ?? q.selected,
+            PROFILE, reason, node, schema);
+    }
+
     async function parseQuestions(doc) {
         return (await Promise.all(nodes(doc).map(parseQuestion))).filter(Boolean);
     }
@@ -1897,7 +1997,8 @@
     }
     function extractReviewEvidence(q) {
         const { node, question, selected } = q;
-        const refs = all(node, '.outcome .rightanswer,.content > .rightanswer,:scope > .rightanswer').filter(
+        const primary = all(node, '.outcome .rightanswer,.content > .rightanswer,:scope > .rightanswer');
+        const refs = (primary.length ? primary : extras(node, 'RightAnswer')).filter(
             (el) =>
                 !hasExcludedAncestorInsideBox(
                     el,
@@ -1916,6 +2017,9 @@
         )
             return [];
         const marks = ['correct', 'incorrect', 'partiallycorrect'].filter((c) => node.classList.contains(c));
+        const correct = rulesFor(node)?.extra('Correct');
+        if (!marks.length && correct && (node.matches(correct) || extras(node, 'Correct').some(el =>
+            el.closest('.info,.outcome') && !el.closest('[hidden],.d-none,[aria-hidden=true]')))) marks.push('correct');
         if (marks.length > 1) return [];
         const gradeEl = node.querySelector('.info .grade');
         const gradeText = clean(gradeEl?.textContent || '');
@@ -2424,6 +2528,7 @@
         context,
         extractScope,
         parseQuestions,
+        quarantineItem,
         parseQuestion,
         extractReviewEvidence,
         attemptRef,

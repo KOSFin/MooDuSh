@@ -7,15 +7,16 @@
         Object.entries({
             query: 'query',
             attempts: 'attempts',
+            quarantine: 'quarantine',
             unknown_tasks: 'unknown-tasks',
             apply_events: 'apply-events',
             rules: 'rules',
         }),
     );
-    const WRITE_OPS = new Set(['attempts', 'unknown_tasks', 'apply_events']);
+    const WRITE_OPS = new Set(['attempts', 'quarantine', 'unknown_tasks', 'apply_events']);
     const PLATFORM_POLICIES = {
         moodle: {
-            allowedOps: new Set(['query', 'attempts', 'unknown_tasks', 'apply_events', 'rules']),
+            allowedOps: new Set(['query', 'attempts', 'quarantine', 'unknown_tasks', 'apply_events', 'rules']),
             validateSender(_host, senderOrigin, _senderUrl, tabUrl) {
                 // Reject Moodle claims originating from Stepik.
                 if (senderOrigin === STEPIK_ORIGIN) return false;
@@ -26,6 +27,8 @@
                 if (settings?.platforms?.moodle?.enabled === false || settings?.moodle?.enabled === false) {
                     return { ok: false, status: 400, authError: false, code: 'disabled' };
                 }
+                if (op === 'quarantine' && (settings?.onboarding?.privacyAccepted !== true ||
+                    settings?.onboarding?.allowTechnicalDataCollection !== true)) return { ok: false, status: 400 };
                 const policy = settings?.moodle || {};
                 if (
                     (policy.collectEnabled === false && WRITE_OPS.has(op)) ||
@@ -40,8 +43,8 @@
             },
         },
         stepik: {
-            // Skip GET rules for Stepik: pinned local selectors only.
-            allowedOps: new Set(['query', 'attempts', 'unknown_tasks', 'apply_events']),
+            // Signed profile rules remain Moodle-only. Public rules travel over the settings port.
+            allowedOps: new Set(['query', 'attempts', 'quarantine', 'unknown_tasks', 'apply_events']),
             validateSender(host, senderOrigin, _senderUrl, tabUrl) {
                 // Keep strict origin check on BOTH sender & tab, but check live lesson route on tabUrl
                 // so SPA pushState from /catalog -> /lesson/<id>/step/<n> works without page reload (P1-B).
@@ -148,6 +151,9 @@
             if (!policy.validateSender(host, senderOrigin, senderUrl, effectiveTabUrl))
                 return { ok: false, status: 403, authError: false };
 
+            if (op === 'quarantine' && platform === 'moodle' &&
+                !/\/mod\/quiz\/review\.php$/.test(effectiveTabUrl?.pathname || senderUrl.pathname))
+                return { ok: false, status: 400 };
             const settings = (await chrome.storage.local.get(key))[key];
             const authz = policy.authorize(settings, op, payload);
             if (!authz.ok) return authz;
@@ -202,6 +208,8 @@
                 init.headers['Content-Type'] = 'application/json';
                 init.body = JSON.stringify(payload);
             }
+            if (root.MoodushSettingsFacade?.installHeaders)
+                init.headers = await root.MoodushSettingsFacade.installHeaders(url.href, init.headers);
             signal.throwIfAborted();
             const response = await fetcher(url.href, init);
             const { status } = response;

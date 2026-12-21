@@ -1679,7 +1679,9 @@
         try {
             const response = await fetch(baseUrl + path, {
                 method,
-                headers: getAuthHeaders(body !== null),
+                headers: globalThis.MoodushSettingsFacade?.installHeaders
+                    ? await globalThis.MoodushSettingsFacade.installHeaders(baseUrl, getAuthHeaders(body !== null)) : getAuthHeaders(body !== null),
+                redirect: 'error',
                 body: body !== null ? JSON.stringify(body) : undefined,
                 signal: controller.signal
             });

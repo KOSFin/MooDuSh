@@ -462,7 +462,10 @@
                     } else {
                         const response = await fetch(baseUrl + '/v2/logs/client', {
                             method: 'POST',
-                            headers: buildHeaders(token),
+                            headers: globalThis.MoodushSettingsFacade?.installHeaders
+                                ? await globalThis.MoodushSettingsFacade.installHeaders(baseUrl, buildHeaders(token))
+                                : buildHeaders(token),
+                            redirect: 'error',
                             body: JSON.stringify(packet),
                             signal: controller.signal
                         });

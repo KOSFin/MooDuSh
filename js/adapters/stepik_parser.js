@@ -10,6 +10,7 @@
  */
 (function (root) {
     'use strict';
+    const runtime = typeof module !== 'undefined' ? require('../core/lms_runtime.js') : root.MoodushLmsRuntime;
 
     const STEPIK_ORIGIN = 'https://stepik.org';
     const STEPIK_HOST = 'stepik.org';
@@ -195,7 +196,7 @@
             s.length <= maxLen &&
             !!s.trim() &&
             !s.includes('\0') &&
-            !PII_SECRET_RE.test(s)
+            !PII_SECRET_RE.test(s) && !/\bbearer\s+\S+|(?:api_?key|moodlesession)\s*[:=]/i.test(s)
         );
     }
 
@@ -719,6 +720,7 @@
         if (!node) return '';
         if (node.nodeType === 3) return node.data || '';
         if (node.nodeType !== 1) return '';
+        if (runtime?.documents.get(node.ownerDocument)?.strip(node)) return '';
         if (node.matches?.(EXCLUDED_PROMPT_SELECTOR)) {
             if (node.tagName?.toLowerCase() === 'script' && /math\/tex/i.test(node.getAttribute('type') || '')) {
                 return ' ' + clean(node.textContent || '') + ' ';
@@ -753,7 +755,7 @@
 
         function collect(node) {
             if (!node || node.nodeType !== 1) return;
-            if (node.matches?.(EXCLUDED_PROMPT_SELECTOR) || node.getAttribute('aria-hidden') === 'true') return;
+            if (runtime?.documents.get(node.ownerDocument)?.strip(node) || node.matches?.(EXCLUDED_PROMPT_SELECTOR) || node.getAttribute('aria-hidden') === 'true') return;
             const blockChildren = Array.from(node.children).filter(
                 (c) => !c.matches?.(EXCLUDED_PROMPT_SELECTOR) && (BLOCK_TAGS.has(c.tagName.toLowerCase()) || c.tagName.toLowerCase() === 'div' || c.tagName.toLowerCase() === 'ul' || c.tagName.toLowerCase() === 'ol' || c.tagName.toLowerCase() === 'table' || c.tagName.toLowerCase() === 'tbody'),
             );
@@ -805,7 +807,17 @@
                 return { ok: false, reason: 'invalid_prompt_text', segments: [] };
             }
         }
-        return { ok: true, segments: rawSegments };
+        const rules = runtime?.documents.get(promptEl.ownerDocument);
+        if (!rules) return { ok: true, segments: rawSegments };
+        const segments = [];
+        for (const raw of rawSegments) {
+            if (rules.blocked(raw, true)) return { ok: false, reason: 'parse_pii_stem' };
+            const text = clean(rules.clean(raw));
+            if (!text) continue;
+            if (!isValidText(text) || rules.blocked(text, true)) return { ok: false, reason: 'invalid_prompt_text' };
+            segments.push(text);
+        }
+        return { ok: !!segments.length, segments };
     }
 
     const EXCLUDED_CONTROL_LABEL_SELECTOR =
@@ -816,6 +828,7 @@
         if (!node) return '';
         if (node.nodeType === 3) return node.data || '';
         if (node.nodeType !== 1) return '';
+        if (runtime?.documents.get(node.ownerDocument)?.strip(node)) return '';
         if (node.matches?.(EXCLUDED_CONTROL_LABEL_SELECTOR)) {
             if (node.tagName?.toLowerCase() === 'script' && /math\/tex/i.test(node.getAttribute('type') || '')) {
                 return ' ' + clean(node.textContent || '') + ' ';
@@ -894,7 +907,8 @@
             const domLabels = [];
             for (const input of inputs) {
                 const label = input.closest('label');
-                const optEl = label?.querySelector('.choice-quiz-show__option');
+                const extra = runtime?.documents.get(input.ownerDocument)?.extra('OptionLabel');
+                const optEl = label?.querySelector('.choice-quiz-show__option') || (extra && label?.querySelector(extra));
                 const text = readElementText(optEl || label);
                 if (!isValidText(text)) return { ok: false, reason: 'choice_label_invalid' };
                 domLabels.push(text);
@@ -1730,7 +1744,7 @@
             }
         }
 
-        async function processSubmissions({ method, submissions, activeRun, deferSettle = false }) {
+        async function processSubmissions({ method, submissions, activeRun, deferSettle = false, diagnostics = false }) {
             pruneExpired();
             const emitted = [];
             if (!activeRun || !activeRun.built?.ok || !activeRun.scope || !activeRun.attemptId) {
@@ -1810,6 +1824,14 @@
             const decoded = decodeReply(bound.built, effectiveReply);
             if (!decoded.ok) {
                 settledIds.add(subId);
+                // A verified literal fraction is complete but outside the decimal-only Number codec.
+                // Never serialize the submission object, source code, free prose or an invalid permutation.
+                const value = effectiveReply.number;
+                if (diagnostics && deferSettle && decoded.reason === 'unsupported_number_format' &&
+                    typeof value === 'string' && /^[-+]?\d{1,8} *\/ *[1-9]\d{0,7}$/.test(value)) {
+                    const item = await attemptItem(bound.built, bound.scope, bound.attemptId, value, revisionMs);
+                    emitted.push({ submissionId: subId, questionKey: qKey, revisionMs, item, diagnosticReason: decoded.reason });
+                }
                 return emitted;
             }
 

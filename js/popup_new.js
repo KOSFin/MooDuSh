@@ -967,7 +967,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         try {
             const response = await fetch(validated.normalized + '/v2/users/me/stats', {
                 method: 'GET',
-                headers: { Authorization: 'Bearer ' + cleanToken },
+                headers: globalThis.MoodushSettingsFacade?.installHeaders
+                    ? await globalThis.MoodushSettingsFacade.installHeaders(validated.normalized, { Authorization: 'Bearer ' + cleanToken }) : { Authorization: 'Bearer ' + cleanToken },
                 cache: 'no-store',
                 redirect: 'error',
                 signal
@@ -1100,7 +1101,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         try {
             const response = await fetch(conn.apiBaseUrl + '/v2/users/me/stats', {
-                headers: { Authorization: 'Bearer ' + token },
+                headers: globalThis.MoodushSettingsFacade?.installHeaders
+                    ? await globalThis.MoodushSettingsFacade.installHeaders(conn.apiBaseUrl, { Authorization: 'Bearer ' + token }) : { Authorization: 'Bearer ' + token },
+                redirect: 'error',
                 cache: 'no-store'
             });
             const data = await response.json();
