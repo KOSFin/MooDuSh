@@ -2433,6 +2433,7 @@ a:focus-visible {
             alreadyMatchesVerified,
             canApplyEmpty,
             canReplaceFilled,
+            manualOnly: Boolean(q.manualOnly),
             stateSignature: String(q.stateSignature || ''),
             verifiedTargetsFingerprint: String(q.verifiedTargetsFingerprint || ''),
             isStale: Boolean(q.isStale),
@@ -5260,6 +5261,16 @@ a:focus-visible {
                 const q = rowRec.boundQuestion;
                 const a = rowRec.boundAnswer;
                 if (!q || !a || a.source === ANSWER_SOURCES.INCORRECT || rowRec.isIncorrectRow || typeof opts.onApplyAnswer !== 'function') return;
+                if (q.manualOnly) {
+                    const manualMsg = { status: 'idle', text: 'Введите ответ вручную', canUndo: false, undoToken: '' };
+                    applyFeedbackByKey.set(compositeKey, manualMsg);
+                    questionApplyFeedbackById.set(q.id, manualMsg);
+                    applyAllFeedback = manualMsg;
+                    syncQuestionViews(q);
+                    renderHeaderAndFooter();
+                    announce(manualMsg.text);
+                    return;
+                }
                 const payload = {
                     questionId: a.slotQuestionId || q.id,
                     groupQuestionId: q.isGroupedBlanks ? q.id : '',

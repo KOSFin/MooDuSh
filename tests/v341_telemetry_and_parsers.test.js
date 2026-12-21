@@ -915,7 +915,7 @@ test('Moodle V2 emits specific non-PII parse_* reason codes instead of generic p
         ],
         [
             'parse_pii_stem',
-            '<div id="question-1-2" class="que shortanswer"><div class="formulation"><div class="qtext">Contact student@example.edu</div><input type="text" name="q1:2_a"></div></div>',
+            '<div id="question-1-2" class="que shortanswer"><div class="formulation"><div class="qtext">Leak sesskey=SECRET123</div><input type="text" name="q1:2_a"></div></div>',
         ],
         [
             'parse_no_controls',

@@ -1037,7 +1037,7 @@
                     let domOpts = [];
                     if (nativeSelect) {
                         domOpts = Array.from(nativeSelect.options)
-                            .filter((o) => !o.disabled && !o.hidden)
+                            .filter((o) => !o.hidden && !(o.disabled && !String(o.value || '').trim()))
                             .map((o) => clean(o.textContent || ''));
                     } else {
                         domOpts = Array.from(selectBox.querySelectorAll('li.select-box__option button'))
@@ -1046,7 +1046,7 @@
                                 if (li && (li.hidden || li.getAttribute('aria-hidden') === 'true' || li.classList.contains('is-disabled'))) {
                                     return false;
                                 }
-                                return !btn.disabled;
+                                return true;
                             })
                             .map((btn) => readElementText(btn));
                     }
@@ -1536,8 +1536,11 @@
     }
 
     function parseFullCreditScore(rawScore) {
-        // Strictly require numeric score === 1 (fail-closed on string/partial/missing scores)
-        return typeof rawScore === 'number' && Number.isFinite(rawScore) && rawScore === 1;
+        // Accept strict full-credit score: numeric 1 or exact Stepik decimal string "1" / "1.0" / "1.00".
+        // Fail closed on partial credit, non-exact strings, booleans, whitespace, or missing scores.
+        if (typeof rawScore === 'number') return Number.isFinite(rawScore) && rawScore === 1;
+        if (typeof rawScore === 'string') return /^1(?:\.0{1,6})?$/.test(rawScore);
+        return false;
     }
 
     function parseSubmissionRevisionMs(rawTime) {

@@ -117,11 +117,6 @@ for (const version of versions)
                 for (const e of ['input', 'change', 'click'])
                     q.node.addEventListener(e, () => events.push(e));
                 const result = await content.applyMoodleAnswer(q, graded.selected);
-                if (['ordering', 'ddwtos'].includes(q.question.qtype)) {
-                    assert.equal(result.reason, 'manual_only');
-                    assert.deepEqual((await parser.parseQuestion(q.node)).selected, q.selected);
-                    continue;
-                }
                 assert.equal(result.status, 'full', q.question.qtype);
                 assert.ok(events.includes('input') && events.includes('change'));
                 if (q.fields[0].kind === 'radio') assert.ok(events.includes('click'));

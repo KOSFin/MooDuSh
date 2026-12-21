@@ -213,8 +213,11 @@
         if (!queues.get(endpoint).length) scheduleFlush(endpoint, config, 1000, epoch);
         if (queues.get(endpoint).length < 20) queues.get(endpoint).push(entry);
     }
+    const KNOWN_MANUAL_XBLOCKS = new Set(['openassessment', 'peerinstruction']);
     function capture(el, reason, config) {
         if (!el || !config?.apiBaseUrl || root.ParamExtOpeneduRules?.get().flags.unknownCaptureEnabled === false) return;
+        const blockTypeAttr = String(el.getAttribute?.('data-block-type') || '').trim().toLowerCase();
+        if (reason === 'unsupported_xblock' && KNOWN_MANUAL_XBLOCKS.has(blockTypeAttr)) return;
         if ((reason === 'low_confidence' || reason === 'parse_failed') && hasUnmountedKnownAdvAppSpinner(el)) return;
         let context = {};
         try { context = root.ParamExtOpeneduTelemetryContext?.() || {}; } catch (_) {}

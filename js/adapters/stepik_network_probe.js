@@ -567,8 +567,12 @@
                 : '';
 
             // Drop wrong/error/partial/non-eligible statuses directly in MAIN before postMessage!
+            // Live Stepik API serializes Submission.score as either numeric 1 / 1.0 or decimal string "1" / "1.0" / "1.00".
+            const parsedFullScore =
+                (typeof item.score === 'number' && Number.isFinite(item.score) && item.score === 1) ||
+                (typeof item.score === 'string' && /^1(?:\.0{1,6})?$/.test(item.score));
             const isPendingStatus = status === 'evaluation' || status === 'pending' || status === '';
-            const isFullCorrectStatus = status === 'correct' && typeof item.score === 'number' && Number.isFinite(item.score) && item.score === 1;
+            const isFullCorrectStatus = status === 'correct' && parsedFullScore;
             if (!isPendingStatus && !isFullCorrectStatus) {
                 context.boundSubmissions.delete(id);
                 return null;
@@ -593,7 +597,9 @@
                 return null;
             }
 
-            const score = typeof item.score === 'number' && Number.isFinite(item.score) ? item.score : null;
+            const score = parsedFullScore
+                ? 1
+                : (typeof item.score === 'number' && Number.isFinite(item.score) ? item.score : null);
             const time = typeof item.time === 'string' && item.time.length <= 64
                 ? item.time.trim()
                 : '';

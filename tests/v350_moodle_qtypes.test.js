@@ -21,7 +21,7 @@ const expected = ['Blue', 'true', 'sky', '42', { p1: 'Blue' }, { p1: 'Blue' }, {
     { p1: 'Blue' }, ['Blue', 'Red'], '42', '42', 'Blue', { s1: 'Red', s2: 'Blue' },
     ['1: the', '3: the'], { p1: 'Blue', p2: '[img:/pluginfile.php/33/question/dragimage/56/red.svg]' },
     'x^2', { ans1: 'x^2', ans2: 'Blue', ans3: 'x+1' }];
-const manual = new Set(['ordering', 'ddwtos', 'ddimageortext', 'ddmatch']);
+const manual = new Set(['ddimageortext', 'ddmatch']);
 function markup(i, filled = false, graded = filled) {
     const type = types[i];
     const value = (s) => filled ? s : '';

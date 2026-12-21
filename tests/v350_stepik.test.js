@@ -286,7 +286,7 @@ test('v3.5.0 Stepik #4: Submission joiner enforces numeric score===1, single-ite
         activeRun,
     })).length, 0);
 
-    // 2. Partial credit and string score ('1.0') rejected (P1-2 strict numeric score === 1)
+    // 2. Partial credit and malformed/non-exact scores rejected; strict decimal string "1.0" accepted (v3.5.1 live Stepik API parity)
     assert.equal((await joiner.processSubmissions({
         method: 'POST',
         submissions: [{ id: 101, attempt: 5001, status: 'correct', score: 0.5, time: '2026-12-19T10:01:00Z', reply: c.reply }],
@@ -294,9 +294,19 @@ test('v3.5.0 Stepik #4: Submission joiner enforces numeric score===1, single-ite
     })).length, 0);
     assert.equal((await joiner.processSubmissions({
         method: 'POST',
-        submissions: [{ id: 102, attempt: 5001, status: 'correct', score: '1.0', time: '2026-12-19T10:02:00Z', reply: c.reply }],
+        submissions: [{ id: 102, attempt: 5001, status: 'correct', score: '0.5', time: '2026-12-19T10:01:30Z', reply: c.reply }],
         activeRun,
     })).length, 0);
+    assert.equal((await joiner.processSubmissions({
+        method: 'POST',
+        submissions: [{ id: 1021, attempt: 5001, status: 'correct', score: ' 1.0 ', time: '2026-12-19T10:01:45Z', reply: c.reply }],
+        activeRun,
+    })).length, 0);
+    assert.equal((await joiner.processSubmissions({
+        method: 'POST',
+        submissions: [{ id: 1022, attempt: 5001, status: 'correct', score: '1.00', time: '2026-12-19T10:02:00Z', reply: c.reply }],
+        activeRun,
+    })).length, 1);
 
     // 3. Mixed multi-item GET containing a bound submission MUST be rejected (P1-2)
     await joiner.processSubmissions({

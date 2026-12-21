@@ -102,7 +102,7 @@
         'ordering',
         'multianswer',
     ];
-    const manualOnly = ['ordering', 'ddwtos', 'ddmatch', 'ddimageortext'];
+    const manualOnly = ['ddmatch', 'ddimageortext'];
     const own = '[data-moodush-host],[data-moodush-inline-host]';
     const nodes = (doc) =>
         all(doc, '.que').filter(
@@ -141,13 +141,58 @@
             return null;
         return { origin: u.origin, prefix: m[1], stage: m[2], id: ids[0] };
     }
+    function extractOwnUserId(doc) {
+        const ids = new Set();
+        const add = (val) => {
+            const s = String(val || '').trim();
+            if (/^\d{1,20}$/.test(s)) ids.add(s);
+        };
+        add(doc.body?.dataset?.userid);
+        for (const el of all(doc, '.usermenu [data-userid], #page-header [data-userid], nav [data-userid]')) {
+            if (!el.closest('.quizreviewsummary,.quizattemptsummary,.que')) add(el.dataset.userid);
+        }
+        for (const a of all(doc, '.usermenu a[href*="/user/profile.php"], .usermenu a[href*="/user/view.php"], #user-menu-toggle[data-userid]')) {
+            if (a.dataset?.userid) add(a.dataset.userid);
+            try {
+                const link = new URL(a.getAttribute('href'), doc.URL);
+                for (const id of link.searchParams.getAll('id')) add(id);
+            } catch {}
+        }
+        return ids.size === 1 ? [...ids][0] : null;
+    }
+    function isForeignReviewSummary(doc) {
+        const summaries = all(doc, '.quizreviewsummary, .quizattemptsummary');
+        if (!summaries.length) return false;
+        const ownUid = extractOwnUserId(doc);
+        for (const summary of summaries) {
+            if (summary.querySelector('.otherattempts, a[href*="report.php"]')) return true;
+            const userLinks = all(summary, 'a[href*="/user/"]');
+            const userPics = all(summary, '.userpicture');
+            if (!userLinks.length && !userPics.length) continue;
+            if (!ownUid || !userLinks.length) return true;
+            const linkIds = new Set();
+            for (const a of userLinks) {
+                try {
+                    const link = new URL(a.getAttribute('href'), doc.URL);
+                    const ids = link.searchParams.getAll('id').filter((v) => /^\d{1,20}$/.test(v));
+                    if (ids.length !== 1) return true;
+                    linkIds.add(ids[0]);
+                } catch {
+                    return true;
+                }
+            }
+            if (linkIds.size !== 1 || !linkIds.has(ownUid)) return true;
+        }
+        return false;
+    }
     function matchPage(url, doc) {
         const ctx = context(url);
         if (
             !ctx ||
             doc.querySelector(
-                'body.preview,body.quizpreview,body.quiz-preview,.quiz-preview,.quizattemptsummary .userpicture,.quizreviewsummary .otherattempts,.quizreviewsummary a[href*="report.php"],.mod_quiz-preview,body.path-mod-quiz-report,.quizpreview,.quizattemptpreview,.mod-quiz-preview,.quizreviewsummary .userpicture,.quizreviewsummary a[href*="/user/"],[data-preview="1"],[data-own-attempt="false"],.otherattempt,.otheruser,form[action*="startattempt.php"] [name="forcenew"]',
+                'body.preview,body.quizpreview,body.quiz-preview,.quiz-preview,.quizreviewsummary .otherattempts,.quizreviewsummary a[href*="report.php"],.mod_quiz-preview,body.path-mod-quiz-report,.quizpreview,.quizattemptpreview,.mod-quiz-preview,[data-preview="1"],[data-own-attempt="false"],.otherattempt,.otheruser,form[action*="startattempt.php"] [name="forcenew"]',
             ) ||
+            isForeignReviewSummary(doc) ||
             !nodes(doc).length
         )
             return null;
@@ -199,6 +244,35 @@
                 if (link.pathname === ctx.prefix + '/mod/quiz/view.php') tests.add(id);
             }
         }
+        // Fallback for custom Moodle 4.x themes that place data-courseid on #page/drawers
+        // or omit breadcrumbs on review.php (leaving only Finish Review -> /mod/quiz/view.php?id=...).
+        if (!courses.size) {
+            const extraCourses = new Set();
+            for (const el of all(doc, '#page[data-courseid],[data-region][data-courseid],nav[data-courseid]')) {
+                const cid = String(el.dataset.courseid || '').trim();
+                if (/^\d+$/.test(cid)) extraCourses.add(cid);
+            }
+            if (extraCourses.size === 1) courses.add([...extraCourses][0]);
+        }
+        if (!tests.size) {
+            const extraTests = new Set();
+            for (const a of all(
+                doc,
+                '.submitbtns a[href*="/mod/quiz/view.php"],a.mod_quiz-next-nav[href*="/mod/quiz/view.php"],a.mod_quiz-prev-nav[href*="/mod/quiz/view.php"]',
+            )) {
+                let link;
+                try {
+                    link = new URL(a.getAttribute('href'), u);
+                } catch {
+                    continue;
+                }
+                if (link.origin !== ctx.origin || link.pathname !== ctx.prefix + '/mod/quiz/view.php') continue;
+                for (const id of link.searchParams.getAll('id')) {
+                    if (/^\d+$/.test(id)) extraTests.add(id);
+                }
+            }
+            if (extraTests.size === 1) tests.add([...extraTests][0]);
+        }
         if ([...courses, ...tests].some((s) => !/^\d+$/.test(s))) return null;
         const courseKeys = new Set([...courses].map((id) => ctx.prefix + '|course:' + id));
         const testKeys = new Set([...tests].map((id) => 'cm:' + id));
@@ -229,16 +303,56 @@
             return null;
         return { platform: 'moodle', siteHost, courseKey, testKey };
     }
+    const MAX_SEGMENT_LEN = 4096;
+    const MAX_STEM_TOTAL_LEN = 24576;
+    const EMAIL_RE = /[\w.+-]+@[\w.-]+\.[a-z]{2,}/giu;
+    const HARD_SECRET_RE =
+        /[\0]|(?:sesskey|moodlesession|csrftoken|user_?id|auth_?token|access_?token|api_?key|bearer)\s*[:=]|(?:password|cookie|token|signature)\s*=\s*\S+|\b\d{3}-\d{3}-\d{3}\s?\d{2}\b/iu;
     const PII_SECRET_RE =
-        /[\0]|(?:sesskey|user_?id|password|cookie|token|signature)\s*[:=]|[\w.+-]+@[\w.-]+\.[a-z]+/iu;
-    const valid = (s) =>
+        /[\0]|(?:sesskey|user_?id|password|cookie|token|signature)\s*[:=]|[\w.+-]+@[\w.-]+\.[a-z]{2,}|\b\d{3}-\d{3}-\d{3}\s?\d{2}\b/iu;
+    const valid = (s, maxLen = MAX_SEGMENT_LEN) =>
         typeof s === 'string' &&
         !!s.trim() &&
-        s.length <= 4096 &&
+        s.length <= maxLen &&
+        !HARD_SECRET_RE.test(s);
+    // Keep strict PII/secret/email/token/password filtering for student-typed inputs
+    // without rejecting legitimate 3-word academic answers ("Лев Николаевич Толстой").
+    const validInput = (s) =>
+        typeof s === 'string' &&
+        !!s.trim() &&
+        s.length <= MAX_SEGMENT_LEN &&
         !PII_SECRET_RE.test(s);
-    // Keep PII/secret/email/token/password filtering via valid(s) without rejecting legitimate
-    // 3-word capitalized academic answers ("Лев Николаевич Толстой", "Central Processing Unit").
-    const validInput = (s) => valid(s);
+    function extractOwnEmails(doc) {
+        const emails = new Set();
+        if (!doc) return emails;
+        for (const el of all(doc, '.usermenu,.usertext,.logininfo,#page-header [data-userid],nav [data-userid]')) {
+            if (el === doc.body || el === doc.documentElement || el.closest('.que') || el.querySelector('.que'))
+                continue;
+            const matches = String(el.textContent || '').match(EMAIL_RE);
+            if (matches) for (const m of matches) emails.add(m.toLowerCase());
+        }
+        return emails;
+    }
+    function sanitizeStemEmails(text, doc) {
+        const ownEmails = extractOwnEmails(doc);
+        return text.replace(EMAIL_RE, (match) => {
+            if (ownEmails.has(match.toLowerCase())) failParse('parse_pii_stem');
+            return '[email]';
+        });
+    }
+    function splitStemSegments(stem, maxLen = MAX_SEGMENT_LEN) {
+        if (stem.length <= maxLen) return [stem];
+        const parts = [];
+        let rest = stem;
+        while (rest.length > maxLen) {
+            let cut = rest.lastIndexOf(' ', maxLen);
+            if (cut < Math.floor(maxLen * 0.5)) cut = maxLen;
+            parts.push(rest.slice(0, cut).trim());
+            rest = rest.slice(cut).trim();
+        }
+        if (rest) parts.push(rest);
+        return parts;
+    }
     class ParseError extends Error {
         constructor(reason) {
             super(reason);
@@ -251,18 +365,111 @@
     function ensure(ok, reason = 'parse_failed') {
         if (!ok) failParse(reason);
     }
-    function textFailureReason(s, role = 'stem') {
+    function textFailureReason(s, role = 'stem', maxLen = role === 'stem' ? MAX_STEM_TOTAL_LEN : MAX_SEGMENT_LEN) {
         const text = typeof s === 'string' ? s : '';
         if (!text.trim()) return role === 'option' ? 'parse_no_options' : 'parse_no_stem';
-        if (text.length > 4096) return role === 'option' ? 'parse_option_too_long' : 'parse_stem_too_long';
-        if (PII_SECRET_RE.test(text)) return role === 'option' ? 'parse_pii_option' : 'parse_pii_stem';
+        if (text.length > maxLen) return role === 'option' ? 'parse_option_too_long' : 'parse_stem_too_long';
+        if (HARD_SECRET_RE.test(text) || (role === 'option' && PII_SECRET_RE.test(text)))
+            return role === 'option' ? 'parse_pii_option' : 'parse_pii_stem';
         return 'parse_failed';
     }
     const EXCLUDED_TEXT_ANCESTOR_SELECTOR =
         own +
-        ',.info,.profile,.answernumber,.accesshide,.sr-only,.visually-hidden,.feedback,.feedbackspan,.icon,.specificfeedback,.userpicture,.fullname,.usertext,.userinitials,.username,[data-userid],a[href*="/user/"],.qtype_multichoice_clearchoice,.MathJax_Preview,.MJX_Assistive_MathML,style,textarea,button,[hidden]';
+        ',.info,.grade,.outcome,.profile,.answernumber,.accesshide,.sr-only,.visually-hidden,.feedback,.feedbackspan,.feedbacktrigger,.icon,.smallicon,.questioncorrectnessicon,.specificfeedback,.generalfeedback,.numpartscorrect,.validationerror,.im-controls,.popover,.tooltip,.comment,.history,.userpicture,.fullname,.usertext,.userinitials,.username,[data-userid],a[href*="/user/"],.qtype_multichoice_clearchoice,.MathJax_Preview,.MJX_Assistive_MathML,.vjs-control-bar,.vjs-modal-dialog,.vjs-text-track-display,.vjs-loading-spinner,.vjs-error-display,.vjs-poster,.vjs-big-play-button,.vjs-control-text,.mejs-controls,.mejs__controls,.mejs-layers,.mejs__layers,style,noscript,textarea,button,[hidden]';
     const EXCLUDED_MATH_NODE_SELECTOR = EXCLUDED_TEXT_ANCESTOR_SELECTOR + ',[aria-hidden=true]';
     const EXCLUDED_DRAG_HOME_SELECTOR = EXCLUDED_TEXT_ANCESTOR_SELECTOR + ',.d-none';
+    const DRAG_ARIA_CONTAINER_SELECTOR = '.draghome,.draghomes,.dragitems,[class*="draggrouphomes"]';
+    const MEDIA_PLAYER_SELECTOR = '.mediaplugin,.video-js,.mejs-container,.mejs__container,.plyr,audio,video';
+    const AUDIO_EXT_RE = /\.(?:mp3|ogg|oga|wav|m4a|aac|flac|opus)(?:$|[?#])/i;
+    const VIDEO_EXT_RE = /\.(?:mp4|webm|ogv|mov|mkv|m4v)(?:$|[?#])/i;
+    const PLUGINFILE_URL_RE = /https?:\/\/[^\s<>"']+\/(?:token)?pluginfile\.php\/[^\s<>"']+/gi;
+    const CLOZE_INLINE_GRADE_RE =
+        /(□\s*)(?:(?:Баллов|Баллы|Оценка)\s*:\s*\d+(?:[.,]\d+)?\s+(?:из|з)\s+\d+(?:[.,]\d+)?|Mark\s+\d+(?:[.,]\d+)?\s+out\s+of\s+\d+(?:[.,]\d+)?)/giu;
+    function canonicalMoodleMediaPath(rawUrl, doc, { strictImage = false } = {}) {
+        let path;
+        try {
+            path = new URL(rawUrl, doc.URL);
+        } catch {
+            if (strictImage) failParse('parse_bad_image');
+            return null;
+        }
+        if (!/^https?:$/.test(path.protocol)) {
+            if (strictImage) failParse('parse_bad_image');
+            return null;
+        }
+        const sameHost = path.host === doc.location.host;
+        if (!sameHost) {
+            if (strictImage) failParse('parse_bad_image');
+            // For non-image external audio/video embeds, keep only host + clean pathname (no query/credentials).
+            if (path.username || path.password) return null;
+            return path.host + path.pathname;
+        }
+        // Strip per-user token from Moodle 4.x tokenpluginfile.php/<token>/<ctx>/(question|qtype_*|...)/...
+        let sanitizedPath = path.pathname.replace(
+            /^((?:.*)\/)tokenpluginfile\.php\/[^/]+\/(\d+\/(?:question|qtype_[a-zA-Z0-9_-]+)\/.+)$/,
+            '$1pluginfile.php/$2',
+        );
+        if (
+            /(?:^|\/)(?:tokenpluginfile\.php|sesskey|user)(?:\/|$)/i.test(sanitizedPath) ||
+            /\/draftfile\.php\//i.test(sanitizedPath)
+        ) {
+            if (strictImage) failParse('parse_bad_image');
+            return null;
+        }
+        // Strip attempt-specific <questionusageid>/<slot>/ from BOTH /question/<area>/ and /qtype_<name>/<area>/.
+        sanitizedPath = sanitizedPath.replace(
+            /(\/pluginfile\.php\/\d+\/(?:question|qtype_[a-zA-Z0-9_-]+)\/[a-zA-Z0-9_-]+\/)\d+\/\d+\/(?=\d+\/.+)/,
+            '$1',
+        );
+        return sanitizedPath;
+    }
+    function mediaKindFor(el, rawUrl) {
+        if (
+            el?.matches?.('audio,.vjs-audio,.mediaplugin_audio') ||
+            el?.querySelector?.('audio,.vjs-audio') ||
+            AUDIO_EXT_RE.test(rawUrl)
+        )
+            return 'audio';
+        if (
+            el?.matches?.('video,.vjs-video,.mediaplugin_video') ||
+            el?.querySelector?.('video') ||
+            VIDEO_EXT_RE.test(rawUrl)
+        )
+            return 'video';
+        return 'media';
+    }
+    function extractMediaTokens(el, doc) {
+        const rawUrls = [];
+        const addUrl = (u) => {
+            const s = String(u || '').trim();
+            if (s && !/^blob:|^data:/i.test(s)) rawUrls.push(s);
+        };
+        if (el.matches('audio,video')) addUrl(el.getAttribute('src'));
+        for (const node of all(el, 'audio[src],video[src],source[src],a.mediafallbacklink[href],a[href*="pluginfile.php"]')) {
+            addUrl(node.getAttribute('src') || node.getAttribute('href'));
+        }
+        const tokens = [];
+        const seen = new Set();
+        for (const rawUrl of rawUrls) {
+            const canon = canonicalMoodleMediaPath(rawUrl, doc, { strictImage: false });
+            if (!canon) continue;
+            const kind = mediaKindFor(el, rawUrl);
+            const token = '[' + kind + ':' + canon + ']';
+            if (!seen.has(token)) {
+                seen.add(token);
+                tokens.push(token);
+            }
+        }
+        return tokens;
+    }
+    function sanitizeRawPluginfileUrls(text, doc) {
+        return text.replace(PLUGINFILE_URL_RE, (match) => {
+            const canon = canonicalMoodleMediaPath(match, doc, { strictImage: false });
+            if (!canon) return match;
+            const kind = mediaKindFor(null, match);
+            return '[' + kind + ':' + canon + ']';
+        });
+    }
     function hasExcludedAncestorBetween(el, stopAt) {
         let cur = el;
         while (cur && cur.nodeType === 1) {
@@ -419,13 +626,14 @@
     }
     function isExcludedTextRoot(node, boundary) {
         if (!node || node.nodeType !== 1) return true;
-        const allowSelfAriaHidden = Boolean(node.matches?.('.draghome'));
+        const allowDragAria = Boolean(node.matches?.('.draghome'));
         if (node.matches?.(EXCLUDED_TEXT_ANCESTOR_SELECTOR)) return true;
-        if (!allowSelfAriaHidden && node.matches?.('[aria-hidden=true]')) return true;
+        if (!allowDragAria && node.matches?.('[aria-hidden=true]')) return true;
         if (!boundary || node === boundary) return false;
         let cur = node.parentElement;
         while (cur && cur !== boundary) {
-            if (cur.matches?.(EXCLUDED_TEXT_ANCESTOR_SELECTOR) || cur.matches?.('[aria-hidden=true]')) {
+            if (cur.matches?.(EXCLUDED_TEXT_ANCESTOR_SELECTOR)) return true;
+            if (cur.matches?.('[aria-hidden=true]') && !(allowDragAria && cur.matches?.(DRAG_ARIA_CONTAINER_SELECTOR))) {
                 return true;
             }
             cur = cur.parentElement;
@@ -436,7 +644,8 @@
         if (isExcludedTextRoot(node, boundary)) {
             failParse(role === 'option' ? 'parse_no_options' : 'parse_no_stem');
         }
-        const allowSelfAriaHidden = Boolean(node.matches?.('.draghome'));
+        const allowDragAria = Boolean(node.matches?.('.draghome'));
+        const doc = node.ownerDocument;
         // Inline Cloze can contain the entire choice group inside the stem.
         // Its labels already belong to the sorted option schema, not the prompt.
         const groupByNode = new Map(),
@@ -463,7 +672,8 @@
             if (
                 n.nodeType !== 1 ||
                 n.matches(EXCLUDED_TEXT_ANCESTOR_SELECTOR) ||
-                (n.matches('[aria-hidden=true]') && !(allowSelfAriaHidden && n === node)) ||
+                (n !== node && n.matches('.rightanswer')) ||
+                (n.matches('[aria-hidden=true]') && !allowDragAria) ||
                 (n !== node && n.matches('.sortablelist'))
             )
                 return '';
@@ -475,39 +685,49 @@
             }
             if (n !== node && n.matches('.draghome,.drag')) return '';
             if (n.matches('select,input:not([type=hidden]),.drop')) return ' □ ';
+            // Media players (Video.js, MediaElement, HTML5 audio/video, Moodle mediaplugin):
+            // strip all localized player chrome and emit stable canonical [audio:...]/[video:...] tokens.
+            if (
+                n.matches(MEDIA_PLAYER_SELECTOR) &&
+                (!n.matches('.mediaplugin') ||
+                    (!n.querySelector('select,input:not([type=hidden]),textarea') &&
+                        n.querySelector('audio,video,.video-js,.mejs-container,.mejs__container,a.mediafallbacklink,a[href*="pluginfile.php"]')))
+            ) {
+                const tokens = extractMediaTokens(n, doc);
+                return tokens.length ? ' ' + tokens.join(' ') + ' ' : '';
+            }
+            if (n.matches('a[href]')) {
+                const href = String(n.getAttribute('href') || '').trim();
+                const linkText = clean(n.textContent || '');
+                if (
+                    n.matches('.mediafallbacklink') ||
+                    (/\/(?:token)?pluginfile\.php\//i.test(href) &&
+                        (!linkText || /pluginfile\.php/i.test(linkText) || AUDIO_EXT_RE.test(href) || VIDEO_EXT_RE.test(href)))
+                ) {
+                    const canon = canonicalMoodleMediaPath(href, doc, { strictImage: false });
+                    if (canon) return ' [' + mediaKindFor(n, href) + ':' + canon + '] ';
+                }
+            }
             if (n.matches('img')) {
+                if (
+                    n.getAttribute('role') === 'presentation' &&
+                    !clean(n.getAttribute('alt') || '')
+                ) {
+                    return '';
+                }
                 const rawSrc = String(n.getAttribute('src') || '').trim();
                 if (!rawSrc) {
                     const alt = clean(n.getAttribute('alt') || '');
                     return alt ? ' ' + alt + ' ' : '';
                 }
+                if (/\/theme\/image\.php\/.*\/grade_(?:correct|incorrect|partiallycorrect)/i.test(rawSrc)) {
+                    return '';
+                }
                 if (/^data:image\//i.test(rawSrc)) {
                     const bytes = new TextEncoder().encode(rawSrc);
                     return ' [img:data-' + sha256(bytes).slice(0, 16) + '] ';
                 }
-                let path;
-                try {
-                    path = new URL(rawSrc, n.ownerDocument.URL);
-                } catch {
-                    failParse('parse_bad_image');
-                }
-                // Strip per-user token from Moodle 4.x tokenpluginfile.php/<token>/<ctx>/question/...
-                const sanitizedPath = path.pathname.replace(
-                    /^((?:.*)\/)tokenpluginfile\.php\/[^/]+\/(\d+\/question\/.+)$/,
-                    '$1pluginfile.php/$2',
-                );
-                ensure(
-                    path.host === n.ownerDocument.location.host &&
-                        /^https?:$/.test(path.protocol) &&
-                        !/token|signature|sesskey|\/user\//i.test(sanitizedPath),
-                    'parse_bad_image',
-                );
-                // Question usages and slot numbers vary per attempt. Keep the installation,
-                // context, file area, stable item id and full relative path.
-                const resource = sanitizedPath.replace(
-                    /(\/pluginfile\.php\/\d+\/question\/[a-zA-Z0-9_-]+\/)\d+\/\d+\/(?=\d+\/.+)/,
-                    '$1',
-                );
+                const resource = canonicalMoodleMediaPath(rawSrc, doc, { strictImage: true });
                 return ' [img:' + resource + '] ';
             }
             if (n.matches('.katex,.MathJax,.MathJax_Display,.MathJax_SVG,mjx-container,math,script[type^="math/tex"]')) {
@@ -573,8 +793,16 @@
             if (n.matches('sup,sub')) return (n.matches('sup') ? '^' : '_') + '{' + text + '}';
             return n.matches('p,br,div,li,tr') ? ' ' + text + ' ' : text;
         }
-        const result = clean(walk(node)).replace(/\u0001(\d+)\u0002/g, (_, i) => '\\(' + atoms[i] + '\\)');
-        if (!valid(result)) failParse(textFailureReason(result, role));
+        let result = clean(walk(node)).replace(/\u0001(\d+)\u0002/g, (_, i) => '\\(' + atoms[i] + '\\)');
+        result = sanitizeRawPluginfileUrls(result, doc);
+        if (role === 'stem') {
+            result = clean(result.replace(CLOZE_INLINE_GRADE_RE, '$1'));
+            result = sanitizeStemEmails(result, doc);
+            if (!valid(result, MAX_STEM_TOTAL_LEN)) failParse(textFailureReason(result, role, MAX_STEM_TOTAL_LEN));
+        } else {
+            if (!valid(result, MAX_SEGMENT_LEN) || PII_SECRET_RE.test(result))
+                failParse(textFailureReason(result, role, MAX_SEGMENT_LEN));
+        }
         return result;
     }
     function isHardMediaOrPiiError(err) {
@@ -595,12 +823,18 @@
             return '';
         }
     }
+    function isOwnChoiceLabelNode(node, el) {
+        if (!node) return false;
+        if (node.matches?.('.qtext,.prompt') || node.querySelector?.('.qtext')) return false;
+        const controlsInNode = all(node, 'input[type=radio],input[type=checkbox]').filter((n) => n.value !== '-1');
+        return controlsInNode.length === 0 || (controlsInNode.length === 1 && controlsInNode[0] === el);
+    }
     function labelOf(el, box) {
         const ids = (el.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean);
         if (ids.length) {
             const ariaNodes = ids
                 .map((k) => el.ownerDocument.getElementById(k))
-                .filter((n) => n && box.contains(n) && !isExcludedTextRoot(n, box));
+                .filter((n) => n && box.contains(n) && !isExcludedTextRoot(n, box) && isOwnChoiceLabelNode(n, el));
             const parts = [];
             for (const node of ariaNodes) {
                 if (ariaNodes.some((other) => other !== node && other.contains(node))) continue;
@@ -612,7 +846,13 @@
 
         const candidates = [];
         const addCandidate = (n) => {
-            if (n && box.contains(n) && !isExcludedTextRoot(n, box) && !candidates.includes(n)) {
+            if (
+                n &&
+                box.contains(n) &&
+                !isExcludedTextRoot(n, box) &&
+                isOwnChoiceLabelNode(n, el) &&
+                !candidates.includes(n)
+            ) {
                 candidates.push(n);
             }
         };
@@ -622,7 +862,15 @@
                 if (lbl.getAttribute('for') === el.id) addCandidate(lbl);
             }
         }
-        addCandidate(el.parentElement?.querySelector('[data-region="answer-label"],.flex-fill'));
+        const parentControls = el.parentElement
+            ? all(el.parentElement, 'input[type=radio],input[type=checkbox]').filter((n) => n.value !== '-1')
+            : [];
+        if (parentControls.length <= 1) {
+            addCandidate(el.parentElement?.querySelector('[data-region="answer-label"],.flex-fill'));
+        } else {
+            const nextSib = el.nextElementSibling;
+            if (nextSib && !nextSib.matches?.('input,select,textarea')) addCandidate(nextSib);
+        }
         // Cloze vertical/horizontal radio tables put <input> in <td class="c0"> and label in sibling <td class="c1">
         const td = el.closest('td');
         if (
@@ -677,6 +925,14 @@
                             /^(?:choose|выбер|выбор|…+|\.{2,}|[-—–]{2,})/i.test(rawText)))
                 )
                     continue;
+                if (!rawText) {
+                    if (o.index === 0) continue;
+                    // Intentional empty / zero-article selectable option in Cloze (e.g., <option value="3">&nbsp;</option>)
+                    if (type === 'multianswer') {
+                        entries.push(['∅', o]);
+                    }
+                    continue;
+                }
                 entries.push([readText(o, null, 'option', box), o]);
             }
         } else if (['radio', 'checkbox'].includes(kind)) {
@@ -692,7 +948,7 @@
         ensure(entries.length || ['number', 'text', 'textarea'].includes(kind), 'parse_no_options');
         ensure(entries.length === options.size, 'parse_dup_options');
         for (const [s] of entries) {
-            if (!valid(s)) failParse(textFailureReason(s, 'option'));
+            if (!valid(s) || PII_SECRET_RE.test(s)) failParse(textFailureReason(s, 'option'));
         }
         return { el, elements, kind, options };
     }
@@ -802,13 +1058,23 @@
         ensure(new Set(fields.map((f) => f.context)).size === fields.length, 'parse_dup_rows');
         return fields;
     }
-    function imageFields(box, visible) {
-        const homes = visible('.draghomes .draghome:not(.dragplaceholder)', EXCLUDED_DRAG_HOME_SELECTOR);
+    function imageFields(box, visible, excludedDragInside) {
+        let homes = visible(
+            '.draghomes .draghome:not(.dragplaceholder), .dragitems .draghome:not(.dragplaceholder), [class*="draggrouphomes"] .draghome:not(.dragplaceholder)',
+            EXCLUDED_DRAG_HOME_SELECTOR,
+        );
+        if (!homes.length) {
+            homes = visible('.draghome:not(.dragplaceholder)', EXCLUDED_DRAG_HOME_SELECTOR);
+        }
+        // If Moodle cloned placed drags alongside original .draghomes, keep non-placed homes when available
+        // so identical clones don't falsely trigger parse_dup_options.
+        const unplaced = homes.filter((h) => !h.classList.contains('placed'));
+        if (unplaced.length) homes = unplaced;
         ensure(homes.length, 'parse_no_options');
         // Moodle restarts numeric choice IDs in each group.
         let pool;
         const fields = [];
-        for (const el of visible('input.placeinput,input[type=hidden][name*="_p"]')) {
+        for (const el of visible('input.placeinput,input[type=hidden][name*="_p"]', excludedDragInside)) {
             const place = el.className.match(/\bplace([1-9]\d*)\b/)?.[1];
             const name = el.name.match(/_p([1-9]\d*)$/)?.[1];
             if (!name && !el.matches('.placeinput')) continue;
@@ -822,6 +1088,16 @@
         }
         return fields.sort((a, b) => compare(a.slot, b.slot));
     }
+    function isInlineHiddenControl(el, box) {
+        if (el.matches?.('input[type=hidden]')) return false;
+        let cur = el;
+        while (cur && cur !== box && cur.nodeType === 1) {
+            const st = cur.style;
+            if (st && (st.display === 'none' || st.visibility === 'hidden')) return true;
+            cur = cur.parentElement;
+        }
+        return false;
+    }
     function controls(box, type) {
         const fields = [];
         const excludedInside =
@@ -833,6 +1109,7 @@
             all(box, selector).filter(
                 (el) =>
                     !hasExcludedAncestorInsideBox(el, box, excludeSel) &&
+                    !isInlineHiddenControl(el, box) &&
                     !/password|sesskey|user_?id|fullname|firstname|lastname|email|cookie|token/i.test(
                         el.name || '',
                     ),
@@ -841,7 +1118,7 @@
         if (type === 'ddmatch') {
             fields.push(...dragMatchFields(box, visible));
         } else if (type === 'ddimageortext') {
-            fields.push(...imageFields(box, visible));
+            fields.push(...imageFields(box, visible, excludedDragInside));
         } else if (type === 'wordselect') {
             fields.push(wordField(box, visible));
         } else if (type === 'stack') {
@@ -1031,7 +1308,7 @@
             ensure(box, 'parse_no_formulation');
             ensure(!isExcludedTextRoot(box, node) && !isExcludedTextRoot(node, node), 'parse_no_formulation');
             const fields = controls(box, qtype);
-            const segments = [readStemText(box, qtype, fields)];
+            const segments = splitStemSegments(readStemText(box, qtype, fields));
             const slots = [],
                 schema = [],
                 values = new Set();
@@ -1100,26 +1377,158 @@
         visit(text, []);
         return budget >= 0 && solutions.length === 1 ? solutions[0] : [];
     }
+    const RIGHT_ANSWER_PREFIX_RE =
+        /^(?:the\s+)?(?:correct\s+answers?(?:\s+(?:is|are))?|(?:правильны[ей]|верны[ей])\s+ответ[ы]?|правильна\s+відповідь|дұрыс\s+жауап)\s*[:—–-]?\s*/iu;
+    function matchArrowPairs(text, fields) {
+        // Deterministically decompose "context1 → opt1, context2 → opt2" (even if commas occur inside labels)
+        // using the exact known field contexts and allowed option sets.
+        const fieldPairs = fields.map((f) => ({
+            slot: f.slot,
+            context: f.context,
+            opts: [...(f.kind === 'drag' ? f.options.values() : f.options.keys())],
+        }));
+        let budget = 2048;
+        const solutions = [];
+        function visit(rest, usedSlots, map) {
+            if (--budget < 0 || solutions.length > 1) return;
+            const trimmed = rest.trim();
+            if (!trimmed) {
+                if (usedSlots.size === fieldPairs.length) solutions.push({ ...map });
+                return;
+            }
+            for (const fp of fieldPairs) {
+                if (usedSlots.has(fp.slot)) continue;
+                if (!trimmed.startsWith(fp.context)) continue;
+                const afterCtx = trimmed.slice(fp.context.length);
+                const arrow = afterCtx.match(/^\s*(?:→|->|—>)\s*/);
+                if (!arrow) continue;
+                const afterArrow = afterCtx.slice(arrow[0].length);
+                for (const opt of fp.opts) {
+                    if (!afterArrow.startsWith(opt)) continue;
+                    const tail = afterArrow.slice(opt.length);
+                    if (!tail || /^\.?$/.test(tail)) {
+                        usedSlots.add(fp.slot);
+                        map[fp.slot] = opt;
+                        if (usedSlots.size === fieldPairs.length) solutions.push({ ...map });
+                        delete map[fp.slot];
+                        usedSlots.delete(fp.slot);
+                    } else {
+                        const sep = tail.match(/^\s*[,;\n]\s*/);
+                        if (sep) {
+                            usedSlots.add(fp.slot);
+                            map[fp.slot] = opt;
+                            visit(tail.slice(sep[0].length), usedSlots, map);
+                            delete map[fp.slot];
+                            usedSlots.delete(fp.slot);
+                        }
+                    }
+                }
+            }
+        }
+        visit(text, new Set(), {});
+        return budget >= 0 && solutions.length === 1 ? solutions[0] : null;
+    }
+    function extractClozeSlotRightAnswer(field, doc) {
+        const sub =
+            field.el.closest('.subquestion,.subq,.answerfield') ||
+            field.el.closest('tr') ||
+            field.el.parentElement;
+        if (!sub) return null;
+        const rawSources = [];
+        for (const fb of all(sub, '.feedbackspan,.rightanswer')) {
+            const t = clean(fb.textContent || '');
+            if (t) rawSources.push(t);
+        }
+        for (const trig of all(sub, '[data-content],[data-bs-content]')) {
+            const html = trig.getAttribute('data-content') || trig.getAttribute('data-bs-content') || '';
+            if (!html) continue;
+            try {
+                const tpl = doc.createElement('template');
+                tpl.innerHTML = html;
+                const t = clean(tpl.content.textContent || '');
+                if (t) rawSources.push(t);
+            } catch {}
+        }
+        for (const src of rawSources) {
+            const m = src.match(
+                /(?:(?:the\s+)?correct\s+answer(?:\s+is)?|(?:правильный|верный)\s+ответ|правильна\s+відповідь|дұрыс\s+жауап)\s*:\s*([^\n]+)/iu,
+            );
+            if (!m) continue;
+            let ans = clean(m[1])
+                .replace(/\s*(?:Баллов|Баллы|Оценка)\s*:\s*\d+(?:[.,]\d+)?\s+(?:из|з)\s+\d+(?:[.,]\d+)?.*$/iu, '')
+                .replace(/\s*Mark\s+\d+(?:[.,]\d+)?\s+out\s+of\s+\d+(?:[.,]\d+)?.*$/iu, '')
+                .trim();
+            if (!ans) continue;
+            if (field.kind === 'checkbox') return null;
+            if (field.options.size) {
+                if (field.options.has(ans)) return ans;
+                const noDot = ans.replace(/\.$/, '').trim();
+                if (noDot && field.options.has(noDot)) return noDot;
+                return null;
+            }
+            if (validInput(ans) && !/[*\n]/.test(ans)) return ans;
+        }
+        return null;
+    }
+    function extractClozeCompleteReference(q) {
+        if (q.question.qtype !== 'multianswer' || !q.fields.length) return null;
+        const doc = q.node.ownerDocument;
+        const map = {};
+        let usedSubRightAnswer = false;
+        for (const f of q.fields) {
+            if (!f.slot) return null;
+            const row =
+                f.el.closest('tr') ||
+                f.el.closest('.control,.subquestion,.subq,.answerfield,.feedbackspan,.dropzone');
+            const isIncorrect =
+                f.el.matches('.incorrect') ||
+                Boolean(row?.matches('.incorrect')) ||
+                Boolean(row?.querySelector('.incorrect,.feedbackspan.incorrect,.icon.text-danger'));
+            const isCorrect =
+                !isIncorrect &&
+                (f.el.matches('.correct') ||
+                    Boolean(row?.matches('.correct')) ||
+                    Boolean(row?.querySelector('.feedbackspan.correct,.feedbackspan .correct,.icon.text-success')) ||
+                    Boolean(f.el.nextElementSibling?.matches('.feedbackspan.correct')));
+            const val = valueOf(f);
+            if (isCorrect && val != null) {
+                map[f.slot] = val;
+                continue;
+            }
+            const refVal = extractClozeSlotRightAnswer(f, doc);
+            if (refVal != null) {
+                map[f.slot] = refVal;
+                usedSubRightAnswer = true;
+                continue;
+            }
+            return null;
+        }
+        return usedSubRightAnswer && Object.keys(map).length === q.fields.length ? map : null;
+    }
     function reference(q, el) {
         const { qtype, multi, options, slots } = q.question;
         if (qtype === 'stack') return null; // CAS feedback is not necessarily a literal input.
         const entries = all(el, 'li');
-        if (qtype === 'ddmatch' && !entries.some((n) => n.hasAttribute('data-slot'))) {
+        if (['ddmatch', 'match', 'randomsamatch'].includes(qtype) && !entries.some((n) => n.hasAttribute('data-slot'))) {
             // Accept complete, explicit stem → option lists only. Never infer
-            // bindings from order or split a comma inside an answer label.
-            const rows = entries.length
-                ? entries.map((n) => readText(n, null, 'option', el))
-                : readText(el).replace(/^(?:the correct answer is|правильный ответ)\s*:\s*/iu, '').split(/[,;]\s*/);
-            if (rows.length !== slots.length) return null;
-            const map = {};
-            for (const row of rows) {
-                const parts = row.split(/\s*(?:→|->)\s*/);
-                const f = q.fields.find((field) => field.context === parts[0]);
-                if (parts.length !== 2 || !f || map[f.slot] || ![...f.options.values()].includes(parts[1]))
-                    return null;
-                map[f.slot] = parts[1];
+            // bindings from order or accept unbound prose feedback.
+            if (entries.length) {
+                const rows = entries.map((n) => readText(n, null, 'option', el));
+                if (rows.length !== slots.length) return null;
+                const map = {};
+                for (const row of rows) {
+                    const parts = row.split(/\s*(?:→|->|—>)\s*/);
+                    const f = q.fields.find((field) => field.context === parts[0]);
+                    const opts = f ? [...(f.kind === 'drag' ? f.options.values() : f.options.keys())] : [];
+                    if (parts.length !== 2 || !f || map[f.slot] || !opts.includes(parts[1])) return null;
+                    map[f.slot] = parts[1];
+                }
+                return map;
             }
-            return map;
+            const rawProse = readText(el);
+            const stripped = rawProse.replace(RIGHT_ANSWER_PREFIX_RE, '');
+            if (!/(?:→|->|—>)/.test(stripped)) return null;
+            return matchArrowPairs(stripped, q.fields);
         }
         if (slots.length) {
             // Only explicit, complete slot bindings are safe. Prose feedback is not a map.
@@ -1141,7 +1550,7 @@
         const prose = readText(el);
         if (qtype === 'truefalse') {
             const label = prose
-                .replace(/^(?:(?:the )?correct answer(?: is)?|правильный ответ)(?=\s|:)\s*:?\s*/iu, '')
+                .replace(RIGHT_ANSWER_PREFIX_RE, '')
                 .replace(/\.$/, '')
                 .trim()
                 .replace(/^(?:'([^']+)'|"([^"]+)"|«([^»]+)»|“([^”]+)”)$/u, '$1$2$3$4')
@@ -1149,7 +1558,7 @@
             return boolean(label);
         }
         const text = prose.replace(
-            /^(?:the )?(?:correct answers?(?: (?:is|are))?|правильны[ей] ответ[ы]?)\s*:\s*/iu,
+            /^(?:the\s+)?(?:correct\s+answers?(?:\s+(?:is|are))?|(?:правильны[ей]|верны[ей])\s+ответ[ы]?|правильна\s+відповідь|дұрыс\s+жауап)\s*:\s*/iu,
             '',
         );
         if (!valid(text)) return null;
@@ -1158,16 +1567,24 @@
             // Moodle collapses whitespace in prose. Preserve the exact graded input.
             if (typeof q.selected === 'string' && clean(q.selected) === text && q.selected !== text)
                 return null;
+            if (!validInput(text)) return null;
         }
         if (qtype === 'ordering' || multi) {
-            const answers = entries.length ? entries.map(readText) : listedAnswers(text, options);
+            let answers = entries.length ? entries.map(readText) : listedAnswers(text, options);
+            if (!answers.length && !entries.length && text.endsWith('.')) {
+                answers = listedAnswers(text.replace(/\.$/, '').trim(), options);
+            }
             if (!answers.length) return null;
             if (new Set(answers).size !== answers.length || !answers.every((v) => options.includes(v)))
                 return null;
             if (qtype === 'ordering') return answers.length === options.length ? answers : null;
             return answers.sort(compare);
         }
-        if (choices.includes(qtype)) return options.includes(text) ? text : null;
+        if (choices.includes(qtype)) {
+            if (options.includes(text)) return text;
+            const trimmedDot = text.replace(/\.$/, '').trim();
+            return trimmedDot && options.includes(trimmedDot) ? trimmedDot : null;
+        }
         if (numericTypes.includes(qtype)) {
             if (q.fields.length > 1) {
                 const unit = options.filter((u) => text.endsWith(' ' + u));
@@ -1180,9 +1597,23 @@
         }
         return /[*\n]/.test(text) ? null : text;
     }
+    const GRADE_RATIO_SEP_RE = /(?:из|out of|\/|of|\bз\b|ішінен|ден|дан|von|sur|\bde\b)/iu;
+    const STATE_NEGATIVE_RE = /(?:неверно|неправильно|incorrect|wrong|частично|partially|не заверш|not yet|not answered|ответ сохранен|answer saved|требует оценки|requires grading)/iu;
     function extractReviewEvidence(q) {
         const { node, question, selected } = q;
+        const refs = all(node, '.outcome .rightanswer,.content > .rightanswer,:scope > .rightanswer').filter(
+            (el) =>
+                !hasExcludedAncestorInsideBox(
+                    el,
+                    node,
+                    own + ',[hidden],.d-none,[aria-hidden=true],.profile,[data-userid],.fullname,.username,.usertext,a[href*="/user/"]',
+                ),
+        );
+        if (refs.length > 1) return [];
+        const isNotAnsweredWithRef =
+            node.matches('.notanswered') && !node.matches('.notyetanswered,.answersaved') && refs.length === 1;
         if (
+            !isNotAnsweredWithRef &&
             node.matches(
                 '.notyetanswered,.notanswered,.incomplete,.invalid,.todo,.ungraded,.needsgrading,.answersaved',
             )
@@ -1194,7 +1625,7 @@
         const nums = gradeEl?.textContent
             .match(/[-+−]?\d+(?:[.,]\d+)?/g)
             ?.map((s) => Number(s.replace(',', '.').replace('−', '-')));
-        if (nums?.length === 2 && !/(?:из|out of|\/|of)/iu.test(gradeEl.textContent)) return [];
+        if (nums?.length === 2 && !GRADE_RATIO_SEP_RE.test(gradeEl.textContent)) return [];
         if (nums?.length > 2 || (nums?.length === 2 && (nums[1] <= 0 || nums[0] < 0 || nums[0] > nums[1])))
             return [];
         const grade = nums?.length === 2 ? nums[0] / nums[1] : null;
@@ -1206,18 +1637,21 @@
             node.querySelector('.formulation :is(input,select,.control,.feedbackspan,.subquestion).incorrect')
         )
             return [];
-        if (state === 'correct' && grade !== 1 && !node.querySelector('.rightanswer')) return [];
+        const stateText = clean(node.querySelector('.info .state')?.textContent || '');
+        const hasAuthoritativeCorrectState =
+            state === 'correct' && grade === null && (!stateText || !STATE_NEGATIVE_RE.test(stateText));
+        if (state === 'correct' && grade !== 1 && !hasAuthoritativeCorrectState && !refs.length) return [];
         const scope =
             question.multi || question.slots.length || question.qtype === 'ordering' ? 'group' : 'question';
-        const refs = all(node, '.outcome .rightanswer,.content > .rightanswer,:scope > .rightanswer').filter(
-            (el) => !hasExcludedAncestorInsideBox(el, node,
-                own + ',[hidden],.d-none,[aria-hidden=true],.profile,[data-userid],.fullname,.username,.usertext,a[href*="/user/"]'),
-        );
-        if (refs.length > 1) return [];
         const evidence = [];
-        // Moodle commonly describes a whole match/Cloze in prose. Such text has
-        // no slot binding and cannot override an independently graded response.
-        if (refs.length && (question.qtype === 'ddmatch' || !question.slots.length || refs[0].querySelector('li[data-slot]'))) {
+        // Moodle commonly describes a whole match/Cloze in prose. Only structured arrow pairs
+        // or explicit slot lists are accepted; unbound prose never overrides graded responses.
+        if (
+            refs.length &&
+            (['ddmatch', 'match', 'randomsamatch'].includes(question.qtype) ||
+                !question.slots.length ||
+                refs[0].querySelector('li[data-slot]'))
+        ) {
             let response;
             try {
                 response = reference(q, refs[0]);
@@ -1236,8 +1670,25 @@
                 evidence.push({ scope, kind: 'rightanswer', verdict: 'correct', response });
             }
         }
+        // For partiallycorrect / incorrect Cloze (multianswer), assemble a complete N/N verified map
+        // when EVERY slot is either locally .correct or explicitly given by its subquestion feedback.
+        if (
+            question.qtype === 'multianswer' &&
+            !evidence.some((e) => e.kind === 'rightanswer') &&
+            (state === 'partiallycorrect' || state === 'incorrect' || isNotAnsweredWithRef)
+        ) {
+            const clozeRef = extractClozeCompleteReference(q);
+            if (clozeRef != null) {
+                const same = selected !== null && canonical(clozeRef) === canonical(selected);
+                if (!(selected !== null && state && same !== (state === 'correct'))) {
+                    evidence.push({ scope: 'group', kind: 'rightanswer', verdict: 'correct', response: clozeRef });
+                }
+            }
+        }
         if (selected !== null && state === 'correct' && grade === 1)
             evidence.push({ scope, kind: 'grade', verdict: 'correct', grade });
+        else if (selected !== null && hasAuthoritativeCorrectState)
+            evidence.push({ scope, kind: 'state', verdict: 'correct' });
         if (selected !== null && state === 'incorrect')
             evidence.push({ scope, kind: 'state', verdict: 'incorrect' });
         if (state === 'partiallycorrect') {
@@ -1331,6 +1782,32 @@
         };
     }
     const same = (a, b) => canonical(a) === canonical(b);
+    function findOrderingHiddenInput(q) {
+        const box = q.node.querySelector('.formulation');
+        if (!box) return null;
+        return (
+            box.querySelector('input[type=hidden][name*="_response_"]') ||
+            box.querySelector('input[type=hidden][id*="_response_"]') ||
+            null
+        );
+    }
+    function syncDdwtosDropVisual(q, field, choiceId) {
+        const box = q.node.querySelector('.formulation');
+        if (!box) return;
+        const placeClass = [...field.el.classList].find((c) => /^place\d+$/.test(c));
+        const drop = placeClass ? box.querySelector('.drop.' + placeClass) : null;
+        if (!drop) return;
+        const prev = drop.querySelector('[data-moodush-ddwtos-placed]');
+        if (prev) prev.remove();
+        const label = choiceId ? field.options.get(String(choiceId)) : null;
+        if (label && !drop.querySelector('.placed:not([data-moodush-ddwtos-placed])')) {
+            const chip = q.node.ownerDocument.createElement('span');
+            chip.setAttribute('data-moodush-ddwtos-placed', '1');
+            chip.className = 'placed moodush-ddwtos-placed';
+            chip.textContent = label;
+            drop.appendChild(chip);
+        }
+    }
     function plan(q, response) {
         let parts = [response];
         if (q.question.slots.length) {
@@ -1343,7 +1820,20 @@
         const target = [];
         for (const [i, f] of q.fields.entries()) {
             const v = parts[i];
-            if (f.kind === 'checkbox') {
+            if (f.kind === 'drag') {
+                ensure(q.question.qtype === 'ddwtos' && typeof v === 'string');
+                const found = [...f.options.entries()].find(([, label]) => label === v);
+                ensure(found && /^[1-9]\d*$/.test(found[0]));
+                target.push(found[0]);
+            } else if (f.kind === 'order') {
+                ensure(
+                    Array.isArray(v) &&
+                        v.length === f.options.size &&
+                        new Set(v).size === v.length &&
+                        v.every((label) => f.options.has(label)),
+                );
+                target.push(v);
+            } else if (f.kind === 'checkbox') {
                 ensure(
                     Array.isArray(v) &&
                         v.length &&
@@ -1385,22 +1875,107 @@
         Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), prop).set.call(el, v);
         for (const name of ['input', 'change']) el.dispatchEvent(new win.Event(name, { bubbles: true }));
     }
+    async function applyOrderingAnswer(q, response, live, fail) {
+        const total = q.fields.length;
+        const f = q.fields[0];
+        const listEl = f.el;
+        const win = listEl.ownerDocument.defaultView;
+        const beforeItems = all(listEl, ':scope > li');
+        const beforeLabels = beforeItems.map(readText);
+        const byLabel = new Map(beforeItems.map((li, i) => [beforeLabels[i], li]));
+        if (
+            !Array.isArray(response) ||
+            response.length !== beforeItems.length ||
+            new Set(response).size !== response.length ||
+            !response.every((label) => byLabel.has(label))
+        ) {
+            return fail('incompatible');
+        }
+        const hiddenInput = findOrderingHiddenInput(q);
+        const beforeHiddenVal = hiddenInput ? hiddenInput.value : null;
+        let idMode = null;
+        if (hiddenInput) {
+            const tokens = beforeHiddenVal ? beforeHiddenVal.split(',').map((s) => s.trim()).filter(Boolean) : [];
+            const domIds = beforeItems.map((li) => String(li.id || '').trim());
+            const domDataIds = beforeItems.map((li) => String(li.dataset?.id || '').trim());
+            if (tokens.length === beforeItems.length) {
+                if (domIds.every(Boolean) && same(tokens, domIds)) idMode = 'id';
+                else if (domDataIds.every(Boolean) && same(tokens, domDataIds)) idMode = 'data-id';
+                else return fail('incompatible');
+            } else if (!tokens.length) {
+                if (domIds.every(Boolean)) idMode = 'id';
+                else if (domDataIds.every(Boolean)) idMode = 'data-id';
+                else return fail('incompatible');
+            } else {
+                return fail('incompatible');
+            }
+        }
+        const targetItems = response.map((label) => byLabel.get(label));
+        const targetHiddenVal =
+            hiddenInput && idMode
+                ? targetItems.map((li) => (idMode === 'id' ? li.id : li.dataset.id)).join(',')
+                : null;
+        const applyOrder = (items, hiddenVal) => {
+            for (const li of items) listEl.appendChild(li);
+            if (hiddenInput && hiddenVal !== null) {
+                Object.getOwnPropertyDescriptor(Object.getPrototypeOf(hiddenInput), 'value').set.call(
+                    hiddenInput,
+                    hiddenVal,
+                );
+                for (const name of ['input', 'change'])
+                    hiddenInput.dispatchEvent(new win.Event(name, { bubbles: true }));
+            } else {
+                for (const name of ['input', 'change'])
+                    listEl.dispatchEvent(new win.Event(name, { bubbles: true }));
+            }
+        };
+        applyOrder(targetItems, targetHiddenVal);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (
+            !live() ||
+            !same(valueOf(f), response) ||
+            (hiddenInput && targetHiddenVal !== null && hiddenInput.value !== targetHiddenVal)
+        ) {
+            if (live()) applyOrder(beforeItems, beforeHiddenVal);
+            return fail('verification');
+        }
+        return {
+            status: 'full',
+            reason: '',
+            applied: total,
+            total,
+            undo: () => {
+                if (!live() || !same(valueOf(f), response)) return false;
+                if (hiddenInput && targetHiddenVal !== null && hiddenInput.value !== targetHiddenVal) return false;
+                applyOrder(beforeItems, beforeHiddenVal);
+                return (
+                    same(valueOf(f), beforeLabels) &&
+                    (!hiddenInput || hiddenInput.value === beforeHiddenVal)
+                );
+            },
+        };
+    }
     async function applyMoodleAnswer(q, response, { signal } = {}) {
         const total = q.fields.length;
         const fail = (reason) => ({ status: 'failed', reason, applied: 0, total });
+        const elements = q.fields.flatMap((f) => f.elements);
         const live = () =>
             !signal?.aborted &&
             q.node.isConnected &&
             context(q.node.ownerDocument.URL)?.stage === 'attempt' &&
             elements.every((el) => q.node.contains(el) && !el.matches(':disabled,[readonly],[aria-disabled=true]'));
-        const elements = q.fields.flatMap((f) => f.elements);
         if (!live() || matchPage(q.node.ownerDocument.URL, q.node.ownerDocument) !== 'attempt')
             return fail('unavailable');
         if (manualOnly.includes(q.question.qtype)) return fail('manual_only');
-        const isFieldPopulated = (f) =>
-            !f.options.size ? String(f.el.value || '').trim() !== '' : valueOf(f) !== null;
+        const isFieldPopulated = (f) => {
+            if (f.kind === 'order') return false;
+            return !f.options.size ? String(f.el.value || '').trim() !== '' : valueOf(f) !== null;
+        };
         if (!same(q.initial, snapshot(q)) || q.fields.some(isFieldPopulated))
             return fail('manual_input');
+        if (q.question.qtype === 'ordering') {
+            return applyOrderingAnswer(q, response, live, fail);
+        }
         let target;
         try {
             target = plan(q, response);
@@ -1408,18 +1983,25 @@
             return fail('incompatible');
         }
         const before = snapshot(q);
+        const isDdwtos = q.question.qtype === 'ddwtos';
         // Only revert controls still carrying the values written by this operation.
         // Reactive handlers may replace controls or write independent values.
         function rollback() {
             if (!live()) return;
             const actual = snapshot(q);
             for (const [i, el] of elements.entries()) {
-                if (actual[i] === target[i] && actual[i] !== before[i]) write(el, before[i]);
+                if (actual[i] === target[i] && actual[i] !== before[i]) {
+                    write(el, before[i]);
+                    if (isDdwtos) syncDdwtosDropVisual(q, q.fields[i], before[i]);
+                }
             }
         }
         function restore() {
             if (!live()) return false;
-            elements.forEach((el, i) => write(el, before[i]));
+            elements.forEach((el, i) => {
+                write(el, before[i]);
+                if (isDdwtos) syncDdwtosDropVisual(q, q.fields[i], before[i]);
+            });
             return same(snapshot(q), before);
         }
         for (const [i, el] of elements.entries()) {
@@ -1428,10 +2010,16 @@
                 return fail('changed');
             }
             write(el, target[i]);
+            if (isDdwtos) syncDdwtosDropVisual(q, q.fields[i], target[i]);
             if (!live() || snapshot(q)[i] !== target[i]) {
                 rollback();
                 return fail('rejected');
             }
+        }
+        if (isDdwtos) {
+            try {
+                q.node.ownerDocument.defaultView?.dispatchEvent(new q.node.ownerDocument.defaultView.Event('resize'));
+            } catch {}
         }
         await new Promise((resolve) => setTimeout(resolve, 0));
         if (!live() || !same(snapshot(q), target) || !same(selectedOf(q), response)) {
