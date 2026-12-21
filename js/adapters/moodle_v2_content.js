@@ -77,6 +77,7 @@
             chrome.runtime?.onMessage?.removeListener(onMessage);
             win.removeEventListener('pagehide', dispose);
             session?.abort();
+            runtime?.documents.delete(doc);
         }
         function changed(changes, area) {
             if (area === 'local' && changes[key])
@@ -86,6 +87,7 @@
         }
         async function restart(raw) {
             session?.abort();
+            runtime?.documents.delete(doc);
             if (disposed) return;
             const controller = (session = new AbortController()),
                 signal = controller.signal;
@@ -104,7 +106,7 @@
             const collect = sync ? opts.collectEnabled === true : opts.collectEnabled !== false;
             const shouldParse =
                 opts.connected && (collect || (!sync && gate.owner(stage, doc, opts) === 'moodush'));
-            if (shouldParse && collect && !sync) await runtime?.configure(doc, 'moodle', signal);
+            if (shouldParse && !sync) await runtime?.configure(doc, 'moodle', signal);
             if (signal.aborted || doc.URL !== url) return;
             const initial = shouldParse ? await parser.parseQuestions(doc) : [];
             if (signal.aborted || doc.URL !== url) return;

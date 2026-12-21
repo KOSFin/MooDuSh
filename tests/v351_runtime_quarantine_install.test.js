@@ -322,10 +322,121 @@ test('quarantine keeps complete review schemas, never guesses secret or partial 
     const long = await get(choice('word '.repeat(5100)));
     assert.ok(long.rawStem.length > 6 && long.rawStem.every(s => s.length <= 4096));
     assert.equal((await get(choice().replace('multichoice', 'plugin'))).rightAnswerRaw, 'A');
-    assert.equal((await get(choice().replace('>B</label>', '>A</label>'))).reason, 'parse_dup_options');
+    assert.equal(await get(choice().replace('>B</label>', '>A</label>')), null);
     const noLabel = choice().replace(/<label>/g, '').replace(/>([AB])<\/label>/g, ' aria-label="$1">');
     assert.equal((await get(noLabel)).rightAnswerRaw, 'A');
     assert.equal(await get(choice().replace('checked>', 'checked value="token=abcdef">'), cfg), null);
     assert.equal(await get(choice().replace('1 / 1', '0 / 1'), cfg), null);
     assert.equal((await get(choice().replace('1 / 1', ''), cfg)).rightAnswerRaw, 'A');
+});
+
+test('P1-1 Moodle quarantine rejects duplicate labels and hybrid plugins, skips hidden choices', async () => {
+    const duplicate = choice().replace('>B</label>', '>A</label>');
+    for (const body of [duplicate, duplicate.replaceAll('radio', 'checkbox').replace('type="checkbox">A', 'type="checkbox" checked>A')]) {
+        const [q] = await moodle.parseQuestions(review(body));
+        assert.equal(q.unknown.reason, 'parse_dup_options');
+        assert.equal(moodle.quarantineItem(q.unknown, 'opaque'), null);
+    }
+    const plugin = choice().replace('multichoice', 'plugin');
+    async function fallback(extra) {
+        const doc = review(plugin.replace('<div class="answer">', '<div class="answer">' + extra));
+        const [q] = await moodle.parseQuestions(doc);
+        assert.equal(q.unknown.reason, 'unsupported');
+        return moodle.quarantineItem(q.unknown, 'opaque');
+    }
+    const entry = await fallback('<label><input style="display:none" type="radio" name="r">Hidden</label>' +
+        '<label style="visibility:hidden"><input type="radio" name="r">HiddenAncestor</label>');
+    assert.deepEqual(entry.rawOptions, ['A', 'B']);
+    assert.deepEqual(entry.fieldSchema, [['radio', ['A', 'B']]]);
+    for (const type of ['number', 'email', 'url', 'search', 'text', 'date'])
+        assert.equal(await fallback(`<input type="${type}" value="42">`), null, type);
+    assert.equal(await fallback('<select></select>'), null);
+    assert.equal(await fallback('<textarea></textarea>'), null);
+});
+
+test('P1-2 Moodle query-only attempts normalize keys and unbind live rules on SyncShare or disable', async t => {
+    const previous = global.MoodushSettingsFacade;
+    t.after(() => { global.MoodushSettingsFacade = previous; });
+    let calls = 0;
+    global.MoodushSettingsFacade = { getLmsRuntimeRules: async platform => {
+        assert.equal(platform, 'moodle');
+        calls++;
+        return config({ stripTextPatterns: ['Noise'] });
+    } };
+    for (const next of [{ providerMode: 'syncshare' }, { enabled: false }]) {
+        const doc = new JSDOM(choice('Noise x + 2', 'notyetanswered'), {
+            url: url.replace('review.php', 'attempt.php'),
+        }).window.document;
+        const raw = { ...settings, moodle: { ...settings.moodle, collectEnabled: false } };
+        const key = 'paramExtPlatformSettingsV2';
+        let changed;
+        const ops = [];
+        const session = await require('../js/adapters/moodle_v2_content').start({
+            document: doc,
+            chrome: { storage: { local: { get: async () => ({ [key]: raw }) },
+                onChanged: { addListener(fn) { changed = fn; }, removeListener() {} } } },
+            createUI: () => ({ setQuestions() {}, setState() {}, mountInlineTrigger() {}, destroy() {} }),
+            createClient: () => ({ send: async (op, payload) => { ops.push({ op, payload }); return []; }, dispose() {} }),
+            loadLegacy: async () => {},
+        });
+        try {
+            assert.ok(runtime.documents.has(doc));
+            assert.deepEqual(ops.map(x => x.op), ['query']);
+            assert.deepEqual(ops[0].payload.items[0].segments, ['x + 2']);
+            await changed({ [key]: { newValue: { ...raw, moodle: { ...raw.moodle, ...next } } } }, 'local');
+            assert.equal(runtime.documents.has(doc), false);
+            assert.equal(ops.length, 1);
+        } finally {
+            session.dispose();
+            doc.defaultView.close();
+        }
+    }
+    assert.equal(calls, 2);
+});
+
+test('P1-3 whole-stem rules precede length validation and segmentation, including quarantine', async () => {
+    const base = 'x'.repeat(22500);
+    const noisy = base + 'Noise'.repeat(660);
+    assert.equal(noisy.length, 25800);
+    const [q] = await moodle.parseQuestions(review(choice(noisy), config({ stripTextPatterns: ['Noise'] })));
+    assert.equal(q.question.segments.join(''), base);
+    assert.ok(q.question.segments.every(s => s.length <= 4096));
+
+    const phrase = 'FOOBAR MARKER';
+    const raw = ('x'.repeat(4089) + ' ' + phrase + ' ').padEnd(25104, 'y');
+    assert.equal(raw.slice(4090, 4096), 'FOOBAR');
+    const [bad] = await moodle.parseQuestions(review(choice(raw), config({ piiRules: { extraBlockPatterns: [phrase] } })));
+    assert.equal(bad.unknown.reason, 'parse_pii_stem');
+    assert.equal(moodle.quarantineItem(bad.unknown, 'opaque'), null);
+    const [normalized] = await moodle.parseQuestions(review(choice(raw), config({
+        urlNormalizers: [{ pattern: 'FOOBAR', replace: 'token=' }],
+    })));
+    assert.equal(normalized.unknown.reason, 'parse_pii_stem');
+    const [long] = await moodle.parseQuestions(review(choice(raw), config({
+        urlNormalizers: [{ pattern: 'FOOBAR', replace: 'PUBLIC' }],
+    })));
+    assert.equal(long.unknown.reason, 'parse_stem_too_long');
+    assert.ok(moodle.quarantineItem(long.unknown, 'opaque').rawStem[0].endsWith('PUBLIC'));
+});
+
+test('P2-1 NBSP cannot prefix a repeated whitespace class', () => {
+    assert.equal(runtime.compile('\u00a0\\s+a'), null);
+    assert.ok(runtime.compile('x\\s+a'));
+    if (python) assert.equal(py(`
+from app.lms_runtime import safe_pattern
+try:
+    safe_pattern(chr(160) + r'\\s+a')
+except ValueError:
+    print('false')
+else:
+    print('true')
+`), false);
+});
+
+test('P2-2 anchored Stepik privacy rules match raw values at any depth, never property names', () => {
+    const rules = runtime.resolve(config({ piiRules: { extraBlockPatterns: ['^foo$'] } }), 'stepik', 'stepik.org');
+    const blocked = value => runtime.someString(value, s => rules.blocked(s, false));
+    assert.equal(blocked('foo'), true);
+    assert.equal(blocked({ b1: ['ok', 'foo'] }), true);
+    assert.equal(blocked({ foo: ['foobar', 'ok'] }), false);
 });

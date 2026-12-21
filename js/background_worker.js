@@ -657,10 +657,12 @@ async function handleWorkerSettingsMutate(message) {
             const key = facade.STORAGE_KEY;
             const settings = (await chrome.storage.local.get(key))[key];
             if (!settings || settings.platforms?.[platform]?.enabled === false ||
-                settings[platform]?.enabled === false || settings[platform]?.collectEnabled === false)
+                settings[platform]?.enabled === false ||
+                (platform === 'moodle' && settings.moodle?.providerMode === 'syncshare') ||
+                (platform === 'stepik' && settings.stepik?.collectEnabled === false))
                 return { ok: false };
             const origin = new URL(ParamExtBuildConfig.openeduApiBaseUrl).origin;
-            return { ok: true, rules: await MoodushLmsRuntime.load(chrome.storage.local, fetch, origin) };
+            return { ok: true, rules: await MoodushLmsRuntime.load(chrome.storage.local, fetch.bind(self), origin) };
         }
         if (op === 'patch') {
             const saved = await facade.patchSettingsObject(payload.patch || {});

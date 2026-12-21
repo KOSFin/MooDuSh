@@ -623,7 +623,8 @@
             }
             for (const entry of emitted) {
                 const { item } = entry;
-                if (runtime?.documents.get(doc)?.blocked(JSON.stringify(item.selected), false)) continue;
+                const rules = runtime?.documents.get(doc);
+                if (rules && runtime.someString(item.selected, text => rules.blocked(text, false))) continue;
                 const reason = entry.diagnosticReason || run.diagnosticReason;
                 if (reason) {
                     const key = item.attemptFingerprint;

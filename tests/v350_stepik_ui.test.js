@@ -850,3 +850,48 @@ test('v3.5.0 Stepik UI #5: background_worker.js capture policy verifies post-cap
     assert.equal(rRevoke.croppedDataUrl, undefined);
     assert.ok(received.some((m) => m.type === 'CAPTURE_RESTORE_UI'));
 });
+
+test('P2-2 Stepik suppresses an anchored blocked answer before sending normal attempts', async t => {
+    const runtime = require('../js/core/lms_runtime');
+    const c = Fixtures.cases.string_18256;
+    const { window } = buildStepikDom('string', c.segments[0], c.dataset);
+    const doc = window.document;
+    const raw = {
+        onboarding: { privacyAccepted: true, allowTechnicalDataCollection: true },
+        backend: { openedu: { apiToken: 'fixture' } },
+    };
+    const sent = [];
+    const ctrl = await Content.start({
+        document: doc, window, chrome: { storage: { local: { get: async k => ({ [k]: raw }) } } },
+        createClient: () => ({ send: async (op, payload) => {
+            sent.push([op, payload.items[0].selected]);
+            return [{ status: 'accepted' }];
+        }, dispose() {} }),
+    });
+    t.after(() => { ctrl.dispose(); window.close(); });
+    const store = ctrl.getStore();
+    for (const name of ['unit', 'section', 'lesson']) store.ingest(name + 's', [Fixtures.metadata[name]]);
+    store.ingest('steps', [{ ...Fixtures.cases.choice_single_18269.step, blockName: 'string' }]);
+    store.ingest('attempts', [{ id: 501, step: 18269, status: 'active', dataset: c.dataset }]);
+    await ctrl.evaluateNow();
+    assert.deepEqual(sent, [['query', undefined]]);
+    const rules = runtime.resolve({ defaults: { piiRules: { extraBlockPatterns: ['^foo$'] } } }, 'stepik', doc.URL);
+    let checked = false;
+    runtime.documents.set(doc, { ...rules, blocked(text, stem) {
+        if (text === 'foo') checked = true;
+        return rules.blocked(text, stem);
+    } });
+    function submit(id, text) {
+        window.dispatchEvent(new window.MessageEvent('message', { source: window, origin: 'https://stepik.org',
+            data: { type: 'MOODUSH_STEPIK_API_EVENT', v: 1, generation: ctrl.getGeneration(),
+                resource: 'submissions', method: 'POST', items: [{ id, attempt: 501, status: 'correct',
+                    score: 1, time: '2026-12-19T12:00:0' + id + 'Z', reply: { text, files: [] } }] } }));
+    }
+    submit(1, 'foo');
+    for (let i = 0; i < 100 && !checked && sent.length === 1; i++) await new Promise(r => setTimeout(r, 10));
+    assert.ok(checked);
+    assert.equal(sent.length, 1);
+    submit(2, 'foobar');
+    for (let i = 0; i < 100 && sent.length === 1; i++) await new Promise(r => setTimeout(r, 10));
+    assert.deepEqual(sent.slice(1), [['attempts', 'foobar']]);
+});

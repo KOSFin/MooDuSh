@@ -14,11 +14,13 @@
             /[\p{C}\p{Zl}\p{Zp}]/u.test(pattern)) return null;
         const tokens = pattern.match(/\\.|\[[^\]]+\]|./g);
         if (!tokens || sets.has(tokens[0])) return null;
+        const first = tokens[0].at(-1);
         const pending = new Set();
         for (const [i, token] of tokens.entries()) {
             if (token === '+' || token === '*') {
                 const chars = sets.get(tokens[i - 1]);
-                if (!chars || chars.includes(tokens[0].at(-1)) || [...chars].some(c => pending.has(c))) return null;
+                if (!chars || chars.includes(first) || (/\s/.test(first) && chars.includes(' ')) ||
+                    [...chars].some(c => pending.has(c))) return null;
                 if (token === '+') pending.clear();
                 for (const c of chars) pending.add(c);
             } else if (!sets.has(token) && token !== '^' && token !== '$') {
@@ -72,10 +74,11 @@
             strip: el => !!stripSelector && el.matches(stripSelector) && !el.matches(media) && !el.querySelector(media),
             blocked: (s, stem) => enabled && matches(block, s) && !(stem && matches(allow, s)),
             clean(s) {
+                const maxLength = Math.max(caps.maxStemLength, s.length);
                 for (const re of patterns) s = s.replace(re, '');
                 for (const [re, replacement] of urls) {
                     s = s.replace(re, () => replacement);
-                    if (s.length > caps.maxStemLength) return '';
+                    if (s.length > maxLength) return '';
                 }
                 return s;
             },
@@ -162,12 +165,17 @@
         return visit(rootNode, 1);
     }
 
+    function someString(value, predicate) {
+        if (typeof value === 'string') return predicate(value);
+        return value != null && typeof value === 'object' &&
+            Object.values(value).some(child => someString(child, predicate));
+    }
+
     function quarantine(item, right, profile, reason, node, fieldSchema) {
         const { question: q, selected, ref, attemptRef, slot, revision } = item;
         const rules = documents.get(node?.ownerDocument);
-        const unsafe = value => typeof value === 'string' ? privateText.test(value) || rules?.blocked(value, false)
-            : value && typeof value === 'object' && Object.values(value).some(unsafe);
-        if (!right || unsafe([q.segments, q.options, selected, right, fieldSchema, q.qtype])) return null;
+        const unsafe = value => privateText.test(value) || rules?.blocked(value, false);
+        if (!right || someString([q.segments, q.options, selected, right, fieldSchema, q.qtype], unsafe)) return null;
         const dto = { ref, attemptRef, slot, revision, qtype: q.qtype, reason, profile, rawStem: q.segments,
             rawOptions: q.options, selectedRaw: selected, rightAnswerRaw: right, slots: q.slots, multi: q.multi,
             domSkeleton: buildDomSkeleton(node) };
@@ -177,7 +185,7 @@
         else return null;
         return new TextEncoder().encode(JSON.stringify(dto)).length < 49000 ? dto : null;
     }
-    const api = { load, configure, resolve, documents, compile, buildDomSkeleton, quarantine };
+    const api = { load, configure, resolve, documents, compile, buildDomSkeleton, someString, quarantine };
     if (typeof module !== 'undefined') module.exports = api;
     else root.MoodushLmsRuntime = api;
 })(globalThis);

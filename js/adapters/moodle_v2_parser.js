@@ -933,12 +933,6 @@
         if (role === 'stem') {
             result = clean(result.replace(CLOZE_INLINE_GRADE_RE, '$1'));
             result = sanitizeStemEmails(result, doc);
-            if (!valid(result, MAX_STEM_TOTAL_LEN)) {
-                const error = new ParseError(textFailureReason(result, role, MAX_STEM_TOTAL_LEN));
-                // Diagnostic intake can retain segmented text beyond the current recovery limit.
-                if (error.reason === 'parse_stem_too_long' && result.length <= 48000) error.stem = result;
-                throw error;
-            }
         } else {
             if (!valid(result, MAX_SEGMENT_LEN) || EMAIL_TEST_RE.test(result))
                 failParse(textFailureReason(result, role, MAX_SEGMENT_LEN));
@@ -952,6 +946,13 @@
             if (rules.blocked(result, stem) || hasSecret(result) || EMAIL_TEST_RE.test(result)) failParse(reason);
             if (!result) failParse(stem ? 'parse_no_stem' : 'parse_no_options');
             if (!stem && result.length > MAX_SEGMENT_LEN) failParse('parse_option_too_long');
+        }
+        // Check the whole normalized stem before exposing any segments to diagnostics.
+        if (role === 'stem' && !valid(result, MAX_STEM_TOTAL_LEN)) {
+            const error = new ParseError(textFailureReason(result, role, MAX_STEM_TOTAL_LEN));
+            // Diagnostic intake can retain segmented text beyond the current recovery limit.
+            if (error.reason === 'parse_stem_too_long' && result.length <= 48000) error.stem = result;
+            throw error;
         }
         return result;
     }
@@ -1296,22 +1297,19 @@
         }
         return false;
     }
+    const excludedControls = own +
+        ',.info,.profile,[data-userid],.qtype_multichoice_clearchoice,.feedbackspan,[hidden],.d-none,[aria-hidden=true]';
+    function visibleControl(el, box, excludeSel = excludedControls) {
+        return !hasExcludedAncestorInsideBox(el, box, excludeSel) &&
+            !isInlineHiddenControl(el, box) &&
+            !/password|sesskey|user_?id|fullname|firstname|lastname|email|cookie|token/i.test(el.name || '');
+    }
     function controls(box, type) {
         const fields = [];
-        const excludedInside =
-            own +
-            ',.info,.profile,[data-userid],.qtype_multichoice_clearchoice,.feedbackspan,[hidden],.d-none,[aria-hidden=true]';
         const excludedDragInside =
             own + ',.info,.profile,[data-userid],.qtype_multichoice_clearchoice,.feedbackspan,[hidden],.d-none';
-        const visible = (selector, excludeSel = excludedInside) =>
-            all(box, selector).filter(
-                (el) =>
-                    !hasExcludedAncestorInsideBox(el, box, excludeSel) &&
-                    !isInlineHiddenControl(el, box) &&
-                    !/password|sesskey|user_?id|fullname|firstname|lastname|email|cookie|token/i.test(
-                        el.name || '',
-                    ),
-            );
+        const visible = (selector, excludeSel) =>
+            all(box, selector).filter(el => visibleControl(el, box, excludeSel));
         const checks = ':is(input[type=radio],input[type=checkbox])';
         if (type === 'ddmatch') {
             fields.push(...dragMatchFields(box, visible));
@@ -1634,16 +1632,18 @@
         const box = node.querySelector('.formulation');
         if (!box || isExcludedTextRoot(box, node) || isExcludedTextRoot(node, node) ||
             box.querySelector('input[type=password],pre code,.editor_atto_content,[contenteditable=true]') ||
-            (!candidate && box.querySelector('textarea')) ||
             all(box, 'input:not([type=hidden]),textarea').some(el => el.value &&
                 (!validInput(el.value) || rulesFor(node)?.blocked(el.value, false)))) return null;
         let q = candidate;
         if (!q) {
             // Unknown plugins can only reuse the simple choice layout. Never infer answers from IDs.
-            const inputs = all(box, 'input[type=radio],input[type=checkbox]').filter(el => el.value !== '-1');
+            if (box.querySelector('select,textarea,input:not([type=radio]):not([type=checkbox])' +
+                ':not([type=hidden]):not([type=submit]):not([type=button]):not([type=reset])')) return null;
+            const inputs = all(box, 'input[type=radio],input[type=checkbox]')
+                .filter(el => el.value !== '-1' && visibleControl(el, box));
             const kind = inputs[0]?.type;
             if (!kind || inputs.length > 128 || inputs.some(el => el.type !== kind || el.name !== inputs[0].name ||
-                isExcludedTextRoot(el.parentElement, box)) || box.querySelector('select,input[type=text]')) return null;
+                isExcludedTextRoot(el.parentElement, box))) return null;
             const options = new Map(), selected = [];
             for (const el of inputs) {
                 let label;
@@ -1654,9 +1654,11 @@
                     label = clean(el.getAttribute('aria-label') || '');
                     if (!validInput(label)) return null;
                 }
+                if (options.has(label)) return null;
                 if (checked(el)) selected.push(label);
                 options.set(label, el);
             }
+            if (options.size !== inputs.length) return null;
             const multi = kind === 'checkbox';
             if (!multi && selected.length > 1) return null;
             const fields = [{ kind, options, elements: inputs, el: inputs[0] }];

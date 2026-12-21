@@ -260,6 +260,33 @@ test('v3.4.0 integration #2: background_worker.js co-hosts moodush.settings.v3, 
     assert.equal(fetchCalls.length, 1);
     assert.match(fetchCalls[0].url, /\/v3\/lms\/query$/);
     assert.equal(fetchCalls[0].init.headers.Authorization, 'Bearer INTEGRATION-TOKEN-340');
+
+    // Item 199 P1-2 / P2-3: public read-only Moodle rules must use the worker fetch receiver.
+    const raw = storageData.paramExtPlatformSettingsV2;
+    raw.moodle.collectEnabled = false;
+    raw.stepik = { enabled: true, collectEnabled: false };
+    const getRules = platform => ctx.handleWorkerSettingsMutate({ op: 'getLmsRuntimeRules', payload: { platform } });
+    let requests = 0;
+    ctx.AbortSignal = AbortSignal;
+    ctx.TextEncoder = TextEncoder;
+    ctx.fetch = async function (url, init) {
+        assert.equal(this.chrome, sandbox.chrome);
+        assert.equal(url, 'https://paramext.ruka.me/api/v3/lms/rules');
+        assert.equal(Object.keys(init.headers).length, 0);
+        requests++;
+        return Response.json({ schemaVersion: 1, version: 1, defaults: { stripTextPatterns: ['Noise'] },
+            platforms: { moodle: {}, stepik: {} }, siteOverrides: {} });
+    };
+    const reply = await getRules('moodle');
+    assert.equal(reply.ok, true);
+    assert.deepEqual(reply.rules.defaults.stripTextPatterns, ['Noise']);
+    assert.equal((await getRules('stepik')).ok, false);
+    raw.moodle.providerMode = 'syncshare';
+    assert.equal((await getRules('moodle')).ok, false);
+    raw.moodle.providerMode = 'moodush';
+    raw.platforms.moodle.enabled = false;
+    assert.equal((await getRules('moodle')).ok, false);
+    assert.equal(requests, 1);
 });
 
 // =============================================================================
