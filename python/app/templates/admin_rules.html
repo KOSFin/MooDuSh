@@ -2,19 +2,24 @@
 {% block title %}Правила парсера{% endblock %}
 {% block page_title %}Правила парсера{% endblock %}
 {% block content %}
+{% set lms=lms|default(false) %}
+<div class="tabs">
+<a href="/admin/rules" {% if not lms %}aria-current="page"{% endif %}>OpenEdu</a>
+<a href="/admin/rules?tab=lms" {% if lms %}aria-current="page"{% endif %}>Moodle и Stepik</a>
+</div>
 <div class="section-head">
     <div>
-        <h2>OpenEdu</h2>
+        <h2>{{ 'Moodle и Stepik' if lms else 'OpenEdu' }}</h2>
         <p class="text-muted">Здесь можно изменить селекторы, фильтры и лимиты без переустановки расширения.</p>
     </div>
     <div class="header-actions">
-        <a class="btn btn-secondary" href="/v2/openedu/rules" target="_blank">Открыть публичный JSON</a>
+        <a class="btn btn-secondary" href="{{ '/api/v3/lms/rules' if lms else '/v2/openedu/rules' }}"  target="_blank">Открыть публичный JSON</a>
     </div>
 </div>
 
 <section class="cards">
     <article class="card"><p>Версия правил</p><h3>{{ rules_version }}</h3></article>
-    <article class="card"><p>Хеш правил</p><h3 style="font-size: 15px; font-family: monospace; margin-top: 10px;" data-etag="{{ etag }}">{{ etag.rsplit("-",1)[-1].strip('"') }}</h3></article>
+    <article class="card"><p>Хеш правил</p><h3 style="overflow-wrap:anywhere; font-size: 15px; font-family: monospace; margin-top: 10px;" data-etag="{{ etag }}">{{ etag.rsplit("-",1)[-1].strip('"') }}</h3></article>
     <article class="card"><p>Обновлено</p><h3 style="font-size: 15px; margin-top: 10px;">{{ updated_at }}</h3></article>
     <article class="card"><p>Автор</p><h3 style="font-size: 18px; margin-top: 10px;">{{ updated_by }}</h3></article>
 </section>
@@ -34,9 +39,9 @@
 <section class="panel">
     <div class="panel-head">
         <h2>Правила в формате JSON</h2>
-        <button type="button" class="btn btn-secondary btn-small" id="reset-default-rules-btn">Вставить шаблон</button>
+        <button type="button" class="btn btn-secondary btn-small" id="reset-default-rules-btn">{{ 'Сбросить к базовым' if lms else 'Вставить шаблон' }}</button>
     </div>
-    <form method="post" action="/admin/rules" style="padding: 15px; display: grid; gap: 12px;">
+    <form method="post" action="/admin/rules{% if lms %}?tab=lms{% endif %}" style="padding: 15px; display: grid; gap: 12px;">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <textarea
             aria-label="Правила парсера" id="rules-json-editor"
@@ -46,7 +51,7 @@
             style="width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; line-height: 1.45; border: 1px solid var(--control); border-radius: 8px; padding: 12px; color: var(--ink); background: var(--bg);"
         >{{ rules_json_text }}</textarea>
         <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;">
-            <span class="text-muted">При сохранении <code>rules_version</code> автоматически увеличится, а ETag обновится.</span>
+            <span class="text-muted">При сохранении версия правил автоматически увеличится, а ETag обновится.</span>
             <button type="submit" class="btn">Сохранить правила</button>
         </div>
     </form>

@@ -50,6 +50,10 @@
 <td>
 <button type="button" class="btn btn-small btn-secondary copy" aria-live="polite">Скопировать</button>
 <details><summary>Схема полей</summary><pre>{{ r.diagnostic }}</pre></details>
+{% if r.dom %}
+<button type="button" class="btn btn-small btn-secondary copy" aria-live="polite">Скопировать DOM</button>
+<details><summary>DOM-скелет</summary><pre>{{ r.dom }}</pre></details>
+{% endif %}
 </td>
 <td>{{ r.last_seen_at.strftime('%d.%m.%Y %H:%M') }}</td>
 {% else %}

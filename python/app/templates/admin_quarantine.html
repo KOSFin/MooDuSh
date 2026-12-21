@@ -1,0 +1,49 @@
+{% extends 'admin_base.html' %}
+{% from 'admin_macros.jinja' import task_tabs %}
+{% block title %}Карантин LMS{% endblock %}
+{% block page_title %}Карантин LMS{% endblock %}
+{% block content %}
+{{ task_tabs('quarantine') }}
+<form method="get" action="/admin/unknown-tasks" class="search-row">
+<input type="hidden" name="tab" value="lms_quarantine">
+{% for key,label in [('site_host','Портал'),('qtype','Тип задания'),('reason','Причина')] %}
+<input name="{{ key }}" value="{{ filters[key] }}" placeholder="{{ label }}" aria-label="{{ label }}">
+{% endfor %}
+<select name="status" aria-label="Статус">
+{% for key,label in [('', 'Все статусы'),('new','Новые'),('recovered','Восстановленные'),('discarded','Отклонённые')] %}
+<option value="{{ key }}" {% if filters.status==key %}selected{% endif %}>{{ label }}</option>
+{% endfor %}
+</select>
+<button class="btn">Применить</button>
+<a class="btn btn-secondary" href="/admin/unknown-tasks?tab=lms_quarantine">Сбросить</a>
+</form>
+{% if filters.status in ('','new') %}
+<section class="panel">
+<div class="panel-head"><h2>Восстановление новых записей</h2><small>За 45 дней по выбранным фильтрам со всех страниц</small></div>
+<form method="post" class="search-row" action="/admin/lms/quarantine/recover">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+{% for key,value in filters.items() %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}
+<label>До <input type="number" name="limit" value="50" min="1" max="200" required> записей</label>
+<button class="btn btn-secondary" name="dry_run" value="true">Проверить без записи</button>
+<button class="btn" name="dry_run" value="false">Восстановить в базу</button>
+</form>
+{% if report %}
+<details open><summary>{{ 'Проверка без записи' if report.dry_run else 'Восстановление' }} · обработано {{ report.processed }} · пропущено {{ report.skipped }} · записано {{ report.recovered }}</summary>
+{% for r in report.results %}<p>#{{ r.id }} · {{ r.get('skip_reason') or r.get('question_key') }}</p>{% endfor %}
+</details>
+{% endif %}
+</section>
+{% endif %}
+<section class="panel"><table class="catalog">
+<thead><tr><th>Источник</th><th>Тип задания</th><th>Причина</th><th>Повторы</th><th>Статус</th><th>Данные</th></tr></thead>
+<tbody>{% for r in rows %}<tr>
+<td>#{{ r.id }} · {{ r.site_host }}<small>{{ r.platform }} · {{ r.updated_at.strftime('%d.%m.%Y %H:%M') }}</small></td>
+<td>{{ r.qtype }}</td><td>{{ r.reason }}</td><td>{{ r.occurrences }}</td>
+<td>{{ {'new':'Новая','recovered':'Восстановлена','discarded':'Отклонена'}[r.status] }}
+<small>{{ r.recovery_error or r.recovered_question_key or '' }}</small></td>
+<td><details><summary>Посмотреть</summary><pre>{{ r.payload }}</pre></details></td>
+</tr>{% else %}<tr><td colspan="6" class="empty">Записей нет</td></tr>{% endfor %}</tbody></table></section>
+<div class="pagination">{% for n,label,show in [(page-1,'Назад',page>1),(page+1,'Далее',more)] %}
+{% if show %}<a href="/admin/unknown-tasks?tab=lms_quarantine&amp;{{ filters|urlencode }}&amp;page={{ n }}">{{ label }}</a>{% endif %}
+{% endfor %}</div>
+{% endblock %}

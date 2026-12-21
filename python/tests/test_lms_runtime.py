@@ -1,0 +1,249 @@
+import asyncio
+import json
+import os
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from uuid import uuid4
+
+import asyncpg
+import httpx
+import pytest
+import pytest_asyncio
+from starlette.requests import Request
+
+from app import devices, lms_runtime, lms_v3_db, lms_v3_service as svc, security
+from app.config import settings
+from app.database import database
+from app.lms_privacy import skeleton
+from app.main import create_app
+from test_lms_v3 import payload, unknown, question
+
+pg = pytest.mark.skipif(not os.getenv('LMS_TEST_DSN'), reason='requires LMS_TEST_DSN')
+RULES = '/api/v3/lms/rules'
+EDITOR = '/admin/rules?tab=lms'
+SEND = '/api/v3/lms/quarantine'
+RECOVER = '/api/admin/lms/quarantine/recover'
+
+
+@pytest_asyncio.fixture
+async def live(monkeypatch):
+    schema = 'runtime_' + uuid4().hex
+    monkeypatch.setattr(settings, 'api_bearer_token', 'test')
+    monkeypatch.setattr(security, '_db', database)
+    monkeypatch.setattr(devices, '_seen', devices.OrderedDict())
+    async with asyncpg.create_pool(os.environ['LMS_TEST_DSN'], min_size=1, max_size=6,
+                                   server_settings={'search_path': schema}) as pool:
+        monkeypatch.setattr(database, 'pool', pool)
+        await pool.execute(f'CREATE SCHEMA {schema}')
+        try:
+            await database._init_schema()
+            await database._init_schema()
+            cookie = security.create_admin_cookie_value()
+            cookies = {security.ADMIN_COOKIE: cookie}
+            csrf = security.load_admin_session(SimpleNamespace(cookies=cookies))['csrf']
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()),
+                    base_url='http://test', cookies=cookies, headers={'authorization': 'Bearer test'}) as api:
+                yield api, pool, csrf
+        finally:
+            if devices._writers:
+                await asyncio.gather(*devices._writers)
+            await pool.execute(f'DROP SCHEMA {schema} CASCADE')
+
+
+@pytest.mark.parametrize('bad', ['(a+)+$', '[', 'a.*.*', '(a|aa)+', r'a\d+\d+', 'a'*161, r'(x)\1'])
+def test_unsafe_regex(bad):
+    doc = lms_runtime.baseline()
+    doc['defaults']['stripTextPatterns'] = [bad]
+    with pytest.raises(ValueError):
+        lms_runtime.validate(json.dumps(doc))
+
+
+def test_rule_bounds():
+    for key, value in [('siteOverrides', {'EXAMPLE.COM': {}}), ('schemaVersion', True),
+                       ('defaults', {'limits': {'maxOptions': 129}}),
+                       ('defaults', {'stripSelectors': ['.foo'] * 49}), ('bad', {})]:
+        with pytest.raises(ValueError):
+            lms_runtime.validate(json.dumps({**lms_runtime.baseline(), key: value}))
+
+
+@pg
+@pytest.mark.asyncio
+async def test_rules_cache_editor(live):
+    api, pool, csrf = live
+    response = await api.get(RULES)
+    doc, etag = response.json(), response.headers['etag']
+    assert doc['version'] == 1 and not doc['siteOverrides']
+    del api.headers['authorization']
+    await pool.execute("UPDATE lms_runtime_rules SET rules_json='{}'")
+    assert (await api.get(RULES, headers={'If-None-Match': etag})).status_code == 304
+    await pool.execute("UPDATE lms_runtime_rules SET rules_json=$1", json.dumps(doc))
+    assert 'Сбросить к базовым' in (await api.get(EDITOR)).text
+    form = dict(csrf_token=csrf, rules_json=json.dumps(doc))
+    assert (await api.post(EDITOR, data={**form, 'csrf_token': 'bad'})).status_code == 403
+    assert (await api.post(EDITOR, data={**form, 'rules_json': '{}'})).status_code == 400
+    assert (await api.post(EDITOR, data=form)).status_code == 303
+    saved = await api.get(RULES, headers={'If-None-Match': etag})
+    assert saved.json()['version'] == 2 and saved.headers['etag'] != etag
+
+
+def test_skeleton_limits():
+    assert not skeleton([dict(tag='input', label='я'*48)]*110)
+    assert skeleton('<div id="secret" class="box">mail@example.com</div>') == [
+        dict(tag='div', classes=['box'])]
+
+
+@pg
+@pytest.mark.asyncio
+async def test_sanitized_unknown(live):
+    api, pool, _ = live
+    dom = dict(tag='input', type='radio', value='secret', classes=['answer'], label='mail@school.edu',
+               children=[dict(tag='span', label=v) for v in ['+7 (900) 123-45-67', 'sesskey=abc',
+                         'eyJabc.def.ghijklmnop', '/x?userid=123']])
+    for extra in [dict(dom_skeleton=json.dumps(dom)), {}]:
+        response = await api.post('/api/v3/lms/unknown-tasks', json=payload(dict(unknown(), **extra)))
+        assert response.status_code == 200
+    sample = json.loads(await pool.fetchval('SELECT sample FROM lms_unknown_tasks'))
+    assert sample['domSkeleton'] == dict(tag='input', type='radio', classes=['answer'], children=[{'tag':'span'}]*4)
+    assert 'DOM-скелет' in (await api.get('/admin/unknown-tasks?tab=lms')).text
+
+
+@pg
+@pytest.mark.asyncio
+async def test_quarantine_recovery(live):
+    api, pool, csrf = live
+    item = dict(qtype='multichoice', reason='noise', rawStem='x + 2 Баллов: 1 из 2',
+                rawOptions=['A','B'], selectedRaw='A', rightAnswerRaw='A',
+                controlSchema=[['radio',['A','B']]], attemptRef='opaque')
+    assert (await api.post(SEND, json=payload(*[item]*21))).status_code == 422
+    assert (await api.post(SEND, json=payload(item), headers={'authorization':''})).status_code == 401
+    unsafe = dict(item, rawStem='sesskey=abc mail@example.org +79001234567')
+    missing = dict(item, controlSchema=None)
+    response = await api.post(SEND, json=payload(item, item, missing, unsafe))
+    assert response.json() == dict(accepted=3, deduplicated=1, skipped=0)
+    assert 'example.org' not in str(await pool.fetch('SELECT payload FROM lms_quarantine'))
+    assert 'Восстановить в базу' in (await api.get('/admin/unknown-tasks?tab=lms_quarantine&reason=noise')).text
+    assert (await api.post(RECOVER, json={})).status_code == 403
+    form = dict(csrf_token=csrf, dry_run=True)
+    assert (await api.post(RECOVER, json=dict(form, limit=201))).status_code == 422
+    preview = (await api.post(RECOVER, json=form)).json()
+    assert preview['skipped'] == 2 and not await pool.fetchval('SELECT count(*) FROM lms_questions')
+    assert not await pool.fetchval('SELECT count(recovery_error) FROM lms_quarantine')
+    variant = svc.digest([['x + 2'], item['controlSchema']])
+    expected = question(variant=variant)
+    assert next(r for r in preview['results'] if 'question_key' in r)['question_key'] == expected['questionKey']
+    assert 'Проверка без записи' in (await api.post(RECOVER[4:], data=dict(form, dry_run='true'))).text
+    applied = await asyncio.gather(*(api.post(RECOVER, json=dict(form, dry_run=False)) for _ in range(2)))
+    assert sum(r.json()['recovered'] for r in applied) == 1
+    assert (await api.post(RECOVER, json=dict(form, dry_run=False))).json()['recovered'] == 0
+    q = await pool.fetchrow('SELECT * FROM lms_questions')
+    assert (q['variant'], q['fingerprint'], q['question_key']) == (variant, expected['fingerprint'], expected['questionKey'])
+    assert await pool.fetchval('SELECT sum(verified) FROM lms_answers') == 1
+    assert await pool.fetchval('SELECT count(*) FROM lms_attempts') == 1
+    await pool.execute("UPDATE lms_quarantine SET created_at=now()-interval '46 days'")
+    async with pool.acquire() as conn:
+        await lms_v3_db.cleanup_lms_events(conn)
+    assert not await pool.fetchval('SELECT count(*) FROM lms_quarantine')
+
+
+def req(ip, **headers):
+    return Request(dict(type='http', client=(ip,1),
+                        headers=[(k.replace('_','-').encode(), v.encode()) for k,v in headers.items()]))
+
+
+def test_trust(monkeypatch):
+    monkeypatch.setattr(settings, 'trusted_proxy_cidrs','10.0.0.0/8')
+    h = devices.subnet_hash
+    target = h(req('203.0.113.1'))
+    assert target == h(req('203.0.113.19', x_forwarded_for='8.8.8.8'))
+    assert target == h(req('10.0.0.1', x_forwarded_for='8.8.8.8,203.0.113.10,10.0.0.2'))
+    assert target == h(req('10.0.0.1', x_real_ip='203.0.113.2'))
+    assert h(req('2001:db8:1::1')) == h(req('2001:db8:1:abcd::2')) != h(req('2001:db8:2::1'))
+
+
+@pg
+@pytest.mark.asyncio
+async def test_analytics(live, monkeypatch):
+    api, pool, _ = live
+    uid = await pool.fetchval("INSERT INTO users(telegram_id,api_token) VALUES(1,'real-user') RETURNING id")
+    await pool.execute("INSERT INTO users(telegram_id,api_token,telegram_username) VALUES(2,'other','other-user')")
+    for install in ['bad', 'A'*16, 'A'*16, 'B'*16, 'C'*16]:
+        response = await api.post('/api/v3/lms/unknown-tasks', json=payload(unknown()),
+                                 headers={'authorization':'Bearer real-user','X-Install-Id':install})
+        assert response.status_code == 200
+        await asyncio.gather(*devices._writers)
+    assert await pool.fetchval('SELECT sum(hits) FROM user_install_devices') == 3
+    assert await pool.fetchval('SELECT count(*) FROM user_subnet_daily') == 0  # trusted loopback without forwarding
+    request = req('203.0.113.10', x_install_id='A'*16)
+    for day in [1,1,2]:
+        monkeypatch.setattr(devices, 'datetime', SimpleNamespace(now=lambda tz: datetime(2026,1,day,tzinfo=timezone.utc)))
+        devices.observe(database, request, uid)
+        await asyncio.gather(*devices._writers)
+    assert await pool.fetchval('SELECT count(*) FROM user_subnet_daily') == 2
+    assert await pool.fetchval('SELECT sum(hits) FROM user_install_devices') == 5
+    html = (await api.get('/admin/users?suspicious=1')).text
+    assert '3 бр' in html and 'other-user' not in html
+    assert 'AAAAAAAA…' in (await api.get(f'/admin/users/{uid}')).text
+
+
+@pg
+@pytest.mark.asyncio
+async def test_rules_override_and_stepik(live):
+    api, pool, csrf = live
+    doc = lms_runtime.baseline()
+    doc['siteOverrides']['a.edu'] = dict(stripTextPatterns=['Noise'], limits=dict(maxOptions=2))
+    await lms_runtime.save(pool, doc)
+    item = dict(qtype='multichoice', reason='noise', rawStem=['Noise /pluginfile.php/123/x', 'More'],
+                rawOptions=['A','B'], selectedRaw='A', fieldSchema=[['radio',['A','B']]])
+    bad = dict(item, rawOptions=['A','B','C'], fieldSchema=[['radio',['A','B','C']]])
+    assert (await api.post(SEND, json=payload(item, bad))).json()['accepted'] == 2
+    data = payload(dict(item, reason='stepik', bankId='step_123', variant='b'*64, rawStem='Question'))
+    data['scope']['platform'] = 'stepik'
+    data['client']['profileVersion'] = 'stepik.1'
+    assert (await api.post(SEND, json=data)).json()['accepted'] == 1
+    form = dict(csrf_token=csrf, dry_run=False)
+    report = (await api.post(RECOVER, json=dict(form, reason='noise'))).json()
+    assert report['recovered'] == 1 and report['skipped'] == 1
+    assert await pool.fetchval("SELECT recovery_error FROM lms_quarantine WHERE status='new' AND reason='noise'") == 'limit_exceeded'
+    variant = svc.digest([['/pluginfile.php/x', 'More'], item['fieldSchema']])
+    assert await pool.fetchval("SELECT variant FROM lms_questions WHERE platform='moodle'") == variant
+    assert (await api.post(RECOVER, json=dict(form, reason='stepik'))).json()['recovered'] == 1
+    fp = svc.digest(['stepik.1','multichoice',['Question'],[],['A','B'],'b'*64])
+    assert await pool.fetchval("SELECT question_key FROM lms_questions WHERE platform='stepik'") == (
+        'mq2_' + svc.digest([fp,'step_123']))
+
+
+@pytest.mark.asyncio
+async def test_debounce_limits_and_fail_open(monkeypatch):
+    from unittest.mock import AsyncMock
+    seen = devices.OrderedDict()
+    monkeypatch.setattr(devices, '_seen', seen)
+    monkeypatch.setattr(devices, 'MAX_KEYS', 2)
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(devices, 'time', clock)
+    request = req('203.0.113.1', x_install_id='bad')
+    db = SimpleNamespace(pool=None)
+    now = 0
+    devices.observe(db, request, 1)
+    await asyncio.gather(*devices._writers)
+    assert next(iter(seen))[1] is None
+    write = AsyncMock()
+    monkeypatch.setattr(devices, '_write', write)
+    for now, user in [(599,1), (600,1), (601,2), (602,3)]:
+        devices.observe(db, request, user)
+        await asyncio.gather(*devices._writers)
+    assert write.await_count == 3 and [key[0] for key in seen] == [2,3]
+
+
+@pg
+@pytest.mark.asyncio
+async def test_network_filter_for_legacy_users(live):
+    api, pool, _ = live
+    user = await pool.fetchval("INSERT INTO users(telegram_id,api_token,telegram_username) VALUES(3,'legacy','old-browser') RETURNING id")
+    for n in range(5):
+        devices.observe(database, req(f'203.0.{n}.1'), user)
+        await asyncio.gather(*devices._writers)
+    data = await database.get_admin_users_page(search='old-browser', suspicious=True)
+    assert data['total'] == 1 and data['users'][0]['networks'] == 5 and not data['users'][0]['devices']
+    assert '— · 5 сет.' in (await api.get('/admin/users?suspicious=1&q=old-browser')).text
+    await pool.execute("UPDATE user_subnet_daily SET metric_date=metric_date-7")
+    assert not (await database.get_admin_users_page(suspicious=True))['total']

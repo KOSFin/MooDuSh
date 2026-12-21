@@ -385,6 +385,8 @@ async def record_unknown(db, batch):
                 results.append(dict(ref=item.ref, status='ignored'))
                 continue
             sample = item.fieldSchema.model_dump()
+            if item.domSkeleton:
+                sample['domSkeleton'] = item.domSkeleton
             sample['extensionVersion'] = _diagnostic_version(batch.client.extensionVersion)
             sample['parserVersion'] = _diagnostic_version(batch.client.parserVersion)
             row = await conn.fetchrow(sql.UNKNOWN, item.eventId, *batch.scope.params(), item.qtype,

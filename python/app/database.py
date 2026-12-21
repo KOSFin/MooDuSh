@@ -15,6 +15,7 @@ from typing import Any
 import asyncpg
 
 from .config import settings
+from . import devices, lms_runtime
 from .lms_v3_db import LMS_SCHEMA, cleanup_lms_events, upgrade_rules_profile
 from .runtime_rules import (
     DEFAULT_GENERIC_INSTRUCTION_PATTERNS,
@@ -822,7 +823,7 @@ class Database:
         values = self._pending_meta(user_id, client)
         if not values:
             return
-        self._client_meta.pop(user_id, None)
+        previous = self._client_meta.pop(user_id, None)
         try:
             async with conn.transaction():
                 status = await conn.execute(
@@ -842,6 +843,8 @@ class Database:
                 )
             # UPDATE 0 can mean SKIP LOCKED. Never cache a skipped or uncommitted write.
             if status == 'UPDATE 1' and not conn.is_in_transaction():
+                if previous:
+                    values = tuple(new or old for new, old in zip(values, previous[1]))
                 self._remember(self._client_meta, user_id, (time.monotonic() + 300, values))
         except (asyncpg.exceptions.LockNotAvailableError, asyncpg.exceptions.QueryCanceledError, TimeoutError) as exc:
             self._skip_touch(exc)
@@ -1354,6 +1357,11 @@ class Database:
 
                 await upgrade_rules_profile(conn)
                 await self._execute_schema_step(conn, LMS_SCHEMA)
+                await self._execute_schema_step(conn, devices.SCHEMA)
+                await self._execute_schema_step(conn, """
+                    INSERT INTO lms_runtime_rules(id,rules_json) VALUES(1,$1::jsonb)
+                    ON CONFLICT(id) DO NOTHING
+                """, self._safe_json(lms_runtime.baseline()))
 
                 for stmt in [
                     "ALTER TABLE openedu_v2_questions ADD COLUMN IF NOT EXISTS extension_version TEXT NOT NULL DEFAULT ''",
@@ -2963,25 +2971,26 @@ class Database:
                         return {'accepted': 0, 'quarantined': 0, 'duplicate': 1}
 
                     keys = [str(q['questionKey']).strip() for q, _, _, reason, _, _ in prepared_questions if not reason]
+                    unique_keys = list(dict.fromkeys(keys))
                     previous_by_key = {}
-                    if keys:
+                    if unique_keys:
                         # Keep Python sort order. Read in a separate statement AFTER all locks
                         # so READ COMMITTED observes the preceding writer's commit.
                         await conn.execute(
                             """SELECT pg_advisory_xact_lock(hashtext($1), hashtext(k))
                                FROM unnest($2::text[]) WITH ORDINALITY AS locks(k, n) ORDER BY n""",
-                            context['testKey'], [participant_key + '|' + key for key in dict.fromkeys(keys)],
+                            context['testKey'], [participant_key + '|' + key for key in unique_keys],
                         )
-                        if len(keys) > 1:
-                            with self._sql_timer("previous_state", questions=len(keys)):
+                        if len(unique_keys) > 1:
+                            with self._sql_timer("previous_state", questions=len(unique_keys)):
                                 states = await conn.fetch(
                                     """SELECT question_key, selected_answer_keys, verified_answer_keys,
                                               incorrect_answer_keys, is_correct
                                        FROM openedu_v2_participant_question_state
                                        WHERE test_key = $1 AND participant_key = $2 AND question_key = ANY($3::text[])""",
-                                    context['testKey'], participant_key, keys,
+                                    context['testKey'], participant_key, unique_keys,
                                 )
-                            previous_by_key = dict.fromkeys(keys)
+                            previous_by_key = dict.fromkeys(unique_keys)
                             previous_by_key.update((row['question_key'], row) for row in states)
 
                     for question, raw_answer_entries, prepared_q, quarantine_reason, question_fp, report in prepared_questions:
@@ -6924,7 +6933,7 @@ class Database:
                     deleted[table.replace('openedu_v2_', '')] = self._command_count(await conn.execute(f'DELETE FROM {table}'))
         return deleted
 
-    async def get_admin_users_page(self, search: str = '', limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    async def get_admin_users_page(self, search: str = '', limit: int = 50, offset: int = 0, suspicious: bool = False) -> dict[str, Any]:
         assert self.pool is not None
         search_clean = search.strip()
         needle = '%' + search_clean + '%' if search_clean else ''
@@ -6955,7 +6964,7 @@ class Database:
                 JOIN page_users pu ON pu.id = a.user_id
                 GROUP BY a.user_id
             )
-            SELECT pu.id, pu.telegram_id, pu.telegram_username, pu.telegram_first_name,
+            SELECT {counts}, pu.id, pu.telegram_id, pu.telegram_username, pu.telegram_first_name,
                    pu.is_active, pu.created_at, pu.last_active_at,
                    pu.latest_extension_version, pu.latest_build_id, pu.latest_parser_version,
                    pu.latest_client_platform, pu.latest_client_id, pu.latest_client_seen_at,
@@ -6968,37 +6977,18 @@ class Database:
             LEFT JOIN v2_attempt_stats a ON a.user_id = pu.id
             ORDER BY pu.last_active_at DESC
         """
+        filters = [devices.SUSPICIOUS] if suspicious else []
+        args = []
+        if needle:
+            filters.append("""(u.telegram_username ILIKE $1 OR u.telegram_first_name ILIKE $1
+                OR u.telegram_id::text ILIKE $1 OR u.id::text ILIKE $1 OR u.latest_extension_version ILIKE $1)""")
+            args.append(needle)
+        where = 'WHERE ' + ' AND '.join(filters) if filters else ''
         async with self.pool.acquire() as conn:
-            if needle:
-                total = await conn.fetchval(
-                    """
-                    SELECT COUNT(*)
-                    FROM users
-                    WHERE telegram_username ILIKE $1
-                       OR telegram_first_name ILIKE $1
-                       OR telegram_id::text ILIKE $1
-                       OR id::text ILIKE $1
-                       OR latest_extension_version ILIKE $1
-                    """,
-                    needle,
-                )
-                where_clause = """
-                    WHERE u.telegram_username ILIKE $3
-                       OR u.telegram_first_name ILIKE $3
-                       OR u.telegram_id::text ILIKE $3
-                       OR u.id::text ILIKE $3
-                       OR u.latest_extension_version ILIKE $3
-                """
-                rows = await conn.fetch(
-                    users_query.format(where_clause=where_clause),
-                    limit, offset, needle,
-                )
-                return {'total': int(total or 0), 'users': [dict(r) for r in rows], 'search': search_clean}
-
-            total = await conn.fetchval("SELECT COUNT(*) FROM users")
+            total = await conn.fetchval('SELECT COUNT(*) FROM users u ' + where, *args)
             rows = await conn.fetch(
-                users_query.format(where_clause=''),
-                limit, offset,
+                users_query.format(where_clause=where.replace('$1', '$3'), counts=devices.COUNTS),
+                limit, offset, *args,
             )
         return {'total': int(total or 0), 'users': [dict(r) for r in rows], 'search': search_clean}
 
@@ -7019,6 +7009,7 @@ class Database:
             if not user:
                 return {'user': None}
 
+            observations = await devices.detail(conn, user_id)
             counters = await conn.fetchrow(
                 """
                 SELECT
@@ -7060,7 +7051,7 @@ class Database:
             )
 
         return {
-            'user': dict(user),
+            'user': dict(user), 'observations': observations,
             'counters': dict(counters or {}),
             'tests': [dict(r) for r in tests],
             'attempts': [dict(r) for r in attempts],

@@ -13,7 +13,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from . import admin_lms_queries as reports
+from . import admin_lms_queries as reports, devices, lms_quarantine, lms_runtime
 from .config import settings
 from .database import database, redact_unknown_task_text
 from .lms_v3_db import METRICS as LMS_METRICS
@@ -480,16 +480,18 @@ async def admin_v2_contradictions_cleanup_mc(
 
 @admin_router.get('/admin/users', response_class=HTMLResponse)
 @admin_router.get('/api/admin/users', response_class=HTMLResponse)
-async def admin_users(request: Request, page: int = 1, q: str = ''):
+async def admin_users(request: Request, page: int = 1, q: str = '', suspicious: bool = False):
     _require_admin_or_login(request)
     offset = (max(1, page) - 1) * PAGE_SIZE
-    data = await database.get_admin_users_page(search=q, limit=PAGE_SIZE, offset=offset)
+    data = await database.get_admin_users_page(search=q, limit=PAGE_SIZE, offset=offset, suspicious=suspicious)
     return await _render(
         request=request,
         name='admin_users.html',
         context=_admin_context(
             request,
             'users',
+            suspicious=suspicious, install_threshold=devices.INSTALL_THRESHOLD,
+            network_threshold=devices.NETWORK_THRESHOLD,
             data=data,
             page=max(1, page),
             page_size=PAGE_SIZE,
@@ -723,6 +725,8 @@ async def admin_unknown_tasks(
     page: int = 1,
 ):
     _require_admin_or_login(request)
+    if request.query_params.get('tab') == 'lms_quarantine':
+        return await _quarantine_page(request, request.query_params, page)
     if request.query_params.get('tab') == 'lms':
         return await _catalog(request, page, tasks=True)
     effective_status = _unknown_task_status(status or status_filter)
@@ -831,10 +835,24 @@ async def admin_unknown_task_status_update(
     return RedirectResponse(url=_safe_admin_redirect(return_to, '/admin/unknown-tasks'), status_code=303)
 
 
+async def _lms_editor(request, raw=None, error=None):
+    doc, etag, updated = await lms_runtime.read(database.pool, fresh=True)
+    return await _render(
+        request=request, name='admin_rules.html', status_code=400 if error else 200,
+        context=_admin_context(request, 'rules', lms=True, rules_version=doc['version'],
+            updated_at=updated or '—', updated_by='Система' if doc['version'] == 1 else 'Администратор', etag=etag,
+            rules_json_text=raw if raw is not None else json.dumps(doc, ensure_ascii=False, indent=2),
+            default_rules_json=json.dumps(lms_runtime.baseline(), ensure_ascii=False, indent=2),
+            saved=not error and request.query_params.get('saved') == '1', error=error),
+    )
+
+
 @admin_router.get('/admin/rules', response_class=HTMLResponse)
 @admin_router.get('/api/admin/rules', response_class=HTMLResponse)
 async def admin_rules_page(request: Request):
     _require_admin_or_login(request)
+    if request.query_params.get('tab') == 'lms':
+        return await _lms_editor(request)
     data = await database.get_openedu_runtime_rules()
     rules = data.get('rules') or get_default_runtime_rules()
     rules_version = int(data.get('rulesVersion') or 1)
@@ -868,6 +886,17 @@ async def admin_rules_submit(
     verify_admin_csrf(request, csrf_token)
 
     error_message: str | None = None
+    if request.query_params.get('tab') == 'lms' or (await request.form()).get('tab') == 'lms':
+        try:
+            doc = lms_runtime.validate(rules_json)
+        except ValidationError as exc:
+            first = exc.errors(include_input=False)[0]
+            location = '.'.join(map(str, first['loc'])) or 'JSON'
+            return await _lms_editor(request, rules_json, f"Ошибка в {location} — {first['msg']}")
+        except ValueError as exc:
+            return await _lms_editor(request, rules_json, str(exc))
+        await lms_runtime.save(database.pool, doc)
+        return RedirectResponse(url='/admin/rules?tab=lms&saved=1', status_code=303)
     validated_rules: dict | None = None
     try:
         parsed = json.loads(rules_json)
@@ -978,3 +1007,36 @@ async def lms_v3_unknown_tasks(
         )
     except (TimeoutError, asyncpg.QueryCanceledError) as exc:
         raise HTTPException(503, 'LMS unknown tasks unavailable') from exc
+
+async def _quarantine_page(request, values, page=1, report=None):
+    filters = {k: values.get(k, '').strip() for k in ('site_host', 'qtype', 'reason', 'status')}
+    page = max(1, min(page, 10**6))
+    async with database.pool.acquire(timeout=2) as conn:
+        rows = await conn.fetch(f"""
+            SELECT id,platform,site_host,qtype,reason,status,occurrences,payload,recovered_question_key,
+                   recovery_error,updated_at FROM lms_quarantine WHERE {lms_quarantine.FILTER}
+                   AND ($4::text='' OR status=$4) ORDER BY id DESC LIMIT $5 OFFSET $6
+        """, *filters.values(), PAGE_SIZE+1, (page-1)*PAGE_SIZE, timeout=3)
+    return await _render(request=request, name='admin_quarantine.html', context=_admin_context(
+        request, 'unknown_tasks', filters=filters, page=page, more=len(rows)>PAGE_SIZE,
+        rows=rows[:PAGE_SIZE], report=report))
+
+
+@admin_router.post('/admin/lms/quarantine/recover')
+@admin_router.post('/api/admin/lms/quarantine/recover')
+async def admin_lms_recover(request: Request):
+    _require_admin_or_login(request)
+    api = request.url.path.startswith('/api/')
+    try:
+        values = await request.json() if api else dict(await request.form())
+        if not isinstance(values, dict):
+            raise ValueError
+        token = values.pop(ADMIN_CSRF_FIELD, request.headers.get('x-csrf-token', ''))
+        verify_admin_csrf(request, token)
+        params = lms_quarantine.Recovery.model_validate(values, strict=api)
+    except (ValueError, TypeError):
+        raise HTTPException(422, 'Проверьте фильтры и размер пакета от 1 до 200') from None
+    result = await lms_quarantine.recover(database.pool, params)
+    if api:
+        return result
+    return await _quarantine_page(request, values, report=result)

@@ -21,7 +21,8 @@
 {% endmacro %}
 {% macro task_tabs(lms) %}
 <div class="tabs"><a href="/admin/unknown-tasks" {% if not lms %}aria-current="page"{% endif %}>OpenEdu</a>
-<a href="/admin/unknown-tasks?tab=lms" {% if lms %}aria-current="page"{% endif %}>Moodle и Stepik</a></div>
+<a href="/admin/unknown-tasks?tab=lms" {% if lms == true %}aria-current="page"{% endif %}>Moodle и Stepik</a>
+<a href="/admin/unknown-tasks?tab=lms_quarantine" {% if lms == 'quarantine' %}aria-current="page"{% endif %}>Карантин LMS</a></div>
 {% endmacro %}
 {% macro portal(host,days=7) -%}
 <a href="/admin/lms?platform={{ host.platform|urlencode }}&amp;site_host={{ host.site_host|urlencode }}&amp;days={{ days }}">{{ host.site_host }}</a>

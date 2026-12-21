@@ -603,13 +603,13 @@ def test_version_3_5_0_defaults_and_backward_compat(monkeypatch):
     assert '3.5.0' in (repo_root / 'env.example').read_text(encoding='utf-8')
 
 
-# ── 5. All 13 Jinja Templates Render Strictly Without UndefinedError ──
+# ── 5. All HTML Jinja Templates Render Strictly Without UndefinedError ──
 
 
-def test_all_13_jinja_templates_render_without_undefined_error():
+def test_all_html_jinja_templates_render_without_undefined_error():
     templates_dir = Path(__file__).resolve().parents[1] / 'app' / 'templates'
     template_files = sorted(p.name for p in templates_dir.glob('*.html'))
-    assert len(template_files) == 13
+    assert len(template_files) == 14
 
     env = Environment(
         loader=FileSystemLoader(str(templates_dir)),
@@ -723,7 +723,12 @@ def test_all_13_jinja_templates_render_without_undefined_error():
             'error': None,
             'saved': True,
         },
+        'admin_quarantine.html': {
+            **base_ctx, 'active_page': 'unknown_tasks', 'page': 1, 'more': False,
+            'filters': dict(site_host='', qtype='', reason='', status=''), 'rows': [], 'report': None,
+        },
         'admin_users.html': {
+            'suspicious': False, 'install_threshold': 3, 'network_threshold': 5,
             **base_ctx,
             'active_page': 'users',
             'page': 1,

@@ -6,6 +6,22 @@ import asyncpg
 logger = logging.getLogger(__name__)
 
 LMS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lms_runtime_rules (
+    id int PRIMARY KEY CHECK(id=1), rules_json jsonb NOT NULL,
+    version int NOT NULL DEFAULT 1, updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS lms_quarantine (
+    id bigserial PRIMARY KEY, platform text NOT NULL, site_host text NOT NULL, course_key text NOT NULL,
+    test_key text NOT NULL, qtype text NOT NULL, reason text NOT NULL,
+    status text NOT NULL DEFAULT 'new' CHECK(status IN ('new','recovered','discarded')),
+    fingerprint text NOT NULL UNIQUE, actor_hash text NOT NULL, attempt_ref text NOT NULL,
+    payload jsonb NOT NULL, recovered_question_key text, recovery_error text, recovered_at timestamptz,
+    occurrences int NOT NULL DEFAULT 1, created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_lms_quarantine_time ON lms_quarantine(created_at);
+CREATE INDEX IF NOT EXISTS idx_lms_quarantine_recovery ON lms_quarantine
+    ((recovery_error IS NOT NULL), updated_at, id) WHERE status='new';
 CREATE TABLE IF NOT EXISTS lms_questions (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     platform varchar(32) NOT NULL, site_host varchar(260) NOT NULL,
@@ -141,6 +157,7 @@ async def cleanup_lms_events(conn):
         ('lms_event_dedup', 'event_id', 'created_at', 30),
         ('lms_attempts', 'id', 'created_at', 30),
         ('lms_unknown_tasks', 'id', 'last_seen', 14),
+        ('lms_quarantine', 'id', 'created_at', 45),
     ):
         try:
             await conn.execute(f"""
@@ -213,7 +230,9 @@ UNKNOWN = """
         (platform, site_host, course_key, test_key, qtype, reason, structure_hash, sample)
     SELECT $2,$3,$4,$5,$6,$7,$8,$9::jsonb FROM fresh
     ON CONFLICT (platform, site_host, course_key, test_key, qtype, reason, structure_hash)
-    DO UPDATE SET hits=t.hits+1, last_seen=now(), sample=EXCLUDED.sample
+    DO UPDATE SET hits=t.hits+1, last_seen=now(), sample=CASE
+        WHEN EXCLUDED.sample ? 'domSkeleton' OR NOT (t.sample ? 'domSkeleton') THEN EXCLUDED.sample
+        ELSE EXCLUDED.sample || jsonb_build_object('domSkeleton', t.sample->'domSkeleton') END
     RETURNING id, status
 """
 _UNKNOWN_FILTER = """

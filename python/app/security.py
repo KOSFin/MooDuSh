@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Optional
 from fastapi import Header, HTTPException, Request, status
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
+from . import devices
 from .config import settings
 
 if TYPE_CHECKING:
@@ -271,6 +272,7 @@ async def require_api_token(
             user_id = int(user['id'])
             _enforce_bucket(f'{prefix}user:{user_id}', limit)
             await _db.touch_user_activity(user_id)
+            devices.observe(_db, request, user_id)
             request.state.auth_token_type = 'user'
             request.state.user_id = user_id
             return user_id

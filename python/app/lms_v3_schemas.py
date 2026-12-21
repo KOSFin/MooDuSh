@@ -6,9 +6,10 @@ from typing import Annotated, Generic, Literal, TypeVar
 from uuid import UUID
 
 import idna
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictInt, model_validator
+from pydantic import AfterValidator, AliasChoices, BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 from .config import settings
+from .lms_privacy import skeleton
 
 
 def canonical_host(value: str) -> str:
@@ -122,7 +123,12 @@ class FieldSchema(Model):
     other: Count = 0
 
 
-class UnknownTask(Model):
+class Diagnostic(Model):
+    domSkeleton: Annotated[dict | list | str | None, AfterValidator(skeleton)] = Field(
+        None, validation_alias=AliasChoices('domSkeleton', 'dom_skeleton'))
+
+
+class UnknownTask(Diagnostic):
     ref: Key
     eventId: UUID
     qtype: Code

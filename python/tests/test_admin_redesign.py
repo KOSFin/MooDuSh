@@ -184,8 +184,9 @@ async def check_pages(pool):
         assert 'hit_rate_daily' in (await client.get('/admin/metrics?format=json')).json()
 
         await pool.execute("""
-            CREATE TABLE lms_quarantine(platform text,site_host text,reason text,created_at timestamptz);
-            INSERT INTO lms_quarantine VALUES ('stepik','stepik.org','parse_failed',now())
+            INSERT INTO lms_quarantine(platform,site_host,reason,course_key,test_key,qtype,fingerprint,
+                                       actor_hash,attempt_ref,payload)
+            VALUES ('stepik','stepik.org','parse_failed','c','t','plugin','fp','actor','ref','{}')
         """)
         assert 'parse_failed' in await page('/lms')
         assert 'parse_failed' not in await page('/lms?platform=moodle')

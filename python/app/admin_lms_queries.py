@@ -7,6 +7,7 @@ import asyncpg
 from fastapi import HTTPException
 
 from .database import database, limited_admin_query
+from .lms_privacy import skeleton
 from .lms_v3_service import _unknown_item
 
 
@@ -122,6 +123,9 @@ async def listing(filters, page, size, tasks=False):
             item = _unknown_item(row)
             item.update(course_key=row['course_key'], test_key=row['test_key'])
             item['diagnostic'] = json.dumps(item, ensure_ascii=False, default=str, indent=2)
+            sample = json.loads(row['sample']) if isinstance(row['sample'], str) else row['sample']
+            dom = skeleton(sample.get('domSkeleton')) if isinstance(sample, dict) else None
+            item['dom'] = json.dumps(dom, ensure_ascii=False, indent=2) if dom else None
         else:
             item = dict(row)
             item['prompt'] = ' '.join(json.loads(row['segments'] or '[]') or [])

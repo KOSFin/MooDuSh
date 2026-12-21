@@ -138,3 +138,32 @@ async def test_pg_indexes_batch_and_latest_correct_order():
                 assert orders == {('t','a'): {'a': 0}}
         finally:
             await pool.execute(f'DROP SCHEMA {schema} CASCADE')
+
+
+@pytest.mark.asyncio
+async def test_partial_lms_meta_preserves_openedu_fields():
+    db = Database()
+    conn = FakeConnection()
+    conn.is_in_transaction = lambda: False
+    conn.execute = AsyncMock(return_value='UPDATE 1')
+    full = dict(buildId='build', platform='openedu', clientId='desktop', extensionVersion='3.5.0')
+    await db._touch_user_client_meta(conn, 1, full)
+    await db._touch_user_client_meta(conn, 1, dict(extensionVersion='3.5.1', parserVersion='2'))
+    assert not db._pending_meta(1, dict(full, extensionVersion='3.5.1', parserVersion='2'))
+    assert conn.execute.await_count == 2
+
+
+def test_openedu_timeout_retry_after():
+    from fastapi import APIRouter, FastAPI
+    from app.main import OpenEduDataRoute
+
+    app = FastAPI()
+    routes = APIRouter(route_class=OpenEduDataRoute)
+
+    @routes.post('/busy')
+    async def busy():
+        raise TimeoutError()
+
+    app.include_router(routes)
+    response = TestClient(app).post('/busy')
+    assert response.status_code == 503 and response.headers['retry-after'] == '2'

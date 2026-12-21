@@ -8,8 +8,11 @@
 
 <form method="get" action="/admin/users" class="search-row">
     <input type="text" name="q" aria-label="Поиск" value="{{ search }}" class="search-input" placeholder="ID, Telegram ID, username, имя или версия">
+    <label title="За 7 дней минимум {{ install_threshold }} установки или {{ network_threshold }} подсетей. Только аналитика.">
+        <input type="checkbox" name="suspicious" value="1" {% if suspicious %}checked{% endif %}> Подозрительные
+    </label>
     <button type="submit" class="btn">Найти</button>
-    {% if search %}<a class="btn btn-secondary" href="/admin/users">Сбросить</a>{% endif %}
+    {% if search or suspicious %}<a class="btn btn-secondary" href="/admin/users">Сбросить</a>{% endif %}
 </form>
 
 <section class="panel">
@@ -21,7 +24,7 @@
                 <th>Имя</th>
                 <th>Статус</th>
                 <th>Версия</th>
-                <th>Тестов</th>
+                <th>Устройства (7д)</th><th>Тестов</th>
                 <th>Вопросов</th>
                 <th>Правильных</th>
                 <th>Попыток</th>
@@ -41,6 +44,7 @@
                     {% if u.latest_parser_version %}<div class="text-muted">parser {{ u.latest_parser_version }}</div>{% endif %}
                     {% if u.latest_client_seen_at %}<div class="text-muted">{{ u.latest_client_seen_at.strftime('%d.%m.%Y %H:%M') }}</div>{% endif %}
                 </td>
+                <td>{{ (u.devices|string ~ ' бр') if u.devices else '—' }} · {{ u.networks }} сет.</td>
                 <td>{{ u.tests_count }}</td>
                 <td>{{ u.questions_count }}</td>
                 <td>{{ u.completions_count }}</td>
@@ -49,7 +53,7 @@
                 <td class="text-muted">{{ u.created_at.strftime('%d.%m.%Y') if u.created_at else '-' }}</td>
             </tr>
         {% else %}
-            <tr><td colspan="11" class="empty">Пользователи не найдены.</td></tr>
+            <tr><td colspan="12" class="empty">Пользователи не найдены.</td></tr>
         {% endfor %}
         </tbody>
     </table>
@@ -58,7 +62,7 @@
 {% if data.total > page_size %}
 <div class="pagination">
     {% for p in range(1, (data.total + page_size - 1) // page_size + 1) %}
-        <a href="/admin/users?page={{ p }}{% if search %}&q={{ search_url }}{% endif %}" class="{% if p == page %}active{% endif %}">{{ p }}</a>
+        <a href="/admin/users?page={{ p }}{% if suspicious %}&amp;suspicious=1{% endif %}{% if search %}&q={{ search_url }}{% endif %}" class="{% if p == page %}active{% endif %}">{{ p }}</a>
     {% endfor %}
 </div>
 {% endif %}

@@ -257,7 +257,7 @@ class OpenEduDataRoute(APIRoute):
             await read_bounded_body(request, 4 * 1024 * 1024)
             try:
                 return await handler(request)
-            except (asyncpg.QueryCanceledError, asyncpg.LockNotAvailableError, asyncpg.DeadlockDetectedError) as exc:
+            except (TimeoutError, asyncpg.QueryCanceledError, asyncpg.LockNotAvailableError, asyncpg.DeadlockDetectedError) as exc:
                 logger.warning('OpenEdu busy path=%s type=%s', request.url.path, type(exc).__name__)
                 return JSONResponse({'detail': 'OpenEdu busy'}, status_code=503, headers={'Retry-After': '2'})
 

@@ -5,12 +5,12 @@ from typing import Annotated
 from uuid import uuid4
 
 import asyncpg
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import ValidationError
 
-from . import lms_v3_service as service
+from . import lms_quarantine, lms_runtime, lms_v3_service as service
 from .config import settings
 from .database import database
 from .lms_v3_schemas import ApplyEvent, Attempt, Batch, QueryItem, Rules, RulesQuery, UnknownTask
@@ -77,7 +77,21 @@ async def apply_events(payload: Batch[ApplyEvent], user_id: Actor):
 
 
 @router.get('/rules')
-async def rules(request: Request, params: Annotated[RulesQuery, Query()], user_id: Actor):
+async def rules(request: Request):
+    # The unscoped document is public like OpenEdu. Keep the signed, per-profile
+    # endpoint and its bearer-only authentication for existing installations.
+    if request.query_params or 'authorization' in request.headers or 'x-api-token' in request.headers:
+        await require_api_token(request, request.headers.get('authorization'), request.headers.get('x-api-token'))
+    if not request.query_params:
+        content, etag, _ = await lms_runtime.read(database.pool)
+        headers = {'ETag': etag, 'Cache-Control': 'public, no-cache'}
+        if etag_matches(request.headers.get('if-none-match'), etag):
+            return Response(status_code=304, headers=headers)
+        return JSONResponse(content, headers=headers)
+    try:
+        params = RulesQuery.model_validate(dict(request.query_params))
+    except ValidationError:
+        raise HTTPException(422, 'Invalid profile query') from None
     enforce_lms_site_limit(params.siteHost)
     async with database.pool.acquire(timeout=2) as conn:
         row = await conn.fetchrow("""
@@ -109,3 +123,9 @@ async def rules(request: Request, params: Annotated[RulesQuery, Query()], user_i
     if etag_matches(request.headers.get('if-none-match'), etag):
         return Response(status_code=304, headers=headers)
     return JSONResponse(content, headers=headers)
+
+
+@router.post('/quarantine')
+async def quarantine(payload: lms_quarantine.Intake, user_id: Actor):
+    enforce_lms_site_limit(payload.scope.siteHost)
+    return await lms_quarantine.intake(database.pool, payload, user_id)

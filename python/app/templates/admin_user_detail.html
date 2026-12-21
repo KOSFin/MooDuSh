@@ -33,6 +33,18 @@
     </table>
 </section>
 
+{% if data.observations is defined %}
+<section class="panel">
+    <div class="panel-head"><h2>Устройства и сети (7д / 30д)</h2>
+    <small>Подсетей за период · {{ data.observations.summary.n7 }} / {{ data.observations.summary.n30 }}</small></div>
+    <table><thead><tr><th>Установка</th><th>Версия</th><th>Первый запрос</th><th>Последний запрос</th><th>Подсети</th></tr></thead>
+    <tbody>{% for d in data.observations.rows %}
+    <tr><td><code>{{ d.prefix }}…</code></td><td>{{ d.last_ext_version or '—' }}</td>
+    <td>{{ d.first_seen_at.strftime('%d.%m.%Y') }}</td><td>{{ d.last_seen_at.strftime('%d.%m.%Y %H:%M') }}</td>
+    <td>{{ d.n7 }} / {{ d.n30 }}</td></tr>
+    {% else %}<tr><td colspan="5" class="empty">Нет данных об установках</td></tr>{% endfor %}</tbody></table>
+</section>
+{% endif %}
 <div class="grid-2">
     <section class="panel">
         <div class="panel-head"><h2>Тесты пользователя</h2></div>
