@@ -218,7 +218,7 @@ test('ddwtos binds visible places across reversed hidden inputs', async () => {
     assert.equal(q.node.querySelector('input.place2').value, '2');
 });
 async function mount(t, mode, opts = {}) {
-    const d = doc(markup(0) + '<div class="que description" id="question-800-8"></div><button name="next">Next page</button>', 'attempt', '55');
+    const d = doc((opts.body || markup(0)) + '<div class="que description" id="question-800-8"></div><button name="next">Next page</button>', 'attempt', '55');
     const onMessage = event(), actions = [];
     const local = storage({ moodushConsentV1: { accepted: true }, [key]: { platforms: { moodle: { enabled: true } }, moodle: { mode, providerMode: 'moodush', displayMode: 'sidebar',
         collectEnabled: true, ...opts.settings }, backend: { openedu: { hasToken: true } } } });
@@ -229,6 +229,7 @@ async function mount(t, mode, opts = {}) {
     const instance = await content.start({ document: d, chrome,
         createClient: () => ({ supportsSelectionStats: true, dispose() {}, async send(op, data) {
             if (op !== 'query') return [];
+            if (opts.query) return Promise.all(data.items.map(opts.query));
             const [q] = data.items;
             const row = async (response, votes) => ({ answerKey: await parser.answerKey({ question: q }, response),
                 response, votes, verified: 0, incorrect: 0, conflicts: 0 });
@@ -305,6 +306,55 @@ test('V2 neutral and negative counts, fresh controls, bulk Undo, Alt+A and on-lo
         [{ complete: false }, false], [{ badKey: true }, false], [{ settings: { autoPolicy: { allowPopularity: false } } }, false]]) {
         const other = await mount(t, 'autoInsert', opts);
         assert.equal(other.d.querySelector('input').checked, applied, JSON.stringify(opts));
+    }
+});
+test('one verification enables manual header bulk apply and Undo, never automatic insertion', async t => {
+    const body = markup(0) + markup(0).replace('123-1', '123-2').replaceAll('name="r0"', 'name="r1"')
+        .replace('Question 1', 'Question 2');
+    const query = async q => ({
+        ref: q.ref, status: 'hit', matchedQuestionKey: q.questionKey, matchSource: 'exact', autoAllowed: false,
+        answers: [{ answerKey: await parser.answerKey({ question: q }, 'Blue'), response: 'Blue',
+            verified: 1, incorrect: 0, conflicts: 0 }],
+    });
+    const checked = m => m.d.querySelectorAll('.answer input:checked').length;
+    for (const mode of ['autoInsert', 'autoSolve']) {
+        const m = await mount(t, mode, { body, query, settings: { autoInsertOnLoad: true } });
+        for (const q of await parser.parseQuestions(m.d)) {
+            const hit = await content.readHit(q, await query(parser.queryItem(q)));
+            assert.equal(content.decide(hit).reason, 'low_verified');
+        }
+        if (mode === 'autoSolve') {
+            m.onMessage.emit({ type: 'START_AUTO_SOLVE' }, {}, () => {});
+            await wait(30);
+            assert.ok(m.actions.includes('stop'));
+        }
+        assert.equal(checked(m), 0);
+        m.d.body.dispatchEvent(new m.d.defaultView.KeyboardEvent('keydown', { bubbles: true, altKey: true, code: 'KeyA' }));
+        await wait(30);
+        assert.equal(checked(m), 0);
+        assert.equal(m.clicks(), 0);
+        const header = [...m.ui.getShadowRoot().querySelectorAll('button')]
+            .find(el => el.textContent === 'Применить пустые (2)');
+        assert.ok(header && !header.disabled);
+        const bulk = await m.callbacks.onApplyAll({ questions: [{ id: 's1' }, { id: 's2' }] });
+        assert.equal(bulk.appliedCount, 2);
+        assert.equal(checked(m), 2);
+        assert.equal(m.callbacks.onUndo(bulk), true);
+        assert.equal(checked(m), 0);
+    }
+    for (const reason of ['ambiguous', 'incorrect', 'conflicts', 'otherConflict']) {
+        const m = await mount(t, 'wand', { query: async q => {
+            const hit = await query(q);
+            if (reason === 'ambiguous') hit.status = reason;
+            else if (reason === 'otherConflict') {
+                hit.conflictStatsQuestionKey = q.questionKey;
+                hit.conflictStats = [{ answerKey: await parser.answerKey({ question: q }, 'Red'),
+                    response: 'Red', conflicts: 1 }];
+            } else hit.answers[0][reason] = 1;
+            return hit;
+        } });
+        assert.equal((await m.callbacks.onApplyAll()).appliedCount, 0, reason);
+        assert.equal(checked(m), 0);
     }
 });
 test('V2 autoSolve stops at unresolved questions and keeps calm feedback', async t => {

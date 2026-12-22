@@ -71,6 +71,13 @@
             distributionComplete: stats?.complete, totalVotes: stats?.totalVotes,
         }, settings);
     }
+    function manualVerifiedCandidate(hit, choice) {
+        if (choice?.reason !== 'low_verified' || hit?.status !== 'hit' || hit.blocked ||
+            !Array.isArray(hit.answers) || hit.answers.length !== 1 || hit.conflictStats?.length) return null;
+        const [answer] = hit.answers;
+        return answer?.verified >= 1 && !answer.incorrect && !answer.conflicts &&
+            !hit.incorrectStats?.some(row => row.answerKey === answer.answerKey) ? answer : null;
+    }
     const DRAFTS = 'moodush.v3.moodle.drafts';
     const host = '[data-moodush-host],[data-moodush-inline-host]';
     const sameAttempt = (a, b) => a.origin === b.origin && a.prefix === b.prefix && a.id === b.id;
@@ -279,14 +286,17 @@
                 try {
                     for (const q of list) {
                         check();
-                        const choice = decide(hits.get(q.ref), opts.autoPolicy);
-                        const result = !manualEdits.has(q.node) && choice.action === 'apply' &&
-                            await apply({ questionId: q.ref, answer: choice.candidate, bulk: true });
+                        const hit = hits.get(q.ref);
+                        const choice = decide(hit, opts.autoPolicy);
+                        const answer = choice.action === 'apply' ? choice.candidate :
+                            !automatic && manualVerifiedCandidate(hit, choice);
+                        const result = answer && !manualEdits.has(q.node) &&
+                            await apply({ questionId: q.ref, answer, bulk: true });
                         if (result?.ok) {
                             undo.push(undos.get(result.undoToken));
                             undos.delete(result.undoToken);
                             results.push({ questionId: q.ref, ok: true, appliedCount: 1, totalCount: 1,
-                                appliedAnswerIds: [(choice.tier === 'popularity' ? 'selection-' : '') + choice.candidate.answerKey] });
+                                appliedAnswerIds: [(choice.tier === 'popularity' ? 'selection-' : '') + answer.answerKey] });
                         } else if (!resolved.has(q.ref)) skipped.set(q.ref, policy.explain(choice, opts.autoPolicy));
                     }
                     check();
@@ -641,7 +651,7 @@
                             questionKey: q.question.questionKey,
                             manualOnly: manual,
                             canApplyEmpty: !manual && !manualEdits.has(q.node) && !resolved.has(q.ref) && q.selected == null &&
-                                choice.action === 'apply',
+                                (choice.action === 'apply' || Boolean(manualVerifiedCandidate(hit, choice))),
                             popularityEligible: choice.tier === 'popularity',
                             autoStatus: skipped.get(q.ref) || '',
                             prompt: q.question.segments.join(' · '),
