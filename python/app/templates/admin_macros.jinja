@@ -1,4 +1,42 @@
 {% macro number(n) -%}{{ '{:,}'.format(n|int).replace(',', ' ') }}{%- endmacro %}
+{% macro plural_ru(n, one, few, many) -%}
+{%- set v = (n|int)|abs -%}
+{%- set mod100 = v % 100 -%}
+{%- set mod10 = v % 10 -%}
+{%- if 11 <= mod100 <= 19 -%}{{ many }}
+{%- elif mod10 == 1 -%}{{ one }}
+{%- elif 2 <= mod10 <= 4 -%}{{ few }}
+{%- else -%}{{ many }}
+{%- endif -%}
+{%- endmacro %}
+{% macro devices_cell(concurrent, total_installs, subnets, concurrent_threshold=2) -%}
+{%- set c = (concurrent or 0)|int -%}
+{%- set t = (total_installs or 0)|int -%}
+{%- set s = (subnets or 0)|int -%}
+{%- set thr = (concurrent_threshold or 2)|int -%}
+{%- set net_word = plural_ru(s, 'сеть', 'сети', 'сетей') -%}
+{%- if c >= thr -%}
+    {%- set tip = 'Одновременно активных устройств за 7д: ' ~ c ~ ' · Всего установок за 7д: ' ~ t ~ ' · Разных подсетей /24: ' ~ s -%}
+<td title="{{ tip }}"><span class="badge badge-amber">{{ c }} актив.</span> · {{ s }} {{ net_word }}</td>
+{%- elif c == 1 -%}
+    {%- if t > 1 -%}
+        {%- set reinstalls = t - 1 -%}
+        {%- set tip = 'Одновременно активных устройств за 7д: 1 · Всего ID установок: ' ~ t ~ ' (последовательные переустановки, переустановок: ' ~ reinstalls ~ ') · Разных подсетей /24: ' ~ s -%}
+<td title="{{ tip }}">1 устр. · {{ s }} {{ net_word }}<div class="text-muted">переустановок: {{ reinstalls }}</div></td>
+    {%- else -%}
+        {%- set tip = 'Одновременно активных устройств за 7д: 1 · Всего ID установок: 1 · Разных подсетей /24: ' ~ s -%}
+<td title="{{ tip }}">1 устр. · {{ s }} {{ net_word }}</td>
+    {%- endif -%}
+{%- elif c > 1 -%}
+    {%- set tip = 'Одновременно активных устройств за 7д: ' ~ c ~ ' · Всего установок за 7д: ' ~ t ~ ' · Разных подсетей /24: ' ~ s -%}
+<td title="{{ tip }}">{{ c }} устр. · {{ s }} {{ net_word }}</td>
+{%- elif s > 0 -%}
+    {%- set tip = 'Нет ID установок за 7д (версия расширения ниже 3.5.1) · Разных подсетей /24: ' ~ s -%}
+<td title="{{ tip }}">— · {{ s }} {{ net_word }}</td>
+{%- else -%}
+<td title="Нет активности устройств и подсетей за 7д">—</td>
+{%- endif -%}
+{%- endmacro %}
 {% macro pct_fmt(val) -%}{{ ('%.1f'|format(val)).replace('.', ',') ~ '%' if val is not none else '—' }}{%- endmacro %}
 {% macro percent(h,n) -%}{{ ('%.1f'|format(100*h/n)).replace('.',',') ~ '%' if n else '—' }}{%- endmacro %}
 {% macro rate(h,n) %}

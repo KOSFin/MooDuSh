@@ -8,7 +8,7 @@ from typing import Any
 import asyncpg
 from fastapi import HTTPException
 
-from . import lms_quarantine
+from . import devices, lms_quarantine
 from .database import database, limited_admin_query
 
 # Unified UTC calendar boundaries so KPI cards, platform matrix and 7-day chart match exactly.
@@ -73,19 +73,7 @@ async def fetch_users_summary(conn: asyncpg.Connection) -> dict[str, int]:
         """,
         timeout=4,
     )
-    multi = await conn.fetchval(
-        f"""
-        SELECT COUNT(*)::bigint
-        FROM (
-            SELECT user_id
-            FROM user_install_devices
-            WHERE last_seen_at >= {UTC_7D_START}
-            GROUP BY user_id
-            HAVING COUNT(DISTINCT install_id) > 1
-        ) sub
-        """,
-        timeout=4,
-    )
+    multi = await conn.fetchval(devices.MULTI_DEVICE_USERS_SQL, timeout=4)
     return {
         'total': int(row['total'] or 0) if row else 0,
         'active_24h': int(row['active_24h'] or 0) if row else 0,

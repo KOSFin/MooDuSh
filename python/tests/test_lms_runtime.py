@@ -181,7 +181,9 @@ async def test_analytics(live, monkeypatch):
     assert await pool.fetchval('SELECT count(*) FROM user_subnet_daily') == 2
     assert await pool.fetchval('SELECT sum(hits) FROM user_install_devices') == 5
     html = (await api.get('/admin/users?suspicious=1')).text
-    assert '3 бр' in html and 'other-user' not in html
+    tbody = html.split('<tbody>', 1)[1].split('</tbody>', 1)[0]
+    assert '2 актив.' in tbody and 'other-user' not in tbody
+    assert ' бр' not in tbody and 'сет.' not in tbody
     assert 'AAAAAAAA…' in (await api.get(f'/admin/users/{uid}')).text
 
 
@@ -247,7 +249,7 @@ async def test_network_filter_for_legacy_users(live):
         await asyncio.gather(*devices._writers)
     data = await database.get_admin_users_page(search='old-browser', suspicious=True)
     assert data['total'] == 1 and data['users'][0]['networks'] == 5 and not data['users'][0]['devices']
-    assert '— · 5 сет.' in (await api.get('/admin/users?suspicious=1&q=old-browser')).text
+    assert '— · 5 сетей' in (await api.get('/admin/users?suspicious=1&q=old-browser')).text
     await pool.execute("UPDATE user_subnet_daily SET metric_date=metric_date-7")
     assert not (await database.get_admin_users_page(suspicious=True))['total']
 

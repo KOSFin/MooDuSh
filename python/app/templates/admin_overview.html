@@ -45,7 +45,7 @@
             {% if u.new_7d %}<span>+{{ number(u.new_7d) }} за 7д</span>{% endif %}
         </div>
         <div class="kpi-meta">
-            <span class="kpi-chip {% if u.multi_device_users %}warn{% endif %}">Мульти-устройства: {{ number(u.multi_device_users) }}</span>
+            <span class="kpi-chip {% if u.multi_device_users %}warn{% endif %}" title="Пользователи с 2+ одновременно активными установками за 7 дней">Мульти-устройства: {{ number(u.multi_device_users) }}</span>
             {% if u.banned %}<span class="kpi-chip danger">Отключены: {{ number(u.banned) }}</span>{% endif %}
         </div>
     </a>

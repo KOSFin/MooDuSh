@@ -6959,59 +6959,162 @@ class Database:
         assert self.pool is not None
         search_clean = search.strip()
         needle = '%' + search_clean + '%' if search_clean else ''
-        users_query = """
-            WITH page_users AS (
-                SELECT u.id, u.telegram_id, u.telegram_username, u.telegram_first_name,
-                       u.is_active, u.created_at, u.last_active_at,
-                       u.latest_extension_version, u.latest_build_id, u.latest_parser_version,
-                       u.latest_client_platform, u.latest_client_id, u.latest_client_seen_at
+        search_expr_1 = """(u.telegram_username ILIKE $1 OR u.telegram_first_name ILIKE $1
+                OR u.telegram_id::text ILIKE $1 OR u.id::text ILIKE $1 OR u.latest_extension_version ILIKE $1)"""
+        search_expr_3 = search_expr_1.replace('$1', '$3')
+        args = [needle] if needle else []
+        if suspicious:
+            where_total = f'WHERE {search_expr_1}' if needle else ''
+            where_rows = f'WHERE {search_expr_3}' if needle else ''
+            total_query = f"""
+                WITH {devices.concurrent_stats_ctes(include_totals=False)},
+                suspicious_ids AS (
+                    SELECT user_id FROM device_peaks
+                    WHERE concurrent_devices_7d >= {devices.CONCURRENT_THRESHOLD}
+                    UNION
+                    SELECT user_id FROM user_subnet_daily
+                    WHERE metric_date >= {devices.TODAY} - 6
+                    GROUP BY user_id
+                    HAVING COUNT(DISTINCT subnet_hash) >= {devices.NETWORK_THRESHOLD}
+                )
+                SELECT COUNT(*)
                 FROM users u
-                {where_clause}
-                ORDER BY u.last_active_at DESC
-                LIMIT $1 OFFSET $2
-            ),
-            v2_state_stats AS (
-                SELECT ps.user_id,
-                       COUNT(DISTINCT ps.test_key) AS tests_count,
-                       COUNT(*) AS questions_count,
-                       COUNT(*) FILTER (WHERE ps.is_correct) AS completions_count
-                FROM openedu_v2_participant_question_state ps
-                JOIN page_users pu ON pu.id = ps.user_id
-                GROUP BY ps.user_id
-            ),
-            v2_attempt_stats AS (
-                SELECT a.user_id,
-                       COUNT(*) AS attempts_count
-                FROM openedu_v2_attempts a
-                JOIN page_users pu ON pu.id = a.user_id
-                GROUP BY a.user_id
-            )
-            SELECT {counts}, pu.id, pu.telegram_id, pu.telegram_username, pu.telegram_first_name,
-                   pu.is_active, pu.created_at, pu.last_active_at,
-                   pu.latest_extension_version, pu.latest_build_id, pu.latest_parser_version,
-                   pu.latest_client_platform, pu.latest_client_id, pu.latest_client_seen_at,
-                   COALESCE(s.tests_count, 0) AS tests_count,
-                   COALESCE(s.questions_count, 0) AS questions_count,
-                   COALESCE(s.completions_count, 0) AS completions_count,
-                   COALESCE(a.attempts_count, 0) AS attempts_count
-            FROM page_users pu
-            LEFT JOIN v2_state_stats s ON s.user_id = pu.id
-            LEFT JOIN v2_attempt_stats a ON a.user_id = pu.id
-            ORDER BY pu.last_active_at DESC
-        """
-        filters = [devices.SUSPICIOUS] if suspicious else []
-        args = []
-        if needle:
-            filters.append("""(u.telegram_username ILIKE $1 OR u.telegram_first_name ILIKE $1
-                OR u.telegram_id::text ILIKE $1 OR u.id::text ILIKE $1 OR u.latest_extension_version ILIKE $1)""")
-            args.append(needle)
-        where = 'WHERE ' + ' AND '.join(filters) if filters else ''
+                JOIN suspicious_ids sid ON sid.user_id = u.id
+                {where_total}
+            """
+            users_query = f"""
+                WITH {devices.concurrent_stats_ctes()},
+                subnet_stats AS (
+                    SELECT s.user_id, COUNT(DISTINCT s.subnet_hash)::int AS subnets_7d
+                    FROM user_subnet_daily s
+                    WHERE s.metric_date >= {devices.TODAY} - 6
+                    GROUP BY s.user_id
+                ),
+                suspicious_ids AS (
+                    SELECT user_id FROM device_peaks
+                    WHERE concurrent_devices_7d >= {devices.CONCURRENT_THRESHOLD}
+                    UNION
+                    SELECT user_id FROM subnet_stats
+                    WHERE subnets_7d >= {devices.NETWORK_THRESHOLD}
+                ),
+                page_users AS (
+                    SELECT u.id, u.telegram_id, u.telegram_username, u.telegram_first_name,
+                           u.is_active, u.created_at, u.last_active_at,
+                           u.latest_extension_version, u.latest_build_id, u.latest_parser_version,
+                           u.latest_client_platform, u.latest_client_id, u.latest_client_seen_at,
+                           COALESCE(dp.concurrent_devices_7d, 0) AS concurrent_devices_7d,
+                           COALESCE(dt.total_installs_7d, 0) AS total_installs_7d,
+                           COALESCE(sn.subnets_7d, 0) AS subnets_7d
+                    FROM suspicious_ids sid
+                    JOIN users u ON u.id = sid.user_id
+                    LEFT JOIN device_peaks dp ON dp.user_id = u.id
+                    LEFT JOIN device_totals dt ON dt.user_id = u.id
+                    LEFT JOIN subnet_stats sn ON sn.user_id = u.id
+                    {where_rows}
+                    ORDER BY COALESCE(dp.concurrent_devices_7d, 0) DESC,
+                             COALESCE(sn.subnets_7d, 0) DESC,
+                             u.last_active_at DESC
+                    LIMIT $1 OFFSET $2
+                ),
+                v2_state_stats AS (
+                    SELECT ps.user_id,
+                           COUNT(DISTINCT ps.test_key) AS tests_count,
+                           COUNT(*) AS questions_count,
+                           COUNT(*) FILTER (WHERE ps.is_correct) AS completions_count
+                    FROM openedu_v2_participant_question_state ps
+                    JOIN page_users pu ON pu.id = ps.user_id
+                    GROUP BY ps.user_id
+                ),
+                v2_attempt_stats AS (
+                    SELECT a.user_id,
+                           COUNT(*) AS attempts_count
+                    FROM openedu_v2_attempts a
+                    JOIN page_users pu ON pu.id = a.user_id
+                    GROUP BY a.user_id
+                )
+                SELECT pu.concurrent_devices_7d,
+                       pu.total_installs_7d,
+                       pu.subnets_7d,
+                       pu.concurrent_devices_7d AS devices,
+                       pu.subnets_7d AS networks,
+                       pu.id, pu.telegram_id, pu.telegram_username, pu.telegram_first_name,
+                       pu.is_active, pu.created_at, pu.last_active_at,
+                       pu.latest_extension_version, pu.latest_build_id, pu.latest_parser_version,
+                       pu.latest_client_platform, pu.latest_client_id, pu.latest_client_seen_at,
+                       COALESCE(s.tests_count, 0) AS tests_count,
+                       COALESCE(s.questions_count, 0) AS questions_count,
+                       COALESCE(s.completions_count, 0) AS completions_count,
+                       COALESCE(a.attempts_count, 0) AS attempts_count
+                FROM page_users pu
+                LEFT JOIN v2_state_stats s ON s.user_id = pu.id
+                LEFT JOIN v2_attempt_stats a ON a.user_id = pu.id
+                ORDER BY pu.concurrent_devices_7d DESC,
+                         pu.subnets_7d DESC,
+                         pu.last_active_at DESC
+            """
+        else:
+            where_total = f'WHERE {search_expr_1}' if needle else ''
+            where_rows = f'WHERE {search_expr_3}' if needle else ''
+            total_query = 'SELECT COUNT(*) FROM users u ' + where_total
+            users_query = f"""
+                WITH page_users AS (
+                    SELECT u.id, u.telegram_id, u.telegram_username, u.telegram_first_name,
+                           u.is_active, u.created_at, u.last_active_at,
+                           u.latest_extension_version, u.latest_build_id, u.latest_parser_version,
+                           u.latest_client_platform, u.latest_client_id, u.latest_client_seen_at
+                    FROM users u
+                    {where_rows}
+                    ORDER BY u.last_active_at DESC
+                    LIMIT $1 OFFSET $2
+                ),
+                {devices.concurrent_stats_ctes('JOIN page_users pu ON pu.id = d.user_id')},
+                subnet_stats AS (
+                    SELECT s.user_id, COUNT(DISTINCT s.subnet_hash)::int AS subnets_7d
+                    FROM user_subnet_daily s
+                    JOIN page_users pu ON pu.id = s.user_id
+                    WHERE s.metric_date >= {devices.TODAY} - 6
+                    GROUP BY s.user_id
+                ),
+                v2_state_stats AS (
+                    SELECT ps.user_id,
+                           COUNT(DISTINCT ps.test_key) AS tests_count,
+                           COUNT(*) AS questions_count,
+                           COUNT(*) FILTER (WHERE ps.is_correct) AS completions_count
+                    FROM openedu_v2_participant_question_state ps
+                    JOIN page_users pu ON pu.id = ps.user_id
+                    GROUP BY ps.user_id
+                ),
+                v2_attempt_stats AS (
+                    SELECT a.user_id,
+                           COUNT(*) AS attempts_count
+                    FROM openedu_v2_attempts a
+                    JOIN page_users pu ON pu.id = a.user_id
+                    GROUP BY a.user_id
+                )
+                SELECT COALESCE(dp.concurrent_devices_7d, 0) AS concurrent_devices_7d,
+                       COALESCE(dt.total_installs_7d, 0) AS total_installs_7d,
+                       COALESCE(sn.subnets_7d, 0) AS subnets_7d,
+                       COALESCE(dp.concurrent_devices_7d, 0) AS devices,
+                       COALESCE(sn.subnets_7d, 0) AS networks,
+                       pu.id, pu.telegram_id, pu.telegram_username, pu.telegram_first_name,
+                       pu.is_active, pu.created_at, pu.last_active_at,
+                       pu.latest_extension_version, pu.latest_build_id, pu.latest_parser_version,
+                       pu.latest_client_platform, pu.latest_client_id, pu.latest_client_seen_at,
+                       COALESCE(s.tests_count, 0) AS tests_count,
+                       COALESCE(s.questions_count, 0) AS questions_count,
+                       COALESCE(s.completions_count, 0) AS completions_count,
+                       COALESCE(a.attempts_count, 0) AS attempts_count
+                FROM page_users pu
+                LEFT JOIN device_peaks dp ON dp.user_id = pu.id
+                LEFT JOIN device_totals dt ON dt.user_id = pu.id
+                LEFT JOIN subnet_stats sn ON sn.user_id = pu.id
+                LEFT JOIN v2_state_stats s ON s.user_id = pu.id
+                LEFT JOIN v2_attempt_stats a ON a.user_id = pu.id
+                ORDER BY pu.last_active_at DESC
+            """
         async with self.pool.acquire() as conn:
-            total = await conn.fetchval('SELECT COUNT(*) FROM users u ' + where, *args)
-            rows = await conn.fetch(
-                users_query.format(where_clause=where.replace('$1', '$3'), counts=devices.COUNTS),
-                limit, offset, *args,
-            )
+            total = await conn.fetchval(total_query, *args)
+            rows = await conn.fetch(users_query, limit, offset, *args)
         return {'total': int(total or 0), 'users': [dict(r) for r in rows], 'search': search_clean}
 
     async def get_admin_user_detail(self, user_id: int) -> dict[str, Any]:

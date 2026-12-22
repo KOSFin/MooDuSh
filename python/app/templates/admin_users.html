@@ -1,4 +1,5 @@
 {% extends "admin_base.html" %}
+{% from "admin_macros.jinja" import devices_cell %}
 {% block title %}Пользователи{% endblock %}
 {% block page_title %}Пользователи{% endblock %}
 {% block content %}
@@ -8,7 +9,7 @@
 
 <form method="get" action="/admin/users" class="search-row">
     <input type="text" name="q" aria-label="Поиск" value="{{ search }}" class="search-input" placeholder="ID, Telegram ID, username, имя или версия">
-    <label title="За 7 дней минимум {{ install_threshold }} установки или {{ network_threshold }} подсетей. Только аналитика.">
+    <label title="За 7 дней от {{ install_threshold }} одновременно активных устройств или от {{ network_threshold }} подсетей /24. Только аналитика.">
         <input type="checkbox" name="suspicious" value="1" {% if suspicious %}checked{% endif %}> Подозрительные
     </label>
     <button type="submit" class="btn">Найти</button>
@@ -44,7 +45,7 @@
                     {% if u.latest_parser_version %}<div class="text-muted">parser {{ u.latest_parser_version }}</div>{% endif %}
                     {% if u.latest_client_seen_at %}<div class="text-muted">{{ u.latest_client_seen_at.strftime('%d.%m.%Y %H:%M') }}</div>{% endif %}
                 </td>
-                <td>{{ (u.devices|string ~ ' бр') if u.devices else '—' }} · {{ u.networks }} сет.</td>
+                {{ devices_cell(u.get('concurrent_devices_7d', u.devices), u.get('total_installs_7d', u.devices), u.get('subnets_7d', u.networks), install_threshold) }}
                 <td>{{ u.tests_count }}</td>
                 <td>{{ u.questions_count }}</td>
                 <td>{{ u.completions_count }}</td>

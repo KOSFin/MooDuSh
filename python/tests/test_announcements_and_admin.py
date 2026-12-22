@@ -104,11 +104,11 @@ VALUES
   (102, 'tok-u2', 'bob', 'Bob', TRUE, '3.5.1', NOW() - INTERVAL '3 days', NOW() - INTERVAL '2 days'),
   (103, 'tok-u3', 'charlie', 'Charlie', FALSE, '3.4.0', NOW() - INTERVAL '15 days', NOW() - INTERVAL '10 days');
 
-INSERT INTO user_install_devices(user_id, install_id, last_ext_version, last_seen_at)
+INSERT INTO user_install_devices(user_id, install_id, last_ext_version, first_seen_at, last_seen_at)
 VALUES
-  (1, 'inst_aaaaaaaaaaaaaaaa1', '3.5.2', NOW() - INTERVAL '1 hour'),
-  (1, 'inst_bbbbbbbbbbbbbbbb2', '3.5.2', NOW() - INTERVAL '2 hours'),
-  (2, 'inst_cccccccccccccccc3', '3.5.1', NOW() - INTERVAL '1 day');
+  (1, 'inst_aaaaaaaaaaaaaaaa1', '3.5.2', NOW() - INTERVAL '5 hours', NOW() - INTERVAL '1 hour'),
+  (1, 'inst_bbbbbbbbbbbbbbbb2', '3.5.2', NOW() - INTERVAL '4 hours', NOW() - INTERVAL '2 hours'),
+  (2, 'inst_cccccccccccccccc3', '3.5.1', NOW() - INTERVAL '2 days', NOW() - INTERVAL '1 day');
 
 INSERT INTO user_daily_activity(activity_date, user_id, queries_count, attempts_count)
 VALUES
