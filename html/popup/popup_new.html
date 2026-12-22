@@ -42,6 +42,16 @@
 
         <aside id="newsBanner" class="news-banner" aria-label="Новости MooDuSh" hidden></aside>
 
+        <section id="newsScreen" class="screen hidden" data-screen="view-news" aria-label="Новость">
+            <div class="sub-header">
+                <button type="button" id="newsBackBtn" class="back-btn" aria-label="Назад">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                </button>
+                <h2 class="sub-title">Новость</h2>
+            </div>
+            <article id="newsDetail" class="news-detail"></article>
+        </section>
+
         <!-- Screen 1: Unified Auth / Sign in to MooDuSh / Replace Token -->
         <section id="setupScreen" class="screen hidden" aria-label="Вход в MooDuSh">
             <div class="sub-header hidden" id="setupSubHeader">

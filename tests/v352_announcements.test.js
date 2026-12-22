@@ -79,29 +79,42 @@ test('popup uses literal text, validated media and CTA, paginates, respects lock
         assert.equal(row.resolvedImageUrl, '');
     }
     const host = new JSDOM().window.document.body;
-    const stop = banner.mount(host, chrome, news);
+    const detail = host.ownerDocument.createElement('article');
+    let opens = 0;
+    const stop = banner.mount(host, chrome, news, { detail, open: () => opens++, back() {} });
     await tick();
     assert.equal(host.querySelector('img'), null);
     assert.equal(host.querySelector('h2').textContent, unsafe);
     assert.equal(host.querySelector('p').textContent, unsafe + '\ntext');
-    assert.equal(host.querySelector('span').textContent, '1 / 2');
-    host.querySelector('.news-link').click();
+    assert.equal(host.querySelector('span').textContent, '1/2');
+    assert.equal(host.querySelector('.news-link'), null);
+    assert.equal(detail.querySelector('img'), null);
+    assert.equal(detail.querySelector('h2').textContent, unsafe);
+    assert.equal(detail.querySelector('p').textContent, unsafe + '\ntext');
+    detail.querySelector('.news-link').click();
     assert.deepEqual(tabs, [{ url: item.ctaUrl }]);
     const button = text => [...host.querySelectorAll('button')].find(el => el.textContent === text);
-    button('→').click();
+    button('›').click();
     assert.equal(host.dataset.severity, 'critical');
     assert.equal(button('×'), undefined);
-    button('←').click();
+    assert.equal(detail.querySelector('.news-hide'), null);
+    assert.equal(detail.querySelector('.news-badge').textContent, 'Срочно');
+    button('‹').click();
     data[news.DISMISSED] = Array.from({ length: 50 }, (_, i) => i + ':old');
     button('×').click();
     await tick();
+    assert.equal(opens, 0);
+    host.querySelector('.news-open').click();
+    assert.equal(opens, 1);
     assert.equal(data[news.DISMISSED].length, 50);
     assert.equal(data[news.DISMISSED].at(-1), '1:2026-12-22');
     assert.equal(host.querySelector('span'), null);
     data[news.CACHE].announcements[0].updatedAt = 'edited';
     await local.set({ [news.CACHE]: data[news.CACHE] });
     await tick();
-    assert.equal(host.querySelector('span').textContent, '1 / 2');
+    assert.equal(host.querySelector('span').textContent, '2/2');
+    button('‹').click();
+    assert.equal(host.querySelector('h2').textContent, unsafe);
     stop();
     assert.ok(host.hidden);
 });
@@ -149,6 +162,11 @@ test('Chromium MV3 renders a local PNG, CTA and pager on login and main in both 
     t.after(() => context.close());
     const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
     const page = await context.newPage();
+    await page.addInitScript(() => {
+        const revoke = URL.revokeObjectURL.bind(URL);
+        window.revokedUrls = [];
+        URL.revokeObjectURL = url => { window.revokedUrls.push(url); revoke(url); };
+    });
     const png = Buffer.from(await page.evaluate(() => {
         const canvas = document.createElement('canvas');
         canvas.width = 660;
@@ -174,13 +192,15 @@ test('Chromium MV3 renders a local PNG, CTA and pager on login and main in both 
         }
         return canvas.toDataURL().split(',')[1];
     }), 'base64');
+    const body = item.body + '\n\nОткройте палочку на странице теста. Под проверенными ответами вы увидите, как распределились голоса участников.' +
+        '\n\nПопулярный вариант можно выбрать вручную. Зелёная отметка появится только после проверки ответа.';
     const calls = [];
     const server = require('node:http').createServer((req, res) => {
         if (req.url === media) return res.writeHead(200, { 'Content-Type': 'image/png' }).end(png);
         if (!req.url.startsWith('/api/v3/announcements?')) return res.writeHead(200).end('{}');
         calls.push(req);
         res.writeHead(200, { 'Content-Type': 'application/json', ETag: '"news"' }).end(JSON.stringify({
-            announcements: [{ ...item, imagePath: media }, { ...item, id: 2, dismissible: false, severity: 'warning' }],
+            announcements: [{ ...item, body, imagePath: media, ctaUrl: apiBaseUrl + '/news' }, { ...item, id: 2, title: 'Длинное название '.repeat(6).trim(), body: 'Строка текста.\n'.repeat(38).trim(), dismissible: false, severity: 'warning' }],
         }));
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -199,16 +219,61 @@ test('Chromium MV3 renders a local PNG, CTA and pager on login and main in both 
         await page.goto(url);
         await page.waitForFunction(() => document.querySelector('#newsBanner img')?.naturalWidth === 660, null, { timeout: 8000 });
         const host = page.locator('#newsBanner');
-        assert.equal(await host.locator('header span').textContent(), '1 / 2');
-        assert.equal(await host.locator('.news-link').textContent(), item.ctaLabel);
+        assert.equal(await host.locator('header span').textContent(), '1/2');
+        const detail = page.locator('#newsDetail');
+        const origin = page.locator(theme ? '#appScreen' : '#setupScreen');
+        assert.equal(await host.locator('.news-link').count(), 0);
+        assert.equal(await host.locator('h2').textContent(), item.title);
+        assert.equal(await host.locator('p').textContent(), item.body);
+        assert.ok(await host.evaluate(el => {
+            const img = el.querySelector('img');
+            return el.offsetHeight <= 104 && el.offsetHeight === img.offsetHeight && el.offsetWidth === img.offsetWidth &&
+                getComputedStyle(img).objectFit === 'cover' && getComputedStyle(img).position === 'absolute' &&
+                getComputedStyle(el, '::before').backgroundImage.includes('linear-gradient') &&
+                el.querySelector('p').offsetHeight <= 32;
+        }));
         assert.equal(await page.locator('#moodleGearBtn').isVisible(), !!theme);
         if (theme && process.env.MOODUSH_SCREENSHOTS)
             await page.screenshot({ path: process.env.MOODUSH_SCREENSHOTS + '/' + theme + '-popup-banner.png' });
         assert.ok(await page.evaluate(() => document.documentElement.scrollHeight <= 600 &&
             document.documentElement.scrollWidth <= 380));
+        if (!theme) await page.locator('#backendApiToken').fill('unsaved');
+        if (!theme) await host.locator('.news-open').press('Enter');
+        else await host.click();
+        await detail.waitFor();
+        assert.equal(await origin.isVisible(), false);
+        assert.equal(await detail.locator('h2').textContent(), item.title);
+        assert.equal(await detail.locator('p').textContent(), body);
+        assert.equal(await detail.locator('.news-link').textContent(), item.ctaLabel);
+        assert.ok(await detail.locator('img').evaluate(img => img.naturalWidth === 660 && img.height <= 180));
+        if (theme && process.env.MOODUSH_SCREENSHOTS)
+            await page.screenshot({ path: process.env.MOODUSH_SCREENSHOTS + '/' + theme + '-popup-banner-full.png' });
+        await page.locator('#newsBackBtn').click();
+        await origin.waitFor();
+        if (!theme) assert.equal(await page.locator('#backendApiToken').inputValue(), 'unsaved');
+        const imageUrl = await host.locator('img').getAttribute('src');
         await host.getByLabel('Следующая новость').click();
-        assert.equal(await host.locator('header span').textContent(), '2 / 2');
+        assert.equal(await host.locator('header span').textContent(), '2/2');
         assert.equal(await host.getByLabel('Скрыть новость').count(), 0);
+        assert.equal(await host.locator('img').count(), 0);
+        assert.ok(await page.evaluate(url => window.revokedUrls.includes(url), imageUrl));
+        assert.equal(await detail.isVisible(), false);
+        await host.locator('.news-open').press('Space');
+        assert.equal(await detail.locator('.news-badge').textContent(), 'Важно');
+        assert.ok(await detail.evaluate(el => el.scrollHeight > el.clientHeight));
+        await page.locator('#newsBackBtn').click();
+        await host.getByLabel('Предыдущая новость').click();
+        assert.equal(await detail.isVisible(), false);
+        if (theme === 'dark') {
+            await host.click();
+            const [tab] = await Promise.all([context.waitForEvent('page'), detail.locator('.news-link').click()]);
+            await tab.waitForURL(apiBaseUrl + '/news');
+            await tab.close();
+            await detail.getByText('Скрыть это объявление').click();
+            await origin.waitFor();
+            assert.equal(await host.locator('header span').count(), 0);
+            assert.equal(await host.getByLabel('Скрыть новость').count(), 0);
+        }
     }
     assert.equal(calls.length, 1);
     assert.equal(calls[0].headers.authorization, undefined);

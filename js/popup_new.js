@@ -635,7 +635,13 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     }
 
-    let closeNews;
+    let closeNews, newsOrigin;
+    function leaveNews() {
+        if (currentScreen !== 'news') return;
+        showScreen(newsOrigin);
+        $('newsBanner').querySelector('.news-open')?.focus({ preventScroll: true });
+    }
+    $('newsBackBtn')?.addEventListener('click', leaveNews);
     function showScreen(screenName) {
         if (!accepted) screenName = 'privacy';
         if (currentScreen === 'setup' && screenName !== 'setup') {
@@ -644,10 +650,22 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (currentScreen === 'dev' && screenName !== 'dev') {
             hideOriginChangeBox(true);
         }
+        const returningFromNews = currentScreen === 'news' && screenName === newsOrigin;
         currentScreen = screenName;
+        $('newsScreen')?.classList.toggle('hidden', screenName !== 'news');
+        $('newsBanner')?.classList.toggle('hidden', screenName === 'news');
         if (accepted && (screenName === 'app' || (screenName === 'setup' && !setupReturnScreen))) {
-            closeNews ||= window.MoodushAnnouncementBanner?.mount($('newsBanner'), chrome, window.MoodushAnnouncements);
-        } else {
+            closeNews ||= window.MoodushAnnouncementBanner?.mount($('newsBanner'), chrome, window.MoodushAnnouncements, {
+                detail: $('newsDetail'),
+                open() {
+                    newsOrigin = currentScreen;
+                    showScreen('news');
+                    $('newsDetail').scrollTop = 0;
+                    $('newsBackBtn').focus({ preventScroll: true });
+                },
+                back: leaveNews,
+            });
+        } else if (screenName !== 'news') {
             closeNews?.();
             closeNews = null;
         }
@@ -664,7 +682,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.devScreen.classList.toggle('hidden', screenName !== 'dev');
         refs.statsScreen.classList.toggle('hidden', screenName !== 'stats');
 
-        if (screenName === 'setup') {
+        if (screenName === 'setup' && !returningFromNews) {
             const isSubView = Boolean(setupReturnScreen);
             refs.setupSubHeader.classList.toggle('hidden', !isSubView);
             refs.setupOnboardingTitle.classList.toggle('hidden', isSubView);
