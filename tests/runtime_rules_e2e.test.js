@@ -1,3 +1,4 @@
+const { observeShadowRoots } = require('./stick_ui_dom_helpers.js');
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
@@ -7,12 +8,12 @@ const source=n=>fs.readFileSync('js/openedu_'+n+'.js','utf8');
 function setup(html=''){const d=new JSDOM('<body>'+html,{runScripts:'outside-only',url:'https://courses.openedu.ru/test'});d.window.TextEncoder=TextEncoder;return d;}
 function fragment(name){const s=source('content'),a=s.indexOf('    function '+name+'(');return s.slice(a,s.indexOf('\n    }',a)+6);}
 test('rules storage sync, force refresh removes etag and notice level propagates',async()=>{
- const d=setup(),w=d.window;let listener,stored,headers;
+ const d=setup(),w=d.window;const roots=observeShadowRoots(w);let listener,stored,headers;
  w.chrome={storage:{onChanged:{addListener:fn=>listener=fn},local:{get:async()=>({}),set:async value=>stored=value.openeduRulesCache}},runtime:{sendMessage:async m=>{headers=m.request.headers;return {status:200,etag:'fresh',json:{schemaVersion:1,notice:{enabled:true,level:'error',text:'Notice'}}};}}};
  w.eval(source('rules_client'));const api=w.ParamExtOpeneduRules;let changes=0;api.onChange(()=>changes++);
  listener({openeduRulesCache:{newValue:{etag:'old',rules:{schemaVersion:1,limits:{maxAnswersPerQuestion:7}}}}},'local');
  assert.equal(api.get().limits.maxAnswersPerQuestion,7);assert.equal(changes,1);
- await api.forceRefresh('https://api');assert.equal(headers['If-None-Match'],undefined);assert.equal(stored.etag,'fresh');assert.equal(w.document.querySelector('aside').dataset.level,'error');d.window.close();
+ await api.forceRefresh('https://api');assert.equal(headers['If-None-Match'],undefined);assert.equal(stored.etag,'fresh');assert.equal(roots[0].querySelector('aside').dataset.level,'error');d.window.close();
 });
 test('custom unsupported selector is sufficient and standalone LTI captures without questions',async()=>{
  const d=setup('<div class="new-unsupported"><input></div><div data-block-type="lti"><iframe></iframe></div>'),w=d.window;

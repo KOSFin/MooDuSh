@@ -16,9 +16,6 @@
    },
    "content_scripts": [
       {
-         "css": [
-            "css/widgets/context_menu.css"
-         ],
          "include_globs": [
             "*mod/quiz/attempt.php*",
             "*mod/quiz/review.php*"
@@ -99,9 +96,6 @@
       },
       {
          "all_frames": true,
-         "css": [
-            "css/widgets/openedu_stick.css"
-         ],
          "include_globs": [
             "*://*.openedu.ru/*"
          ],
@@ -193,7 +187,7 @@
             "<all_urls>"
          ],
          "resources": [
-            "css/widgets/context_menu.css",
+            "css/widgets/openedu_stick.css",
             "js/commons.js",
             "js/quiz_attempt.js",
             "js/content_logic.js",

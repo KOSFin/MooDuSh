@@ -1,4 +1,5 @@
 'use strict';
+const { uiFor, hostSelector, stickShadow } = require('./stick_ui_dom_helpers.js');
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -51,7 +52,7 @@ test('v3.4.0 integration #1: manifest.json wires Moodle V2 content scripts, web_
     const war = manifest.web_accessible_resources?.[0];
     assert.ok(war, 'web_accessible_resources exists');
     assert.equal(war.use_dynamic_url, true);
-    for (const res of ['css/widgets/context_menu.css', 'js/commons.js', 'js/quiz_attempt.js', 'js/content_logic.js']) {
+    for (const res of ['css/widgets/openedu_stick.css', 'js/commons.js', 'js/quiz_attempt.js', 'js/content_logic.js']) {
         assert.ok(war.resources.includes(res), `web_accessible_resources includes ${res}`);
     }
 
@@ -444,10 +445,10 @@ test('v3.4.0 integration #4: moodle_v2_content wires real MoodushStickUI, real M
         assert.equal(capPort.posted[0]?.platform, 'moodle');
 
         // Real MoodushStickUI mounted with sidebar + camera buttons!
-        const rootHost = w.document.querySelector('[data-moodush-host="root"]');
-        assert.ok(rootHost?.shadowRoot, 'real MoodushStickUI mounted on Moodle');
-        assert.ok(rootHost.shadowRoot.querySelector('[data-testid="stick-panel"]'));
-        assert.ok(rootHost.shadowRoot.querySelectorAll('[data-testid="screenshot-question-btn"]').length >= 1);
+        const rootHost = w.document.querySelector(hostSelector(w.document, 'root'));
+        assert.ok(rootHost && stickShadow(rootHost), 'real MoodushStickUI mounted on Moodle');
+        assert.ok(stickShadow(rootHost).querySelector('[data-testid="stick-panel"]'));
+        assert.ok(stickShadow(rootHost).querySelectorAll('[data-testid="screenshot-question-btn"]').length >= 1);
 
         // Alt+S hides UI, MOODUSH_PING_TAB reports hidden:true, MOODUSH_SHOW_STICK restores sidebar!
         w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 's', code: 'KeyS', altKey: true, bubbles: true }));
@@ -459,7 +460,7 @@ test('v3.4.0 integration #4: moodle_v2_content wires real MoodushStickUI, real M
         let showRes = null;
         msgListeners.forEach((fn) => fn({ type: 'MOODUSH_SHOW_STICK' }, {}, (r) => { showRes = r; }));
         assert.equal(showRes?.ok, true);
-        assert.equal(rootHost.shadowRoot.querySelector('[data-testid="stick-panel"]').getAttribute('data-open'), 'true');
+        assert.equal(stickShadow(rootHost).querySelector('[data-testid="stick-panel"]').getAttribute('data-open'), 'true');
 
         // P1 content guard: History API pushState off /mod/quiz/attempt.php rejects screenshot & unmounts UI (0 port requests, clipboard untouched)!
         let clipboardWrites = 0;
@@ -470,7 +471,7 @@ test('v3.4.0 integration #4: moodle_v2_content wires real MoodushStickUI, real M
         });
         const postedBefore = capPort.posted.length;
         w.history.pushState({}, '', '/learn/course/view.php?id=42');
-        const camBtn = rootHost.shadowRoot.querySelector('[data-testid="screenshot-question-btn"]');
+        const camBtn = stickShadow(rootHost).querySelector('[data-testid="screenshot-question-btn"]');
         assert.ok(camBtn);
         // Fire trusted-like direct handler check via button click (content guard runs before port call)
         camBtn.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
@@ -481,7 +482,7 @@ test('v3.4.0 integration #4: moodle_v2_content wires real MoodushStickUI, real M
             'History API navigation off quiz path must send 0 CAPTURE_QUESTION requests'
         );
         assert.equal(clipboardWrites, 0, 'clipboard must stay untouched after History API navigation off quiz path');
-        assert.equal(w.document.querySelector('[data-moodush-host="root"]'), null, 'Moodle V2 UI unmounts when URL leaves quiz path');
+        assert.equal(w.document.querySelector(hostSelector(w.document, 'root')), null, 'Moodle V2 UI unmounts when URL leaves quiz path');
         if (prevClipboard !== undefined) {
             Object.defineProperty(w.navigator, 'clipboard', { configurable: true, value: prevClipboard });
         }
@@ -890,8 +891,8 @@ test('v3.4.0 integration #6: real adapter PREPARE_LOCAL_TARGET mid-scroll URL ch
             assert.ok(elapsedMs < 1500, label + ' must settle immediately without 6s timeout, got ' + elapsedMs + 'ms');
             assert.equal(captureCalls.length, 0, label + ' must make 0 captureVisibleTab calls');
             assert.equal(clipboardWrites, 0, label + ' must leave clipboard untouched');
-            assert.equal(w.document.querySelectorAll('[data-moodush-capturing="true"]').length, 0, label + ' must leave 0 hidden hosts');
-            assert.equal(w.document.querySelector('[data-moodush-host="root"]'), null, label + ' must unmount UI cleanly');
+            assert.equal(w.document.querySelectorAll('[' + uiFor(w.document).CAPTURE_ATTRIBUTE + '=true]').length, 0, label + ' must leave 0 hidden hosts');
+            assert.equal(w.document.querySelector(hostSelector(w.document, 'root')), null, label + ' must unmount UI cleanly');
         } finally {
             ctrl?.dispose();
             globalThis.MoodushStickUI = prevStick;

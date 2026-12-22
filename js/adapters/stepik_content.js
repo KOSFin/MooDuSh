@@ -30,7 +30,10 @@
     const READY_EVENT = 'MOODUSH_STEPIK_PROBE_READY';
     const ROUTE_EVENT = 'MOODUSH_STEPIK_ROUTE_CHANGE';
     const API_EVENT = 'MOODUSH_STEPIK_API_EVENT';
-    const OWN_HOST_SELECTOR = '[data-moodush-host],[data-moodush-inline-host]';
+    function isInsideStick(node) {
+        const selector = node?.ownerDocument?.defaultView?.MoodushStickUI?.HOST_SELECTOR;
+        return selector && node.closest?.(selector);
+    }
     const MAX_MAIN_MSG_WINDOW_MS = 5000;
     const MAX_MAIN_MSG_PER_WINDOW = 160;
     const MAX_BUSY_RETRIES = 2;
@@ -132,7 +135,7 @@
     function isVisibleElement(el, win) {
         if (!el || el.nodeType !== 1 || !el.isConnected) return false;
         if (el.hidden || el.getAttribute?.('aria-hidden') === 'true') return false;
-        if (el.closest?.(OWN_HOST_SELECTOR)) return false;
+        if (isInsideStick(el)) return false;
         if (win && typeof win.getComputedStyle === 'function') {
             try {
                 const cs = win.getComputedStyle(el);
@@ -183,7 +186,7 @@
 
     function isHitNodeObscuring(hit, promptEl, controlsEl, win) {
         if (!hit || hit.nodeType !== 1) return false;
-        if (hit.closest?.(OWN_HOST_SELECTOR)) return false;
+        if (isInsideStick(hit)) return false;
         let cur = hit;
         while (cur && cur.nodeType === 1) {
             if (isOverlayElement(cur, promptEl, controlsEl, win)) {
@@ -404,9 +407,9 @@
                 if (disposed || (!opts.observeAllowed && !opts.screenshotAllowed)) return;
                 const meaningful = records.some((r) => {
                     const target = r.target.nodeType === 1 ? r.target : r.target.parentElement;
-                    if (target?.closest?.(OWN_HOST_SELECTOR)) return false;
+                    if (isInsideStick(target)) return false;
                     const changed = [...r.addedNodes, ...r.removedNodes].filter(
-                        (n) => !(n.nodeType === 1 && n.matches?.(OWN_HOST_SELECTOR)),
+                        (n) => !isInsideStick(n),
                     );
                     if (r.type === 'childList' && changed.length === 0) return false;
                     return true;
@@ -938,6 +941,7 @@
                         e.repeat ||
                         e.isComposing ||
                         e.defaultPrevented ||
+                        globalThis.MoodushStickUI?.isEditableEventTarget(e, '.code-editor-quiz__editor,.CodeMirror,.ace_editor') ||
                         (e.composedPath?.() || [e.target]).some((node) =>
                             node.matches?.(
                                 'input,textarea,select,[contenteditable]:not([contenteditable="false"]),.code-editor-quiz__editor,.CodeMirror,.ace_editor',

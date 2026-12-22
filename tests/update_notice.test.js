@@ -1,3 +1,4 @@
+const { hostSelector, stickShadow } = require('./stick_ui_dom_helpers.js');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -899,9 +900,9 @@ test('E2E no-mock integration: real openedu_content.js + moodush_stick_ui.js + m
 
     try {
         await new Promise((r) => setTimeout(r, 120));
-        const host1 = openeduDom1.window.document.querySelector('[data-moodush-host="root"]');
-        assert.ok(host1 && host1.shadowRoot, 'real Shadow DOM root host mounted by openedu_content.js');
-        const sr1 = host1.shadowRoot;
+        const host1 = openeduDom1.window.document.querySelector(hostSelector(openeduDom1.window.document, 'root'));
+        assert.ok(host1 && stickShadow(host1), 'real Shadow DOM root host mounted by openedu_content.js');
+        const sr1 = stickShadow(host1);
         const panel1 = sr1.querySelector('[data-testid="stick-panel"]');
         const toggle1 = sr1.querySelector('.ms-toggle');
         const updateBar1 = sr1.querySelector('[data-testid="update-notice-bar"]');
@@ -956,7 +957,7 @@ test('E2E no-mock integration: real openedu_content.js + moodush_stick_ui.js + m
 
     try {
         await new Promise((r) => setTimeout(r, 120));
-        const sr2 = openeduDom2.window.document.querySelector('[data-moodush-host="root"]').shadowRoot;
+        const sr2 = stickShadow(openeduDom2.window.document.querySelector(hostSelector(openeduDom2.window.document, 'root')));
         const toggle2 = sr2.querySelector('.ms-toggle');
         const updateBar2 = sr2.querySelector('[data-testid="update-notice-bar"]');
 
@@ -1103,7 +1104,7 @@ test('Race condition: backendChanged during in-flight checkForExtensionUpdate di
         }
 
         await new Promise((r) => setTimeout(r, 100));
-        const sr = w.document.querySelector('[data-moodush-host="root"]').shadowRoot;
+        const sr = stickShadow(w.document.querySelector(hostSelector(w.document, 'root')));
         const toggle = sr.querySelector('.ms-toggle');
         const updateBar = sr.querySelector('[data-testid="update-notice-bar"]');
 

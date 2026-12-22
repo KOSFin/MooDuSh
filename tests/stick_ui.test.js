@@ -1,3 +1,4 @@
+const { uiFor } = require('./stick_ui_dom_helpers.js');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -107,12 +108,13 @@ test('Shadow DOM isolation, :host reset, SVG wand icon (no |*), and defensive ho
         const host = ui.getRootHost();
         const sr = ui.getShadowRoot();
         assert.ok(host.isConnected, 'root host is mounted');
-        assert.equal(host.getAttribute('data-moodush-host'), 'root');
-        assert.ok(sr, 'open shadow root exists');
+        assert.equal(host.getAttribute(uiFor(host).HOST_ATTRIBUTE), 'root');
+        assert.ok(sr, 'shadow root exists');
+        assert.equal(host.shadowRoot, null);
         assert.equal(host.style.getPropertyPriority('position'), 'important');
         assert.equal(host.style.getPropertyPriority('z-index'), 'important');
 
-        const styleEl = sr.querySelector('style[data-moodush-style="root"]');
+        const styleEl = sr.querySelector('style');
         assert.ok(styleEl);
         assert.ok(styleEl.textContent.includes('all: initial !important'));
 

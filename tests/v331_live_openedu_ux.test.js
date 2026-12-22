@@ -1,3 +1,4 @@
+const { hostSelector } = require('./stick_ui_dom_helpers.js');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -493,15 +494,15 @@ test('v3.3.1 #3: inline wand mounts next to real question prompt (skipping gener
 
         const realPromptEl = h.w.document.querySelector('.real-prompt');
         const genericInstEl = h.w.document.querySelector('.generic-inst');
-        const host0 = realPromptEl.querySelector('[data-moodush-inline-host="true"]');
+        const host0 = realPromptEl.querySelector(hostSelector(realPromptEl, 'inline'));
         assert.ok(host0, 'inline wand host mounts inside real prompt element');
-        assert.equal(genericInstEl.querySelector('[data-moodush-inline-host]'), null, 'generic instruction skipped');
+        assert.equal(genericInstEl.querySelector(hostSelector(genericInstEl, 'inline')), null, 'generic instruction skipped');
         assert.equal(host0.getAttribute('data-page-surface'), 'light');
 
         // Fallback question without real prompt: host mounts BEFORE #cg-fallback (NOT at bottom above Отправить!)
         const cgFallback = h.w.document.getElementById('cg-fallback');
         const prevSibling = cgFallback.previousElementSibling;
-        assert.ok(prevSibling && prevSibling.getAttribute('data-moodush-inline-host') === 'true', 'fallback mounts directly before choicegroup');
+        assert.ok(prevSibling && prevSibling.matches(hostSelector(prevSibling, 'inline')), 'fallback mounts directly before choicegroup');
 
         // CSS rule has opacity: 1 (not 0.42)
         const shadowCss = fs.readFileSync(path.join(REPO, 'css/widgets/moodush_stick_shadow.css'), 'utf8');
@@ -1876,7 +1877,7 @@ test('Round 3 P2-3: standalone chrome.storage.local.stickCollapsedMode migrates 
     }
 });
 
-test('Round 3 P2-5: Shadow CSS sets :host([data-moodush-inline-host]) margin-inline-start: 6px !important inside @inline-trigger section after :host reset, with strict Buffer.equals parity', () => {
+test('Round 3 P2-5: Shadow CSS sets :host([data-ui-host="inline"]) margin-inline-start: 6px !important inside @inline-trigger section after :host reset, with strict Buffer.equals parity', () => {
     const cssBuf = fs.readFileSync(path.join(REPO, 'css/widgets/moodush_stick_shadow.css'));
     const css = cssBuf.toString('utf8');
     const resetIdx = css.indexOf(':host {');
@@ -1884,7 +1885,7 @@ test('Round 3 P2-5: Shadow CSS sets :host([data-moodush-inline-host]) margin-inl
     const inlineEnd = css.indexOf('/* @inline-trigger-end */');
     assert.ok(resetIdx >= 0 && inlineStart > resetIdx && inlineEnd > inlineStart);
     const inlineSection = css.slice(inlineStart, inlineEnd);
-    assert.ok(inlineSection.includes(':host([data-moodush-inline-host])'), 'inline host rule inside @inline-trigger section');
+    assert.ok(inlineSection.includes(':host([data-ui-host="inline"])'), 'inline host rule inside @inline-trigger section');
     assert.ok(inlineSection.includes('margin-inline-start: 6px !important;'), '6px inline-start margin set inside Shadow CSS');
 
     // Strict Buffer.equals parity check (no trim!)

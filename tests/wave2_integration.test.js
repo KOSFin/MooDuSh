@@ -1,3 +1,4 @@
+const { hostSelector, stickShadow } = require('./stick_ui_dom_helpers.js');
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -22,11 +23,11 @@ test('OpenEdu adapter mounts Shadow UI, reports missing auth and restores hidden
  w.eval(code);
  }
  w.__adapter.renderShadowStick({},[]);
- const host=w.document.querySelector('[data-moodush-host="root"]');
- assert.ok(host.shadowRoot);
- assert.equal(host.shadowRoot.querySelector('[data-state]').getAttribute('data-state'),'auth-required');
+ const host=w.document.querySelector(hostSelector(w.document, 'root'));
+ assert.ok(stickShadow(host));
+ assert.equal(stickShadow(host).querySelector('[data-state]').getAttribute('data-state'),'auth-required');
  w.__adapter.setWandsHidden(true,false);
- assert.ok(host.shadowRoot.querySelector('[data-testid="restore-wands-pill"]'));
+ assert.ok(stickShadow(host).querySelector('[data-testid="restore-wands-pill"]'));
  w.MoodushStickUI.getRegistry().restoreAll();
  host.remove();
  w.MoodushStickUI.getRegistry().ensureAllMounted();
@@ -57,7 +58,7 @@ function adapter(frame = false) {
  }
  w.eval(code);
  }
- return {w, api:w.__adapter, root:()=>w.document.querySelector('[data-moodush-host="root"]').shadowRoot,
+ return {w, api:w.__adapter, root:()=>stickShadow(w.document.querySelector(hostSelector(w.document, 'root'))),
  close(){w.MoodushStickUI.getRegistry().getInstances().forEach(ui=>ui.destroy());dom.window.close();}};
 }
 const question = () => ({questionKey:'q1',prompt:'Question',allowsMultipleAnswers:true, options:[{selected:true}]});

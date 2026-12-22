@@ -1,4 +1,5 @@
 'use strict';
+const { hostSelector, stickShadow } = require('./stick_ui_dom_helpers.js');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -184,7 +185,7 @@ test('legacy low votes and close spread block Next even with a prechecked checkb
         w.chrome.runtime.onMessage.emit({ type: 'START_AUTO_SOLVE' }, {}, () => {});
         await wait(10);
         assert.equal(clicks, 0);
-        assert.match(d.querySelector('[data-moodush-manual]').textContent, /голосов|разброс/);
+        assert.match(d.querySelector('.que .info small, .que > small').textContent, /голосов|разброс/);
         w.close();
     }
 });
@@ -363,7 +364,7 @@ test('V2 autoSolve stops at unresolved questions and keeps calm feedback', async
     await wait(30);
     assert.ok(m.actions.includes('stop'));
     assert.equal(m.clicks(), 0);
-    assert.match(m.d.querySelector('[data-moodush-inline-host]').shadowRoot.textContent, /Мало голосов: 4 из 5/);
+    assert.match(stickShadow(m.d.querySelector(hostSelector(m.d, 'inline'))).textContent, /Мало голосов: 4 из 5/);
 });
 test('capability is opt-in per client and cannot send unknown evidence to old servers', async () => {
     const sent = [];

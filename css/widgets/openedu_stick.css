@@ -670,19 +670,5 @@
     color: #8a6d2f;
 }
 
-.moodush-openedu-highlight {
-    outline: 2px solid #3a93ff;
-    outline-offset: 2px;
-}
-
-.moodush-openedu-hide-wands .moodush-openedu-inline-menu,
-.moodush-openedu-hide-wands .moodush-openedu-inline-wand,
-.moodush-openedu-hide-wands .moodush-openedu-wand-toggle,
-.moodush-openedu-hide-wands .moodush-openedu-stick {
-    display: none !important;
-}
-
-.moodush-openedu-hide-wands .moodush-openedu-highlight {
-    animation: none !important;
-    outline: none !important;
-}
+:host { display: contents; }
+:host([hidden]) { display: none !important; }

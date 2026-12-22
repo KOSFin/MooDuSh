@@ -54,7 +54,7 @@ const input = p.w.document.querySelector('input[type="text"]');
         scope.querySelector('.trailing_text').textContent = 'HIDDEN TRAILING TEXT';
         scope.querySelector('.status').textContent = 'NEW GRADING FEEDBACK';
         const widget = p.w.document.createElement('span');
-        widget.className = 'moodush-openedu-inline-menu'; widget.textContent = 'MooDuSh EXISTING ANSWER';
+        widget.attachShadow({ mode: 'closed' }).textContent = 'MooDuSh EXISTING ANSWER';
         scope.prepend(widget);
         const reparsed = p.w.__test.parseQuestions();
         assert.equal(reparsed[0].prompt, p.questions[0].prompt);

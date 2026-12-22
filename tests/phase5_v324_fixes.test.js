@@ -1,3 +1,4 @@
+const { hostSelector, stickShadow } = require('./stick_ui_dom_helpers.js');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -291,9 +292,9 @@ test('real Shadow toggle uses Item 111 contract and synchronizes dismissal from 
         h.api.installStorageSync();
         h.api.ensureShadowStickUI();
         assert.equal(request, undefined);
-        const host = [...h.w.document.querySelectorAll('*')].find(el => el.shadowRoot?.querySelector('.ms-toggle'));
+        const host = h.w.document.querySelector(hostSelector(h.w.document, 'root'));
         assert.ok(host);
-        host.shadowRoot.querySelector('.ms-toggle').click();
+        stickShadow(host).querySelector('.ms-toggle').click();
         await new Promise(resolve => setImmediate(resolve));
         assert.equal(request.baseUrl, 'https://paramext.ruka.me');
         assert.equal(request.currentVersion, '3.2.3');

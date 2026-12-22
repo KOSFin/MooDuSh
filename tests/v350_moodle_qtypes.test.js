@@ -279,6 +279,28 @@ asyncio.run(main())
                 '<!doctype html><body class="course-42 cmid-731" data-userid="12"><form id="responseform">' + markup(0) + '</form></body>' });
         return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg"/>' });
     });
+    const cdp = await context.newCDPSession(page);
+    const isolatedContexts = new Set();
+    cdp.on('Runtime.executionContextCreated', ({ context }) => {
+        if (context.auxData?.type === 'isolated') isolatedContexts.add(context.id);
+    });
+    cdp.on('Runtime.executionContextDestroyed', ({ executionContextId }) => isolatedContexts.delete(executionContextId));
+    cdp.on('Runtime.executionContextsCleared', () => isolatedContexts.clear());
+    await cdp.send('Runtime.enable');
+    async function readStick(fn, arg) {
+        for (const contextId of isolatedContexts) {
+            const expression = `(() => {
+                const stick = globalThis.MoodushStickUI?.getRegistry().getInstances()[0];
+                return stick ? (${fn})(stick, ${JSON.stringify(arg) ?? 'undefined'}) : null;
+            })()`;
+            const { result, exceptionDetails } = await cdp.send('Runtime.evaluate', {
+                contextId, expression, returnByValue: true
+            });
+            assert.equal(exceptionDetails, undefined);
+            if (result.value != null) return result.value;
+        }
+        return null;
+    }
     await page.goto(url('review'));
     const poll = async (fn) => {
         for (let i = 0; i < 100; i++) {
@@ -290,32 +312,33 @@ asyncio.run(main())
     };
     await poll(() => worker.evaluate(async (n) => Object.values(await chrome.storage.local.get(null)).some(
         (v) => Array.isArray(v) && v.filter((x) => String(x[0]).startsWith('attempts:')).length === n), types.length));
-    assert.equal(await page.locator('[data-moodush-host]').count(), 0);
+    assert.equal(await readStick(stick => !!stick), null);
     const cached = await worker.evaluate(async () => (await chrome.storage.local.get('moodushLmsRulesV1')).moodushLmsRulesV1);
     assert.equal(cached.doc.schemaVersion, 1);
     assert.match(cached.etag, /^".+"$/);
     await page.goto(url('attempt'));
-    await page.locator('[data-moodush-inline-host]').first().waitFor({ state: 'attached' });
+    await poll(async () => await readStick(stick => stick.getRegistry().getInlineTriggers().length) > 0);
     await page.evaluate((rest) => {
         document.querySelector('#responseform').insertAdjacentHTML('beforeend', rest);
         document.querySelector('[role=checkbox]').onclick = ({ target }) =>
             target.setAttribute('aria-checked', String(target.getAttribute('aria-checked') !== 'true'));
     }, types.slice(1).map((_, i) => markup(i + 1)).join(''));
-    await poll(async () => (await page.locator('article.ms-card .ms-ans-row').count()) === types.length);
+    await poll(async () => await readStick(stick => stick.getShadowRoot().querySelectorAll('article.ms-card .ms-ans-row').length) === types.length);
     for (const [i, type] of types.entries()) {
-        const card = page.locator(`article.ms-card[data-question-id="s${i + 1}"]`);
-        const button = card.locator('.ms-ans-row');
+        const card = `article.ms-card[data-question-id="s${i + 1}"]`;
+        const button = card + ' .ms-ans-row';
         const node = page.locator('#question-123-' + (i + 1));
         const values = () => node.evaluate((el) => Array.from(el.querySelectorAll('input,select,textarea,[role=checkbox]'),
             (e) => e.getAttribute('aria-checked') ?? (e.type === 'checkbox' || e.type === 'radio' ? e.checked : e.value)));
         const before = await values();
-        assert.equal((await button.innerText()).includes('Введите вручную'), manual.has(type), type);
-        await button.click();
+        assert.equal((await readStick((stick, selector) => stick.getShadowRoot().querySelector(selector).textContent, button))
+            .includes('Введите вручную'), manual.has(type), type);
+        await readStick((stick, selector) => stick.getShadowRoot().querySelector(selector).click(), button);
         if (!manual.has(type)) {
-            const undo = card.locator('[data-testid=undo-question-btn]');
-            await undo.waitFor();
+            const undo = card + ' [data-testid=undo-question-btn]';
+            await poll(() => readStick((stick, selector) => !!stick.getShadowRoot().querySelector(selector), undo));
             assert.notDeepEqual(await values(), before);
-            await undo.click();
+            await readStick((stick, selector) => stick.getShadowRoot().querySelector(selector).click(), undo);
         }
         await poll(async () => JSON.stringify(await values()) === JSON.stringify(before));
     }

@@ -1,9 +1,10 @@
 (function () {
     const HOST_RE = /(^|\.)openedu\.ru$/i;
-    const STICK_ID = 'moodush-openedu-stick';
-    const WAND_TOGGLE_ID = 'moodush-openedu-wand-toggle';
-    const QUESTION_KEY_ATTR = 'data-moodush-openedu-question-key';
-    const INLINE_WAND_ATTR = 'data-moodush-openedu-inline-wand';
+    const pageId = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+        byte => byte.toString(16).padStart(2, '0')).join('');
+    const QUESTION_KEY_ATTR = 'data-' + pageId + '-question';
+    const LEGACY_HOST_ATTR = 'data-' + pageId;
+    const legacyMenus = new WeakMap();
     const INLINE_MENU_CLASS = 'moodush-openedu-inline-menu';
     const WAND_VISIBILITY_KEY = 'paramExtOpeneduWandsHidden';
     const QUESTION_INPUT_SELECTOR = 'input[type="radio"], input[type="checkbox"], input[type="text"], input[type="number"], input[type="hidden"], select, textarea.answer, textarea[name="answer"]';
@@ -34,14 +35,9 @@
     const MULTI_INPUT_GROUP_SELECTOR = '.multi-inputs-group';
     const OPTION_LABEL_SELECTOR = 'label.response-label, label.field-label, .choicegroup label[for], label[for], label';
     const PARAMEXT_WIDGET_SELECTOR = [
-        '.moodush-openedu-inline-menu',
-        '.moodush-openedu-inline-popover',
-        '.moodush-openedu-wand-toggle',
-        '.moodush-openedu-stick',
-        '[' + INLINE_WAND_ATTR + ']',
-        '[data-moodush-host]',
-        '[data-moodush-inline-host]'
-    ].join(', ');
+        '[' + LEGACY_HOST_ATTR + ']',
+        window.MoodushStickUI?.HOST_SELECTOR
+    ].filter(Boolean).join(', ');
     const MAX_ANSWERS_PER_QUESTION = 50;
     const RETRY_DELAYS_MS = [0, 350, 900];
     const MIN_CYCLE_GAP_MS = 10000;
@@ -1909,7 +1905,9 @@
         if (!doc || !doc.documentElement) {
             return;
         }
-        doc.documentElement.classList.toggle('moodush-openedu-hide-wands', !visible);
+        doc.querySelectorAll('[' + LEGACY_HOST_ATTR + ']').forEach(host => {
+            host.hidden = !visible;
+        });
     }
 
     function broadcastWandsVisibilityToTabFrames(hidden, excludeSource) {
@@ -4356,7 +4354,7 @@
 
     function isVisiblePromptAnchorElement(el) {
         if (!(el instanceof HTMLElement) || !el.isConnected) return false;
-        const excluded = 'label, button, input, select, textarea, script, style, noscript, template, [hidden], [aria-hidden="true"], .sr, .sr-only, [data-moodush-host], [data-moodush-inline-host], .submission-feedback, .action, .actions, .problem-action-buttons-wrapper, .problem-progress, .problem-results, .attempts, .status, .notification, .feedback';
+        const excluded = 'label, button, input, select, textarea, script, style, noscript, template, [hidden], [aria-hidden="true"], .sr, .sr-only, ' + PARAMEXT_WIDGET_SELECTOR + ', .submission-feedback, .action, .actions, .problem-action-buttons-wrapper, .problem-progress, .problem-results, .attempts, .status, .notification, .feedback';
         if (el.matches(excluded) || el.closest(excluded)) {
             return false;
         }
@@ -7387,10 +7385,7 @@
         document.addEventListener('pointerdown', (event) => {
             if (!isOpeneduPlatformEnabled()) return;
             const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
-            const insideMooDuSh = path.some((node) => (
-                node && typeof node.getAttribute === 'function'
-                && (node.hasAttribute('data-moodush-host') || node.hasAttribute('data-moodush-inline-host'))
-            ));
+            const insideMooDuSh = path.some(node => node?.matches?.(PARAMEXT_WIDGET_SELECTOR));
             if (insideMooDuSh) return;
             broadcastClosePopoversToChildFrames();
         }, true);
@@ -7399,9 +7394,9 @@
             if (event.key !== 'Escape' || event.repeat || event.isComposing) return;
             const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
             const inEditable = path.some((node) => node?.matches?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])'));
-            if (inEditable) return;
+            if (inEditable || window.MoodushStickUI?.isEditableEventTarget(event)) return;
             const openDlg = document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]');
-            if (openDlg && !openDlg.closest('[data-moodush-host]')) return;
+            if (openDlg && !openDlg.closest(PARAMEXT_WIDGET_SELECTOR)) return;
             broadcastClosePopoversToChildFrames();
         }, true);
     }
@@ -7880,12 +7875,7 @@
     function refreshCapaAnswerState(block) {
         const wrapper = block?.closest('.problems-wrapper[data-url]');
         if (!wrapper) return;
-        let marker = wrapper.getAttribute('data-moodush-capa-id');
-        if (!marker) {
-            marker = crypto.randomUUID();
-            wrapper.setAttribute('data-moodush-capa-id', marker);
-        }
-        window.postMessage({ type: 'PARAMEXT_CAPA_REFRESH', id: crypto.randomUUID(), marker }, location.origin);
+        wrapper.dispatchEvent(new Event('PARAMEXT_CAPA_REFRESH', { bubbles: true }));
     }
 
     function notifyQuestionAnswerChanged(block, primaryControl) {
@@ -7913,18 +7903,18 @@
         }
         const prevTimer = highlightTimersByBlock.get(block);
         if (prevTimer) {
-            clearTimeout(prevTimer);
+            clearTimeout(prevTimer.timer);
         }
-        block.classList.remove('moodush-openedu-highlight');
-        void block.offsetWidth;
-        block.classList.add('moodush-openedu-highlight');
+        const previous = prevTimer?.previous || ['outline', 'outline-offset'].map(property => [
+            property, block.style.getPropertyValue(property), block.style.getPropertyPriority(property)
+        ]);
+        block.style.setProperty('outline', '2px solid #3a93ff');
+        block.style.setProperty('outline-offset', '2px');
         const nextTimer = setTimeout(() => {
-            block.classList.remove('moodush-openedu-highlight');
-            if (highlightTimersByBlock.get(block) === nextTimer) {
-                highlightTimersByBlock.delete(block);
-            }
+            previous.forEach(args => block.style.setProperty(...args));
+            highlightTimersByBlock.delete(block);
         }, 1600);
-        highlightTimersByBlock.set(block, nextTimer);
+        highlightTimersByBlock.set(block, { timer: nextTimer, previous });
     }
 
     function resolveTargetOptions(options, targetAnswers) {
@@ -12672,9 +12662,7 @@
         const isExcludedChild = (el) => (
             !(el instanceof HTMLElement)
             || !el.isConnected
-            || el.hasAttribute('data-moodush-host')
-            || el.hasAttribute('data-moodush-inline-host')
-            || Boolean(el.closest('[data-moodush-host], [data-moodush-inline-host], .action, .problem-action-buttons-wrapper, .problem-progress, .submission-feedback, .notification'))
+            || Boolean(el.closest(PARAMEXT_WIDGET_SELECTOR + ', .action, .problem-action-buttons-wrapper, .problem-progress, .submission-feedback, .notification'))
         );
 
         const rects = [blockRect];
@@ -13918,21 +13906,12 @@
 
     function renderInlineWands(statsByQuestion, questions) {
         if (window.MoodushStickUI) { renderShadowStick(statsByQuestion, questions); return; }
-        const activeKeys = new Set();
+        const activeHosts = new Set();
 
         const docsForCleanup = getSearchDocuments();
-        docsForCleanup.forEach((doc) => {
-            const legacyButtons = doc.querySelectorAll('button[' + INLINE_WAND_ATTR + ']');
-            legacyButtons.forEach((button) => {
-                if (!button.closest('.' + INLINE_MENU_CLASS)) {
-                    button.remove();
-                }
-            });
-        });
-
         if (!hasOpeneduApiToken()) {
             docsForCleanup.forEach((doc) => {
-                doc.querySelectorAll('.' + INLINE_MENU_CLASS + '[' + INLINE_WAND_ATTR + ']').forEach((node) => node.remove());
+                doc.querySelectorAll('[' + LEGACY_HOST_ATTR + '=inline]').forEach(node => node.remove());
             });
             return;
         }
@@ -13953,20 +13932,27 @@
             const isSimilar = presentation.isSimilar;
             const isContentMatch = presentation.isContentMatch;
 
-            let menu = block.querySelector('.' + INLINE_MENU_CLASS + '[' + INLINE_WAND_ATTR + '="' + question.questionKey + '"]');
-            if (!(menu instanceof HTMLElement)) {
-                menu = document.createElement('span');
-                menu.className = INLINE_MENU_CLASS;
-                menu.setAttribute(INLINE_WAND_ATTR, question.questionKey);
-                menu.setAttribute('data-moodush-extension', 'openedu-inline-menu');
-
-                const anchor = block.querySelector('.problem-header, .problem-title, .question-title, legend, h3') || block;
-                if (anchor.firstChild) {
-                    anchor.insertBefore(menu, anchor.firstChild);
-                } else {
-                    anchor.appendChild(menu);
-                }
+            let menus = legacyMenus.get(block);
+            if (!menus) legacyMenus.set(block, menus = new Map());
+            for (const [key, entry] of menus) {
+                if (!entry.host.isConnected) menus.delete(key);
             }
+            let entry = menus.get(question.questionKey);
+            if (!entry?.host.isConnected) {
+                const doc = block.ownerDocument;
+                const host = doc.createElement('span');
+                host.setAttribute(LEGACY_HOST_ATTR, 'inline');
+                const shadow = createLegacyShadow(host);
+                const menu = doc.createElement('span');
+                menu.className = INLINE_MENU_CLASS;
+                shadow.appendChild(menu);
+                const anchor = block.querySelector('.problem-header, .problem-title, .question-title, legend, h3') || block;
+                anchor.prepend(host);
+                menus.set(question.questionKey, entry = { host, menu });
+            }
+            const { host, menu } = entry;
+            host.hidden = wandsHidden;
+            activeHosts.add(host);
 
             menu.innerHTML = '';
 
@@ -14177,16 +14163,13 @@
                 menu.appendChild(sourceMark);
             }
             menu.appendChild(popover);
-
-            activeKeys.add(question.questionKey);
         });
 
         const docs = getSearchDocuments();
         docs.forEach((doc) => {
-            const stale = doc.querySelectorAll('.' + INLINE_MENU_CLASS + '[' + INLINE_WAND_ATTR + ']');
+            const stale = doc.querySelectorAll('[' + LEGACY_HOST_ATTR + '="inline"]');
             stale.forEach((node) => {
-                const key = node.getAttribute(INLINE_WAND_ATTR) || '';
-                if (!activeKeys.has(key)) {
+                if (!activeHosts.has(node)) {
                     node.remove();
                 }
             });
@@ -14798,6 +14781,15 @@
         wandToggle.classList.toggle('active', panelVisible);
     }
 
+    function createLegacyShadow(host) {
+        const shadow = host.attachShadow({ mode: 'closed' });
+        const link = host.ownerDocument.createElement('link');
+        link.rel = 'stylesheet';
+        link.href = chrome.runtime.getURL('css/widgets/openedu_stick.css');
+        shadow.appendChild(link);
+        return shadow;
+    }
+
     function ensureStickUi() {
         if (window.MoodushStickUI) { ensureShadowStickUI(); return; }
         if (!isTopFrame) {
@@ -14808,21 +14800,14 @@
             return;
         }
 
-        const staleStick = document.getElementById(STICK_ID);
-        if (staleStick) {
-            staleStick.remove();
-        }
-
-        const staleToggle = document.getElementById(WAND_TOGGLE_ID);
-        if (staleToggle) {
-            staleToggle.remove();
-        }
+        const host = document.createElement('div');
+        host.setAttribute(LEGACY_HOST_ATTR, 'panel');
+        host.hidden = wandsHidden;
+        const shadow = createLegacyShadow(host);
 
         wandToggle = document.createElement('button');
-        wandToggle.id = WAND_TOGGLE_ID;
         wandToggle.type = 'button';
         wandToggle.className = 'moodush-openedu-wand-toggle';
-        wandToggle.setAttribute('data-moodush-extension', 'openedu-wand-toggle');
         wandToggle.textContent = '|*';
         wandToggle.title = 'MooDuSh OpenEdu: показать статистику';
         wandToggle.addEventListener('click', () => {
@@ -14830,9 +14815,7 @@
         });
 
         stickRoot = document.createElement('aside');
-        stickRoot.id = STICK_ID;
         stickRoot.className = 'moodush-openedu-stick hidden';
-        stickRoot.setAttribute('data-moodush-extension', 'openedu-stick');
 
         const header = document.createElement('div');
         header.className = 'moodush-stick-header';
@@ -14878,8 +14861,8 @@
         stickRoot.appendChild(header);
         stickRoot.appendChild(stickBody);
 
-        document.documentElement.appendChild(wandToggle);
-        document.documentElement.appendChild(stickRoot);
+        shadow.append(wandToggle, stickRoot);
+        document.documentElement.appendChild(host);
     }
 
     function syncIframeStateToTop(statsByQuestion, questions, onlineState) {
@@ -15729,7 +15712,7 @@
     function installPageMonitors() {
         const handleManualAnswerInput = (event) => {
             const target = event.target instanceof Element ? event.target : null;
-            if (target && !target.closest('[data-moodush-host], [data-moodush-inline-host]') && target.matches('input, textarea, select')) {
+            if (target && !target.closest(PARAMEXT_WIDGET_SELECTOR) && target.matches('input, textarea, select')) {
                 scheduleShadowModelRefresh(80);
                 if (!isTopFrame) {
                     scheduleIframeSnapshotPush(60);
@@ -16135,7 +16118,7 @@
             if (event.repeat || event.isComposing) {
                 return;
             }
-            if (event.composedPath().some(node => node?.matches?.("input, textarea, select, [contenteditable]:not([contenteditable=false])"))) {
+            if (window.MoodushStickUI?.isEditableEventTarget(event) || event.composedPath().some(node => node?.matches?.("input, textarea, select, [contenteditable]:not([contenteditable=false])"))) {
                 return;
             }
 

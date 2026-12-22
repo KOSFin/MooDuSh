@@ -79,7 +79,10 @@
             !hit.incorrectStats?.some(row => row.answerKey === answer.answerKey) ? answer : null;
     }
     const DRAFTS = 'moodush.v3.moodle.drafts';
-    const host = '[data-moodush-host],[data-moodush-inline-host]';
+    function isInsideStick(node) {
+        const selector = node?.ownerDocument?.defaultView?.MoodushStickUI?.HOST_SELECTOR;
+        return selector && node.closest?.(selector);
+    }
     const sameAttempt = (a, b) => a.origin === b.origin && a.prefix === b.prefix && a.id === b.id;
     const recent = (items) =>
         Array.isArray(items) ? items.filter((d) => d?.time > Date.now() - 86400000).slice(-50) : [];
@@ -342,6 +345,7 @@
                     e.repeat ||
                     e.isComposing ||
                     e.defaultPrevented ||
+                    globalThis.MoodushStickUI?.isEditableEventTarget(e) ||
                     (e.composedPath?.() || [e.target]).some((node) =>
                         node.matches?.(
                             'input,textarea,select,[contenteditable]:not([contenteditable="false"])',
@@ -830,15 +834,15 @@
                         if (solving) stop();
                     }
                 }
-                if (e.target.closest?.('.que .formulation') && !e.target.closest(host)) schedule();
+                if (e.target.closest?.('.que .formulation') && !isInsideStick(e.target)) schedule();
             }
             observer = new win.MutationObserver((records) => {
                 if (
                     records.some((r) => {
                         const target = r.target.nodeType === 1 ? r.target : r.target.parentElement;
-                        if (target?.closest(host)) return false;
+                        if (isInsideStick(target)) return false;
                         const changed = [...r.addedNodes, ...r.removedNodes].filter(
-                            (n) => !n.matches?.(host),
+                            (n) => !isInsideStick(n),
                         );
                         if (r.type === 'childList' && !changed.length) return false;
                         return (

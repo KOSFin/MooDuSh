@@ -17,7 +17,6 @@
     const PROFILE = 'stepik.1';
     const PARSER_VERSION = '1.0.0';
     const ROUTE_PATH_RE = /^\/lesson\/([1-9][0-9]*)\/step\/([1-9][0-9]*)\/?$/;
-    const OWN_HOST_SELECTOR = '[data-moodush-host],[data-moodush-inline-host]';
     const PENDING_SUBMISSION_TTL_MS = 120000;
     const MAX_SHORT_TEXT_LEN = 200;
     const MAX_TEXT_LEN = 4096;
@@ -659,7 +658,8 @@
 
     function isNodeVisible(el, win) {
         if (!el || el.nodeType !== 1 || !el.isConnected) return false;
-        if (el.closest(OWN_HOST_SELECTOR)) return false;
+        const selector = win?.MoodushStickUI?.HOST_SELECTOR;
+        if (selector && el.closest(selector)) return false;
         if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
         if (win && typeof win.getComputedStyle === 'function') {
             try {
@@ -713,8 +713,7 @@
     }
 
     const EXCLUDED_PROMPT_SELECTOR =
-        OWN_HOST_SELECTOR +
-        ',script,style,noscript,button,textarea,input,select,[hidden],.sr-only,.visually-hidden,.MathJax_Preview,.MJX_Assistive_MathML';
+        'script,style,noscript,button,textarea,input,select,[hidden],.sr-only,.visually-hidden,.MathJax_Preview,.MJX_Assistive_MathML';
 
     function extractInlineText(node) {
         if (!node) return '';
@@ -821,8 +820,7 @@
     }
 
     const EXCLUDED_CONTROL_LABEL_SELECTOR =
-        OWN_HOST_SELECTOR +
-        ',script,style,noscript,[hidden],.sr-only,.visually-hidden,.MathJax_Preview,.MJX_Assistive_MathML';
+        'script,style,noscript,[hidden],.sr-only,.visually-hidden,.MathJax_Preview,.MJX_Assistive_MathML';
 
     function extractLabelText(node) {
         if (!node) return '';

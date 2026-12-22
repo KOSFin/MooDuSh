@@ -1,4 +1,5 @@
 'use strict';
+const { uiFor, hostSelector } = require('./stick_ui_dom_helpers.js');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -523,7 +524,7 @@ test('auto is shadow for base and mixed, exclusive UI for advanced, disabled and
     const own = await mount(advanced, {});
     assert.equal(own.uis.length, 1);
     assert.equal(own.loaded.length, 0);
-    assert.equal(advanced.querySelectorAll('[data-moodush-inline-host]').length, 2);
+    assert.equal(advanced.querySelectorAll(hostSelector(advanced, 'inline')).length, 2);
     own.instance.dispose();
     for (const opts of [{ enabled: false }, { providerMode: 'moodush' }]) {
         const off = await mount(fixture('4'), opts, opts.enabled === false);
@@ -560,7 +561,7 @@ test('MooDuSh UI, telemetry, stealth, screenshot opt-in, Undo, settings teardown
     assert.equal(m.loaded.length, 0);
     const [{ ui, options }] = m.uis;
     assert.equal(options.inlineOnly, false);
-    assert.equal(doc.querySelector('[data-moodush-host=capture]'), null);
+    assert.equal(doc.querySelector('[' + uiFor(doc).CAPTURE_ATTRIBUTE + ']'), null);
     assert.equal(options.displayMode, 'sidebar');
     assert.equal(options.screenshotButtonEnabled, true);
     assert.deepEqual(await options.onScreenshotQuestion({ questionId: 's1' }), {
@@ -582,7 +583,7 @@ test('MooDuSh UI, telemetry, stealth, screenshot opt-in, Undo, settings teardown
         'local',
     );
     assert.equal(m.closed(), 1);
-    assert.equal(doc.querySelectorAll('[data-moodush-host]').length, 0);
+    assert.equal(doc.querySelectorAll(hostSelector(doc)).length, 0);
     m.instance.dispose();
     assert.equal(m.chrome.storage.onChanged.listeners.size, 0);
     const denied = await mount(fixture('3'), { providerMode: 'moodush' }, true, { auth: true });
@@ -920,11 +921,11 @@ test('in-flight disabled policy response permits same-revision re-enable without
     assert.equal(fetches, 0);
     const changed = () => chrome.storage.onChanged.emit({ [settingsKey]: { newValue: settings } }, 'local');
     await changed();
-    assert.equal(doc.querySelector('[data-moodush-host]'), null);
+    assert.equal(doc.querySelector(hostSelector(doc)), null);
     settings.platforms.moodle.enabled = true;
     await changed();
     assert.equal(fetches, 1);
-    assert.ok(doc.querySelector('[data-moodush-host]'));
+    assert.ok(doc.querySelector(hostSelector(doc)));
     instance.dispose();
     settings.moodle.enabled = false;
     settings.backend.openedu.apiToken = '';

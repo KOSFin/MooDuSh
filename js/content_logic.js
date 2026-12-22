@@ -951,7 +951,7 @@
             stopDisabledHideObserver();
         }
         if (window.MoodushLegacyAuto && settings.mode === 'wand')
-            document.querySelectorAll('[data-moodush-manual]').forEach(line => line.remove());
+            window.MoodushLegacyAuto.clearNotes();
         if (window.MoodushLegacyAuto && settings.mode === 'autoInsert' && settings.autoInsertOnLoad) {
             setTimeout(() => {
                 if (settings.enabled && settings.mode === 'autoInsert' && !userHiddenWands)

@@ -4,7 +4,7 @@
  * Opt-in utility for OpenEdu, Moodle V2, and future LMS adapters:
  * - Connects strictly over the trusted `moodush.capture.v1` extension port
  *   (bypasses chrome.runtime.onMessage & legacy Bus, zero window.postMessage PNG transfer).
- * - Temporarily hides all MooDuSh Shadow hosts via `data-moodush-capturing="true"`
+ * - Temporarily hides all MooDuSh Shadow hosts via a temporary capture attribute
  *   (matched inside each shadow root after `:host { all: initial !important }`) + 2x rAF,
  *   with a 3000ms local failsafe timer so UI can never stay stuck hidden.
  * - Background Service Worker verifies active tab + opt-in setting, coordinates all frames,
@@ -22,9 +22,12 @@
 })(typeof globalThis !== 'undefined' ? globalThis : (typeof self !== 'undefined' ? self : this), function (global) {
     'use strict';
 
+    function stickUI(doc) {
+        return doc?.defaultView?.MoodushStickUI || global.MoodushStickUI
+            || (typeof module === 'object' && module.exports ? require('./moodush_stick_ui.js') : undefined);
+    }
+
     const CAPTURE_PORT_NAME = 'moodush.capture.v1';
-    const MOODUSH_HOST_SELECTOR = '[data-moodush-host], [data-moodush-inline-host]';
-    const CAPTURING_ATTR = 'data-moodush-capturing';
     const DEFAULT_PADDING_PX = 8;
     const MIN_VISIBLE_CSS_PX = 16;
     const DEFAULT_FAILSAFE_MS = 3000;
@@ -58,13 +61,15 @@
     }
 
     function restoreMoodushHostsInDocument(doc, trackedHosts) {
+        const { CAPTURE_ATTRIBUTE } = stickUI(doc) || {};
+        if (!CAPTURE_ATTRIBUTE) return;
         const seen = new Set();
         const clearEl = (el) => {
             if (!el || seen.has(el)) return;
             seen.add(el);
             try {
                 if (typeof el.removeAttribute === 'function') {
-                    el.removeAttribute(CAPTURING_ATTR);
+                    el.removeAttribute(CAPTURE_ATTRIBUTE);
                 }
             } catch (_) {}
         };
@@ -73,27 +78,28 @@
         }
         if (doc && typeof doc.querySelectorAll === 'function') {
             try {
-                doc.querySelectorAll('[' + CAPTURING_ATTR + ']').forEach(clearEl);
+                doc.querySelectorAll('[' + CAPTURE_ATTRIBUTE + ']').forEach(clearEl);
             } catch (_) {}
         }
     }
 
     // Strictly single-document ownership: each frame hides and restores ONLY its own document
     // (never traverses iframe.contentDocument, eliminating same-origin double-hide/restore races).
-    // Strictly idempotent: NEVER saves 'true' as prior state; restore always removes data-moodush-capturing.
+    // Strictly idempotent: NEVER saves 'true' as prior state; restore always removes the capture attribute.
     function hideMoodushHosts(doc, options) {
+        const { HOST_SELECTOR, CAPTURE_ATTRIBUTE } = stickUI(doc) || {};
         const trackedHosts = [];
         if (doc && typeof doc.querySelectorAll === 'function') {
             let hosts = [];
             try {
-                hosts = Array.from(doc.querySelectorAll(MOODUSH_HOST_SELECTOR));
+                hosts = Array.from(HOST_SELECTOR ? doc.querySelectorAll(HOST_SELECTOR) : []);
             } catch (_) {
                 hosts = [];
             }
             hosts.forEach((host) => {
                 if (!host || typeof host.setAttribute !== 'function') return;
                 trackedHosts.push(host);
-                host.setAttribute(CAPTURING_ATTR, 'true');
+                host.setAttribute(CAPTURE_ATTRIBUTE, 'true');
             });
         }
 
@@ -126,7 +132,8 @@
             const candidates = doc.querySelectorAll('header, nav, [role="banner"], .sticky-header, .site-header, .learning-header, .course-header, [style*="sticky"], [style*="fixed"]');
             candidates.forEach((el) => {
                 if (!el || typeof el.getBoundingClientRect !== 'function') return;
-                if (el.closest && el.closest(MOODUSH_HOST_SELECTOR)) return;
+                const selector = stickUI(doc)?.HOST_SELECTOR;
+                if (selector && el.closest?.(selector)) return;
                 const cs = win.getComputedStyle(el);
                 if (!cs) return;
                 const pos = cs.position;
@@ -750,8 +757,6 @@
 
     return {
         CAPTURE_PORT_NAME,
-        MOODUSH_HOST_SELECTOR,
-        CAPTURING_ATTR,
         DEFAULT_PADDING_PX,
         MIN_VISIBLE_CSS_PX,
         computeCropRect,

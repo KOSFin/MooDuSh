@@ -1,38 +1,33 @@
 (function (root) {
-    const STYLE_ID = 'moodush-openedu-debug-overlay-style';
-    const ATTR = 'data-moodush-openedu-debug';
+    const outlined = new Map();
+    const titles = new Map();
+    const outlines = {
+        question: ['2px solid rgba(37, 99, 235, .75)', '2px'],
+        prompt: ['2px solid rgba(124, 58, 237, .75)', '2px'],
+        answer: ['2px solid rgba(22, 163, 74, .7)', '1px'],
+        'answer-correct': ['3px solid rgba(22, 163, 74, .95)', '1px'],
+        'answer-incorrect': ['3px solid rgba(220, 38, 38, .9)', '1px'],
+        control: ['2px dashed rgba(245, 158, 11, .85)', '2px']
+    };
+    const outlineProperties = ['outline', 'outline-offset'];
 
-    function ensureStyle(doc) {
-        if (doc.getElementById(STYLE_ID)) {
-            return;
+    function mark(node, type) {
+        if (!outlined.has(node)) {
+            outlined.set(node, outlineProperties.map(property => [
+                property, node.style.getPropertyValue(property), node.style.getPropertyPriority(property)
+            ]));
         }
-        const style = doc.createElement('style');
-        style.id = STYLE_ID;
-        style.textContent = `
-            [${ATTR}="question"] { outline: 2px solid rgba(37, 99, 235, .75) !important; outline-offset: 2px !important; }
-            [${ATTR}="prompt"] { outline: 2px solid rgba(124, 58, 237, .75) !important; outline-offset: 2px !important; }
-            [${ATTR}="answer"] { outline: 2px solid rgba(22, 163, 74, .7) !important; outline-offset: 1px !important; }
-            [${ATTR}="answer-correct"] { outline: 3px solid rgba(22, 163, 74, .95) !important; outline-offset: 1px !important; }
-            [${ATTR}="answer-incorrect"] { outline: 3px solid rgba(220, 38, 38, .9) !important; outline-offset: 1px !important; }
-            [${ATTR}="control"] { outline: 2px dashed rgba(245, 158, 11, .85) !important; outline-offset: 2px !important; }
-            .moodush-openedu-debug-label {
-                position: fixed;
-                z-index: 2147483000;
-                padding: 2px 6px;
-                border-radius: 4px;
-                background: rgba(17, 24, 39, .9);
-                color: #fff;
-                font: 11px/1.35 system-ui, sans-serif;
-                pointer-events: none;
-            }
-        `;
-        doc.documentElement.appendChild(style);
+        outlineProperties.forEach((property, i) => node.style.setProperty(property, outlines[type][i], 'important'));
     }
 
-    function clear(doc) {
-        const target = doc || document;
-        target.querySelectorAll('[' + ATTR + ']').forEach((node) => node.removeAttribute(ATTR));
-        target.querySelectorAll('.moodush-openedu-debug-label').forEach((node) => node.remove());
+    function clear() {
+        outlined.forEach((properties, node) => properties.forEach(args => node.style.setProperty(...args)));
+        outlined.clear();
+        titles.forEach((title, node) => {
+            if (title === null) node.removeAttribute('title');
+            else node.setAttribute('title', title);
+        });
+        titles.clear();
     }
 
     function getElementByPath(root, path) {
@@ -59,6 +54,7 @@
     }
 
     function labelFor(rootNode, text) {
+        if (!titles.has(rootNode)) titles.set(rootNode, rootNode.getAttribute('title'));
         rootNode.setAttribute('title', text);
     }
 
@@ -132,11 +128,10 @@
 
     function render(questions, enabled) {
         const list = Array.isArray(questions) ? questions : [];
-        clear(document);
+        clear();
         if (!enabled) {
             return;
         }
-        ensureStyle(document);
         list.forEach((question) => {
             const rootNode = question?.root instanceof Element ? question.root : null;
             if (!rootNode) {
@@ -146,44 +141,44 @@
             const contextRoot = asElement(question?.contextRoot);
             const scope = problemScope(rootNode);
             const promptText = normalizedText(question?.prompt || '');
-            visualRoot.setAttribute(ATTR, 'question');
+            mark(visualRoot, 'question');
             if (contextRoot) {
-                contextRoot.setAttribute(ATTR, 'prompt');
+                mark(contextRoot, 'prompt');
                 contextRoot.querySelectorAll('img, svg, canvas, object, embed, p, h1, h2, h3, h4').forEach((node) => {
-                    node.setAttribute(ATTR, 'prompt');
+                    mark(node, 'prompt');
                 });
             }
             scope.querySelectorAll('.problem-header, .problem-title, .question-title, .problem-group-label, legend, h2, h3, h4, .wrapper-problem-response > p').forEach((node) => {
                 const nodeText = textOf(node);
                 if (!promptText || !nodeText || promptText.includes(nodeText) || nodeText.includes(promptText)) {
-                    node.setAttribute(ATTR, 'prompt');
+                    mark(node, 'prompt');
                 }
             });
             scope.querySelectorAll('img, svg, canvas, object, embed').forEach((node) => {
                 if (!node.getAttribute(ATTR)) {
-                    node.setAttribute(ATTR, 'prompt');
+                    mark(node, 'prompt');
                 }
             });
             (Array.isArray(question.options) ? question.options : []).forEach((option) => {
                 const answerNode = getElementByPath(rootNode, option.inputPath || option.dragAnswerPath || '')
                     || (option.inputId ? rootNode.querySelector('#' + escapeSelector(option.inputId)) : null);
                 if (answerNode instanceof Element) {
-                    answerNode.setAttribute(ATTR, option.correct ? 'answer-correct' : (option.incorrect ? 'answer-incorrect' : 'answer'));
+                    mark(answerNode, option.correct ? 'answer-correct' : (option.incorrect ? 'answer-incorrect' : 'answer'));
                 }
                 const cellNode = getElementByPath(rootNode, option.dragCellPath || '');
                 if (cellNode instanceof Element) {
-                    cellNode.setAttribute(ATTR, 'answer');
+                    mark(cellNode, 'answer');
                 }
             });
             rootNode.querySelectorAll('label, input[type="radio"], input[type="checkbox"], textarea.answer, select, .dragAnswer').forEach((node) => {
                 if (!node.getAttribute(ATTR)) {
-                    node.setAttribute(ATTR, 'answer');
+                    mark(node, 'answer');
                 }
             });
             scope.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"], .submit, .check').forEach((node) => {
                 const text = controlText(node);
                 if (/провер|check|отправ|submit/.test(text)) {
-                    node.setAttribute(ATTR, 'control');
+                    mark(node, 'control');
                 }
             });
             labelFor(rootNode, `${question.questionType || 'question'} · ${question.parseConfidence ?? '?'} · ${questionStateText(question)} · ${promptPreview(question)}`);

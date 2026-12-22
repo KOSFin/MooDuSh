@@ -1,4 +1,5 @@
 'use strict';
+const { hostSelector, stickShadow } = require('./stick_ui_dom_helpers.js');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -152,11 +153,11 @@ test('v3.5.1 Moodle #3: ddwtos & ordering real auto-apply + visual/hidden sync +
     assert.equal(ddRes.applied, 2);
     assert.equal(ddDoc.querySelector('.place1.placeinput').value, '2');
     assert.equal(ddDoc.querySelector('.place2.placeinput').value, '2');
-    assert.equal(ddDoc.querySelector('.drop.place1 [data-moodush-ddwtos-placed]').textContent, 'went');
+    assert.equal(ddDoc.querySelector('.drop.place1 .placed').textContent, 'went');
     assert.deepEqual((await parser.parseQuestion(ddq.node)).selected, { p1: 'went', p2: 'work' });
     assert.equal(ddRes.undo(), true);
     assert.equal(ddDoc.querySelector('.place1.placeinput').value, '0');
-    assert.equal(ddDoc.querySelector('.drop.place1 [data-moodush-ddwtos-placed]'), null);
+    assert.equal(ddDoc.querySelector('.drop.place1 .placed'), null);
 
     // 3B. ordering with Moodle response_ hidden input inside <form>
     const ordDoc = moodleDoc(`
@@ -246,8 +247,8 @@ test('v3.5.1 Moodle #3: ddwtos & ordering real auto-apply + visual/hidden sync +
         }),
     });
     // Direct click on manualOnly row in StickUI must not send failed apply_events
-    const hostEl = manualDoc.querySelector('[data-moodush-host="root"]');
-    const rowBtn = hostEl.shadowRoot.querySelector('.ms-ans-row');
+    const hostEl = manualDoc.querySelector(hostSelector(manualDoc, 'root'));
+    const rowBtn = stickShadow(hostEl).querySelector('.ms-ans-row');
     assert.ok(rowBtn);
     rowBtn.click();
     // Even if onApplyAnswer is invoked directly, manual_only must NOT be reported as apply_events

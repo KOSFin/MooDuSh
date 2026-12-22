@@ -1,4 +1,5 @@
 'use strict';
+const { hostSelector, stickShadow } = require('./stick_ui_dom_helpers.js');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -373,7 +374,7 @@ test('v3.5.0 Stepik UI #2: Popup renders 3-platform list (OpenEdu, Moodle, Stepi
     const uiDom = new JSDOM('<!doctype html><html><body></body></html>');
     const ui = StickUI.createMoodushStickUI({ document: uiDom.window.document, displayMode: 'sidebar' });
     ui.setState('auth-required');
-    assert.ok(uiDom.window.document.querySelector('[data-moodush-host]').shadowRoot.textContent.includes('Подключите MooDuSh'));
+    assert.ok(stickShadow(uiDom.window.document.querySelector(hostSelector(uiDom.window.document))).textContent.includes('Подключите MooDuSh'));
     ui.destroy();
     uiDom.window.close();
     w.close();
@@ -671,7 +672,7 @@ test('v3.5.0 Stepik UI #4: stepik_content enforces account/consent isolation, sc
     emitApi('attempts', [{ id: 5002, step: 18269, status: 'active', dataset: null, statusOnly: true }], 'GET');
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(controller.getActiveRun(), null, '2nd dataset-less active attempt tore down active run when camera is off (P1-C)');
-    assert.equal(doc.querySelectorAll('[data-moodush-host], [data-moodush-inline-host]').length, 0, '0 UI hosts left after 2nd dataset-less active attempt');
+    assert.equal(doc.querySelectorAll(hostSelector(doc)).length, 0, '0 UI hosts left after 2nd dataset-less active attempt');
     // Complete 5002 so 5001 becomes unique active again, then complete 5001 -> teardown again!
     emitApi('attempts', [{ id: 5002, step: 18269, status: 'completed', dataset: null, statusOnly: true }], 'GET');
     await new Promise((r) => setTimeout(r, 150));
@@ -679,7 +680,7 @@ test('v3.5.0 Stepik UI #4: stepik_content enforces account/consent isolation, sc
     emitApi('attempts', [{ id: 5001, step: 18269, status: 'completed', dataset: c.dataset }], 'GET');
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(controller.getActiveRun(), null, 'completed attempt tore down active run when camera is off (P1-C)');
-    assert.equal(doc.querySelectorAll('[data-moodush-host], [data-moodush-inline-host]').length, 0, '0 UI hosts left after attempt completed');
+    assert.equal(doc.querySelectorAll(hostSelector(doc)).length, 0, '0 UI hosts left after attempt completed');
     // Re-enable screenshot for subsequent tests
     const reCamSettings = JSON.parse(JSON.stringify(noCamSettings));
     reCamSettings.stepik.screenshotButtonEnabled = true;
@@ -713,7 +714,7 @@ test('v3.5.0 Stepik UI #4: stepik_content enforces account/consent isolation, sc
     }));
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(controller.getActiveRun(), null, 'screenshot-only run unmounted on /catalog');
-    assert.equal(doc.querySelectorAll('[data-moodush-host], [data-moodush-inline-host]').length, 0, 'BOTH UI hosts unmounted on /catalog');
+    assert.equal(doc.querySelectorAll(hostSelector(doc)).length, 0, 'BOTH UI hosts unmounted on /catalog');
 
     controller.dispose();
     win.close();

@@ -17,7 +17,11 @@
     'use strict';
 
     const SVG_NS = 'http://www.w3.org/2000/svg';
-    const ROOT_HOST_ID_PREFIX = 'moodush-stick-root-host';
+    const pageId = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+        byte => byte.toString(16).padStart(2, '0')).join('');
+    const HOST_ATTRIBUTE = 'data-' + pageId;
+    const CAPTURE_ATTRIBUTE = HOST_ATTRIBUTE + '-capture';
+    const HOST_SELECTOR = '[' + HOST_ATTRIBUTE + ']';
     const DEFAULT_INITIAL_VISIBLE_ANSWERS = 6;
     const DEFAULT_LONG_ANSWER_THRESHOLD = 140;
     const DEFAULT_LONG_PROMPT_THRESHOLD = 180;
@@ -202,7 +206,7 @@ a:focus-visible {
     }
 }
 /* Guaranteed screenshot capture suppression for fixed root host (zero page layout shift) */
-:host([data-moodush-host="root"][data-moodush-capturing="true"]) {
+:host([data-ui-host="root"][data-ui-capturing="true"]) {
     display: none !important;
     visibility: hidden !important;
     opacity: 0 !important;
@@ -212,7 +216,7 @@ a:focus-visible {
 
 /* @inline-trigger-start */
 /* Inline host spacing & layout (declared after :host { all: initial !important } so 6px gap is preserved in Chromium) */
-:host([data-moodush-inline-host]) {
+:host([data-ui-host="inline"]) {
     display: inline-flex !important;
     vertical-align: middle !important;
     margin: 0 0 0 6px !important;
@@ -329,14 +333,14 @@ a:focus-visible {
 }
 
 /* Zero-layout-shift screenshot suppression for inline triggers (preserves exact box flow, hides painting only) */
-:host([data-moodush-inline-host][data-moodush-capturing="true"]) {
+:host([data-ui-host="inline"][data-ui-capturing="true"]) {
     display: inline-flex !important;
     visibility: hidden !important;
     opacity: 0 !important;
     pointer-events: none !important;
 }
 
-:host([data-moodush-inline-host][data-moodush-capturing="true"]) .ms-inline-trigger {
+:host([data-ui-host="inline"][data-ui-capturing="true"]) .ms-inline-trigger {
     visibility: hidden !important;
     opacity: 0 !important;
     pointer-events: none !important;
@@ -2584,16 +2588,19 @@ a:focus-visible {
         }
     }
 
-    function isEditableEventTarget(event) {
-        const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
-        return path.some((node) => {
-            if (!node || typeof node.matches !== 'function') return false;
-            try {
-                return node.matches('input, textarea, select, [contenteditable]:not([contenteditable="false"])');
-            } catch (_) {
-                return false;
+    const EDITABLE_SELECTOR = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
+
+    function isEditableEventTarget(event, extraSelector) {
+        const selector = extraSelector ? EDITABLE_SELECTOR + ', ' + extraSelector : EDITABLE_SELECTOR;
+        const path = event.composedPath?.() || [event.target];
+        if (path.some(node => node?.matches?.(selector))) return true;
+        // Outside a closed root, a key event identifies the host instead of the focused control.
+        for (const instance of globalInstances) {
+            if (path.includes(instance.getRootHost())) {
+                return Boolean(instance.getShadowRoot().activeElement?.closest(selector));
             }
-        });
+        }
+        return false;
     }
 
     let instanceCounter = 0;
@@ -2611,7 +2618,9 @@ a:focus-visible {
         const fullCss = typeof opts.shadowCss === 'string' && opts.shadowCss.trim()
             ? opts.shadowCss
             : DEFAULT_SHADOW_CSS;
-        const inlineCss = extractInlineTriggerCss(fullCss);
+        const scopedCss = fullCss.replaceAll('[data-ui-host', '[' + HOST_ATTRIBUTE)
+            .replaceAll('[data-ui-capturing', '[' + CAPTURE_ATTRIBUTE);
+        const inlineCss = extractInlineTriggerCss(scopedCss);
 
         const initialVisibleAnswers = Math.max(1, Number(opts.initialVisibleAnswers) || DEFAULT_INITIAL_VISIBLE_ANSWERS);
         const longAnswerThreshold = Math.max(40, Number(opts.longAnswerThreshold) || DEFAULT_LONG_ANSWER_THRESHOLD);
@@ -3163,16 +3172,16 @@ a:focus-visible {
 
         function buildRootShadowDom() {
             rootHost = doc.createElement('div');
-            rootHost.id = ROOT_HOST_ID_PREFIX + '-' + instanceId;
-            rootHost.setAttribute('data-moodush-host', 'root');
-            rootHost.setAttribute('data-moodush-instance', instanceId);
+            rootHost.setAttribute(HOST_ATTRIBUTE, 'root');
             applyHostIsolationStyles(rootHost);
 
-            shadowRoot = rootHost.attachShadow({ mode: 'open' });
+            shadowRoot = rootHost.attachShadow({ mode: 'closed' });
+            shadowRoot.addEventListener('pointerdown', handleDocumentPointerDown, true);
+            shadowRoot.addEventListener('mousedown', handleDocumentPointerDown, true);
 
             const styleEl = doc.createElement('style');
             styleEl.setAttribute('data-moodush-style', 'root');
-            styleEl.textContent = fullCss;
+            styleEl.textContent = scopedCss;
             shadowRoot.appendChild(styleEl);
 
             layerEl = doc.createElement('div');
@@ -6721,13 +6730,10 @@ a:focus-visible {
             }
 
             const host = doc.createElement('span');
-            host.setAttribute('data-moodush-host', 'inline-trigger');
-            host.setAttribute('data-moodush-inline-host', 'true');
-            host.setAttribute('data-question-id', qId);
-            host.setAttribute('data-moodush-instance', instanceId);
+            host.setAttribute(HOST_ATTRIBUTE, 'inline');
             applyInlineHostIsolationStyles(host);
 
-            const tShadow = host.attachShadow({ mode: 'open' });
+            const tShadow = host.attachShadow({ mode: 'closed' });
             const styleEl = doc.createElement('style');
             styleEl.setAttribute('data-moodush-style', 'inline-trigger');
             styleEl.textContent = inlineCss;
@@ -7011,7 +7017,7 @@ a:focus-visible {
         function handleDocumentPointerDown(event) {
             if (destroyed || !openPopoverQuestionId) return;
             const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
-            if (path.includes(popoverEl)) return;
+            if (path.includes(popoverEl) || (path[0] === rootHost && event.currentTarget === doc)) return;
             const triggerRec = inlineTriggers.get(openPopoverQuestionId);
             if (triggerRec && (path.includes(triggerRec.host) || path.includes(triggerRec.button))) return;
             if (activePopoverAnchor && path.includes(activePopoverAnchor)) return;
@@ -7167,6 +7173,10 @@ a:focus-visible {
     return {
         createMoodushStickUI,
         getRegistry,
+        HOST_ATTRIBUTE,
+        CAPTURE_ATTRIBUTE,
+        HOST_SELECTOR,
+        isEditableEventTarget,
         computePopoverPosition,
         STATES,
         ANSWER_SOURCES,

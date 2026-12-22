@@ -27,19 +27,29 @@
             totalVotes: solution.totalVotes ?? submissions.reduce((sum, row) => sum + row.votes, 0),
         }, settings);
     }
+    const notes = new Map();
+    function clearNotes() {
+        notes.forEach(line => line.remove());
+        notes.clear();
+    }
     let visible = true;
     function setVisible(show) {
         visible = show;
-        document.querySelectorAll('[data-moodush-manual]').forEach(el => {
+        notes.forEach((el, node) => {
+            if (!el.isConnected) notes.delete(node);
             el.style.display = visible ? 'block' : 'none';
         });
     }
     function note(node, text) {
-        let line = node.querySelector('[data-moodush-manual]');
-        if (!text) return line?.remove();
-        if (!line) {
+        let line = notes.get(node);
+        if (!text) {
+            line?.remove();
+            notes.delete(node);
+            return;
+        }
+        if (!line?.isConnected) {
             line = document.createElement('small');
-            line.dataset.moodushManual = '';
+            notes.set(node, line);
             line.style.cssText = 'display:block;opacity:.76;margin-block:4px';
             (node.querySelector('.info') || node).append(line);
         }
@@ -127,7 +137,7 @@
         queue.items.push(run);
         if (immediate) run();
     }
-    root.MoodushLegacyAuto = { setVisible, handleSolution, unresolved, resolve, manual, decide, note };
+    root.MoodushLegacyAuto = { setVisible, handleSolution, unresolved, resolve, manual, decide, note, clearNotes };
     if (/\/mod\/quiz\/attempt\.php$/.test(location.pathname)) {
         root.ParamExtMoodleAutoInsert = queue;
         document.addEventListener('change', event => {

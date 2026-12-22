@@ -48,11 +48,22 @@
         })().finally(() => { pending = null; });
         return pending;
     }
+    let noticeHost, banner;
     function renderNotice() {
         if (!root.document) return;
-        let banner = root.document.getElementById('moodush-rules-notice');
-        if (!active || stopped || !rules.notice?.enabled) { banner?.remove(); return; }
-        if (!banner) { banner = root.document.createElement('aside'); banner.id = 'moodush-rules-notice'; banner.setAttribute('role', 'status'); root.document.body?.prepend(banner); }
+        if (!active || stopped || !rules.notice?.enabled) {
+            noticeHost?.remove();
+            return;
+        }
+        if (!noticeHost) {
+            noticeHost = root.document.createElement('div');
+            noticeHost.style.display = 'contents';
+            const shadow = noticeHost.attachShadow({ mode: 'closed' });
+            banner = root.document.createElement('aside');
+            banner.setAttribute('role', 'status');
+            shadow.append(banner);
+        }
+        if (!noticeHost.isConnected) root.document.body?.prepend(noticeHost);
         banner.textContent = rules.notice.text;
         banner.dataset.level = rules.notice.level;
         banner.style.cssText = 'padding:12px;position:relative;z-index:2147483647;color:#fff;background:' + ({info:'#245580',warning:'#805500',error:'#a02020',danger:'#a02020'}[rules.notice.level] || '#245580');

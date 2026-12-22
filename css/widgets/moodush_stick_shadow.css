@@ -173,7 +173,7 @@ a:focus-visible {
     }
 }
 /* Guaranteed screenshot capture suppression for fixed root host (zero page layout shift) */
-:host([data-moodush-host="root"][data-moodush-capturing="true"]) {
+:host([data-ui-host="root"][data-ui-capturing="true"]) {
     display: none !important;
     visibility: hidden !important;
     opacity: 0 !important;
@@ -183,7 +183,7 @@ a:focus-visible {
 
 /* @inline-trigger-start */
 /* Inline host spacing & layout (declared after :host { all: initial !important } so 6px gap is preserved in Chromium) */
-:host([data-moodush-inline-host]) {
+:host([data-ui-host="inline"]) {
     display: inline-flex !important;
     vertical-align: middle !important;
     margin: 0 0 0 6px !important;
@@ -300,14 +300,14 @@ a:focus-visible {
 }
 
 /* Zero-layout-shift screenshot suppression for inline triggers (preserves exact box flow, hides painting only) */
-:host([data-moodush-inline-host][data-moodush-capturing="true"]) {
+:host([data-ui-host="inline"][data-ui-capturing="true"]) {
     display: inline-flex !important;
     visibility: hidden !important;
     opacity: 0 !important;
     pointer-events: none !important;
 }
 
-:host([data-moodush-inline-host][data-moodush-capturing="true"]) .ms-inline-trigger {
+:host([data-ui-host="inline"][data-ui-capturing="true"]) .ms-inline-trigger {
     visibility: hidden !important;
     opacity: 0 !important;
     pointer-events: none !important;

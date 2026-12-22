@@ -1,4 +1,5 @@
 'use strict';
+const { hostSelector, stickShadow } = require('./stick_ui_dom_helpers.js');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -181,8 +182,8 @@ test('v3.4.0 #1: DESIGN.md exists, manifest is v3.5.2 without extra permissions,
     // Strict Buffer.equals parity (no trim, including final LF!) + zero-shift capturing CSS rules
     const cssBuf = fs.readFileSync(path.join(REPO, 'css/widgets/moodush_stick_shadow.css'));
     const cssText = cssBuf.toString('utf8');
-    assert.match(cssText, /:host\(\[data-moodush-host="root"\]\[data-moodush-capturing="true"\]\)[\s\S]*display:\s*none\s*!important/i);
-    const inlineBlockMatch = cssText.match(/:host\(\[data-moodush-inline-host\]\[data-moodush-capturing="true"\]\)\s*\{([^}]*)\}/i);
+    assert.match(cssText, /:host\(\[data-ui-host="root"\]\[data-ui-capturing="true"\]\)[\s\S]*display:\s*none\s*!important/i);
+    const inlineBlockMatch = cssText.match(/:host\(\[data-ui-host="inline"\]\[data-ui-capturing="true"\]\)\s*\{([^}]*)\}/i);
     assert.ok(inlineBlockMatch, 'inline capturing CSS block exists');
     assert.match(inlineBlockMatch[1], /visibility:\s*hidden\s*!important/i);
     assert.match(inlineBlockMatch[1], /opacity:\s*0\s*!important/i);
@@ -605,8 +606,8 @@ test('v3.4.0 #5: Sidebar -> Question scroll in tall apps.openedu.ru iframe scrol
         }));
         await new Promise((r) => setTimeout(r, 25));
 
-        const host = tw.document.querySelector('[data-moodush-host="root"]');
-        const sr = host.shadowRoot;
+        const host = tw.document.querySelector(hostSelector(tw.document, 'root'));
+        const sr = stickShadow(host);
         const jumpBtn = sr.querySelector('[data-testid="jump-question-btn"]');
         assert.ok(jumpBtn, 'jump button rendered for iframe question');
         jumpBtn.click();
@@ -753,8 +754,8 @@ test('v3.4.0 #6: Compound inline blanks [BLANK 1..4] collapse into 1 card + 1 he
         assert.ok(queriedQuestions.every((q) => /^q2_/.test(q.questionKey)), 'all V2 q2_ questionKeys unchanged');
 
         // 2. Visual UI collapses the 4 blanks into ONE card + 1 radio card = 2 cards total!
-        const rootHost = w.document.querySelector('[data-moodush-host="root"]');
-        const sr = rootHost.shadowRoot;
+        const rootHost = w.document.querySelector(hostSelector(w.document, 'root'));
+        const sr = stickShadow(rootHost);
         const cards = Array.from(sr.querySelectorAll('.ms-card'));
         assert.equal(cards.length, 2, '4 inline blanks + 1 radio render as 2 visual cards (not 5!)');
         assert.equal(sr.querySelector('[data-testid="header-count"]').textContent.trim(), '2/2');
@@ -773,10 +774,10 @@ test('v3.4.0 #6: Compound inline blanks [BLANK 1..4] collapse into 1 card + 1 he
         // 3. On the page DOM: ONE inline trigger ✨ 4 on the instruction paragraph, ZERO pills inside #sentence-p!
         const prob1 = w.document.querySelector('[data-problem-id="prob-blanks-1"]');
         const sentenceP = w.document.getElementById('sentence-p');
-        assert.equal(sentenceP.querySelectorAll('[data-moodush-inline-host]').length, 0, 'ZERO pills inside sentence breaking text flow!');
-        const prob1Triggers = prob1.querySelectorAll('[data-moodush-inline-host]');
+        assert.equal(sentenceP.querySelectorAll(hostSelector(sentenceP, 'inline')).length, 0, 'ZERO pills inside sentence breaking text flow!');
+        const prob1Triggers = prob1.querySelectorAll(hostSelector(prob1, 'inline'));
         assert.equal(prob1Triggers.length, 1, 'exactly ONE inline trigger for the 4-blank problem');
-        const pillBtn = prob1Triggers[0].shadowRoot.querySelector('[data-testid="inline-trigger"]');
+        const pillBtn = stickShadow(prob1Triggers[0]).querySelector('[data-testid="inline-trigger"]');
         assert.equal(pillBtn.querySelector('.ms-inline-trigger__count').textContent.trim(), '4', 'single inline pill shows count 4');
 
         // 4. Clicking individual slot [2] applies ONLY sel_2, and Undo restores it cleanly
@@ -888,8 +889,8 @@ test('v3.4.0 #7b: MoodushScreenshot hides UI during capture, restores in finally
 
     const dom = new JSDOM(`<!doctype html><body>
         <div id="q-block">Question content</div>
-        <div data-moodush-host="root" style="visibility:visible"></div>
-        <span data-moodush-inline-host="true"></span>
+        <div ${MoodushStickUI.HOST_ATTRIBUTE}="root" style="visibility:visible"></div>
+        <span ${MoodushStickUI.HOST_ATTRIBUTE}="inline"></span>
     </body>`, { url: 'https://apps.openedu.ru/test' });
     const w = dom.window;
     Object.defineProperty(w, 'innerWidth', { value: 1000, configurable: true });
@@ -899,8 +900,8 @@ test('v3.4.0 #7b: MoodushScreenshot hides UI during capture, restores in finally
     const qBlock = w.document.getElementById('q-block');
     qBlock.getBoundingClientRect = () => ({ left: 50, top: 100, width: 400, height: 180, right: 450, bottom: 280 });
 
-    const rootHost = w.document.querySelector('[data-moodush-host="root"]');
-    const inlineHost = w.document.querySelector('[data-moodush-inline-host="true"]');
+    const rootHost = w.document.querySelector(hostSelector(w.document, 'root'));
+    const inlineHost = w.document.querySelector(hostSelector(w.document, 'inline'));
 
     // Stub canvas 2d + toBlob + ClipboardItem + navigator.clipboard
     const drawCalls = [];
@@ -935,8 +936,8 @@ test('v3.4.0 #7b: MoodushScreenshot hides UI during capture, restores in finally
         loadImageFn: async () => ({ naturalWidth: 2000, naturalHeight: 1600 }),
         captureVisibleTabFn: async () => {
             capturingAttrDuringCapture = {
-                root: rootHost.getAttribute('data-moodush-capturing'),
-                inline: inlineHost.getAttribute('data-moodush-capturing')
+                root: rootHost.getAttribute(MoodushStickUI.CAPTURE_ATTRIBUTE),
+                inline: inlineHost.getAttribute(MoodushStickUI.CAPTURE_ATTRIBUTE)
             };
             return { ok: true, dataUrl: 'data:image/png;base64,iVBORw0KGgo=' };
         }
@@ -945,8 +946,8 @@ test('v3.4.0 #7b: MoodushScreenshot hides UI during capture, restores in finally
     assert.equal(resOk.ok, true);
     assert.equal(resOk.message, 'Скриншот скопирован');
     assert.deepEqual(capturingAttrDuringCapture, { root: 'true', inline: 'true' }, 'MooDuSh Shadow hosts receive data-moodush-capturing="true" during capture');
-    assert.equal(rootHost.getAttribute('data-moodush-capturing'), null, 'root capturing attribute removed immediately after capture');
-    assert.equal(inlineHost.getAttribute('data-moodush-capturing'), null, 'inline host capturing attribute removed immediately');
+    assert.equal(rootHost.getAttribute(MoodushStickUI.CAPTURE_ATTRIBUTE), null, 'root capturing attribute removed immediately after capture');
+    assert.equal(inlineHost.getAttribute(MoodushStickUI.CAPTURE_ATTRIBUTE), null, 'inline host capturing attribute removed immediately');
     assert.equal(drawCalls.length, 1);
     assert.equal(writtenItems.length, 1);
     assert.ok(writtenItems[0].data['image/png']);
@@ -970,7 +971,7 @@ test('v3.4.0 #7b: MoodushScreenshot hides UI during capture, restores in finally
         captureVisibleTabFn: async () => { throw new Error('boom'); }
     });
     assert.equal(resThrow.ok, false);
-    assert.equal(rootHost.getAttribute('data-moodush-capturing'), null, 'capturing attribute removed even on capture exception');
+    assert.equal(rootHost.getAttribute(MoodushStickUI.CAPTURE_ATTRIBUTE), null, 'capturing attribute removed even on capture exception');
 
     // Failure case: clipboard.write rejects -> honest clipboard_denied!
     Object.defineProperty(w.navigator, 'clipboard', {
@@ -1255,10 +1256,10 @@ test('v3.4.0 #7c: background_worker.js moodush.capture.v1 enforces sender/active
 });
 
 test('v3.4.0 #7d: hideMoodushHosts is single-document only (never touches same-origin iframe) and strictly idempotent on overlapping hides', () => {
-    const parentDom = new JSDOM('<!doctype html><body><div data-moodush-host="root" id="p-root"></div><iframe id="same-origin-frame"></iframe></body>', {
+    const parentDom = new JSDOM(`<!doctype html><body><div ${MoodushStickUI.HOST_ATTRIBUTE}="root" id="p-root"></div><iframe id="same-origin-frame"></iframe></body>`, {
         url: 'https://apps.openedu.ru/course/test'
     });
-    const childDom = new JSDOM('<!doctype html><body><div data-moodush-host="root" id="c-root"></div><div data-moodush-inline-host="true" id="c-inline"></div></body>', {
+    const childDom = new JSDOM(`<!doctype html><body><div ${MoodushStickUI.HOST_ATTRIBUTE}="root" id="c-root"></div><div ${MoodushStickUI.HOST_ATTRIBUTE}="inline" id="c-inline"></div></body>`, {
         url: 'https://apps.openedu.ru/child.html'
     });
     try {
@@ -1269,20 +1270,20 @@ test('v3.4.0 #7d: hideMoodushHosts is single-document only (never touches same-o
 
         // 1. Single-document ownership: hiding parentDoc MUST NOT touch same-origin childDoc!
         const restoreParent = MoodushScreenshot.hideMoodushHosts(pDoc);
-        assert.equal(pDoc.getElementById('p-root').getAttribute('data-moodush-capturing'), 'true');
-        assert.equal(cDoc.getElementById('c-root').getAttribute('data-moodush-capturing'), null, 'parent hide must NOT touch same-origin child root');
-        assert.equal(cDoc.getElementById('c-inline').getAttribute('data-moodush-capturing'), null, 'parent hide must NOT touch same-origin child inline');
+        assert.equal(pDoc.getElementById('p-root').getAttribute(MoodushStickUI.CAPTURE_ATTRIBUTE), 'true');
+        assert.equal(cDoc.getElementById('c-root').getAttribute(MoodushStickUI.CAPTURE_ATTRIBUTE), null, 'parent hide must NOT touch same-origin child root');
+        assert.equal(cDoc.getElementById('c-inline').getAttribute(MoodushStickUI.CAPTURE_ATTRIBUTE), null, 'parent hide must NOT touch same-origin child inline');
         restoreParent();
-        assert.equal(pDoc.getElementById('p-root').getAttribute('data-moodush-capturing'), null);
+        assert.equal(pDoc.getElementById('p-root').getAttribute(MoodushStickUI.CAPTURE_ATTRIBUTE), null);
 
         // 2. Idempotency: overlapping hide1 + hide2 -> restore1 then restore2 MUST NEVER re-apply 'true'!
         const r1 = MoodushScreenshot.hideMoodushHosts(cDoc);
         const r2 = MoodushScreenshot.hideMoodushHosts(cDoc);
-        assert.equal(cDoc.querySelectorAll('[data-moodush-capturing]').length, 2);
+        assert.equal(cDoc.querySelectorAll('[' + MoodushStickUI.CAPTURE_ATTRIBUTE + ']').length, 2);
         r1();
-        assert.equal(cDoc.querySelectorAll('[data-moodush-capturing]').length, 0);
+        assert.equal(cDoc.querySelectorAll('[' + MoodushStickUI.CAPTURE_ATTRIBUTE + ']').length, 0);
         r2();
-        assert.equal(cDoc.querySelectorAll('[data-moodush-capturing]').length, 0, 'second restore must NEVER resurrect data-moodush-capturing="true"');
+        assert.equal(cDoc.querySelectorAll('[' + MoodushStickUI.CAPTURE_ATTRIBUTE + ']').length, 0, 'second restore must NEVER resurrect data-moodush-capturing="true"');
     } finally {
         parentDom.window.close();
         childDom.window.close();

@@ -1,3 +1,4 @@
+const { observeShadowRoots } = require('./stick_ui_dom_helpers.js');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -18,6 +19,7 @@ function loadOpeneduHarness(bodyHtml, options = {}) {
     w.chrome = {
         runtime: {
             getManifest: () => ({ version: extVersion }),
+            getURL: path => new URL(path, "chrome-extension://test/").href,
             onMessage: { addListener() {} },
             sendMessage: async () => ({ ok: true, status: 200, json: {} })
         },
@@ -1102,8 +1104,9 @@ test('P1-A: auto-apply summary and manual click handlers resolve VideoErrorsApp 
 
         // 3. Manual legacy inline & card click handlers on Promise<false> and Promise.reject
         h.capturedBackendIssues.length = 0;
+        const roots = observeShadowRoots(h.w);
         h.api.renderInlineWands(badAutoStats, [q]);
-        const inlineVerifiedBtn = h.w.document.querySelector('.moodush-openedu-inline-action');
+        const inlineVerifiedBtn = roots[0].querySelector('.moodush-openedu-inline-action');
         assert.ok(inlineVerifiedBtn, 'inline apply button must be rendered');
         inlineVerifiedBtn.click();
         await new Promise((r) => setTimeout(r, 40));

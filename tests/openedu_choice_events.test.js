@@ -15,7 +15,7 @@ function page(options = {}) {
     const w = dom.window, refreshes = [], clicks = [];
     w.chrome = { runtime: { onMessage: { addListener() {} } } };
     w.HTMLElement.prototype.getBoundingClientRect = () => ({ width: 800, height: 30, top: 0, left: 0 });
-    w.postMessage = message => refreshes.push(message);
+    w.document.addEventListener('PARAMEXT_CAPA_REFRESH', event => refreshes.push(event.target));
     const button = w.document.querySelector('.submit');
     // CAPA registers readiness on click, as observed in the saved runtime.
     for (const input of w.document.querySelectorAll('input[type=checkbox]')) {
@@ -44,7 +44,7 @@ test('inserting multiple checked answers activates CAPA submit through its nativ
         assert.equal(p.button.disabled, false);
         assert.deepEqual(p.clicks, ['a', 'b']);
         assert.equal(p.w.__test.areAnswersAppliedToQuestion(p.question, p.answers), true);
-        assert.ok(p.refreshes.some(message => message.type === 'PARAMEXT_CAPA_REFRESH'));
+        assert.ok(p.refreshes.includes(p.w.document.querySelector('.problems-wrapper')));
     } finally { p.dom.window.close(); }
 });
 

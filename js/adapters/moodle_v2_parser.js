@@ -111,10 +111,13 @@
         'multianswer',
     ];
     const manualOnly = ['ddmatch', 'ddimageortext'];
-    const own = '[data-moodush-host],[data-moodush-inline-host]';
+    function isInsideStick(node) {
+        const selector = node.ownerDocument.defaultView?.MoodushStickUI?.HOST_SELECTOR;
+        return selector && node.closest(selector);
+    }
     const nodes = (doc) =>
         all(doc, '.que').filter(
-            (n) => !n.closest(own) && !n.parentElement?.closest('.que') && n.querySelector('.formulation'),
+            (n) => !isInsideStick(n) && !n.parentElement?.closest('.que') && n.querySelector('.formulation'),
         );
     function typeOf(n) {
         const tokens = [...n.classList];
@@ -439,8 +442,7 @@
         return 'parse_failed';
     }
     const EXCLUDED_TEXT_ANCESTOR_SELECTOR =
-        own +
-        ',.info,.grade,.outcome,.profile,.answernumber,.accesshide,.sr-only,.visually-hidden,.feedback,.feedbackspan,.feedbacktrigger,.icon,.smallicon,.questioncorrectnessicon,.specificfeedback,.generalfeedback,.numpartscorrect,.validationerror,.im-controls,.popover,.tooltip,.comment,.history,.userpicture,.fullname,.usertext,.userinitials,.username,[data-userid],a[href*="/user/"],.qtype_multichoice_clearchoice,.MathJax_Preview,.MJX_Assistive_MathML,.vjs-control-bar,.vjs-modal-dialog,.vjs-text-track-display,.vjs-loading-spinner,.vjs-error-display,.vjs-poster,.vjs-big-play-button,.vjs-control-text,.mejs-controls,.mejs__controls,.mejs-layers,.mejs__layers,style,noscript,textarea,button,[hidden]';
+        '.info,.grade,.outcome,.profile,.answernumber,.accesshide,.sr-only,.visually-hidden,.feedback,.feedbackspan,.feedbacktrigger,.icon,.smallicon,.questioncorrectnessicon,.specificfeedback,.generalfeedback,.numpartscorrect,.validationerror,.im-controls,.popover,.tooltip,.comment,.history,.userpicture,.fullname,.usertext,.userinitials,.username,[data-userid],a[href*="/user/"],.qtype_multichoice_clearchoice,.MathJax_Preview,.MJX_Assistive_MathML,.vjs-control-bar,.vjs-modal-dialog,.vjs-text-track-display,.vjs-loading-spinner,.vjs-error-display,.vjs-poster,.vjs-big-play-button,.vjs-control-text,.mejs-controls,.mejs__controls,.mejs-layers,.mejs__layers,style,noscript,textarea,button,[hidden]';
     const EXCLUDED_MATH_NODE_SELECTOR = EXCLUDED_TEXT_ANCESTOR_SELECTOR + ',[aria-hidden=true]';
     const EXCLUDED_DRAG_HOME_SELECTOR = EXCLUDED_TEXT_ANCESTOR_SELECTOR + ',.d-none';
     const DRAG_ARIA_CONTAINER_SELECTOR = '.draghome,.draghomes,.dragitems,[class*="draggrouphomes"]';
@@ -747,7 +749,7 @@
     function isExcludedTextRoot(node, boundary) {
         if (!node || node.nodeType !== 1) return true;
         const allowDragAria = Boolean(node.matches?.('.draghome'));
-        if (node.matches?.(EXCLUDED_TEXT_ANCESTOR_SELECTOR)) return true;
+        if (isInsideStick(node) || node.matches?.(EXCLUDED_TEXT_ANCESTOR_SELECTOR)) return true;
         if (!allowDragAria && node.matches?.('[aria-hidden=true]')) return true;
         if (!boundary || node === boundary) return false;
         let cur = node.parentElement;
@@ -1297,17 +1299,17 @@
         }
         return false;
     }
-    const excludedControls = own +
-        ',.info,.profile,[data-userid],.qtype_multichoice_clearchoice,.feedbackspan,[hidden],.d-none,[aria-hidden=true]';
+    const excludedControls =
+        '.info,.profile,[data-userid],.qtype_multichoice_clearchoice,.feedbackspan,[hidden],.d-none,[aria-hidden=true]';
     function visibleControl(el, box, excludeSel = excludedControls) {
-        return !hasExcludedAncestorInsideBox(el, box, excludeSel) &&
+        return !isInsideStick(el) && !hasExcludedAncestorInsideBox(el, box, excludeSel) &&
             !isInlineHiddenControl(el, box) &&
             !/password|sesskey|user_?id|fullname|firstname|lastname|email|cookie|token/i.test(el.name || '');
     }
     function controls(box, type) {
         const fields = [];
         const excludedDragInside =
-            own + ',.info,.profile,[data-userid],.qtype_multichoice_clearchoice,.feedbackspan,[hidden],.d-none';
+            '.info,.profile,[data-userid],.qtype_multichoice_clearchoice,.feedbackspan,[hidden],.d-none';
         const visible = (selector, excludeSel) =>
             all(box, selector).filter(el => visibleControl(el, box, excludeSel));
         const checks = ':is(input[type=radio],input[type=checkbox])';
@@ -1457,7 +1459,7 @@
     function unknown(node, qtype, ref, reason) {
         const fieldSchema = {};
         for (const el of all(node, '.formulation :is(input,textarea,select,img,option)')) {
-            if (el.closest(own) || el.type === 'hidden') continue;
+            if (isInsideStick(el) || el.type === 'hidden') continue;
             const key =
                 { IMG: 'images', OPTION: 'options', SELECT: 'select', TEXTAREA: 'textarea' }[el.tagName] ||
                 (['radio', 'checkbox', 'text', 'number'].includes(el.type) ? el.type : 'other');
@@ -2020,7 +2022,7 @@
                 !hasExcludedAncestorInsideBox(
                     el,
                     node,
-                    own + ',[hidden],.d-none,[aria-hidden=true],.profile,[data-userid],.fullname,.username,.usertext,a[href*="/user/"]',
+                    '[hidden],.d-none,[aria-hidden=true],.profile,[data-userid],.fullname,.username,.usertext,a[href*="/user/"]',
                 ),
         );
         if (refs.length > 1) return [];
@@ -2249,19 +2251,24 @@
         }
         return false;
     }
+    const placedChips = new WeakMap();
+    function nativePlacedChip(drop) {
+        const ownChip = placedChips.get(drop);
+        return [...drop.querySelectorAll('.placed')].find(chip => chip !== ownChip);
+    }
     function syncDdwtosDropVisual(q, field, choiceId) {
         const drop = resolveDdwtosDrop(q, field);
         if (!drop) return false;
-        const prev = drop.querySelector('[data-moodush-ddwtos-placed]');
+        const prev = placedChips.get(drop);
         if (prev) prev.remove();
         const normalizedId = String(choiceId || '').trim();
         if (!normalizedId || normalizedId === '0') return true;
         const label = field.options.get(normalizedId);
         if (!label) return false;
-        if (!drop.querySelector('.placed:not([data-moodush-ddwtos-placed])')) {
+        if (!nativePlacedChip(drop)) {
             const chip = q.node.ownerDocument.createElement('span');
-            chip.setAttribute('data-moodush-ddwtos-placed', '1');
-            chip.className = 'placed moodush-ddwtos-placed';
+            placedChips.set(drop, chip);
+            chip.className = 'placed';
             chip.textContent = label;
             drop.appendChild(chip);
         }
@@ -2270,8 +2277,8 @@
     function reconcileDdwtosNativeVisual(q, field) {
         const drop = resolveDdwtosDrop(q, field);
         if (!drop) return;
-        const nativePlaced = drop.querySelector('.placed:not([data-moodush-ddwtos-placed])');
-        const ownChip = drop.querySelector('[data-moodush-ddwtos-placed]');
+        const nativePlaced = nativePlacedChip(drop);
+        const ownChip = placedChips.get(drop);
         if (nativePlaced && ownChip) ownChip.remove();
     }
     function validSelection(q, response) {
@@ -2473,7 +2480,7 @@
                 const drop = resolveDdwtosDrop(q, f);
                 if (
                     !drop ||
-                    drop.querySelector('.placed:not([data-moodush-ddwtos-placed])') ||
+                    nativePlacedChip(drop) ||
                     !hasDdwtosHomeForChoice(q, f, target[i])
                 ) {
                     return fail('incompatible');

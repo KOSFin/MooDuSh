@@ -14,9 +14,12 @@
             return;
         }
 
-        // Refresh serialization only; submission remains under LMS control.
-        if (data.type !== 'PARAMEXT_CAPA_REFRESH') return;
-        const wrapper = [...document.querySelectorAll('.problems-wrapper[data-url]')].find(node => node.getAttribute('data-moodush-capa-id') === data.marker);
+    });
+
+    // Refresh serialization only; submission remains under LMS control.
+    document.addEventListener('PARAMEXT_CAPA_REFRESH', (event) => {
+        const wrapper = event.target;
+        if (!wrapper.matches?.('.problems-wrapper[data-url]')) return;
         const $ = window.jQuery || window.$;
         if (!wrapper || !$ || typeof window.Problem !== 'function') return;
         try {
