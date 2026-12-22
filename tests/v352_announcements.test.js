@@ -149,9 +149,7 @@ test('StickUI only observes local cache in open sidebar and shares dismissals', 
     assert.deepEqual(messages, []);
 });
 
-test('Chromium MV3 renders a local PNG, CTA and pager on login and main in both themes', {
-    skip: !process.env.MOODUSH_CHROMIUM, timeout: 60000,
-}, async t => {
+async function launchPopup(t) {
     const { chromium } = require('playwright');
     const root = process.cwd();
     const context = await chromium.launchPersistentContext('', {
@@ -162,11 +160,6 @@ test('Chromium MV3 renders a local PNG, CTA and pager on login and main in both 
     t.after(() => context.close());
     const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
     const page = await context.newPage();
-    await page.addInitScript(() => {
-        const revoke = URL.revokeObjectURL.bind(URL);
-        window.revokedUrls = [];
-        URL.revokeObjectURL = url => { window.revokedUrls.push(url); revoke(url); };
-    });
     const png = Buffer.from(await page.evaluate(() => {
         const canvas = document.createElement('canvas');
         canvas.width = 660;
@@ -192,6 +185,18 @@ test('Chromium MV3 renders a local PNG, CTA and pager on login and main in both 
         }
         return canvas.toDataURL().split(',')[1];
     }), 'base64');
+    return { worker, page, context, png };
+}
+
+test('Chromium MV3 renders a local PNG, CTA and pager on login and main in both themes', {
+    skip: !process.env.MOODUSH_CHROMIUM, timeout: 60000,
+}, async t => {
+    const { worker, page, context, png } = await launchPopup(t);
+    await page.addInitScript(() => {
+        const revoke = URL.revokeObjectURL.bind(URL);
+        window.revokedUrls = [];
+        URL.revokeObjectURL = url => { window.revokedUrls.push(url); revoke(url); };
+    });
     const body = item.body + '\n\nОткройте палочку на странице теста. Под проверенными ответами вы увидите, как распределились голоса участников.' +
         '\n\nПопулярный вариант можно выбрать вручную. Зелёная отметка появится только после проверки ответа.';
     const calls = [];
@@ -322,4 +327,74 @@ test('Chromium MV3 renders a local PNG, CTA and pager on login and main in both 
     await checkLayout();
     assert.equal(calls.length, 1);
     assert.equal(calls[0].headers.authorization, undefined);
+});
+
+test('FastAPI + PG16 uploaded announcement reaches the real 3.5.2 MV3 popup and revalidates with 304', {
+    skip: !process.env.MOODUSH_CHROMIUM || !process.env.MOODUSH_PYTHON || !process.env.LMS_TEST_DSN,
+    timeout: 60000,
+}, async t => {
+    const { worker, page, png } = await launchPopup(t);
+    const server = require('node:child_process').spawn(process.env.MOODUSH_PYTHON,
+        ['tests/fixtures/announcement_server.py'], {
+            env: { ...process.env, PYTHONPATH: 'python', PYTHONDONTWRITEBYTECODE: '1' },
+            stdio: ['pipe', 'pipe', 'inherit'],
+        });
+    const done = require('node:events').once(server, 'close');
+    t.after(async () => {
+        server.stdin.end();
+        assert.equal((await done)[0], 0);
+    });
+    server.stdin.write(png.toString('base64') + '\n');
+    const lines = require('node:readline').createInterface({ input: server.stdout });
+    let apiBaseUrl;
+    for await (const line of lines) {
+        if (line.startsWith('http://127.0.0.1:')) {
+            apiBaseUrl = line;
+            break;
+        }
+    }
+    assert.ok(apiBaseUrl);
+    const errors = [];
+    page.on('pageerror', err => errors.push(err.message));
+    page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
+    assert.equal(await worker.evaluate(() => chrome.runtime.id), 'lngijbnmdkejbgnkakeiapeppbpaapib');
+    await worker.evaluate(async apiBaseUrl => chrome.storage.local.set({
+        moodushConsentV1: { accepted: true },
+        paramExtPlatformSettingsV2: { backend: { openedu: { apiBaseUrl } } },
+    }), apiBaseUrl);
+    const url = new URL('/html/popup/popup_new.html', worker.url()).href;
+    await page.goto(url);
+    await page.waitForFunction(() => document.querySelector('#newsBanner img')?.naturalWidth === 660);
+    const host = page.locator('#newsBanner');
+    assert.equal((await host.boundingBox()).height, 80);
+    assert.equal(await host.locator('h2').textContent(), 'Новости Moodle');
+    const cache = await worker.evaluate(async key => (await chrome.storage.local.get(key))[key], news.CACHE);
+    assert.ok(cache.etag);
+    const mediaResponse = await fetch(cache.announcements[0].resolvedImageUrl);
+    assert.equal(mediaResponse.headers.get('content-type'), 'image/png');
+    assert.deepEqual(Buffer.from(await mediaResponse.arrayBuffer()), png);
+    await host.click();
+    await page.locator('#newsDetail').waitFor();
+    assert.equal(await page.locator('#newsScreen .sub-title').textContent(), 'Новость');
+    assert.equal(await page.locator('#newsDetail img').evaluate(img => img.naturalWidth), 660);
+    await page.goto('about:blank');
+    const revalidated = await worker.evaluate(async key => {
+        const previous = (await chrome.storage.local.get(key))[key];
+        const now = previous.fetchedAt + 121000;
+        const trace = {};
+        const refresh = MoodushAnnouncements.createRefresh(chrome, async (url, opts) => {
+            trace.url = url;
+            trace.etag = opts.headers['If-None-Match'];
+            const response = await fetch(url, opts);
+            trace.status = response.status;
+            return response;
+        }, () => now);
+        await refresh(true);
+        return { ...trace, cached: (await chrome.storage.local.get(key))[key] };
+    }, news.CACHE);
+    assert.equal(revalidated.url, apiBaseUrl + '/v3/announcements?version=3.5.2');
+    assert.equal(revalidated.etag, cache.etag);
+    assert.equal(revalidated.status, 304);
+    assert.deepEqual(revalidated.cached, { ...cache, fetchedAt: cache.fetchedAt + 121000 });
+    assert.deepEqual(errors, []);
 });

@@ -2155,7 +2155,7 @@
         return {
             scope,
             client: {
-                extensionVersion: root.chrome?.runtime?.getManifest?.().version || '3.5.1',
+                extensionVersion: root.chrome?.runtime?.getManifest?.().version || '3.5.2',
                 parserVersion: PARSER_VERSION,
                 profileVersion: PROFILE,
             },

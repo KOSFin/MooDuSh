@@ -1690,7 +1690,7 @@
             const v = root.chrome?.runtime?.getManifest?.()?.version;
             if (typeof v === 'string' && /^[a-zA-Z0-9_.+-]{1,64}$/.test(v)) return v;
         } catch (_) {}
-        return '3.5.1';
+        return '3.5.2';
     }
 
     function batch(scope, items, opts = {}) {

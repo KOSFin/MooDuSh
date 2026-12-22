@@ -32,7 +32,7 @@ function createTelemetryHarness({
     w.AbortController = globalThis.AbortController;
     w.chrome = {
         runtime: {
-            getManifest: () => ({ version: '3.5.1' }),
+            getManifest: () => ({ version: '3.5.2' }),
             ...(includeGetURL
                 ? {
                       getURL: (p = '') => {
@@ -87,7 +87,7 @@ async function flushMicrotasks(ms = 35) {
     await new Promise((r) => setTimeout(r, ms));
 }
 
-function loadOpeneduHarness(html, { extensionVersion = '3.5.1' } = {}) {
+function loadOpeneduHarness(html, { extensionVersion = '3.5.2' } = {}) {
     const dom = new JSDOM(
         `<!doctype html><html><body>${html}</body></html>`,
         {
@@ -1075,7 +1075,7 @@ print(json.dumps({'prepared': prepared, 'unknown': rendered}))
     assert.ok(result.prepared.every((p) => /^[a-f0-9]{64}$/.test(p.variant) && p.slots.length === 0));
     assert.equal(result.unknown.reason, 'parse_no_stem');
     assert.equal(result.unknown.parser_version, '2.1.0');
-    assert.equal(result.unknown.extension_version, '3.5.1');
+    assert.equal(result.unknown.extension_version, '3.5.2');
 });
 
 // ============================================================================
