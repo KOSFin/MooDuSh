@@ -13,7 +13,6 @@
             rules: 'rules',
         }),
     );
-    const WRITE_OPS = new Set(['attempts', 'quarantine', 'unknown_tasks', 'apply_events']);
     const PLATFORM_POLICIES = {
         moodle: {
             allowedOps: new Set(['query', 'attempts', 'quarantine', 'unknown_tasks', 'apply_events', 'rules']),
@@ -24,19 +23,12 @@
                 return true;
             },
             authorize(settings, op, payload) {
-                if (settings?.platforms?.moodle?.enabled === false || settings?.moodle?.enabled === false) {
+                if (settings?.platforms?.moodle?.enabled !== true || settings?.moodle?.enabled === false) {
                     return { ok: false, status: 400, authError: false, code: 'disabled' };
                 }
-                if (op === 'quarantine' && (settings?.onboarding?.privacyAccepted !== true ||
-                    settings?.onboarding?.allowTechnicalDataCollection !== true)) return { ok: false, status: 400 };
                 const policy = settings?.moodle || {};
-                if (
-                    (policy.collectEnabled === false && WRITE_OPS.has(op)) ||
-                    (policy.providerMode === 'syncshare' &&
-                        (op !== 'attempts' ||
-                            policy.collectEnabled !== true ||
-                            !payload.items?.every((item) => item.stage === 'review')))
-                ) {
+                if (policy.providerMode === 'syncshare' &&
+                    (op !== 'attempts' || !payload.items?.every(item => item.stage === 'review'))) {
                     return { ok: false, status: 400 };
                 }
                 return { ok: true };
@@ -55,13 +47,7 @@
                 return true;
             },
             authorize(settings) {
-                // Require affirmative privacyAccepted === true AND allowTechnicalDataCollection === true (P0-1)
-                if (
-                    settings?.onboarding?.privacyAccepted !== true ||
-                    settings?.onboarding?.allowTechnicalDataCollection !== true ||
-                    (settings?.platforms?.stepik?.enabled ?? settings?.stepik?.enabled ?? true) !== true ||
-                    (settings?.stepik?.collectEnabled ?? true) !== true
-                ) {
+                if (settings?.platforms?.stepik?.enabled !== true || settings?.stepik?.enabled === false) {
                     return { ok: false, status: 400, authError: false, code: 'disabled' };
                 }
                 return { ok: true };
@@ -84,8 +70,20 @@
         const activeConnections = new Set();
         const statsOrigins = new Set();
 
+        function clearPending() {
+            const local = chrome.storage.local;
+            local.get(null).then(data => local.remove(Object.keys(data).filter(k => k.startsWith('moodush.pending.')))).catch(() => {});
+        }
+
         function onStorageChanged(changes, area) {
-            if (area !== 'local' || !changes?.[key]) return;
+            if (area !== 'local') return;
+            if (changes.moodushConsentV1 && changes.moodushConsentV1.newValue?.accepted !== true) {
+                statsOrigins.clear();
+                clearPending();
+                for (const entry of activeConnections)
+                    for (const req of entry.pending.values()) req.controller.abort();
+            }
+            if (!changes?.[key]) return;
             const prev = changes[key].oldValue || {};
             const next = changes[key].newValue || {};
             const prevToken = String(prev?.backend?.openedu?.apiToken || '').trim();
@@ -94,11 +92,10 @@
             const nextRev = Number(next?.meta?.connectionRevision || 0);
             const credentialReplaced = (prevToken && nextToken !== prevToken) || nextRev !== prevRev;
 
-            if (credentialReplaced || next.moodle?.collectEnabled !== true ||
-                next.platforms?.moodle?.enabled === false || next.moodle?.providerMode === 'syncshare') {
+            if (credentialReplaced ||
+                next.platforms?.moodle?.enabled !== true || next.moodle?.enabled === false || next.moodle?.providerMode === 'syncshare') {
                 statsOrigins.clear();
-                const local = chrome.storage.local;
-                local.getKeys?.().then(keys => local.remove(keys.filter(k => k.startsWith('moodush.pending.')))).catch(() => {});
+                clearPending();
             }
             for (const entry of activeConnections) {
                 for (const req of entry.pending.values()) {
@@ -161,7 +158,9 @@
             if (op === 'quarantine' && platform === 'moodle' &&
                 !/\/mod\/quiz\/review\.php$/.test(effectiveTabUrl?.pathname || senderUrl.pathname))
                 return { ok: false, status: 400 };
-            const settings = (await chrome.storage.local.get(key))[key];
+            const data = await chrome.storage.local.get([key, 'moodushConsentV1']);
+            if (data.moodushConsentV1?.accepted !== true) return { ok: false, status: 400, code: 'disabled' };
+            const settings = data[key];
             const authz = policy.authorize(settings, op, payload);
             if (!authz.ok) return authz;
             // Only the first-party credential pair. Never fall back to legacy Moodle or Stepik tokens.
@@ -183,8 +182,8 @@
                 return { ok: false, status: 403, authError: true };
             if (platform === 'moodle' && op === 'attempts' && payload.items?.some(item =>
                 item.selectionOrigin === 'independent_submitted' || item.evidence?.every(e => e.verdict === 'unknown')) &&
-                (!statsOrigins.has(base.origin) || settings?.moodle?.collectEnabled !== true ||
-                    settings.moodle.providerMode === 'syncshare' ||
+                (!statsOrigins.has(base.origin) ||
+                    settings.moodle?.providerMode === 'syncshare' ||
                     !/\/mod\/quiz\/(review|view)\.php$/.test(effectiveTabUrl?.pathname || senderUrl.pathname)))
                 return { ok: false, status: 400 };
             const url = new URL('/api/v3/lms/' + paths.get(op), base);

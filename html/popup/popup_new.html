@@ -26,15 +26,17 @@
             </div>
         </header>
 
-        <!-- Privacy consent screen -->
-        <section id="privacyScreen" class="screen hidden" aria-label="Согласие на обработку данных">
+        <section id="privacyScreen" class="screen hidden" aria-labelledby="consentTitle">
             <div class="section-pad">
-                <h2 class="screen-title">Примите политику данных</h2>
-                <p class="hint">Согласие открывается на отдельной странице расширения. После принятия вернитесь сюда и продолжите настройку.</p>
-                <div class="btn-stack">
-                    <button type="button" id="openPrivacyBtn" class="btn btn-primary">Открыть политику</button>
-                    <button type="button" id="refreshPrivacyBtn" class="btn btn-outline">Я уже принял</button>
-                </div>
+                <h2 class="screen-title" id="consentTitle">Соглашение о данных</h2>
+                <ul class="consent-list">
+                    <li>Пока OpenEdu, Moodle или Stepik включены, обезличенные тексты заданий и статистика ответов пополняют общую базу сообщества.</li>
+                    <li>MooDuSh автоматически исключает ФИО, адреса почты, пароли, СНИЛС и чужие проверки из отправки.</li>
+                    <li>В гибридном режиме Moodle часть заданий обрабатывает встроенный SyncShare. Кнопка ниже даёт согласие сразу для обоих сервисов.</li>
+                </ul>
+                <a id="openPrivacyBtn" target="_blank" rel="noopener noreferrer">Подробнее о данных</a>
+                <p id="consentError" role="alert"></p>
+                <button type="button" id="acceptConsentBtn" class="btn btn-primary">Принять и продолжить</button>
             </div>
         </section>
 
@@ -138,7 +140,7 @@
                                 <span class="platform-name" translate="no">Stepik</span>
                                 <span id="openBadgeStepik" class="platform-open-badge hidden">открыто</span>
                             </span>
-                            <span id="stepikSummary" class="platform-summary">Палочка · Всплывающее · Сбор</span>
+                            <span id="stepikSummary" class="platform-summary">Палочка · Всплывающее</span>
                         </button>
                         <div class="platform-controls">
                             <button type="button" id="stepikGearBtn" class="platform-gear-btn" data-open-platform="stepik" aria-label="Настройки Stepik" title="Настройки Stepik">
@@ -290,14 +292,6 @@
                     <span id="moodleDisplayModeHint" class="setting-subhint">Только иконка и выпадающее меню у вопроса</span>
                 </div>
 
-                <div class="setting-row setting-row--toggle">
-                    <div class="setting-label-stack">
-                        <span class="setting-row-label" id="moodleCollectLabel">Пополнять базу MooDuSh</span>
-                        <span class="setting-subhint">Сохраняет проверенные ответы и анонимную статистику самостоятельного выбора после сдачи теста.</span>
-                    </div>
-                    <button type="button" id="moodleCollectToggle" class="switch" role="switch" aria-checked="true" aria-labelledby="moodleCollectLabel"></button>
-                </div>
-
                 <div class="setting-row setting-row--hotkey">
                     <div class="setting-label-stack">
                         <label for="wandKey">Показать / скрыть</label>
@@ -375,14 +369,6 @@
                         <button type="button" id="stepikDisplaySidebar" class="segmented-btn" role="radio" data-stepik-display="sidebar" aria-checked="false">Боковая панель</button>
                     </div>
                     <span id="stepikDisplayModeHint" class="setting-subhint">Только иконка и выпадающее меню у вопроса</span>
-                </div>
-
-                <div class="setting-row setting-row--toggle">
-                    <div class="setting-label-stack">
-                        <span class="setting-row-label" id="stepikCollectLabel">Пополнять базу MooDuSh</span>
-                        <span class="setting-subhint">Сохраняет только полностью верные ответы. При отключении поиск тоже остановится.</span>
-                    </div>
-                    <button type="button" id="stepikCollectToggle" class="switch" role="switch" aria-checked="true" aria-labelledby="stepikCollectLabel"></button>
                 </div>
 
                 <div class="setting-row setting-row--hotkey">

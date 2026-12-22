@@ -57,7 +57,7 @@ function loadOpeneduHarness(bodyHtml, options = {}) {
             }
             code = code.replace(
                 '    boot();',
-                `settings = window.ParamExtSettings.normalizeSettings({
+                `dataConsent = true; settings = window.ParamExtSettings.normalizeSettings({
                     backend: { openedu: { apiBaseUrl: 'https://paramext.ruka.me', apiToken: 'test-token' } },
                     openedu: { mode: 'assist' }
                 });

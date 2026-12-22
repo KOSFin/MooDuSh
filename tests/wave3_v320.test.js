@@ -80,7 +80,7 @@ test('matrix radio application respects independent groups and postconditions',(
 });
 test('popup reads rule version and reset updates storage and visible status',async()=>{
  const html=fs.readFileSync('html/popup/popup_new.html','utf8');const d=new JSDOM(html,{runScripts:'outside-only',url:'https://extension.invalid/'}),w=d.window;
- let store={openeduRulesCache:{rulesVersion:'server-42'}},changeListener;
+ let store={moodushConsentV1:{accepted:true},openeduRulesCache:{rulesVersion:'server-42'}},changeListener;
  w.chrome={runtime:{getManifest:()=>({version:'3.5.1'}),getURL:s=>s,sendMessage:async()=>({}),lastError:null},storage:{local:{get:(key,cb)=>{const value=typeof key==='string'?{[key]:store[key]}:store;cb?.(value);return Promise.resolve(value);},set:(o,cb)=>{Object.assign(store,o);cb?.();return Promise.resolve();},remove:async key=>{delete store[key];}},onChanged:{addListener:fn=>{changeListener=fn;}}},tabs:{query:(q,cb)=>cb([])}};
  w.fetch=async()=>({ok:true,status:200,json:async()=>({stats:{}})});
  for(const name of ['build_config','platform_settings','openedu_rules_client'])w.eval(fs.readFileSync('js/'+name+'.js','utf8'));
@@ -98,7 +98,7 @@ test('popup reads rule version and reset updates storage and visible status',asy
 });
 test('popup live-refreshes server rules version and dark-mode CSS tokens exist',async()=>{
  const html=fs.readFileSync('html/popup/popup_new.html','utf8');const d=new JSDOM(html,{runScripts:'outside-only',url:'https://extension.invalid/'}),w=d.window;
- let store={};
+ let store={moodushConsentV1:{accepted:true}};
  w.chrome={runtime:{getManifest:()=>({version:'3.5.1'}),getURL:s=>s,sendMessage:async msg=>{if(msg?.type==='PARAMEXT_HTTP'&&String(msg.request?.url).includes('/v2/openedu/rules'))return {ok:true,status:200,etag:'"r1"',json:{rulesVersion:1,rules:{schemaVersion:1}}};return {};},lastError:null},storage:{local:{get:(key,cb)=>{const value=typeof key==='string'?{[key]:store[key]}:store;cb?.(value);return Promise.resolve(value);},set:(o,cb)=>{Object.assign(store,o);cb?.();return Promise.resolve();},remove:async key=>{delete store[key];}},onChanged:{addListener:()=>{}}},tabs:{query:(q,cb)=>cb([])}};
  w.fetch=async()=>({ok:true,status:200,json:async()=>({stats:{}})});
  for(const name of ['build_config','core/settings_facade','platform_settings','openedu_rules_client','popup_new'])w.eval(fs.readFileSync('js/'+name+'.js','utf8'));

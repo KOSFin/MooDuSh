@@ -22,12 +22,12 @@
     async function pending(doc, storage, revision, opts) {
         const u = new URL(doc.URL);
         const path = u.pathname.match(/^(.*?)\/mod\/quiz\/(attempt|summary|review|view)\.php$/);
-        if (!path || !storage.getKeys) return;
+        if (!path) return;
         const ctx = { origin: u.origin, prefix: path[1] };
         const uid = parser.extractOwnUserId(doc, ctx);
         const user = uid && await parser.digest([ctx.origin, ctx.prefix, uid, revision]);
-        const keys = (await storage.getKeys()).filter(k => k.startsWith(prefix));
-        const values = keys.length ? await storage.get(keys) : {};
+        const values = await storage.get(null);
+        const keys = Object.keys(values).filter(k => k.startsWith(prefix));
         const matches = [];
         for (const key of keys) {
             const d = values[key];
@@ -83,7 +83,7 @@
                 })) return false;
             return [...row.querySelectorAll('td,.state,.status')].some(el =>
                 /^(?:finished|completed|завершен[ао]?|закончен[ао]?)(?:$|\s*\n)/iu.test(
-                    (el.querySelector('br') ? el.firstChild?.textContent || '' : el.textContent).trim().replace(/ё/gi, 'е')));
+                    (el.querySelector('br,.statedetails') ? el.firstChild?.textContent || '' : el.textContent).trim().replace(/ё/gi, 'е')));
         });
     }
     async function processPage(doc, storage, revision, opts, stage, client, signal, scope) {
@@ -147,10 +147,11 @@
         const { signal } = controller;
         const key = root.MoodushSettingsFacade.STORAGE_KEY;
         const storage = chrome.storage.local;
-        chrome.storage.onChanged.addListener(changes => { if (changes[key]) controller.abort(); });
+        chrome.storage.onChanged.addListener(changes => { if (changes[key] || changes.moodushConsentV1) controller.abort(); });
         root.addEventListener('pagehide', () => controller.abort(), { once: true });
-        const raw = (await storage.get(key))[key] || {};
-        const opts = gate.publicOptions(raw);
+        const data = await storage.get([key, 'moodushConsentV1']);
+        const raw = data[key] || {};
+        const opts = gate.publicOptions(raw, undefined, data.moodushConsentV1);
         if (signal.aborted) return;
         gate.createGate()(stage, doc, opts, signal);
         const client = root.MoodushLmsV3Client.createClient({ storage });

@@ -28,14 +28,15 @@
             ? 'moodush'
             : 'legacy';
     }
-    function publicOptions(raw = {}, facade = root.MoodushSettingsFacade) {
+    function publicOptions(raw = {}, facade = root.MoodushSettingsFacade, consent) {
         const safe = facade?.toPublicSettings?.(raw);
         const m = raw.moodle || {};
         const hotkey = [m.hotkey, m.wandHotkey].find(
             (k) => typeof k === 'string' && k.trim() && !/(?:^|\+)\s*esc(?:ape)?\s*$/i.test(k),
         );
+        const enabled = consent?.accepted === true && raw.platforms?.moodle?.enabled === true && m.enabled !== false;
         return {
-            enabled: raw.platforms?.moodle?.enabled !== false && m.enabled !== false,
+            enabled,
             providerMode: ['syncshare', 'moodush'].includes(m.providerMode) ? m.providerMode : 'auto',
             displayMode: m.displayMode === 'sidebar' ? 'sidebar' : 'popover',
             hotkey: hotkey || 'Alt+KeyS',
@@ -44,7 +45,7 @@
             insertHotkey: m.insertHotkey || 'Alt+KeyA',
             autoPolicy: m.autoPolicy,
             nextButtonText: m.nextButtonText || 'Следующая страница',
-            collectEnabled: m.collectEnabled,
+            collectEnabled: enabled,
             screenshotButtonEnabled: m.screenshotButtonEnabled === true,
             connected: !!(safe?.backend?.openedu?.hasToken ?? raw.backend?.openedu?.hasToken),
         };
@@ -83,7 +84,8 @@
     // Recheck after asynchronous imports or network waits on board and summary pages.
     async function legacyEnabled() {
         const key = root.MoodushSettingsFacade.STORAGE_KEY;
-        const settings = publicOptions((await root.chrome.storage.local.get(key))[key]);
+        const data = await root.chrome.storage.local.get([key, 'moodushConsentV1']);
+        const settings = publicOptions(data[key], undefined, data.moodushConsentV1);
         return settings.enabled && settings.providerMode !== 'moodush';
     }
     const api = { owner, createGate, publicOptions, legacyEnabled };

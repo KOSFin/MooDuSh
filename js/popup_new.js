@@ -24,7 +24,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         privacyScreen: $('privacyScreen'),
         openPrivacyBtn: $('openPrivacyBtn'),
-        refreshPrivacyBtn: $('refreshPrivacyBtn'),
+        acceptConsentBtn: $('acceptConsentBtn'),
 
         setupScreen: $('setupScreen'),
         setupSubHeader: $('setupSubHeader'),
@@ -98,7 +98,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         moodleDisplayPopover: $('moodleDisplayPopover'),
         moodleDisplaySidebar: $('moodleDisplaySidebar'),
         moodleDisplayModeHint: $('moodleDisplayModeHint'),
-        moodleCollectToggle: $('moodleCollectToggle'),
         moodleScreenshotToggle: $('moodleScreenshotToggle'),
         moodlePolicy: $('moodlePolicy'),
         moodleThresholds: $('moodleThresholds'),
@@ -127,7 +126,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         stepikDisplayPopover: $('stepikDisplayPopover'),
         stepikDisplaySidebar: $('stepikDisplaySidebar'),
         stepikDisplayModeHint: $('stepikDisplayModeHint'),
-        stepikCollectToggle: $('stepikCollectToggle'),
         stepikHotkey: $('stepikHotkey'),
         stepikScreenshotToggle: $('stepikScreenshotToggle'),
 
@@ -191,7 +189,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         updateNoticeDismiss: $('updateNoticeDismiss')
     };
 
-    let settings = await facade.getSettings();
+    let [settings, accepted] = await Promise.all([facade.getSettings(), facade.hasConsent()]);
     let currentScreen = 'app'; // 'privacy' | 'setup' | 'app' | 'settings' | 'dev' | 'stats'
     let setupReturnScreen = null;
     let setupIntent = 'connect'; // 'connect' | 'replace'
@@ -356,6 +354,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     async function refreshRulesFromServer(force = false) {
+        if (!accepted || !settings.platforms.openedu.enabled) return;
         const baseUrl = savedOpeneduBaseUrl();
         if (!baseUrl || !window.ParamExtOpeneduRules) {
             await updateRulesStatus();
@@ -552,9 +551,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (settings.platforms?.stepik?.enabled === false) {
             return `Выключено · ${displayLabel}`;
         }
-        return settings.stepik?.collectEnabled !== false
-            ? `Палочка · ${displayLabel} · Сбор`
-            : `Поиск и сбор выключены`;
+        return `Палочка · ${displayLabel}`;
     }
 
     function renderPlatformList() {
@@ -639,6 +636,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     function showScreen(screenName) {
+        if (!accepted) screenName = 'privacy';
         if (currentScreen === 'setup' && screenName !== 'setup') {
             cancelInFlightAuthChecks();
         }
@@ -693,7 +691,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     function routeInitial() {
-        const accepted = Boolean(settings.onboarding?.privacyAccepted);
         const conn = getConnectionStatus();
         if (!accepted) {
             showScreen('privacy');
@@ -808,7 +805,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         const moodleDisplayMode = settings.moodle.displayMode === 'sidebar' ? 'sidebar' : 'popover';
         refs.moodleDisplayPopover?.setAttribute('aria-checked', String(moodleDisplayMode === 'popover'));
         refs.moodleDisplaySidebar?.setAttribute('aria-checked', String(moodleDisplayMode === 'sidebar'));
-        refs.moodleCollectToggle?.setAttribute('aria-checked', String(settings.moodle.collectEnabled !== false));
         refs.moodleScreenshotToggle?.setAttribute('aria-checked', String(settings.moodle.screenshotButtonEnabled === true));
         const policy = settings.moodle.autoPolicy || { minVotes: 5, minDiff: 3, minPercent: 70 };
         refs.allowPopularity.setAttribute('aria-checked', String(policy.allowPopularity !== false));
@@ -827,7 +823,6 @@ document.addEventListener('DOMContentLoaded', async () => {
                 ? 'Боковая панель со списком и поиском'
                 : 'Только иконка и выпадающее меню у вопроса';
         }
-        refs.stepikCollectToggle?.setAttribute('aria-checked', String(settings.stepik?.collectEnabled !== false));
         refs.stepikScreenshotToggle?.setAttribute('aria-checked', String(settings.stepik?.screenshotButtonEnabled === true));
         setHotkeyInputValue(refs.stepikHotkey, settings.stepik?.wandHotkey || 'Alt+KeyS');
 
@@ -878,7 +873,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     function telemetryAllowed() {
-        return Boolean(settings.onboarding?.privacyAccepted && settings.onboarding?.allowTechnicalDataCollection !== false);
+        return Boolean(accepted && settings.onboarding?.allowTechnicalDataCollection !== false);
     }
 
     async function reportExtensionEvent(eventName, onceKey, platformOverride) {
@@ -1097,6 +1092,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     async function refreshStats() {
+        if (!accepted) return;
         const conn = getConnectionStatus();
         const token = settings.backend?.openedu?.apiToken || '';
         refs.statsEmptyHint.classList.toggle('hidden', conn.connected);
@@ -1151,6 +1147,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     async function checkUpdate(force = false) {
+        if (!accepted) return;
         const baseUrl = savedOpeneduBaseUrl();
         const currentVersion = manifest.version || '';
         const updateApi = window.MoodushUpdateNotice;
@@ -1231,6 +1228,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Storage listeners (including V2 sync per P1-11)
     chrome.storage.onChanged?.addListener((changes, area) => {
         if (area !== 'local') return;
+        if (changes.moodushConsentV1) {
+            accepted = changes.moodushConsentV1.newValue?.accepted === true;
+            if (!accepted) window.ParamExtOpeneduRules?.stop?.();
+            routeInitial();
+        }
         if (changes.openeduRulesCache) void updateRulesStatus();
         const dismissedKey = window.MoodushUpdateNotice?.DISMISSED_STORAGE_KEY || 'moodush_dismissed_update_version';
         if (changes[dismissedKey]) {
@@ -1245,7 +1247,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (changes[settingsKey]) {
             settings = facade.normalizeSettings(changes[settingsKey].newValue);
             applyStateToUi();
-            if (!getConnectionStatus().connected && settings.onboarding?.privacyAccepted && currentScreen !== 'dev') {
+            if (!getConnectionStatus().connected && accepted && currentScreen !== 'dev') {
                 if (currentScreen !== 'setup' || setupReturnScreen || setupIntent !== 'connect') {
                     cancelInFlightAuthChecks();
                     setupReturnScreen = null;
@@ -1257,13 +1259,23 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
 
     // Privacy screen events
-    refs.openPrivacyBtn.addEventListener('click', () => {
-        chrome.runtime.sendMessage({ type: 'PARAMEXT_OPEN_PRIVACY_POLICY' }, () => {});
-    });
-    refs.refreshPrivacyBtn.addEventListener('click', async () => {
-        settings = await facade.getSettings();
-        applyStateToUi();
-        routeInitial();
+    refs.openPrivacyBtn.href = chrome.runtime.getURL?.('html/privacy_policy/index.html') || '../privacy_policy/index.html';
+    refs.acceptConsentBtn.addEventListener('click', async () => {
+        refs.acceptConsentBtn.disabled = true;
+        $('consentError').textContent = '';
+        try {
+            settings = await facade.acceptPrivacyConsent({ allowTechnicalDataCollection: true });
+            accepted = true;
+            applyStateToUi();
+            routeInitial();
+            reportStartupEvents();
+            void refreshRulesFromServer();
+            void checkUpdate();
+        } catch {
+            $('consentError').textContent = 'Не удалось сохранить соглашение. Попробуйте ещё раз.';
+        } finally {
+            refs.acceptConsentBtn.disabled = false;
+        }
     });
 
     // Theme selector (unified for popup + Stick UI!)
@@ -1461,20 +1473,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         updateModeVisibility();
         void patchSettings({ moodle: { providerMode: val } }, 'moodle-provider-mode');
     });
-    refs.moodleCollectToggle?.addEventListener('click', () => {
-        const nextVal = refs.moodleCollectToggle.getAttribute('aria-checked') !== 'true';
-        refs.moodleCollectToggle.setAttribute('aria-checked', String(nextVal));
-        void patchSettings({ moodle: { collectEnabled: nextVal } }, 'moodle-collect-toggle');
-    });
     refs.moodleScreenshotToggle?.addEventListener('click', () => {
         const nextVal = refs.moodleScreenshotToggle.getAttribute('aria-checked') !== 'true';
         refs.moodleScreenshotToggle.setAttribute('aria-checked', String(nextVal));
         void patchSettings({ moodle: { screenshotButtonEnabled: nextVal } }, 'moodle-screenshot-toggle');
-    });
-    refs.stepikCollectToggle?.addEventListener('click', () => {
-        const nextVal = refs.stepikCollectToggle.getAttribute('aria-checked') !== 'true';
-        refs.stepikCollectToggle.setAttribute('aria-checked', String(nextVal));
-        void patchSettings({ stepik: { collectEnabled: nextVal } }, 'stepik-collect-toggle');
     });
     refs.stepikScreenshotToggle?.addEventListener('click', () => {
         const nextVal = refs.stepikScreenshotToggle.getAttribute('aria-checked') !== 'true';

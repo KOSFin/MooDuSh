@@ -417,6 +417,7 @@ test('Popup displays subtle update banner, dismisses per-version, respects 6h ca
     const repoRoot = path.join(__dirname, '..');
     const html = fs.readFileSync(path.join(repoRoot, 'html/popup/popup_new.html'), 'utf8');
     const store = {
+        moodushConsentV1: { accepted: true },
         paramExtPlatformSettingsV2: {
             activePlatform: 'openedu',
             onboarding: { privacyAccepted: true, completed: true, moodleOnly: false },
@@ -563,6 +564,7 @@ test('Popup storage.onChanged dismissal during in-flight fetch keeps banner hidd
     const repoRoot = path.join(__dirname, '..');
     const html = fs.readFileSync(path.join(repoRoot, 'html/popup/popup_new.html'), 'utf8');
     const store = {
+        moodushConsentV1: { accepted: true },
         paramExtPlatformSettingsV2: {
             activePlatform: 'openedu',
             onboarding: { privacyAccepted: true, completed: true, moodleOnly: false },
@@ -714,6 +716,7 @@ test('E2E no-mock integration: real openedu_content.js + moodush_stick_ui.js + m
 
     function createSharedChromeBus() {
         const store = {
+        moodushConsentV1: { accepted: true },
             paramExtPlatformSettingsV2: {
                 activePlatform: 'openedu',
                 onboarding: { privacyAccepted: true, allowTechnicalDataCollection: false, completed: true, moodleOnly: false },
@@ -982,6 +985,7 @@ test('E2E no-mock integration: real openedu_content.js + moodush_stick_ui.js + m
 test('Race condition: backendChanged during in-flight checkForExtensionUpdate discards stale backend A response and fetches backend B', async () => {
     const repoRoot = path.join(__dirname, '..');
     const store = {
+        moodushConsentV1: { accepted: true },
         paramExtPlatformSettingsV2: {
             activePlatform: 'openedu',
             onboarding: { privacyAccepted: true, allowTechnicalDataCollection: false, completed: true, moodleOnly: false },

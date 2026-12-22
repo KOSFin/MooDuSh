@@ -604,10 +604,12 @@ test('v3.5.0 Stepik #5: MAIN probe enforces start-to-end consent generation, rou
 
 test('v3.5.0 Stepik #6: lms_v3_worker_bridge enforces affirmative technical consent, tab.url origin/route check, credential-change abort, and partitioned v3 cache (P0-1, P1-1, P1-3)', async () => {
     const store = {
+        moodushConsentV1: { accepted: true },
         [SettingsFacade.STORAGE_KEY]: {
             meta: { connectionRevision: 1 },
             onboarding: { privacyAccepted: true, allowTechnicalDataCollection: true },
-            platforms: { moodle: { enabled: true } }, // Upgraded profile without Stepik settings
+            platforms: { moodle: { enabled: true }, stepik: { enabled: true } },
+            stepik: { collectEnabled: false },
             moodle: { collectEnabled: true, providerMode: 'auto' },
             backend: { openedu: { apiBaseUrl: 'https://paramext.ruka.me/api', apiToken: 'TOK-1' } },
         },
@@ -620,7 +622,7 @@ test('v3.5.0 Stepik #6: lms_v3_worker_bridge enforces affirmative technical cons
             onConnect: { addListener: (fn) => connectListeners.push(fn), removeListener: () => {} },
         },
         storage: {
-            local: { get: async (k) => ({ [k]: store[k] }) },
+            local: { get: async () => store },
             onChanged: { addListener: (fn) => changeListeners.push(fn), removeListener: () => {} },
         },
     };
@@ -730,11 +732,6 @@ test('v3.5.0 Stepik #6: lms_v3_worker_bridge enforces affirmative technical cons
     for (const denied of [
         { platforms: { stepik: { enabled: false } } },
         { stepik: { enabled: false } },
-        { stepik: { collectEnabled: false } },
-        { onboarding: { allowTechnicalDataCollection: true } },
-        { onboarding: { privacyAccepted: true } },
-        { onboarding: { privacyAccepted: true, allowTechnicalDataCollection: false } },
-        { onboarding: { privacyAccepted: false, allowTechnicalDataCollection: true } },
     ]) {
         store[SettingsFacade.STORAGE_KEY] = { ...profile, ...denied };
         for (const op of ['query', 'attempts', 'apply_events', 'unknown_tasks']) {
@@ -745,8 +742,8 @@ test('v3.5.0 Stepik #6: lms_v3_worker_bridge enforces affirmative technical cons
     }
     store[SettingsFacade.STORAGE_KEY] = profile;
 
-    // 3. P0-1: Missing allowTechnicalDataCollection in storage MUST deny Stepik (affirmative consent!)
-    delete store[SettingsFacade.STORAGE_KEY].onboarding.allowTechnicalDataCollection;
+    // 3. P0-1: Missing unified consent in storage MUST deny Stepik (affirmative consent!)
+    delete store.moodushConsentV1;
     const missingTech = await call(stepikPort, 2, 'query', {
         scope: Fixtures.metadata.scope,
         client: { extensionVersion: '3.5.1', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
@@ -754,7 +751,7 @@ test('v3.5.0 Stepik #6: lms_v3_worker_bridge enforces affirmative technical cons
     });
     assert.equal(missingTech.ok, false);
     assert.equal(missingTech.code, 'disabled');
-    store[SettingsFacade.STORAGE_KEY].onboarding.allowTechnicalDataCollection = true;
+    store.moodushConsentV1 = { accepted: true };
 
     // 4. P1-1: Replacing apiToken / connectionRevision aborts in-flight request immediately!
     const oldSnap = JSON.parse(JSON.stringify(store[SettingsFacade.STORAGE_KEY]));

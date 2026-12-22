@@ -335,7 +335,7 @@
     }
 
     function clickNextButton() {
-        if (/finish|submit all|заверш|отправить/i.test(settings.nextButtonText)) return;
+        if (/finish|submit all|заверш|законч|отправить/i.test(settings.nextButtonText)) return;
         const byValue = document.querySelector('input[type="submit"][value="' + settings.nextButtonText + '"]');
         if (byValue) {
             byValue.click();
@@ -381,9 +381,9 @@
     function isQuestionAnswered(q) {
         if (!q || typeof q.querySelectorAll !== 'function') return false;
         if (window.MoodushLegacyAuto?.unresolved(q, tabAutoSolving)) return false;
-        const fields = Array.from(q.querySelectorAll('textarea, input[type="text"], input[type="number"], select')).filter(e => !e.disabled);
+        const fields = Array.from(q.querySelectorAll('textarea, input[type="text"], input[type="number"], select')).filter(e => !e.disabled && !e.closest('[hidden]'));
         if (fields.some(e => !String(e.value || '').trim() || (e.tagName === 'SELECT' && e.selectedIndex <= 0))) return false;
-        const choices = Array.from(q.querySelectorAll('input[type="radio"], input[type="checkbox"]')).filter(e => !e.disabled);
+        const choices = Array.from(q.querySelectorAll('input[type="radio"], input[type="checkbox"]')).filter(e => !e.disabled && !e.closest('.qtype_multichoice_clearchoice,[hidden]'));
         const radios = choices.filter(e => e.type === 'radio');
         const groups = new Set(radios.map(e => e.name));
         const checks = choices.filter(e => e.type === 'checkbox');
@@ -1062,6 +1062,11 @@
             }
             const v2Key = window.ParamExtSettings?.STORAGE_KEY || 'paramExtPlatformSettingsV2';
             const watchKey = window.ParamExtSettings ? v2Key : 'paramExtSettings';
+            if (changes.moodushConsentV1 && changes.moodushConsentV1.newValue?.accepted !== true) {
+                ++storageSyncSeq;
+                deactivateMoodleRuntime({ stopWorker: true });
+                return;
+            }
             if (!Object.prototype.hasOwnProperty.call(changes, watchKey)) {
                 return;
             }

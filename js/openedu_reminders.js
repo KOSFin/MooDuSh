@@ -109,7 +109,8 @@
     }
 
     if (window.ParamExtSettings && typeof window.ParamExtSettings.getSettings === 'function') {
-        window.ParamExtSettings.getSettings().then((loaded) => {
+        window.ParamExtSettings.getSettings().then(async (loaded) => {
+            if (!await window.ParamExtSettings.hasConsent()) return;
             if (explicitlyStopped) return;
             const enabled = typeof window.ParamExtSettings.isPlatformEnabled === 'function'
                 ? window.ParamExtSettings.isPlatformEnabled(loaded, 'openedu')

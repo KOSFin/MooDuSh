@@ -10,80 +10,6 @@ self.addEventListener('unhandledrejection', (event) => {
     }
 });
 
-const PRIVACY_POLICY_PATH = '/html/privacy_policy/index.html';
-let nativeTabsCreate = null;
-let nativeTabsQuery = null;
-let nativeTabsUpdate = null;
-let nativeWindowsUpdate = null;
-let privacyPolicyCreateGuardInFlight = false;
-
-function isPrivacyPolicyUrl(url) {
-    const value = String(url || '');
-    return value.includes(PRIVACY_POLICY_PATH) || value.includes('/html/privacy_policy/index.html');
-}
-
-function installPrivacyPolicyTabsGuard() {
-    if (typeof chrome === 'undefined' || !chrome.tabs || typeof chrome.tabs.create !== 'function') {
-        return;
-    }
-
-    nativeTabsCreate = chrome.tabs.create.bind(chrome.tabs);
-    nativeTabsQuery = typeof chrome.tabs.query === 'function' ? chrome.tabs.query.bind(chrome.tabs) : null;
-    nativeTabsUpdate = typeof chrome.tabs.update === 'function' ? chrome.tabs.update.bind(chrome.tabs) : null;
-    nativeWindowsUpdate = chrome.windows && typeof chrome.windows.update === 'function'
-        ? chrome.windows.update.bind(chrome.windows)
-        : null;
-
-    chrome.tabs.create = (createProperties, callback) => {
-        const url = createProperties && typeof createProperties === 'object' ? createProperties.url : '';
-        if (!isPrivacyPolicyUrl(url)) {
-            return nativeTabsCreate(createProperties, callback);
-        }
-
-        openPrivacyPolicyTabGuarded(url, callback);
-        return undefined;
-    };
-}
-
-function openPrivacyPolicyTabGuarded(url, callback) {
-    if (privacyPolicyCreateGuardInFlight) {
-        if (typeof callback === 'function') {
-            callback();
-        }
-        return;
-    }
-
-    privacyPolicyCreateGuardInFlight = true;
-    const finalUrl = url || chrome.runtime.getURL(PRIVACY_POLICY_PATH);
-    const done = (tab) => {
-        privacyPolicyCreateGuardInFlight = false;
-        if (typeof callback === 'function') {
-            callback(tab);
-        }
-    };
-
-    if (!nativeTabsQuery) {
-        nativeTabsCreate({ url: finalUrl }, done);
-        return;
-    }
-
-    nativeTabsQuery({ url: finalUrl }, (tabs) => {
-        if (!chrome.runtime.lastError && Array.isArray(tabs) && tabs[0] && typeof tabs[0].id === 'number') {
-            const tab = tabs[0];
-            if (nativeTabsUpdate) {
-                nativeTabsUpdate(tab.id, { active: true }, () => {});
-            }
-            if (nativeWindowsUpdate && typeof tab.windowId === 'number') {
-                nativeWindowsUpdate(tab.windowId, { focused: true }, () => {});
-            }
-            done(tab);
-            return;
-        }
-        nativeTabsCreate({ url: finalUrl }, done);
-    });
-}
-
-installPrivacyPolicyTabsGuard();
 self.__MOODUSH_SETTINGS_WORKER__ = true;
 if (typeof importScripts === 'function') {
     importScripts('build_config.js', 'core/moodle_auto_policy.js', 'core/settings_facade.js', 'core/lms_runtime.js', 'core/lms_v3_worker_bridge.js');
@@ -655,11 +581,11 @@ async function handleWorkerSettingsMutate(message) {
             const platform = payload.platform;
             if (!['moodle', 'stepik'].includes(platform)) return { ok: false };
             const key = facade.STORAGE_KEY;
-            const settings = (await chrome.storage.local.get(key))[key];
-            if (!settings || settings.platforms?.[platform]?.enabled === false ||
+            const data = await chrome.storage.local.get([key, 'moodushConsentV1']);
+            const settings = data[key];
+            if (data.moodushConsentV1?.accepted !== true || settings?.platforms?.[platform]?.enabled !== true ||
                 settings[platform]?.enabled === false ||
-                (platform === 'moodle' && settings.moodle?.providerMode === 'syncshare') ||
-                (platform === 'stepik' && settings.stepik?.collectEnabled === false))
+                (platform === 'moodle' && settings.moodle?.providerMode === 'syncshare'))
                 return { ok: false };
             const origin = new URL(ParamExtBuildConfig.openeduApiBaseUrl).origin;
             return { ok: true, rules: await MoodushLmsRuntime.load(chrome.storage.local, fetch.bind(self), origin) };
@@ -860,9 +786,6 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onConnect 
 }
 
 const PARAMEXT_SETTINGS_KEY = 'paramExtPlatformSettingsV2';
-const PARAMEXT_LEGACY_SETTINGS_KEY = 'paramExtSettings';
-const PARAMEXT_OLD_SETTINGS_KEY = 'settings';
-let privacyPolicyOpenInFlight = false;
 
 function getLocalStorage(keys) {
     return new Promise((resolve) => {
@@ -870,87 +793,7 @@ function getLocalStorage(keys) {
     });
 }
 
-function queryPrivacyPolicyTabs(url) {
-    return new Promise((resolve) => {
-        if (!chrome.tabs || typeof chrome.tabs.query !== 'function') {
-            resolve([]);
-            return;
-        }
-        chrome.tabs.query({ url }, (tabs) => {
-            if (chrome.runtime.lastError) {
-                resolve([]);
-                return;
-            }
-            resolve(Array.isArray(tabs) ? tabs : []);
-        });
-    });
-}
-
-async function openPrivacyPolicyTab() {
-    if (privacyPolicyOpenInFlight) {
-        return;
-    }
-    privacyPolicyOpenInFlight = true;
-    const url = chrome.runtime.getURL('/html/privacy_policy/index.html');
-    const existing = await queryPrivacyPolicyTabs(url);
-    const tab = existing[0];
-    if (tab && typeof tab.id === 'number') {
-        chrome.tabs.update(tab.id, { active: true }, () => {});
-        if (typeof tab.windowId === 'number') {
-            chrome.windows?.update?.(tab.windowId, { focused: true }, () => {});
-        }
-    } else {
-        chrome.tabs.create({ url });
-    }
-    setTimeout(() => {
-        privacyPolicyOpenInFlight = false;
-    }, 2000);
-}
-
-async function seedOldPrivacySettings() {
-    const payload = await getLocalStorage([PARAMEXT_SETTINGS_KEY, PARAMEXT_LEGACY_SETTINGS_KEY, PARAMEXT_OLD_SETTINGS_KEY]);
-    const accepted = Boolean(
-        payload?.[PARAMEXT_SETTINGS_KEY]?.onboarding?.privacyAccepted
-        || payload?.[PARAMEXT_LEGACY_SETTINGS_KEY]?.privacyPolicyAcceptedByUser
-        || payload?.[PARAMEXT_OLD_SETTINGS_KEY]?.privacyPolicyAcceptedByUser
-    );
-    if (!accepted) {
-        return false;
-    }
-    const oldSettings = Object.assign({}, payload[PARAMEXT_OLD_SETTINGS_KEY] || {}, {
-        privacyPolicyAcceptedByUser: true
-    });
-    chrome.storage.local.set({ [PARAMEXT_OLD_SETTINGS_KEY]: oldSettings }, () => {});
-    return true;
-}
-
-async function ensurePrivacyPolicyTab() {
-    const payload = await getLocalStorage([PARAMEXT_SETTINGS_KEY, PARAMEXT_LEGACY_SETTINGS_KEY, PARAMEXT_OLD_SETTINGS_KEY]);
-    const accepted = Boolean(
-        payload?.[PARAMEXT_SETTINGS_KEY]?.onboarding?.privacyAccepted
-        || payload?.[PARAMEXT_LEGACY_SETTINGS_KEY]?.privacyPolicyAcceptedByUser
-        || payload?.[PARAMEXT_OLD_SETTINGS_KEY]?.privacyPolicyAcceptedByUser
-    );
-    if (!accepted) {
-        await openPrivacyPolicyTab();
-    }
-}
-
-chrome.runtime.onInstalled.addListener(() => {
-    seedOldPrivacySettings().catch(() => {});
-});
-
-chrome.runtime.onStartup.addListener(() => {
-    seedOldPrivacySettings().catch(() => {});
-});
-
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (message && message.type === 'PARAMEXT_OPEN_PRIVACY_POLICY') {
-        openPrivacyPolicyTab();
-        sendResponse({ ok: true });
-        return;
-    }
-
     if (message && message.type === 'MOODUSH_MOODLE_AUTOSOLVE_STATE') {
         sendResponse(handleMoodleAutoSolveMessage(message, sender));
         return;
@@ -978,7 +821,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-    MoodushSettingsFacade.installHeaders(request.url, request.headers).then(headers => fetch(request.url, {
+    getLocalStorage([PARAMEXT_SETTINGS_KEY, 'moodushConsentV1']).then(data => {
+        const platform = resolveCapturePlatform(sender?.url) || 'openedu';
+        const settings = data[PARAMEXT_SETTINGS_KEY];
+        if (data.moodushConsentV1?.accepted !== true || settings?.platforms?.[platform]?.enabled !== true ||
+            settings[platform]?.enabled === false) throw Error('Platform disabled');
+        return MoodushSettingsFacade.installHeaders(request.url, request.headers);
+    }).then(headers => fetch(request.url, {
         method: typeof request.method === 'string' ? request.method : 'GET',
         headers,
         body: typeof request.body === 'string' ? request.body : undefined,

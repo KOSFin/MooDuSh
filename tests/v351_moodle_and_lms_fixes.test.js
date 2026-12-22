@@ -214,7 +214,7 @@ test('v3.5.1 Moodle #3: ddwtos & ordering real auto-apply + visual/hidden sync +
     const ansKey = await parser.answerKey(mq, { s1: 'Blue' });
     const sentOps = [];
     const data = {
-        paramExtPlatformSettingsV2: {
+        moodushConsentV1: { accepted: true }, paramExtPlatformSettingsV2: { platforms: { moodle: { enabled: true } },
             moodle: { enabled: true, providerMode: 'moodush', collectEnabled: true, displayMode: 'sidebar' },
             backend: { openedu: { hasToken: true } },
         },

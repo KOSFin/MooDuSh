@@ -23,10 +23,14 @@
             verified.verified > 0 && !verified.incorrect && !verified.conflicts && await valid(verified);
         const stats = hit.selectionStats;
         const items = stats?.items || [];
-        const negatives = hit.incorrectStats || [];
-        const base = clean ? { ...hit, selectionStats: null, incorrectStats: [] } : null;
-        if ((!stats && !negatives.length) || !submissions.eligible(q) ||
-            (!exact && (hit.matchedQuestionKey || stats?.questionKey !== key)) ||
+        const negatives = hit.incorrectStats ?? [];
+        const conflicts = hit.conflictStats ?? [];
+        const base = clean ? { ...hit, selectionStats: null, incorrectStats: [], conflictStats: [] } : null;
+        if ((!stats && !negatives.length && !conflicts.length) || !submissions.eligible(q) ||
+            (!exact && hit.matchedQuestionKey) ||
+            (hit.incorrectStats != null && hit.incorrectStatsQuestionKey !== key) ||
+            (hit.conflictStats != null && hit.conflictStatsQuestionKey !== key) ||
+            !Array.isArray(conflicts) || conflicts.length > 20 ||
             (stats && (stats.questionKey !== key || !count(stats.totalVotes) || !stats.totalVotes ||
                 typeof stats.complete !== 'boolean')) ||
             !Array.isArray(items) || items.length > 20 || !Array.isArray(negatives) || negatives.length > 20)
@@ -41,9 +45,14 @@
         for (const row of negatives)
             if (!(await valid(row)) || !parser.validSelection(q, row.response) ||
                 !count(row.incorrect) || !row.incorrect) return base;
+        for (const row of conflicts)
+            if (!(await valid(row)) || !parser.validSelection(q, row.response) ||
+                !count(row.conflicts) || !row.conflicts) return base;
         const sum = items.reduce((n, r) => n + r.votes, 0);
         if (stats && (sum > stats.totalVotes || (stats.complete && sum !== stats.totalVotes))) return base;
         return { ...hit, answers: clean ? answers : [], incorrectStats: negatives,
+            conflictStats: [...conflicts, ...items.filter(a => a.conflicts && !a.incorrect &&
+                !conflicts.some(c => c.answerKey === a.answerKey))],
             blocked: hit.status === 'ambiguous' || (!clean && (answers.length || hit.status !== 'miss')),
             selectionStats: stats, matchedQuestionKey: key, matchSource: 'exact' };
     }
@@ -52,6 +61,7 @@
         const candidates = [
             ...(hit?.answers || []).map(a => ({ ...a, data: a.response, status: 'correct' })),
             ...(stats?.items || []).map(a => ({ ...a, data: a.response, status: a.verified ? 'correct' : 'unknown' })),
+            ...(hit?.conflictStats || []).map(a => ({ ...a, data: a.response, status: 'partial' })),
             ...(hit?.incorrectStats || []).map(a => ({ ...a, data: a.response, status: 'incorrect' })),
         ];
         return policy.decideMoodleAutoAnswer({
@@ -122,8 +132,7 @@
                 }
                 reply({ ok: canShow });
             } else if (message?.type === 'SETTINGS_UPDATED') {
-                Promise.resolve(storage.get(key))
-                    .then((res) => restart(res?.[key] || {}))
+                reload()
                     .then(
                         () => reply({ ok: true }),
                         () => reply({ ok: false }),
@@ -140,18 +149,21 @@
             runtime?.documents.delete(doc);
         }
         function changed(changes, area) {
-            if (area === 'local' && changes[key])
-                return restart(changes[key].newValue || {}).catch(() => {
+            if (area === 'local' && (changes[key] || changes.moodushConsentV1))
+                return reload().catch(() => {
                     // A failed storage read must leave the settings subscription alive.
                 });
         }
-        async function restart(raw) {
+        async function reload() {
             session?.abort();
             runtime?.documents.delete(doc);
             if (disposed) return;
             const controller = (session = new AbortController()),
                 signal = controller.signal;
-            const opts = gate.publicOptions(raw, facade);
+            const data = await storage.get([key, 'moodushConsentV1']);
+            if (signal.aborted) return;
+            const raw = data[key] || {};
+            const opts = gate.publicOptions(raw, facade, data.moodushConsentV1);
             const revision = raw?.meta?.connectionRevision || 0;
             if (deniedRevision === revision) opts.connected = false;
             enabled = opts.enabled;
@@ -161,11 +173,8 @@
             if (!stage) return;
             const ctx = parser.context(url);
             const sync = opts.providerMode === 'syncshare';
-            // SyncShare-only opt-in permits local drafts on attempts. The worker
-            // accepts only review observations in that mode.
-            const collect = sync ? opts.collectEnabled === true : opts.collectEnabled !== false;
-            const shouldParse =
-                opts.connected && (collect || (!sync && gate.owner(stage, doc, opts) === 'moodush'));
+            const collect = opts.collectEnabled;
+            const shouldParse = opts.connected;
             if (shouldParse && !sync) await runtime?.configure(doc, 'moodle', signal);
             if (signal.aborted || doc.URL !== url) return;
             const initial = shouldParse ? await parser.parseQuestions(doc) : [];
@@ -256,7 +265,7 @@
                 const next = [...doc.querySelectorAll('input[name=next],button[name=next]')].filter(el =>
                     !el.disabled && !el.closest('[hidden]') && !el.form?.querySelector('[name=finishattempt][value="1"]') &&
                     [opts.nextButtonText, 'Next page', 'Следующая страница'].includes((el.value || el.textContent).trim()) &&
-                    !/finish|submit all|заверш|отправить/i.test(el.value || el.textContent));
+                    !/finish|submit all|заверш|законч|отправить/i.test(el.value || el.textContent));
                 if (next.length !== 1) return stop();
                 persist();
                 next[0].click();
@@ -283,7 +292,7 @@
                     check();
                     if (solving) {
                         clearTimeout(nextTimer);
-                        if (!questions.size || parser.nodes(doc).length !== questions.size ||
+                        if (!questions.size || parser.nodes(doc).filter(node => parser.typeOf(node) !== 'description').length !== questions.size ||
                             [...questions.keys()].some(id => !resolved.has(id))) stop();
                         else nextTimer = setTimeout(() => advance().catch(stop), 4000);
                     }
@@ -358,9 +367,9 @@
                 )
                     return false;
                 const candidate = hit.answers.find(a => a.answerKey === answer.answerKey) ||
-                    (bulk || opts.mode === 'wand') && hit.selectionStats?.items.find(a =>
+                    hit.selectionStats?.items.find(a =>
                         a.answerKey === answer.answerKey && a.votes && !a.incorrect && !a.conflicts &&
-                        !hit.incorrectStats.some(n => n.answerKey === a.answerKey));
+                        !hit.conflictStats.some(n => n.answerKey === a.answerKey) && !hit.incorrectStats.some(n => n.answerKey === a.answerKey));
                 if (!candidate) return false;
                 const fresh = await parser.parseQuestion(q.node);
                 check();
@@ -645,9 +654,15 @@
                                 note: manual ? 'Введите вручную' : '',
                             })),
                             ...(hit?.selectionStats?.items || []).filter(a => a.votes && !a.incorrect &&
-                                !a.conflicts && !a.verified).map(a => ({
+                                !a.conflicts && !a.verified &&
+                                !hit.conflictStats.some(c => c.answerKey === a.answerKey) &&
+                                !hit.incorrectStats.some(c => c.answerKey === a.answerKey)).map(a => ({
                                 ...a, id: 'selection-' + a.answerKey, source: 'selection', count: a.votes,
-                                text: format(a.response), readOnly: opts.mode !== 'wand' || manual,
+                                text: format(a.response), readOnly: manual,
+                            })),
+                            ...(hit?.conflictStats || []).map(a => ({
+                                ...a, id: 'conflict-' + a.answerKey, source: 'incorrect', note: 'Ответы расходятся',
+                                text: format(a.response), count: a.conflicts, readOnly: true,
                             })),
                             ...(hit?.incorrectStats || []).map(a => ({
                                 ...a, id: 'incorrect-' + a.answerKey, source: 'incorrect', note: 'Отмечено неверным',
@@ -687,8 +702,7 @@
                 for (const q of parsed) {
                     if (q.unknown) {
                         const id = q.unknown.ref + q.unknown.structureHash;
-                        if (collect && !sync && stage === 'review' && raw?.onboarding?.privacyAccepted === true &&
-                            raw.onboarding.allowTechnicalDataCollection === true && !quarantined.has(q.unknown.ref)) {
+                        if (collect && !sync && stage === 'review' && !quarantined.has(q.unknown.ref)) {
                             try {
                                 const entry = parser.quarantineItem(q.unknown, ref);
                                 if (entry) {
@@ -869,14 +883,13 @@
         chrome.runtime?.onMessage?.addListener(onMessage);
         chrome.storage.onChanged?.addListener(changed);
         try {
-            const raw = (await storage.get(key))[key];
-            if (!session) await restart(raw || {});
+            await reload();
         } catch {
             // Recover on the next settings update.
         }
         return { dispose };
     }
-    const api = { start, applyMoodleAnswer: parser.applyMoodleAnswer };
+    const api = { start, readHit, decide, applyMoodleAnswer: parser.applyMoodleAnswer };
     if (common) module.exports = api;
     else if (!root.MoodushMoodleV2Content) {
         if (root.ParamExtTelemetry && typeof root.ParamExtTelemetry.installGlobalHandlers === 'function') {

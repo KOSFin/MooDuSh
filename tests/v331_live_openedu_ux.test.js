@@ -9,7 +9,7 @@ const MoodushStickUI = require(path.join(REPO, 'js/ui/moodush_stick_ui.js'));
 const SettingsFacade = require(path.join(REPO, 'js/core/settings_facade.js'));
 
 function createMockStorage(initial = {}) {
-    const store = JSON.parse(JSON.stringify(initial));
+    const store = { moodushConsentV1: { accepted: true }, ...JSON.parse(JSON.stringify(initial)) };
     const listeners = [];
     const local = {
         get(keys, cb) {
@@ -106,7 +106,7 @@ function mountOpenEduHarness(html, options = {}) {
     }
     contentCode = contentCode.replace(
         '    boot();',
-        `settings = window.ParamExtSettings.normalizeSettings(${settingsInit});
+        `dataConsent = true; settings = window.ParamExtSettings.normalizeSettings(${settingsInit});
          installKeyboardToggle();
          ${options.withPageMonitors ? 'installPageMonitors();' : ''}
          window.__v331 = {

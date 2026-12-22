@@ -18,7 +18,7 @@ test('OpenEdu adapter mounts Shadow UI, reports missing auth and restores hidden
  try {
  for (const file of ['platform_settings','openedu_shared','openedu_course_api','openedu_parser','ui/moodush_stick_ui','openedu_content']) {
  let code=fs.readFileSync(require.resolve('../js/'+file+'.js'),'utf8');
- if(file==='openedu_content')code=code.replace('    boot();', 'settings = window.ParamExtSettings.normalizeSettings({}); window.__adapter = {renderShadowStick, setWandsHidden};');
+ if(file==='openedu_content')code=code.replace('    boot();', 'dataConsent = true; settings = window.ParamExtSettings.normalizeSettings({}); window.__adapter = {renderShadowStick, setWandsHidden};');
  w.eval(code);
  }
  w.__adapter.renderShadowStick({},[]);
@@ -43,7 +43,7 @@ function adapter(frame = false) {
  let code=fs.readFileSync(require.resolve('../js/'+file+'.js'),'utf8');
  if(file==='openedu_content'){
  if(frame) code=code.replace('const isTopFrame = window === window.top;', 'const isTopFrame = false;');
- code=code.replace('    boot();', `settings = window.ParamExtSettings.normalizeSettings({backend:{openedu:{apiToken:'test'}}});
+ code=code.replace('    boot();', `dataConsent = true; settings = window.ParamExtSettings.normalizeSettings({backend:{openedu:{apiToken:'test'}}});
  window.__adapter={renderShadowStick, mergeStatsByQuestion, getQuestionPresentationState, buildMergedStatsEntry, mergeStatsEntryForIframeAggregate, getAutoAnswerCandidates, postWithRetry, updateTopFrameIframeSnapshot,
  setSimilar: value => settings.openedu.autoUseSimilarAnswers=value,
  configure: ({result=null, retryAt=0}={}) => {shadowResult=result; rateLimitUntil=retryAt;},

@@ -55,7 +55,7 @@ function createTelemetryHarness({
         },
         storage: {
             local: {
-                get: async () => ({ [SettingsFacade.STORAGE_KEY]: normalized }),
+                get: async () => ({ moodushConsentV1: { accepted: true }, [SettingsFacade.STORAGE_KEY]: normalized }),
                 set: async () => {},
             },
             onChanged: {
@@ -143,7 +143,7 @@ function loadOpeneduHarness(html, { extensionVersion = '3.5.1' } = {}) {
     let contentSrc = fs.readFileSync(path.join(REPO, 'js/openedu_content.js'), 'utf8');
     contentSrc = contentSrc.replace(
         '    boot();',
-        `settings = window.ParamExtSettings.normalizeSettings({
+        `dataConsent = true; settings = window.ParamExtSettings.normalizeSettings({
             platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
             onboarding: { privacyAccepted: true, allowTechnicalDataCollection: true, completed: true },
             backend: { openedu: { apiBaseUrl: 'https://paramext.example.test/api', apiToken: 'tok-test' } },
@@ -1223,11 +1223,11 @@ test('P2-1 regression: SettingsFacade setPlatformEnabled can disable and re-enab
 
     const reenabled = SettingsFacade.setPlatformEnabled(legacyOff, 'moodle', true);
     assert.equal(SettingsFacade.isPlatformEnabled(reenabled, 'moodle'), true, 're-enabling Moodle must persist through normalizeSettings');
-    assert.equal(moodleGate.publicOptions(reenabled, SettingsFacade).enabled, true);
+    assert.equal(moodleGate.publicOptions(reenabled, SettingsFacade, { accepted: true }).enabled, true);
 
     const disabledAgain = SettingsFacade.setPlatformEnabled(reenabled, 'moodle', false);
     assert.equal(SettingsFacade.isPlatformEnabled(disabledAgain, 'moodle'), false);
-    assert.equal(moodleGate.publicOptions(disabledAgain, SettingsFacade).enabled, false);
+    assert.equal(moodleGate.publicOptions(disabledAgain, SettingsFacade, { accepted: true }).enabled, false);
 });
 
 test('P2-2 regression: nameless checkboxes in ordinary OpenEdu fieldset keep per-input keys (zero key drift) while rsv1-problem still groups cleanly', () => {

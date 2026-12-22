@@ -3,7 +3,7 @@
  *
  * Hardened Responsibilities:
  * - Strict runtime origin & top-frame guard (https://stepik.org only).
- * - Affirmative technical consent (rawSettings.onboarding.allowTechnicalDataCollection === true).
+ * - Unified data consent is required before observation.
  * - Monotonic generation synced with MAIN probe; rejects stale-generation events and immediately
  *   resets joiner + aborts in-flight requests on ANY consent, collection, account, or route change.
  * - Account isolation: clears cached metadata/state on apiToken or connectionRevision change and
@@ -35,23 +35,22 @@
     const MAX_MAIN_MSG_PER_WINDOW = 160;
     const MAX_BUSY_RETRIES = 2;
 
-    function readStepikOptions(rawSettings, facade) {
+    function readStepikOptions(rawSettings, facade, consent) {
         const raw = rawSettings && typeof rawSettings === 'object' ? rawSettings : {};
         const normalized = facade && typeof facade.normalizeSettings === 'function'
             ? facade.normalizeSettings(raw)
             : raw;
         // Affirmative consent checks directly against raw storage for Stepik (missing flag = DENIAL!)
-        const privacyAccepted = raw?.onboarding?.privacyAccepted === true;
-        const allowTechnical = raw?.onboarding?.allowTechnicalDataCollection === true;
-        const stepikEnabled = (normalized?.platforms?.stepik?.enabled ?? normalized?.stepik?.enabled ?? true) === true;
+        const privacyAccepted = consent?.accepted === true;
+        const allowTechnical = privacyAccepted;
+        const stepikEnabled = raw.platforms?.stepik?.enabled === true && raw.stepik?.enabled !== false;
         const stepikCfg = normalized?.stepik || {};
         const apiToken = typeof normalized?.backend?.openedu?.apiToken === 'string'
             ? normalized.backend.openedu.apiToken.trim()
             : '';
         const hasToken = Boolean(apiToken || normalized?.backend?.openedu?.hasToken);
         // Disabling contribution also stops observation and lookup of Stepik questions.
-        const networkAllowed = privacyAccepted && allowTechnical && hasToken && stepikEnabled
-            && (stepikCfg.collectEnabled ?? true) === true;
+        const networkAllowed = privacyAccepted && hasToken && stepikEnabled;
         return {
             privacyAccepted,
             allowTechnical,
@@ -1249,9 +1248,9 @@
             }
         }
 
-        function applySettings(raw) {
+        function applySettings(raw, consent) {
             const prev = opts;
-            const next = readStepikOptions(raw, facade);
+            const next = readStepikOptions(raw, facade, consent);
             const isFirstLoad = !initialized;
             initialized = true;
             opts = next;
@@ -1324,9 +1323,18 @@
             }
         }
 
+        let loadId = 0;
+        async function reload() {
+            const id = ++loadId;
+            const data = await readStorageKey(storage, [key, 'moodushConsentV1']);
+            if (id === loadId && !disposed) applySettings(data?.[key] || {}, data?.moodushConsentV1);
+        }
+
         function onStorageChanged(changes, area) {
-            if (area === 'local' && changes?.[key]) {
-                applySettings(changes[key].newValue || {});
+            if (area === 'local' && (changes?.[key] || changes.moodushConsentV1)) {
+                if (changes.moodushConsentV1 && changes.moodushConsentV1.newValue?.accepted !== true)
+                    applySettings({}, null);
+                void reload();
             }
         }
 
@@ -1353,8 +1361,7 @@
                 return;
             }
             if (message?.type === 'SETTINGS_UPDATED') {
-                readStorageKey(storage, key)
-                    .then((res) => applySettings(res?.[key] || {}))
+                reload()
                     .then(
                         () => reply({ ok: true }),
                         () => reply({ ok: false }),
@@ -1418,8 +1425,7 @@
 
         pingProbe();
         try {
-            const payload = await readStorageKey(storage, key);
-            if (!disposed) applySettings(payload?.[key] || {});
+            await reload();
         } catch (_) {
             // Remain safely dormant until a settings update succeeds.
         }

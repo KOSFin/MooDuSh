@@ -1,87 +1,35 @@
 <!doctype html>
-<html lang="ru">
+<html lang="ru" data-theme="auto">
 <head>
-	<meta charset="UTF-8">
-	<meta name="viewport" content="width=device-width,initial-scale=1">
-	<title>MooDuSh - Согласие на обработку данных</title>
-	<script defer="defer" src="../../js/commons.js"></script>
-	<script defer="defer" src="../../js/build_config.js"></script>
-	<script defer="defer" src="../../js/core/settings_facade.js"></script>
-	<script defer="defer" src="../../js/privacy_policy_bridge.js"></script>
-	<script defer="defer" src="../../js/popper.min.js"></script>
-	<script defer="defer" src="../../js/bootstrap.min.js"></script>
-	<link href="../../css/bootstrap.min.css" rel="stylesheet">
-	<link href="../../css/fontawesome.min.css" rel="stylesheet">
-	<link href="../../css/solid.min.css" rel="stylesheet">
-	<link href="../../css/regular.min.css" rel="stylesheet">
-	<link href="../../css/privacy_policy/styles.css" rel="stylesheet">
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Соглашение о данных · MooDuSh</title>
+    <link rel="stylesheet" href="../../css/popup/popup_new.css">
+    <link rel="stylesheet" href="../../css/privacy_policy/styles.css">
+    <script defer src="../../js/build_config.js"></script>
+    <script defer src="../../js/core/moodle_auto_policy.js"></script>
+    <script defer src="../../js/core/settings_facade.js"></script>
+    <script defer src="../../js/privacy_policy.js"></script>
 </head>
 <body>
-	<div class="consent-container">
-		<div class="header">
-			<h1><i class="fas fa-shield-halved"></i> MooDuSh Политика данных</h1>
-			<p>Согласие на обработку данных для Moodle, OpenEdu и Stepik</p>
-		</div>
-
-		<div class="content">
-			<div class="consent-option required">
-				<div class="form-check">
-					<input class="form-check-input required-checkbox" type="checkbox" id="requiredConsent" checked="checked">
-					<div>
-						<div class="option-title">
-							Базовые данные решения тестов
-							<span class="badge bg-secondary">Обязательно</span>
-						</div>
-						<div class="option-description">
-							Эти данные нужны для основной работы расширения. Без этого раздела расширение не сможет собирать и показывать ответы.
-						</div>
-						<ul class="data-list">
-							<li>Идентификаторы платформы, курса, теста и вопроса (Moodle / OpenEdu / Stepik).</li>
-							<li>Содержимое вопроса и варианты ответа в обезличенном виде для поиска и статистики.</li>
-							<li>Факты выбора ответов и результат проверки. Для Stepik в базу попадают только полностью верные решения тестов. Расширение не передаёт в MooDuSh код, эссе, файлы, cookies, токены Stepik, ID пользователей Stepik или скриншоты.</li>
-							<li>Агрегированные счетчики прохождений и подтвержденных ответов (вопросы, подтверждённые ответы и обезличенное состояние участника хранятся постоянно; журналы попыток и событий вставки очищаются по расписанию).</li>
-						</ul>
-					</div>
-				</div>
-			</div>
-
-			<div class="consent-option optional">
-				<div class="form-check">
-					<input class="form-check-input" type="checkbox" id="technicalConsent" checked="checked">
-					<label class="form-check-label" for="technicalConsent">
-						<div class="option-title">Техническая телеметрия и диагностика</div>
-						<div class="option-description">
-							Помогает стабилизировать работу расширения и быстро устранять ошибки. Опция добровольная. Без этого согласия поиск и отправка ответов на Stepik отключены.
-						</div>
-						<ul class="data-list">
-							<li>Версия расширения, тип браузера, язык интерфейса, операционная система.</li>
-							<li>Ошибки JavaScript и системные события, отправляемые на backend.</li>
-							<li>Служебные данные OpenEdu-модуля: состояние API, режим работы, базовая статистика использования.</li>
-							<li>Анонимные агрегированные счетчики установок, открытий popup и выбора режима Moodle-only; они не содержат IP, ОС, user-agent и не создают запись пользователя.</li>
-						</ul>
-					</label>
-				</div>
-			</div>
-
-			<div class="privacy-link">
-				<i class="fas fa-file-contract"></i>
-				<a href="https://syncshare.ru/privacy-policy.pdf" target="_blank" rel="noopener noreferrer">Референс-политика SyncShare</a>
-			</div>
-
-			<div class="policy-note">
-				Stepik включён по умолчанию, как OpenEdu и Moodle. Поиск и отправка решений работают после принятия политики, согласия на технический сбор и входа по токену MooDuSh. В popup можно выключить Stepik целиком. В разделе «← Stepik» тумблер «Пополнять базу MooDuSh» включён по умолчанию. Если его выключить, остановятся и поиск, и отправка решений. Кнопка 📷 включается отдельно и копирует снимок вопроса только в локальный буфер обмена.
-			</div>
-
-			<div class="button-group">
-				<button class="btn btn-decline" id="declineBtn">Отклонить</button>
-				<button class="btn btn-accept" id="acceptBtn">Принять и продолжить</button>
-			</div>
-
-			<div class="warning-text">
-				<i class="fas fa-exclamation-triangle"></i>
-				При отклонении расширение будет автоматически удалено.
-			</div>
-		</div>
-	</div>
+    <main>
+        <header><img src="../../logo_main.png" width="24" height="24" alt="">MooDuSh</header>
+        <h1>Соглашение о данных</h1>
+        <p>Пока платформа включена, вы помогаете другим участникам находить ответы. Это часть работы MooDuSh на OpenEdu, Moodle и Stepik.</p>
+        <h2>Что попадает в общую базу</h2>
+        <p>Расширение отправляет обезличенные тексты заданий, варианты ответов и результаты проверки. В Moodle самостоятельный выбор после сдачи теста может пополнить статистику. Популярность варианта не означает, что он верный.</p>
+        <h2>Как защищаются личные данные</h2>
+        <p>MooDuSh автоматически отсекает ФИО, адреса почты, пароли, СНИЛС и чужие проверки. Токен нужен для подключения к серверу и не публикуется в базе. Для диагностики MooDuSh передаёт версию расширения, идентификатор установки и сведения об ошибках.</p>
+        <h2>Как работает SyncShare</h2>
+        <p>В гибридном режиме Moodle часть заданий обрабатывает встроенный модуль SyncShare. Он обращается к своему серверу для поиска и обмена ответами. В режиме «Только MooDuSh» модуль отключён.</p>
+        <h2>Как остановить отправку</h2>
+        <p>Выключите платформу на главном экране расширения. Сбор и поиск ответов на ней остановятся. Обновите открытые вкладки с заданиями.</p>
+        <footer>
+            <p>Соглашение действует для MooDuSh и SyncShare.</p>
+            <button type="button" id="acceptBtn" class="btn btn-primary">Принять соглашение</button>
+            <p id="acceptedStatus" role="status" hidden>Соглашение принято</p>
+            <p id="consentError" role="alert"></p>
+        </footer>
+    </main>
 </body>
 </html>

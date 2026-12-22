@@ -9,7 +9,7 @@ const SettingsFacade = require('../js/core/settings_facade.js');
 const MoodushStickUI = require('../js/ui/moodush_stick_ui.js');
 
 function createMockStorage(initial = {}, opts = {}) {
-    const store = JSON.parse(JSON.stringify(initial));
+    const store = { moodushConsentV1: { accepted: true }, ...JSON.parse(JSON.stringify(initial)) };
     const listeners = new Set();
     const local = {
         get(keys, cb) {
@@ -320,7 +320,7 @@ test('P0-2: OpenEdu cancels 250ms/650ms submit timers, aborts late responses, an
         }
         const contentCode = fs.readFileSync(path.join(REPO, 'js/openedu_content.js'), 'utf8').replace(
             '    boot();',
-            `settings = window.ParamExtSettings.normalizeSettings({
+            `dataConsent = true; settings = window.ParamExtSettings.normalizeSettings({
                 platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
                 backend: { openedu: { apiBaseUrl: 'https://api.example.test', apiToken: 'tok-1' } },
                 openedu: { mode: 'autoSolve' }
@@ -735,7 +735,7 @@ test('P1-8: Apply All excludes already-answered manual questions and verified+in
         }
         const contentCode = fs.readFileSync(path.join(REPO, 'js/openedu_content.js'), 'utf8').replace(
             '    boot();',
-            `settings = window.ParamExtSettings.normalizeSettings({
+            `dataConsent = true; settings = window.ParamExtSettings.normalizeSettings({
                 backend: { openedu: { apiBaseUrl: 'https://api.example.test', apiToken: 'tok-1' } },
                 openedu: { mode: 'stick' }
             });
@@ -1282,7 +1282,7 @@ test('Round-2 P0-2a: storage.onChanged synchronously cancels 250ms assist & 650m
             });
             const contentCode = fs.readFileSync(path.join(REPO, 'js/openedu_content.js'), 'utf8').replace(
                 '    boot();',
-                `settings = window.ParamExtSettings.normalizeSettings({
+                `dataConsent = true; settings = window.ParamExtSettings.normalizeSettings({
                     platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
                     backend: { openedu: { apiBaseUrl: 'https://api.example.test', apiToken: 'tok-1' } },
                     openedu: { mode: ${JSON.stringify(mode)}, autoCheckAnswers: true }
@@ -1357,7 +1357,7 @@ test('Round-2 P0-2b: scheduleContinueAfterManualAnswer timers are cancelled by d
         }
         const contentCode = fs.readFileSync(path.join(REPO, 'js/openedu_content.js'), 'utf8').replace(
             '    boot();',
-            `settings = window.ParamExtSettings.normalizeSettings({
+            `dataConsent = true; settings = window.ParamExtSettings.normalizeSettings({
                 platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
                 backend: { openedu: { apiBaseUrl: 'https://api.example.test', apiToken: 'tok-1' } },
                 openedu: { mode: 'autoSolve', autoAdvanceEnabled: true, autoAdvanceDelayMs: 500, missingAnswerAction: 'alert' }
@@ -1417,7 +1417,7 @@ test('Round-2 P0-2c: postWithRetry never retries stale POST onto new server/toke
         }
         const contentCode = fs.readFileSync(path.join(REPO, 'js/openedu_content.js'), 'utf8').replace(
             '    boot();',
-            `settings = window.ParamExtSettings.normalizeSettings({
+            `dataConsent = true; settings = window.ParamExtSettings.normalizeSettings({
                 platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
                 backend: { openedu: { apiBaseUrl: 'https://old.invalid/api', apiToken: 'OLD-TOK' } }
             });
@@ -1812,7 +1812,7 @@ test('Round-2 P1-10: Moodle Esc hides even when focus is inside <dialog><input t
         }
         const contentCode = fs.readFileSync(path.join(REPO, 'js/openedu_content.js'), 'utf8').replace(
             '    boot();',
-            `settings = window.ParamExtSettings.normalizeSettings({
+            `dataConsent = true; settings = window.ParamExtSettings.normalizeSettings({
                 platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
                 openedu: { mode: 'stick', collapsedMode: 'hidden' }
             });
@@ -2361,7 +2361,7 @@ test('Round-3 P1-5: Page 2 Moodle drains incrementally arriving 2-question queue
     }
 });
 
-test('Round-4 P1-11: pure legacy migration via worker ensureMigrated & privacy_policy_bridge port-only consent prevent token resurrection (Reproducers A & B)', async () => {
+test('Round-4 P1-11: pure legacy migration via worker ensureMigrated & privacy_policy port-only consent prevent token resurrection (Reproducers A & B)', async () => {
     const vm = require('node:vm');
     const EXT_ID = 'moodush-ext-r4';
     const sharedStore = {};
@@ -2369,11 +2369,11 @@ test('Round-4 P1-11: pure legacy migration via worker ensureMigrated & privacy_p
     const clientV2SetLog = [];
     const onConnectListeners = [];
 
-    // Verify html/privacy_policy/index.html loads settings_facade.js before privacy_policy_bridge.js
+    // Verify html/privacy_policy/index.html loads settings_facade.js before privacy_policy.js
     const ppHtml = fs.readFileSync(path.join(REPO, 'html/privacy_policy/index.html'), 'utf8');
     const facadeIdx = ppHtml.indexOf('js/core/settings_facade.js');
-    const bridgeIdx = ppHtml.indexOf('js/privacy_policy_bridge.js');
-    assert.ok(facadeIdx > 0 && bridgeIdx > facadeIdx, 'privacy_policy/index.html must load core/settings_facade.js before privacy_policy_bridge.js');
+    const bridgeIdx = ppHtml.indexOf('js/privacy_policy.js');
+    assert.ok(facadeIdx > 0 && bridgeIdx > facadeIdx, 'privacy_policy/index.html must load core/settings_facade.js before privacy_policy.js');
 
     function makeStorage(logTarget, holdNextGetRef) {
         return {
@@ -2591,7 +2591,7 @@ test('Round-4 P1-11: pure legacy migration via worker ensureMigrated & privacy_p
     };
     try {
         wPP.eval(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'));
-        wPP.eval(fs.readFileSync(path.join(REPO, 'js/privacy_policy_bridge.js'), 'utf8'));
+        wPP.eval(fs.readFileSync(path.join(REPO, 'js/privacy_policy.js'), 'utf8'));
         wPP.document.dispatchEvent(new wPP.Event('DOMContentLoaded'));
         assert.equal(typeof holdPP.release, 'function', 'privacy_policy initial read captured');
 
@@ -2604,7 +2604,7 @@ test('Round-4 P1-11: pure legacy migration via worker ensureMigrated & privacy_p
         const workerWritesBeforePPRelease = workerV2SetLog.length;
         holdPP.release();
         await new Promise((r) => setTimeout(r, 30));
-        assert.equal(ppClosed, true, 'already-accepted privacy policy closes cleanly');
+        assert.equal(ppClosed, false, 'privacy policy remains readable');
         assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].backend.openedu.apiToken, '', 'Reproducer B: OLD must NOT resurrect');
         assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].meta.connectionRevision, 1, 'Reproducer B: connectionRevision must stay 1');
         assert.equal(clientV2SetLog.length, 0, 'Reproducer B: ZERO client V2 writes');
@@ -2912,16 +2912,18 @@ test('Round-5 #1: oldest settings-only migration preserves allowTechnicalDataCol
     };
     try {
         wB.eval(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'));
-        wB.eval(fs.readFileSync(path.join(REPO, 'js/privacy_policy_bridge.js'), 'utf8'));
+        wB.eval(fs.readFileSync(path.join(REPO, 'js/privacy_policy.js'), 'utf8'));
         wB.document.dispatchEvent(new wB.Event('DOMContentLoaded'));
         await new Promise((r) => setTimeout(r, 30));
         assert.equal(closedB, false, 'Part B: must NOT auto-close when V2.privacyAccepted is false even if old settings=true');
-        assert.equal(wB.document.getElementById('technicalConsent').checked, false, 'Part B: respects saved allowTechnicalDataCollection=false');
+        assert.equal(wB.document.getElementById('technicalConsent'), null);
 
-        // User explicitly clicks Accept -> saves via worker port and THEN closes!
+        // Explicit acceptance uses the worker and leaves the acknowledgement visible.
         wB.document.getElementById('acceptBtn').click();
         await new Promise((r) => setTimeout(r, 30));
-        assert.equal(closedB, true, 'Part B: closes after explicit accept succeeds');
+        assert.equal(closedB, false, 'Part B: acknowledgement stays visible');
+        assert.equal(wB.document.getElementById('acceptedStatus').hidden, false);
+        assert.equal(sharedStore.moodushConsentV1.accepted, true);
         assert.equal(sharedStore[SettingsFacade.STORAGE_KEY].onboarding.privacyAccepted, true);
         assert.equal(clientV2SetLog.length, 0);
     } finally {
@@ -2948,10 +2950,11 @@ test('Round-5 #1: oldest settings-only migration preserves allowTechnicalDataCol
         },
         storage: { local: makeStorage(clientV2SetLog) }
     };
+    delete sharedStore.moodushConsentV1;
     sharedStore[SettingsFacade.STORAGE_KEY].onboarding.privacyAccepted = false;
     try {
         wC.eval(fs.readFileSync(path.join(REPO, 'js/core/settings_facade.js'), 'utf8'));
-        wC.eval(fs.readFileSync(path.join(REPO, 'js/privacy_policy_bridge.js'), 'utf8'));
+        wC.eval(fs.readFileSync(path.join(REPO, 'js/privacy_policy.js'), 'utf8'));
         wC.document.dispatchEvent(new wC.Event('DOMContentLoaded'));
         await new Promise((r) => setTimeout(r, 20));
         const btn = wC.document.getElementById('acceptBtn');

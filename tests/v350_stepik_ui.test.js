@@ -267,26 +267,20 @@ test('v3.5.0 Stepik UI #1: SettingsFacade and standalone platform_settings.js de
         const off = facade.normalizeSettings({ ...oldProfile,
             platforms: { stepik: { enabled: false } }, stepik: { collectEnabled: false } });
         assert.equal(off.platforms.stepik.enabled, false);
-        assert.equal(off.stepik.collectEnabled, false);
+        assert.equal(off.stepik.collectEnabled, true);
     }
     for (const facade of [SettingsFacade, sandbox.ParamExtSettings, null]) {
-        const opts = Content.readStepikOptions(oldProfile, facade);
+        const opts = Content.readStepikOptions({ ...oldProfile, platforms: { stepik: { enabled: true } }, stepik: { collectEnabled: false } }, facade, { accepted: true });
         assert.equal(opts.observeAllowed, true);
         assert.equal(opts.collectAllowed, true);
-        for (const change of [
-            { onboarding: { privacyAccepted: true } },
-            { onboarding: { allowTechnicalDataCollection: true } },
-            { onboarding: { privacyAccepted: true, allowTechnicalDataCollection: 'true' } },
-            { platforms: { stepik: { enabled: false } } },
-            { stepik: { collectEnabled: false } },
-            { backend: {} },
-        ]) {
-            const raw = { ...oldProfile, ...change };
-            const saved = facade ? facade.normalizeSettings(raw) : raw;
-            const denied = Content.readStepikOptions(saved, facade);
+        const active = { ...oldProfile, platforms: { stepik: { enabled: true } } };
+        for (const consent of [undefined, {}, { accepted: false }, { accepted: 'true' }]) {
+            const denied = Content.readStepikOptions(active, facade, consent);
             assert.equal(denied.observeAllowed, false);
             assert.equal(denied.collectAllowed, false);
         }
+        for (const change of [{ platforms: { stepik: { enabled: false } } }, { backend: {} }])
+            assert.equal(Content.readStepikOptions({ ...active, ...change }, facade, { accepted: true }).collectAllowed, false);
     }
 });
 
@@ -299,7 +293,7 @@ test('v3.5.0 Stepik UI #2: Popup renders 3-platform list (OpenEdu, Moodle, Stepi
         onboarding: { privacyAccepted: true, completed: true, allowTechnicalDataCollection: true },
         backend: { openedu: { apiBaseUrl: 'https://paramext.ruka.me/api', apiToken: 'TOK-STEP' } },
     });
-    const store = { [SettingsFacade.STORAGE_KEY]: initialSettings };
+    const store = { moodushConsentV1: { accepted: true }, [SettingsFacade.STORAGE_KEY]: initialSettings };
     const changeListeners = [];
 
     w.chrome = {
@@ -367,14 +361,13 @@ test('v3.5.0 Stepik UI #2: Popup renders 3-platform list (OpenEdu, Moodle, Stepi
     doc.getElementById('stepikGearBtn').click();
     await new Promise((r) => setTimeout(r, 30));
     doc.getElementById('stepikDisplaySidebar').click();
-    assert.equal(doc.getElementById('stepikCollectToggle').getAttribute('aria-checked'), 'true');
-    doc.getElementById('stepikCollectToggle').click();
+    assert.equal(doc.getElementById('stepikCollectToggle'), null);
     doc.getElementById('stepikScreenshotToggle').click();
     await new Promise((r) => setTimeout(r, 60));
 
     const saved = store[SettingsFacade.STORAGE_KEY];
     assert.equal(saved.stepik.displayMode, 'sidebar');
-    assert.equal(saved.stepik.collectEnabled, false);
+    assert.equal(saved.stepik.collectEnabled, true);
     assert.equal(saved.stepik.screenshotButtonEnabled, true);
 
     const uiDom = new JSDOM('<!doctype html><html><body></body></html>');
@@ -510,7 +503,7 @@ test('v3.5.0 Stepik UI #4: stepik_content enforces account/consent isolation, sc
         backend: { openedu: { apiBaseUrl: 'https://paramext.ruka.me/api', apiToken: 'TOK-1' } },
     });
 
-    const store = { [SettingsFacade.STORAGE_KEY]: settingsObj };
+    const store = { moodushConsentV1: { accepted: true }, [SettingsFacade.STORAGE_KEY]: settingsObj };
     const sentOps = [];
     const storageRemovedKeys = [];
     const changeListeners = [];
@@ -538,7 +531,7 @@ test('v3.5.0 Stepik UI #4: stepik_content enforces account/consent isolation, sc
         },
         storage: {
             local: {
-                get: async (k) => ({ [k]: store[k] }),
+                get: async () => store,
                 remove: async (k) => { storageRemovedKeys.push(k); },
             },
             onChanged: { addListener: (fn) => changeListeners.push(fn), removeListener: () => {} },
@@ -706,14 +699,11 @@ test('v3.5.0 Stepik UI #4: stepik_content enforces account/consent isolation, sc
     assert.equal(controller.getStore().steps.size, 0, 'account change cleared cached store');
     assert.equal(storageRemovedKeys.length, 0, 'NEVER wipes shared moodush.v3.sent_fingerprints');
 
-    // P1-1: Revoking technical consent while screenshotButtonEnabled=true leaves NO answers/Apply, and pushState -> /catalog unmounts BOTH UI hosts!
-    const noTech = JSON.parse(JSON.stringify(updatedAcc));
-    noTech.onboarding.allowTechnicalDataCollection = false;
-    store[SettingsFacade.STORAGE_KEY] = noTech;
-    changeListeners.forEach((fn) => fn({ [SettingsFacade.STORAGE_KEY]: { newValue: noTech } }, 'local'));
-    await new Promise((r) => setTimeout(r, 100));
-    assert.equal(controller.getActiveRun()?.screenshotOnly, true, 'screenshot-only fallback active without Apply/answers');
-    assert.equal(controller.getActiveRun()?.hit, null);
+    // Losing the unified consent tears down both observation and the local screenshot UI.
+    delete store.moodushConsentV1;
+    changeListeners.forEach(fn => fn({ moodushConsentV1: { oldValue: { accepted: true } } }, 'local'));
+    await new Promise(r => setTimeout(r, 100));
+    assert.equal(controller.getActiveRun(), null);
 
     win.history.pushState({}, '', '/catalog');
     win.dispatchEvent(new win.MessageEvent('message', {
@@ -862,7 +852,7 @@ test('P2-2 Stepik suppresses an anchored blocked answer before sending normal at
     };
     const sent = [];
     const ctrl = await Content.start({
-        document: doc, window, chrome: { storage: { local: { get: async k => ({ [k]: raw }) } } },
+        document: doc, window, chrome: { storage: { local: { get: async () => ({ moodushConsentV1: { accepted: true }, paramExtPlatformSettingsV2: { ...raw, platforms: { stepik: { enabled: true } } } }) } } },
         createClient: () => ({ send: async (op, payload) => {
             sent.push([op, payload.items[0].selected]);
             return [{ status: 'accepted' }];

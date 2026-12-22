@@ -247,7 +247,6 @@
             if (moodle.mode === 'wand' || moodle.mode === 'autoInsert' || moodle.mode === 'autoSolve') next.moodle.mode = moodle.mode;
             if (moodle.providerMode === 'auto' || moodle.providerMode === 'moodush' || moodle.providerMode === 'syncshare') next.moodle.providerMode = moodle.providerMode;
             if (moodle.displayMode === 'popover' || moodle.displayMode === 'sidebar') next.moodle.displayMode = moodle.displayMode;
-            if (Object.prototype.hasOwnProperty.call(moodle, 'collectEnabled')) next.moodle.collectEnabled = moodle.collectEnabled !== false;
             if (Object.prototype.hasOwnProperty.call(moodle, 'screenshotButtonEnabled')) next.moodle.screenshotButtonEnabled = moodle.screenshotButtonEnabled === true;
             next.moodle.wandHotkey = normalizeToggleHotkey(moodle.wandHotkey, next.moodle.wandHotkey);
             next.moodle.insertHotkey = normalizeHotkey(moodle.insertHotkey, next.moodle.insertHotkey);
@@ -260,7 +259,6 @@
         if (source.stepik && typeof source.stepik === 'object') {
             const stepik = source.stepik;
             if (stepik.displayMode === 'popover' || stepik.displayMode === 'sidebar') next.stepik.displayMode = stepik.displayMode;
-            if (Object.prototype.hasOwnProperty.call(stepik, 'collectEnabled')) next.stepik.collectEnabled = stepik.collectEnabled === true;
             if (Object.prototype.hasOwnProperty.call(stepik, 'screenshotButtonEnabled')) next.stepik.screenshotButtonEnabled = stepik.screenshotButtonEnabled === true;
             next.stepik.wandHotkey = normalizeToggleHotkey(stepik.wandHotkey, next.stepik.wandHotkey);
             if (!hasCanonicalStepikEnabled && typeof stepik.enabled === 'boolean') {
@@ -492,6 +490,7 @@
 
     global.ParamExtSettings = {
         STORAGE_KEY,
+        hasConsent: async () => (await storageGet('moodushConsentV1')).moodushConsentV1?.accepted === true,
         LEGACY_KEY,
         DEFAULT_SETTINGS,
         validateBackendUrl,

@@ -26,7 +26,7 @@ function page(options = {}) {
     }
     for (const file of ['platform_settings', 'openedu_shared', 'openedu_course_api', 'openedu_parser', 'openedu_content']) {
         let code = fs.readFileSync(require.resolve('../js/' + file + '.js'), 'utf8');
-        if (file === 'openedu_content') code = code.replace('    boot();', `settings = window.ParamExtSettings.normalizeSettings({ backend: { openedu: { apiToken: 'test' } }, openedu: { mode: 'assist' } });
+        if (file === 'openedu_content') code = code.replace('    boot();', `dataConsent = true; settings = window.ParamExtSettings.normalizeSettings({ backend: { openedu: { apiToken: 'test' } }, openedu: { mode: 'assist' } });
             window.__test = { parseQuestions, requestApplyAnswers, areAnswersAppliedToQuestion, dispatchInputState, renderInlineWands };`);
         w.eval(code);
     }

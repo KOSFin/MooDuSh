@@ -385,6 +385,10 @@
         flushInFlight = true;
 
         try {
+            if (!await global.ParamExtSettings?.hasConsent?.()) {
+                queue.length = 0;
+                return;
+            }
             const settings = await getSettingsSafe();
             if (!settings) {
                 return;

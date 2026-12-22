@@ -158,12 +158,12 @@ test('worker creates one random ID across races, token changes and restarts, nev
 
 const consent = { privacyAccepted: true, allowTechnicalDataCollection: true };
 const cfg = config({ limits: { maxOptions: 1 }, stripTextPatterns: ['Noise'] });
-const settings = { onboarding: consent, backend: { openedu: { apiToken: 'fixture', hasToken: true } },
+const settings = { platforms: { moodle: { enabled: true }, stepik: { enabled: true } }, onboarding: consent, backend: { openedu: { apiToken: 'fixture', hasToken: true } },
     moodle: { enabled: true, providerMode: 'moodush', collectEnabled: true } };
 async function runMoodle(raw, body = choice()) {
     const doc = review(body);
     const sent = [];
-    const storage = { get: async k => ({ [k]: k === 'paramExtPlatformSettingsV2' ? raw : undefined }), set: async () => {} };
+    const storage = { get: async () => ({ paramExtPlatformSettingsV2: raw, moodushConsentV1: { accepted: raw.onboarding.privacyAccepted } }), set: async () => {} };
     const session = await require('../js/adapters/moodle_v2_content').start({
         document: doc, chrome: { storage: { local: storage } },
         createClient: () => ({ send: async (op, payload) => { sent.push({ op, payload }); return []; }, dispose() {} }),
@@ -179,7 +179,7 @@ test('Moodle and Stepik verified diagnostics round-trip through real Pydantic, r
     global.MoodushSettingsFacade = { getLmsRuntimeRules: async () => cfg };
     for (const raw of [{ ...settings, onboarding: {} }, { ...settings, backend: {} },
         { ...settings, moodle: { ...settings.moodle, enabled: false } },
-        { ...settings, moodle: { ...settings.moodle, collectEnabled: false } }]) {
+        { ...settings, platforms: { moodle: { enabled: false } } }]) {
         assert.equal((await runMoodle(raw)).some(x => x.op === 'quarantine'), false);
     }
     for (const body of [choice('token=abc'), choice('<img src="https://other.invalid/img">'), choice('x', 'incorrect'),
@@ -203,7 +203,7 @@ test('Moodle and Stepik verified diagnostics round-trip through real Pydantic, r
             <span class="choice-quiz-show__option">${opt}</span></label>`).join('')}
         </div></div></div></div></div></div></article>`, { url: c.url });
     const ctrl = await require('../js/adapters/stepik_content').start({
-        document: window.document, window, chrome: { storage: { local: { get: async k => ({ [k]: settings }) } } },
+        document: window.document, window, chrome: { storage: { local: { get: async () => ({ paramExtPlatformSettingsV2: settings, moodushConsentV1: { accepted: true } }) } } },
         createClient: () => ({ send: async (op, payload) => { sent.push({ op, payload }); return []; }, dispose() {} }),
     });
     t.after(() => { ctrl.dispose(); window.close(); });
@@ -373,7 +373,7 @@ test('P1-2 Moodle query-only attempts normalize keys and unbind live rules on Sy
         const ops = [];
         const session = await require('../js/adapters/moodle_v2_content').start({
             document: doc,
-            chrome: { storage: { local: { get: async () => ({ [key]: raw }) },
+            chrome: { storage: { local: { get: async () => ({ [key]: raw, moodushConsentV1: { accepted: true } }), set: async () => {} },
                 onChanged: { addListener(fn) { changed = fn; }, removeListener() {} } } },
             createUI: () => ({ setQuestions() {}, setState() {}, mountInlineTrigger() {}, destroy() {} }),
             createClient: () => ({ send: async (op, payload) => { ops.push({ op, payload }); return []; }, dispose() {} }),
@@ -383,6 +383,7 @@ test('P1-2 Moodle query-only attempts normalize keys and unbind live rules on Sy
             assert.ok(runtime.documents.has(doc));
             assert.deepEqual(ops.map(x => x.op), ['query']);
             assert.deepEqual(ops[0].payload.items[0].segments, ['x + 2']);
+            Object.assign(raw.moodle, next);
             await changed({ [key]: { newValue: { ...raw, moodle: { ...raw.moodle, ...next } } } }, 'local');
             assert.equal(runtime.documents.has(doc), false);
             assert.equal(ops.length, 1);

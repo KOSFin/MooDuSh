@@ -46,7 +46,7 @@ function loadOpeneduPage(bodyHtml, options = {}) {
         if (file === 'openedu_content') {
             code = code.replace(
                 '    boot();',
-                `settings = window.ParamExtSettings.normalizeSettings({
+                `dataConsent = true; settings = window.ParamExtSettings.normalizeSettings({
                     backend: { openedu: { apiBaseUrl: 'https://paramext.ruka.me', apiToken: 'test-token' } },
                     openedu: { mode: 'assist' }
                 });

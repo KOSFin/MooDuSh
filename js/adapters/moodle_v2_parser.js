@@ -1957,7 +1957,7 @@
         );
         if (!valid(text)) return null;
         if (qtype === 'shortanswer') {
-            if (el.querySelector('br') || text === prose || /[*\n]/.test(text)) return null;
+            if (el.querySelector('br,p,div,li') || text === prose || /[*\n]/.test(text)) return null;
             // Moodle collapses whitespace in prose. Preserve the exact graded input.
             if (typeof q.selected === 'string' && clean(q.selected) === text && q.selected !== text)
                 return null;

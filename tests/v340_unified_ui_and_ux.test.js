@@ -13,7 +13,7 @@ const MoodushStickUI = require(path.join(REPO, 'js/ui/moodush_stick_ui.js'));
 const MoodushScreenshot = require(path.join(REPO, 'js/ui/moodush_screenshot.js'));
 
 function createMockChromeStorage(initial = {}) {
-    const store = JSON.parse(JSON.stringify(initial));
+    const store = { moodushConsentV1: { accepted: true }, ...JSON.parse(JSON.stringify(initial)) };
     const listeners = [];
     const local = {
         get(keys, cb) {
@@ -242,7 +242,7 @@ test('v3.4.0 #2: settings contract defaults, migration of legacy v3.3.1 profile,
     assert.equal(sanitized.openedu.screenshotButtonEnabled, false, 'string "false" must normalize strictly to false');
     assert.equal(sanitized.moodle.providerMode, 'auto');
     assert.equal(sanitized.moodle.displayMode, 'popover');
-    assert.equal(sanitized.moodle.collectEnabled, false);
+    assert.equal(sanitized.moodle.collectEnabled, true);
     assert.equal(sanitized.moodle.screenshotButtonEnabled, false, 'string "false" must normalize strictly to false on Moodle');
 
     // Public snapshot strips apiToken but preserves all v3.4.0 UI fields
@@ -255,7 +255,7 @@ test('v3.4.0 #2: settings contract defaults, migration of legacy v3.3.1 profile,
     assert.equal(pub.openedu.screenshotButtonEnabled, true);
     assert.equal(pub.moodle.providerMode, 'moodush');
     assert.equal(pub.moodle.displayMode, 'sidebar');
-    assert.equal(pub.moodle.collectEnabled, false);
+    assert.equal(pub.moodle.collectEnabled, true);
     assert.equal(pub.moodle.screenshotButtonEnabled, true);
 
     // Standalone fallback in platform_settings.js (isolated sandbox without MoodushSettingsFacade)
@@ -270,7 +270,7 @@ test('v3.4.0 #2: settings contract defaults, migration of legacy v3.3.1 profile,
     assert.equal(fb.openedu.screenshotButtonEnabled, false, 'platform_settings fallback enforces strict === true');
     assert.equal(fb.moodle.providerMode, 'syncshare');
     assert.equal(fb.moodle.displayMode, 'sidebar');
-    assert.equal(fb.moodle.collectEnabled, false);
+    assert.equal(fb.moodle.collectEnabled, true);
     assert.equal(fb.moodle.screenshotButtonEnabled, true);
 });
 
@@ -329,7 +329,7 @@ test('v3.4.0 #3: Popup removes duplicate platforms, isolates OpenEdu & Moodle su
         assert.equal(doc.getElementById('moodleScreen').classList.contains('hidden'), false);
         assert.equal(doc.getElementById('moodleProviderMode').value, 'auto');
         assert.equal(doc.getElementById('moodleDisplayPopover').getAttribute('aria-checked'), 'true');
-        assert.equal(doc.getElementById('moodleCollectToggle').getAttribute('aria-checked'), 'true');
+        assert.equal(doc.getElementById('moodleCollectToggle'), null);
         assert.equal(doc.getElementById('moodleScreenshotToggle').getAttribute('aria-checked'), 'false');
 
         // Switch Moodle provider to "moodush" + displayMode "sidebar" + collect off + screenshot on
@@ -338,7 +338,6 @@ test('v3.4.0 #3: Popup removes duplicate platforms, isolates OpenEdu & Moodle su
         await new Promise((r) => setTimeout(r, 20));
         doc.getElementById('moodleDisplaySidebar').click();
         await new Promise((r) => setTimeout(r, 20));
-        doc.getElementById('moodleCollectToggle').click();
         await new Promise((r) => setTimeout(r, 20));
         doc.getElementById('moodleScreenshotToggle').click();
         await new Promise((r) => setTimeout(r, 25));
@@ -346,7 +345,7 @@ test('v3.4.0 #3: Popup removes duplicate platforms, isolates OpenEdu & Moodle su
         const savedMoodle = p.storage.store[SettingsFacade.STORAGE_KEY].moodle;
         assert.equal(savedMoodle.providerMode, 'moodush');
         assert.equal(savedMoodle.displayMode, 'sidebar');
-        assert.equal(savedMoodle.collectEnabled, false);
+        assert.equal(savedMoodle.collectEnabled, true);
         assert.equal(savedMoodle.screenshotButtonEnabled, true);
 
         // Switching provider to syncshare disables Moodle MooDuSh displayMode radio
@@ -1418,7 +1417,7 @@ test('v3.4.0 #9: Parent pointerdown/Esc closes child iframe popover (respecting 
         },
         storage: {
             local: {
-                get(_k, cb) { cb({ paramExtPlatformSettingsV2: JSON.parse(JSON.stringify(currentSettings)) }); },
+                get(_k, cb) { cb({ moodushConsentV1: { accepted: true }, paramExtPlatformSettingsV2: JSON.parse(JSON.stringify(currentSettings)) }); },
                 set(_v, cb) { cb?.(); }
             },
             onChanged: { addListener() {} }
@@ -1434,7 +1433,7 @@ test('v3.4.0 #9: Parent pointerdown/Esc closes child iframe popover (respecting 
             .replace('const isTopFrame = window === window.top;', 'const isTopFrame = false;')
             .replace(
                 '    boot();',
-                '    settings = window.ParamExtSettings.normalizeSettings({ platforms: { openedu: { enabled: true } }, openedu: { mode: "stick", displayMode: "popover" } }); installRuntimeMessageBridge(); ensureStickUi(); window.__childTest = { getUi: () => shadowStickUI, getSettings: () => settings };'
+                '    dataConsent = true; settings = window.ParamExtSettings.normalizeSettings({ platforms: { openedu: { enabled: true } }, openedu: { mode: "stick", displayMode: "popover" } }); installRuntimeMessageBridge(); ensureStickUi(); window.__childTest = { getUi: () => shadowStickUI, getSettings: () => settings };'
             );
         w.eval(contentCode);
 

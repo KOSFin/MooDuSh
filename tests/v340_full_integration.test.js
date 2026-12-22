@@ -73,7 +73,7 @@ test('v3.4.0 integration #2: background_worker.js co-hosts moodush.settings.v3, 
     const fetchCalls = [];
     const captureCalls = [];
     const storageData = {
-        paramExtPlatformSettingsV2: SettingsFacade.normalizeSettings({
+        moodushConsentV1: { accepted: true }, paramExtPlatformSettingsV2: SettingsFacade.normalizeSettings({
             platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
             backend: {
                 openedu: { apiBaseUrl: 'https://paramext.ruka.me/api', apiToken: 'INTEGRATION-TOKEN-340' }
@@ -280,10 +280,14 @@ test('v3.4.0 integration #2: background_worker.js co-hosts moodush.settings.v3, 
         return Response.json({ schemaVersion: 1, version: 1, defaults: { stripTextPatterns: ['Noise'] },
             platforms: { moodle: {}, stepik: {} }, siteOverrides: {} });
     };
+    delete storageData.moodushConsentV1;
+    for (const platform of ['moodle', 'stepik']) assert.equal((await getRules(platform)).ok, false);
+    assert.equal(requests, 0);
+    storageData.moodushConsentV1 = { accepted: true };
     const reply = await getRules('moodle');
     assert.equal(reply.ok, true);
     assert.deepEqual(reply.rules.defaults.stripTextPatterns, ['Noise']);
-    assert.equal((await getRules('stepik')).ok, false);
+    assert.equal((await getRules('stepik')).ok, true);
     raw.moodle.providerMode = 'syncshare';
     assert.equal((await getRules('moodle')).ok, false);
     raw.moodle.providerMode = 'moodush';
@@ -372,7 +376,7 @@ test('v3.4.0 integration #4: moodle_v2_content wires real MoodushStickUI, real M
     const msgListeners = [];
     const connectedPorts = [];
     const stored = {
-        paramExtPlatformSettingsV2: SettingsFacade.normalizeSettings({
+        moodushConsentV1: { accepted: true }, paramExtPlatformSettingsV2: SettingsFacade.normalizeSettings({
             platforms: { moodle: { enabled: true }, openedu: { enabled: true } },
             backend: { openedu: { apiBaseUrl: 'https://paramext.ruka.me/api', apiToken: 'TOK' } },
             moodle: { providerMode: 'moodush', displayMode: 'sidebar', collectEnabled: true, screenshotButtonEnabled: true }
@@ -496,7 +500,7 @@ test('v3.4.0 integration #5: moodush.capture.v1 rejects missing, malformed, unsu
     const captureCalls = [];
     let storageReads = 0;
     const storageData = {
-        paramExtPlatformSettingsV2: SettingsFacade.normalizeSettings({
+        moodushConsentV1: { accepted: true }, paramExtPlatformSettingsV2: SettingsFacade.normalizeSettings({
             platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
             openedu: { displayMode: 'sidebar', screenshotButtonEnabled: true },
             moodle: { providerMode: 'moodush', displayMode: 'sidebar', collectEnabled: true, screenshotButtonEnabled: true }
@@ -704,7 +708,7 @@ test('v3.4.0 integration #6: real adapter PREPARE_LOCAL_TARGET mid-scroll URL ch
         const swConnectListeners = [];
         const captureCalls = [];
         const storageData = {
-            paramExtPlatformSettingsV2: SettingsFacade.normalizeSettings({
+            moodushConsentV1: { accepted: true }, paramExtPlatformSettingsV2: SettingsFacade.normalizeSettings({
                 platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
                 backend: { openedu: { apiBaseUrl: 'https://paramext.ruka.me/api', apiToken: 'TOK-P2' } },
                 openedu: { displayMode: 'sidebar', screenshotButtonEnabled: false },

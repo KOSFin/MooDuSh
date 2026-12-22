@@ -10,6 +10,11 @@
     const policy = global.MoodushMoodleAutoPolicy ||
         (typeof require === 'function' ? require('./moodle_auto_policy.js') : null);
     const STORAGE_KEY = 'paramExtPlatformSettingsV2';
+    const CONSENT_KEY = 'moodushConsentV1';
+    async function hasConsent(overrideStorage) {
+        const payload = await storageGet(CONSENT_KEY, overrideStorage).catch(() => ({}));
+        return payload[CONSENT_KEY]?.accepted === true;
+    }
     const LEGACY_KEY = 'paramExtSettings';
     const OLD_SETTINGS_KEY = 'settings';
     const SETTINGS_PORT_NAME = 'moodush.settings.v3';
@@ -474,9 +479,6 @@
             if (moodle.displayMode === 'popover' || moodle.displayMode === 'sidebar') {
                 next.moodle.displayMode = moodle.displayMode;
             }
-            if (Object.prototype.hasOwnProperty.call(moodle, 'collectEnabled')) {
-                next.moodle.collectEnabled = moodle.collectEnabled !== false;
-            }
             if (Object.prototype.hasOwnProperty.call(moodle, 'screenshotButtonEnabled')) {
                 next.moodle.screenshotButtonEnabled = moodle.screenshotButtonEnabled === true;
             }
@@ -502,9 +504,6 @@
             const stepik = source.stepik;
             if (stepik.displayMode === 'popover' || stepik.displayMode === 'sidebar') {
                 next.stepik.displayMode = stepik.displayMode;
-            }
-            if (Object.prototype.hasOwnProperty.call(stepik, 'collectEnabled')) {
-                next.stepik.collectEnabled = stepik.collectEnabled === true;
             }
             if (Object.prototype.hasOwnProperty.call(stepik, 'screenshotButtonEnabled')) {
                 next.stepik.screenshotButtonEnabled = stepik.screenshotButtonEnabled === true;
@@ -1093,7 +1092,7 @@
     }
 
     /**
-     * P1-11: Serialized consent-only patch for privacy_policy_bridge.js.
+     * Single serialized write shared by the popup and the full agreement page.
      * Patches ONLY onboarding consent fields on top of latest stored V2 (never overwrites
      * apiToken, connectionRevision, or other settings) and keeps legacy/old 'settings' synced.
      */
@@ -1119,14 +1118,18 @@
                 && (draft.onboarding.moodleOnly || draft.backend?.openedu?.apiToken)
             );
             const normalized = normalizeSettings(draft);
-            const oldSettings = Object.assign({}, payload[OLD_SETTINGS_KEY] || {}, {
+            const oldSettings = Object.assign({
+                widgetToggleHotkey: 'esc', widgetToggleDoubleClick: true,
+                hideWidgetByDefault: false, hideNotifications: false
+            }, payload[OLD_SETTINGS_KEY] || {}, {
                 privacyPolicyAcceptedByUser: true,
                 allowTechnicalDataCollection: allowTechnical
             });
             await storageSet({
                 [STORAGE_KEY]: normalized,
                 [LEGACY_KEY]: toLegacySettings(normalized),
-                [OLD_SETTINGS_KEY]: oldSettings
+                [OLD_SETTINGS_KEY]: oldSettings,
+                [CONSENT_KEY]: { accepted: true, version: '2026-12-22', acceptedAt: Date.now() }
             }, overrideStorage);
             return {
                 ok: true,
@@ -2035,7 +2038,7 @@
     }
 
     return {
-        STORAGE_KEY,
+        STORAGE_KEY, CONSENT_KEY, hasConsent,
         getInstallId,
         getLmsRuntimeRules: async platform => (await mutateViaWorkerPort('getLmsRuntimeRules', { platform }, 4000)).rules,
         installHeaders,

@@ -30,7 +30,11 @@ function event() {
     };
 }
 function storage(data = {}) {
-    return { data, get: async (k) => ({ [k]: data[k] }), set: async (values) => Object.assign(data, values) };
+    if (data[settingsKey]) {
+        data.moodushConsentV1 = { accepted: true };
+        data[settingsKey].platforms ??= { moodle: { enabled: true } };
+    }
+    return { data, get: async (k) => k === null || Array.isArray(k) ? data : ({ [k]: data[k] }), set: async (values) => Object.assign(data, values) };
 }
 function port(handler) {
     const channel = {
@@ -527,7 +531,7 @@ test('auto is shadow for base and mixed, exclusive UI for advanced, disabled and
         off.instance.dispose();
     }
 });
-test('review stays read-only and SyncShare requires explicit opt-in', async () => {
+test('review stays read-only and unified consent supersedes old collection settings', async () => {
     for (const mode of ['moodush', 'auto', 'syncshare'])
         for (const collect of [true, false, undefined]) {
             const doc = fixture('urfu', 'review'),
@@ -537,13 +541,7 @@ test('review stays read-only and SyncShare requires explicit opt-in', async () =
             assert.equal(doc.body.innerHTML, before);
             assert.deepEqual(
                 m.ops.map((o) => o.op),
-                mode === 'syncshare'
-                    ? collect
-                        ? ['attempts']
-                        : []
-                    : collect === false
-                      ? []
-                      : ['attempts', 'unknown_tasks'],
+                mode === 'syncshare' ? ['attempts'] : ['attempts', 'unknown_tasks'],
             );
             if (mode === 'moodush') assert.equal(m.loaded.length, 0);
             m.instance.dispose();
@@ -578,6 +576,7 @@ test('MooDuSh UI, telemetry, stealth, screenshot opt-in, Undo, settings teardown
     assert.ok(applied.ok);
     assert.equal(m.ops.at(-1).op, 'apply_events');
     assert.equal(options.onUndo(applied), true);
+    m.chrome.storage.local.data[settingsKey].moodle.enabled = false;
     await m.chrome.storage.onChanged.emit(
         { [settingsKey]: { newValue: { moodle: { enabled: false } } } },
         'local',
@@ -635,17 +634,15 @@ test('review pseudonym survives reloads, revoked consent and provider changes st
     const doc = fixture('3', 'review');
     const m = await mount(doc, { providerMode: 'moodush' });
     const first = m.ops[0].data.items[0].attemptRef;
-    const change = async (moodle) => {
-        await m.chrome.storage.onChanged.emit(
-            { [settingsKey]: { newValue: { backend: { openedu: { hasToken: true } }, moodle } } },
-            'local',
-        );
+    const change = async accepted => {
+        m.chrome.storage.local.data.moodushConsentV1 = { accepted };
+        await m.chrome.storage.onChanged.emit({ moodushConsentV1: { newValue: { accepted } } }, 'local');
         await pause(120);
     };
-    await change({ providerMode: 'moodush', collectEnabled: false });
+    await change(false);
     assert.equal(m.closed(), 1);
     assert.equal(m.ops.length, 1);
-    await change({ providerMode: 'moodush', collectEnabled: true });
+    await change(true);
     assert.equal(m.ops[1].data.items[0].attemptRef, first);
     m.instance.dispose();
     const claim = gate.createGate(async () => {}),
@@ -902,7 +899,7 @@ test('in-flight disabled policy response permits same-revision re-enable without
     });
     let settingsReads = 0;
     local.get = async (key) => {
-        if (key === settingsKey && ++settingsReads === 2) {
+        if ([key].flat().includes(settingsKey) && ++settingsReads === 2) {
             started();
             await release;
         }

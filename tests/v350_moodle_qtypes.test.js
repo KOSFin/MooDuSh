@@ -139,7 +139,7 @@ test('rejected word click rolls back and STACK preserves edits', async () => {
 
 test('legacy ownership preserves opt-in attempt drafts and verified review collection', async () => {
     for (const providerMode of ['auto', 'syncshare']) {
-        const data = { paramExtPlatformSettingsV2: { moodle: { providerMode, collectEnabled: true },
+        const data = { moodushConsentV1: { accepted: true }, paramExtPlatformSettingsV2: { platforms: { moodle: { enabled: true } }, moodle: { providerMode, collectEnabled: true },
             backend: { openedu: { hasToken: true } } } };
         const local = { get: async () => data, set: async (o) => Object.assign(data, o) };
         for (const stage of ['attempt', 'review']) {
@@ -264,7 +264,7 @@ asyncio.run(main())
     context.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
     const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
     await worker.evaluate(async () => {
-        await chrome.storage.local.set({ paramExtPlatformSettingsV2: {
+        await chrome.storage.local.set({ moodushConsentV1: { accepted: true }, paramExtPlatformSettingsV2: { platforms: { moodle: { enabled: true } },
             moodle: { enabled: true, collectEnabled: true, providerMode: 'moodush', displayMode: 'sidebar' },
             backend: { openedu: { apiToken: 'fixture', apiBaseUrl: 'https://paramext.ruka.me/api' } },
         } });

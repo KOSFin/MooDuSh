@@ -20,7 +20,7 @@ const doc = (body, stage = 'attempt', id = '11') => new JSDOM(
         (stage === 'view' ? 'id=731' : 'attempt=' + id), runScripts: 'outside-only' }).window.document;
 function storage(data = {}) {
     return { data, getKeys: async () => Object.keys(data),
-        get: async keys => Object.fromEntries([keys].flat().map(k => [k, data[k]])),
+        get: async keys => keys === null ? data : Object.fromEntries([keys].flat().map(k => [k, data[k]])),
         set: async patch => Object.assign(data, structuredClone(patch)),
         remove: async k => delete data[k] };
 }
@@ -105,9 +105,9 @@ test('all four page registrations isolate legacy boot before any webpack entry p
 function legacy(body, mode = 'autoInsert') {
     const d = doc('<div class="que" id="question-800-4">' + body + '</div>');
     const w = d.defaultView;
-    const raw = { moodle: { mode } };
+    const raw = { platforms: { moodle: { enabled: true } }, moodle: { mode } };
     const runtime = { onMessage: event(), sendMessage(msg, done) { done({ ok: true, active: false }); } };
-    w.chrome = { storage: { local: storage({ [key]: raw }), onChanged: event() }, runtime };
+    w.chrome = { storage: { local: storage({ moodushConsentV1: { accepted: true }, [key]: raw }), onChanged: event() }, runtime };
     w.ParamExtSettings = { getSettings: async () => raw, hotkeyMatches: () => false };
     w.MoodushMoodleLegacyGate = gate;
     w.MoodushMoodleAutoPolicy = policy;
@@ -116,6 +116,40 @@ function legacy(body, mode = 'autoInsert') {
     const question = { container: d.querySelector('.que'), autofillSupported: true };
     return { d, w, question, handle: solution => w.MoodushLegacyAuto.handleSolution(question, solution) };
 }
+test('real SyncShare distribution and Moodle clear controls and placeholders', async () => {
+    const { w } = legacy('');
+    const choose = (a, b, correctness = -1, extra = {}) => w.MoodushLegacyAuto.decide({
+        anchor: 'q', suggestions: [], submissions: [
+            { data: 'Blue', label: 'Blue', count: a, correctness },
+            { data: 'Red', label: 'Red', count: b, correctness: -1 },
+        ], ...extra,
+    });
+    assert.equal(choose(45, 2).tier, 'popularity');
+    assert.equal(choose(4, 0).reason, 'low_votes');
+    assert.equal(choose(6, 5).reason, 'close_spread');
+    assert.equal(choose(20, 6, 0).action, 'manual');
+    for (const extra of [{ complete: false }, { distributionComplete: false }, { totalVotes: 99 },
+        { suggestionsLock: true }, { submissions: ['Blue', ' Blue '].map(data => ({ data, count: 8, correctness: -1 })) }])
+        assert.equal(choose(45, 2, -1, extra).action, 'manual');
+    for (const count of [1.5, null, -1]) assert.equal(choose(45, count).action, 'manual');
+    w.close();
+    for (const attr of ['checked name="answer"', '']) {
+        const m = legacy('<input type="radio" name="answer"><input hidden type="radio" checked>' +
+            '<div class="qtype_multichoice_clearchoice"><input type="radio" ' + attr + '></div>');
+        const radio = m.d.querySelector('input');
+        m.question.wrapper = { answerOptions: [{ getAnchor: () => ['Blue'], getControl: () => radio }] };
+        await m.handle({ suggestions: [{ data: { anchor: ['Blue'] }, correctness: 2 }] });
+        assert.equal(radio.checked, true);
+        m.w.close();
+    }
+    for (const value of ['0', '-1', 'user']) {
+        const m = legacy('<select><option selected value="' + value + '">Choose...</option><option value="1">Blue</option></select>');
+        await m.handle({ suggestions: [{ data: 'Blue', correctness: 2 }] });
+        assert.equal(m.d.querySelector('select').value, value === 'user' ? 'user' : '1');
+        m.w.close();
+    }
+});
+
 test('legacy admission precedes queuing, manual menu preserved, exact select and comma grades', async () => {
     const { d, w, handle, question } = legacy('<select><option value="">?</option><option value="1">Blue</option></select>');
     const queue = w.ParamExtMoodleAutoInsert;
@@ -159,6 +193,8 @@ test('review never fuses feedback lines or treats negative signals as full credi
     const short = markup(2, true).replace('correct"', 'incorrect"').replace('1 / 1', '0 / 1')
         .replace('<div class="info">', '<div class="outcome"><div class="rightanswer">Правильный ответ: good<br>Explanation</div></div><div class="info">');
     assert.ok(!(await evidence(short)).some(e => e.kind === 'rightanswer'));
+    const blocks = short.replace('Правильный ответ: good<br>Explanation', '<p>Правильный ответ: good</p><p>Explanation</p>');
+    assert.ok(!(await evidence(blocks)).some(e => e.kind === 'rightanswer'));
     for (const state of ['Partially correct', 'Частично правильный', 'Неверно'])
         assert.deepEqual(await evidence(markup(0, true).replace('class="info">', 'class="info"><div class="state">' + state + '</div>')), []);
     for (const [icon, answer] of [['<img alt="Incorrect">', 'York'], ['', 'New<br>York']]) {
@@ -182,9 +218,9 @@ test('ddwtos binds visible places across reversed hidden inputs', async () => {
     assert.equal(q.node.querySelector('input.place2').value, '2');
 });
 async function mount(t, mode, opts = {}) {
-    const d = doc(markup(0) + '<button name="next">Next page</button>', 'attempt', '55');
+    const d = doc(markup(0) + '<div class="que description" id="question-800-8"></div><button name="next">Next page</button>', 'attempt', '55');
     const onMessage = event(), actions = [];
-    const local = storage({ [key]: { moodle: { mode, providerMode: 'moodush', displayMode: 'sidebar',
+    const local = storage({ moodushConsentV1: { accepted: true }, [key]: { platforms: { moodle: { enabled: true } }, moodle: { mode, providerMode: 'moodush', displayMode: 'sidebar',
         collectEnabled: true, ...opts.settings }, backend: { openedu: { hasToken: true } } } });
     const chrome = { storage: { local, onChanged: event() }, runtime: { onMessage,
         sendMessage: m => { actions.push(m.action); return { active: false }; } } };
@@ -198,18 +234,54 @@ async function mount(t, mode, opts = {}) {
                 response, votes, verified: 0, incorrect: 0, conflicts: 0 });
             const blue = await row('Blue', opts.votes ?? 7);
             const red = await row('Red', 0);
+            if (opts.negativeOnly) return [{ ref: q.ref, matchSource: 'miss', status: 'miss', answers: [],
+                incorrectStatsQuestionKey: q.questionKey, incorrectStats: [{ ...red, incorrect: 2 }],
+                conflictStatsQuestionKey: q.questionKey, conflictStats: [{ ...blue, conflicts: 1 }] }];
             return [{ ref: q.ref, matchedQuestionKey: q.questionKey, matchSource: 'exact',
                 status: opts.verified ? 'hit' : 'miss', autoAllowed: opts.verified >= 2,
                 answers: opts.verified ? [{ ...blue, verified: opts.verified }] : [],
                 selectionStats: { questionKey: opts.badKey ? 'wrong' : q.questionKey, totalVotes: blue.votes,
                     complete: opts.complete !== false, items: [blue] },
-                incorrectStats: [{ answerKey: red.answerKey, response: red.response, incorrect: 2 }] }];
+                incorrectStatsQuestionKey: q.questionKey, incorrectStats: [{ answerKey: red.answerKey, response: red.response, incorrect: 2 }] }];
         } }),
         createUI: options => { callbacks = options; ui = createMoodushStickUI(options); return ui; },
     });
     t.after(() => { instance.dispose(); d.defaultView.close(); });
     return { d, ui, callbacks, actions, local, onMessage, clicks: () => clicks };
 }
+test('negative-only misses require independent exact question keys and block conflicting popularity', async () => {
+    const [q] = await parser.parseQuestions(doc(markup(0)));
+    const row = { response: 'Blue', answerKey: await parser.answerKey(q, 'Blue') };
+    for (const [field, counter] of [['incorrectStats', 'incorrect'], ['conflictStats', 'conflicts']]) {
+        const hit = { ref: q.ref, status: 'miss', matchSource: 'miss', [field]: [{ ...row, [counter]: 1 }] };
+        for (const key of [undefined, 'wrong', q.question.questionKey]) {
+            hit[field + 'QuestionKey'] = key;
+            const parsed = await content.readHit(q, hit);
+            if (key !== q.question.questionKey) assert.ok(!parsed);
+            else assert.equal(parsed[field][0][counter], 1);
+        }
+        hit.selectionStats = { questionKey: q.question.questionKey, totalVotes: 20, complete: true,
+            items: [{ ...row, votes: 20, verified: 0, incorrect: 0, conflicts: 0 }] };
+        assert.equal(content.decide(await content.readHit(q, hit)).action, 'manual');
+    }
+});
+test('negative-only miss shows both read-only reasons without verified or popular actions', async t => {
+    const m = await mount(t, 'autoInsert', { negativeOnly: true });
+    const panel = m.ui.getShadowRoot();
+    assert.match(panel.textContent, /Ответы расходятся/);
+    assert.match(panel.textContent, /Отмечено неверным/);
+    assert.equal(panel.querySelectorAll('[data-source=incorrect] > button,[data-source=selection],[data-source=verified]').length, 0);
+    assert.equal(m.d.querySelector('input').checked, false);
+});
+test('neutral rows remain clickable after automatic skips', async t => {
+    for (const mode of ['autoInsert', 'autoSolve']) {
+        const m = await mount(t, mode, { votes: 4 });
+        assert.ok(!m.d.querySelector('input').checked);
+        m.ui.getShadowRoot().querySelector('[data-source=selection] button').click();
+        for (let i = 0; i < 50 && !m.d.querySelector('input').checked; i++) await wait(10);
+        assert.ok(m.d.querySelector('input').checked);
+    }
+});
 test('V2 neutral and negative counts, fresh controls, bulk Undo, Alt+A and on-load', async t => {
     const { d, ui, callbacks, local } = await mount(t, 'wand');
     const shadow = ui.getShadowRoot();
@@ -292,7 +364,7 @@ for (const stage of ['review', 'view']) test('independent submission requires ma
     await check(finish('In progress'), stage);
     await check(finish('Finished', '22'), stage);
     assert.equal(sent.length, 0);
-    await check(finish('Finished'), stage);
+    await check(finish('Finished<span class="statedetails">Submitted today</span>'), stage);
     assert.equal(sent.length, 1);
     assert.equal(sent[0].ref, 's1');
     assert.equal(sent[0].selected, 'Blue');
@@ -313,19 +385,38 @@ test('MV3 popup light and dark main screen, wand and both auto modes', {
     });
     t.after(() => context.close());
     const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
+    assert.equal(context.pages().some(p => p.url().includes('/html/privacy_policy/')), false);
     const page = await context.newPage();
+    const requests = [];
+    page.on('request', request => { if (/^https?:/.test(request.url())) requests.push(request.url()); });
     const screenshot = async name => {
         if (process.env.MOODUSH_SCREENSHOTS)
             await page.screenshot({ path: process.env.MOODUSH_SCREENSHOTS + '/' + name + '.png', fullPage: true });
     };
     for (const theme of ['light', 'dark']) {
+        await page.goto('about:blank');
+        await worker.evaluate(async () => chrome.storage.local.remove(['moodushConsentV1', 'settings']));
         await worker.evaluate(async theme => chrome.storage.local.set({ paramExtPlatformSettingsV2: {
             ui: { theme }, onboarding: { completed: true, privacyAccepted: true },
             moodle: { providerMode: 'moodush', mode: 'wand' },
             backend: { openedu: { apiToken: 'fixture', apiBaseUrl: 'https://paramext.ruka.me/api' } },
         } }), theme);
+        requests.length = 0;
         await page.goto(new URL('/html/popup/popup_new.html', worker.url()).href);
+        await page.locator('#acceptConsentBtn').waitFor();
+        await screenshot(theme + '-consent');
+        assert.deepEqual(requests, []);
+        assert.equal(await page.locator('#openPrivacyBtn').getAttribute('href'),
+            new URL('/html/privacy_policy/index.html', worker.url()).href);
+        await page.click('#acceptConsentBtn');
         await page.locator('#moodleGearBtn').waitFor();
+        const saved = await worker.evaluate(() => chrome.storage.local.get(null));
+        assert.equal(saved.moodushConsentV1.accepted, true);
+        assert.equal(saved.moodushConsentV1.version, '2026-12-22');
+        assert.ok(saved.moodushConsentV1.acceptedAt);
+        assert.equal(saved.settings.privacyPolicyAcceptedByUser, true);
+        assert.equal(saved.settings.allowTechnicalDataCollection, true);
+        assert.equal(saved[key].backend.openedu.apiToken, 'fixture');
         assert.equal(await page.locator('html').getAttribute('data-resolved-theme'), theme);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth &&
             document.documentElement.scrollHeight <= innerHeight));
@@ -344,17 +435,30 @@ test('MV3 popup light and dark main screen, wand and both auto modes', {
         }
         await page.click('#allowPopularity');
         await page.locator('#minVotes').waitFor({ state: 'hidden' });
+        await page.goto('about:blank');
+        await worker.evaluate(async () => chrome.storage.local.remove(['moodushConsentV1', 'settings']));
+        await page.setViewportSize({ width: 1100, height: 900 });
+        await page.goto(new URL('/html/privacy_policy/index.html', worker.url()).href);
+        await page.waitForSelector('html[data-resolved-theme=' + theme + ']');
+        await screenshot(theme + '-privacy-page');
+        await page.click('#acceptBtn');
+        await page.locator('#acceptedStatus').waitFor();
+        assert.equal(await worker.evaluate(async () => {
+            const data = await chrome.storage.local.get(null);
+            return data.settings.privacyPolicyAcceptedByUser && data.moodushConsentV1.accepted;
+        }), true);
+        await page.setViewportSize({ width: 380, height: 600 });
     }
 });
 
 test('worker relays capabilities, refreshes the public rules probe, and closes the gate on downgrade', async () => {
     const { registerLmsV3WorkerPort } = require('../js/core/lms_v3_worker_bridge');
     const onConnect = event();
-    const settings = { moodle: { collectEnabled: true }, backend: { openedu: {
+    const settings = { platforms: { moodle: { enabled: true } }, moodle: { collectEnabled: true }, backend: { openedu: {
         apiToken: 'fixture', apiBaseUrl: 'https://paramext.ruka.me/api',
     } } };
     const chrome = { runtime: { id: 'extension', onConnect }, storage: {
-        local: storage({ [key]: settings }), onChanged: event(),
+        local: storage({ moodushConsentV1: { accepted: true }, [key]: settings }), onChanged: event(),
     } };
     let advertised = true;
     const calls = [];
@@ -372,7 +476,15 @@ test('worker relays capabilities, refreshes the public rules probe, and closes t
         port.postMessage = resolve;
         port.onMessage.emit({ id: 1, op, payload: { scope, ...payload } });
     });
+    const state = chrome.storage.local.data;
     const items = [{ selectionOrigin: 'independent_submitted', attemptSubmitted: true, evidence: [] }];
+    delete state.moodushConsentV1;
+    for (const op of ['query', 'attempts', 'rules']) assert.equal((await send(op, { items })).ok, false);
+    state.moodushConsentV1 = { accepted: true };
+    settings.platforms.moodle.enabled = false;
+    assert.equal((await send('query', { items: [] })).ok, false);
+    settings.platforms.moodle.enabled = true;
+    settings.moodle.collectEnabled = false;
     assert.equal((await send('attempts', { items })).ok, false);
     assert.equal(calls.length, 0);
     assert.equal((await send('rules', { capabilitiesOnly: true })).supportsSelectionStats, true);
@@ -387,8 +499,9 @@ test('worker relays capabilities, refreshes the public rules probe, and closes t
 });
 test('V2 Next requires a live readback and never finishes the attempt', async t => {
     const cases = [];
-    for (const kind of ['next', 'finish', 'edited']) {
-        const m = await mount(t, 'autoSolve', { verified: 2 });
+    for (const kind of ['next', 'finish', 'edited', 'end']) {
+        const m = await mount(t, 'autoSolve', { verified: 2, settings: { nextButtonText: 'Закончить попытку' } });
+        if (kind === 'end') m.d.querySelector('button').textContent = 'Закончить попытку';
         if (kind === 'finish') m.d.querySelector('button').textContent = 'Finish attempt';
         m.onMessage.emit({ type: 'START_AUTO_SOLVE' }, {}, () => {});
         cases.push(m);
@@ -396,5 +509,5 @@ test('V2 Next requires a live readback and never finishes the attempt', async t 
     await wait(300);
     cases[2].d.querySelectorAll('input')[1].checked = true;
     await wait(4200);
-    assert.deepEqual(cases.map(m => m.clicks()), [1, 0, 0]);
+    assert.deepEqual(cases.map(m => m.clicks()), [1, 0, 0, 0]);
 });

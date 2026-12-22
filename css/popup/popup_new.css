@@ -1253,3 +1253,14 @@ html[data-resolved-theme="dark"] .segmented-btn[aria-checked="true"] {
     font-variant-numeric: tabular-nums;
 }
 #moodleThresholds .setting-subhint { grid-column: 1 / -1; }
+
+.consent-list {
+    display: grid;
+    gap: 12px;
+    margin: 14px 0;
+    padding-left: 18px;
+    line-height: 1.48;
+}
+.consent-list li::marker { color: var(--control); }
+#acceptConsentBtn { width: 100%; margin-top: 20px; }
+#consentError:not(:empty) { color: var(--danger); margin-top: 12px; }

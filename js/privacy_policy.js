@@ -1,1 +1,25 @@
-(()=>{"use strict";var e,t={8944:function(e,t,n){var o=this&&this.__importDefault||function(e){return e&&e.__esModule?e:{default:e}};Object.defineProperty(t,"__esModule",{value:!0});const i=n(254),c=o(n(6815)),l=o(n(1857)),s=o(n(859));class r{constructor(e){this.acceptButton=(0,i.checkNotNull)(e.querySelector("#acceptBtn"),"Could not bind accept button: not found"),this.declineButton=(0,i.checkNotNull)(e.querySelector("#declineBtn"),"Could not bind decline button: not found"),this.technicalConsent=(0,i.checkNotNull)(e.querySelector("#technicalConsent"),"Could not bind technical consent input: not found"),this.technicalConsentOption=(0,i.checkNotNull)(this.technicalConsent.closest(".consent-option"),"Could not bind technical consent option: not found")}}new class{constructor(e){this.bus=e,this.binding=new r(document),this.binding.acceptButton.addEventListener("click",()=>{this.onClickAccept()}),this.binding.declineButton.addEventListener("click",()=>{this.onClickDecline()}),this.binding.technicalConsent.addEventListener("change",()=>{this.binding.technicalConsent.checked?this.binding.technicalConsentOption.style.borderColor="#667eea":this.binding.technicalConsentOption.style.borderColor="#e0e0e0"})}async init(){const e=await this.bus.publishToBackground(s.default.GetSettings);e.privacyPolicyAcceptedByUser?this.binding.technicalConsent.checked=e.allowTechnicalDataCollection:(this.binding.technicalConsent.checked=!0,this.binding.technicalConsentOption.style.borderColor="#667eea")}async onClickAccept(){const e=await this.bus.publishToBackground(s.default.GetSettings);e.allowTechnicalDataCollection=this.binding.technicalConsent.checked,e.privacyPolicyAcceptedByUser=!0,await this.bus.publishToBackground(s.default.SetSettings,e),window.close()}onClickDecline(){c.default.management.uninstallSelf()}}(l.default.getInstance()).init().then(()=>{})}},n={};function o(e){var i=n[e];if(void 0!==i)return i.exports;var c=n[e]={id:e,loaded:!1,exports:{}};return t[e].call(c.exports,c,c.exports,o),c.loaded=!0,c.exports}o.m=t,e=[],o.O=(t,n,i,c)=>{if(!n){var l=1/0;for(d=0;d<e.length;d++){for(var[n,i,c]=e[d],s=!0,r=0;r<n.length;r++)(!1&c||l>=c)&&Object.keys(o.O).every(e=>o.O[e](n[r]))?n.splice(r--,1):(s=!1,c<l&&(l=c));if(s){e.splice(d--,1);var a=i();void 0!==a&&(t=a)}}return t}c=c||0;for(var d=e.length;d>0&&e[d-1][2]>c;d--)e[d]=e[d-1];e[d]=[n,i,c]},o.n=e=>{var t=e&&e.__esModule?()=>e.default:()=>e;return o.d(t,{a:t}),t},o.d=(e,t)=>{for(var n in t)o.o(t,n)&&!o.o(e,n)&&Object.defineProperty(e,n,{enumerable:!0,get:t[n]})},o.g=function(){if("object"==typeof globalThis)return globalThis;try{return this||new Function("return this")()}catch(e){if("object"==typeof window)return window}}(),o.hmd=e=>((e=Object.create(e)).children||(e.children=[]),Object.defineProperty(e,"exports",{enumerable:!0,set:()=>{throw new Error("ES Modules may not assign module.exports or exports.*, Use ESM export syntax, instead: "+e.id)}}),e),o.o=(e,t)=>Object.prototype.hasOwnProperty.call(e,t),o.r=e=>{"undefined"!=typeof Symbol&&Symbol.toStringTag&&Object.defineProperty(e,Symbol.toStringTag,{value:"Module"}),Object.defineProperty(e,"__esModule",{value:!0})},o.j=446,(()=>{var e={446:0};o.O.j=t=>0===e[t];var t=(t,n)=>{var i,c,[l,s,r]=n,a=0;if(l.some(t=>0!==e[t])){for(i in s)o.o(s,i)&&(o.m[i]=s[i]);if(r)var d=r(o)}for(t&&t(n);a<l.length;a++)c=l[a],o.o(e,c)&&e[c]&&e[c][0](),e[c]=0;return o.O(d)},n=self.webpackChunkmoodush_extension=self.webpackChunkmoodush_extension||[];n.forEach(t.bind(null,0)),n.push=t.bind(null,n.push.bind(n))})();var i=o.O(void 0,[223],()=>o(8944));i=o.O(i)})();
+document.addEventListener('DOMContentLoaded', async () => {
+    'use strict';
+    const facade = window.MoodushSettingsFacade;
+    const button = document.getElementById('acceptBtn');
+    const error = document.getElementById('consentError');
+    function showAccepted() {
+        button.hidden = true;
+        document.getElementById('acceptedStatus').hidden = false;
+    }
+    button.addEventListener('click', async () => {
+        button.disabled = true;
+        error.textContent = '';
+        try {
+            await facade.acceptPrivacyConsent({ allowTechnicalDataCollection: true });
+            showAccepted();
+        } catch {
+            error.textContent = 'Не удалось сохранить соглашение. Попробуйте ещё раз.';
+            button.disabled = false;
+        }
+    });
+    const [settings, accepted] = await Promise.all([facade.getSettings(), facade.hasConsent()]);
+    if (['light', 'dark'].includes(settings.ui.theme))
+        document.documentElement.dataset.resolvedTheme = settings.ui.theme;
+    if (accepted) showAccepted();
+}, { once: true });

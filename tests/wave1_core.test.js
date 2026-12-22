@@ -39,12 +39,13 @@ for (const status of [401,403,422,429]) test(`transport suppresses retries for $
  if(status===429) assert.ok(ctx.rateLimitUntil>Date.now()+59000);
 });
 test('telemetry sends nothing without token or with rejected token', async()=>{
- let calls=0,token='';
- const ctx=vm.createContext({window:{addEventListener(){}},navigator:{},location:{},chrome:{runtime:{getManifest:()=>({version:'1'}),sendMessage:(msg,cb)=>{calls++;cb({ok:false,status:401})}}},ParamExtSettings:{getSettings:async()=>({backend:{apiBaseUrl:'https://test',apiToken:token}})},setTimeout,clearTimeout,AbortController,console});
+ let calls=0,token='',accepted=true;
+ const ctx=vm.createContext({window:{addEventListener(){}},navigator:{},location:{},chrome:{runtime:{getManifest:()=>({version:'1'}),sendMessage:(msg,cb)=>{calls++;cb({ok:false,status:401})}}},ParamExtSettings:{hasConsent:async()=>accepted,getSettings:async()=>({backend:{apiBaseUrl:'https://test',apiToken:token}})},setTimeout,clearTimeout,AbortController,console});
  vm.runInContext(fs.readFileSync(require.resolve('../js/telemetry'),'utf8'),ctx);
  const push=()=>ctx.ParamExtTelemetry.push('test',{},'openedu');
  push();await new Promise(setImmediate);assert.equal(calls,0);
- token='a';push();await new Promise(setImmediate);assert.equal(calls,1);
+ token='a';accepted=false;push();await new Promise(setImmediate);assert.equal(calls,0);
+ accepted=true;push();await new Promise(setImmediate);assert.equal(calls,1);
  push();await new Promise(setImmediate);assert.equal(calls,1);
  token='b';push();await new Promise(setImmediate);assert.equal(calls,2);
 });

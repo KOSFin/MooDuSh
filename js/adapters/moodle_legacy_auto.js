@@ -10,16 +10,21 @@
             : typeof value === 'string' ? normalize(value) : value;
     const status = new Map([[-1, 'unknown'], [0, 'incorrect'], [1, 'partial'], [2, 'correct']]);
     function decide(solution, settings) {
-        const rows = (items, votes) => (items || []).map(item => ({
-            answerKey: JSON.stringify(canonical(item.data)), data: item.data,
-            status: status.get(item.correctness), votes: votes ? item.count : 0,
-            confidence: item.confidence,
+        const rows = (items, votes) => (Array.isArray(items) ? items : []).map(item => ({
+            answerKey: JSON.stringify(canonical(item?.data)), data: item?.data,
+            status: status.get(item?.correctness), votes: votes ? item?.count : 0,
+            confidence: item?.confidence,
         }));
+        const submissions = rows(solution.submissions, true);
+        const complete = !solution.suggestionsLock && solution.complete !== false &&
+            solution.distributionComplete !== false && Array.isArray(solution.submissions) &&
+            submissions.every(row => Number.isSafeInteger(row.votes) && row.votes >= 0) &&
+            new Set(submissions.map(row => row.answerKey)).size === submissions.length;
         return policy.decideMoodleAutoAnswer({
             source: 'legacy', locked: !!solution.suggestionsLock,
-            candidates: [...rows(solution.suggestions, false), ...rows(solution.submissions, true)],
-            distributionComplete: solution.distributionComplete ?? solution.complete,
-            totalVotes: solution.totalVotes,
+            candidates: [...rows(solution.suggestions, false), ...submissions],
+            distributionComplete: complete,
+            totalVotes: solution.totalVotes ?? submissions.reduce((sum, row) => sum + row.votes, 0),
         }, settings);
     }
     let visible = true;
@@ -63,7 +68,8 @@
     // Bind one complete answer to one live field or one radio group.
     function target(question, data) {
         const controls = [...question.container.querySelectorAll(
-            'input[type=radio],input[type=checkbox],input[type=text],input[type=number],select,textarea')];
+            'input[type=radio],input[type=checkbox],input[type=text],input[type=number],select,textarea')]
+            .filter(el => !el.closest('.qtype_multichoice_clearchoice,[hidden]'));
         if (!controls.length || controls.some(el => el.disabled || el.type === 'checkbox')) return;
         if (controls.every(el => el.type === 'radio')) {
             if (controls.some(el => el.checked || el.name !== controls[0].name) ||
@@ -78,8 +84,8 @@
         const [el] = controls;
         if (controls.length !== 1 || typeof data !== 'string' || !normalize(data)) return;
         if (el.tagName !== 'SELECT') return !el.value && [el, data];
-        if (el.value || el.selectedIndex > 0) return;
-        const matches = [...el.options].filter(o => normalize(o.textContent) === normalize(data));
+        if (el.selectedIndex > 0 || (!['', '0', '-1'].includes(el.value) && !el.options[0]?.disabled)) return;
+        const matches = [...el.options].filter(o => o.index !== 0 && normalize(o.textContent) === normalize(data));
         if (matches.length === 1 && !matches[0].disabled && matches[0].value &&
             [...el.options].filter(o => o.value === matches[0].value).length === 1) return [el, matches[0].value];
     }
@@ -93,8 +99,8 @@
         const state = {};
         states.set(node, state);
         const key = 'paramExtPlatformSettingsV2';
-        const raw = (await chrome.storage.local.get(key))[key] || {};
-        const opts = root.MoodushMoodleLegacyGate.publicOptions(raw);
+        const data = await chrome.storage.local.get([key, 'moodushConsentV1']);
+        const opts = root.MoodushMoodleLegacyGate.publicOptions(data[key], undefined, data.moodushConsentV1);
         if (!opts.enabled || opts.providerMode === 'moodush' || states.get(node) !== state) return;
         if (!/\/mod\/quiz\/attempt\.php$/.test(location.pathname)) return;
         const decision = decide(solution, opts.autoPolicy);
@@ -130,7 +136,7 @@
         }, true);
         chrome.storage.onChanged?.addListener(changes => {
             const change = changes.paramExtPlatformSettingsV2;
-            if (change && JSON.stringify(change.oldValue?.moodle?.autoPolicy) !==
+            if (changes.moodushConsentV1 || change && JSON.stringify(change.oldValue?.moodle?.autoPolicy) !==
                 JSON.stringify(change.newValue?.moodle?.autoPolicy)) queue.clear();
         });
     }

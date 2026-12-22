@@ -1978,8 +1978,9 @@
         return false;
     }
 
+    let dataConsent = false;
     function isOpeneduPlatformEnabled() {
-        return settings?.platforms?.openedu?.enabled !== false;
+        return dataConsent && settings?.platforms?.openedu?.enabled === true;
     }
 
     function scheduleCycle(force, source, options) {
@@ -16181,12 +16182,15 @@
             deactivateOpeneduRuntime();
         }
 
-        const loaded = await window.ParamExtSettings.getSettings();
+        const [loaded, accepted] = await Promise.all([
+            window.ParamExtSettings.getSettings(), window.ParamExtSettings.hasConsent()
+        ]);
         if (seq !== storageSyncSeq) {
             // Superseded by a newer settings update; never reactivate from stale load.
             return;
         }
 
+        dataConsent = accepted;
         settings = loaded;
         const nowEnabled = isOpeneduPlatformEnabled();
         const backendChanged = syncBackendChanged
@@ -16240,7 +16244,11 @@
 
             const storageKey = window.ParamExtSettings.STORAGE_KEY;
             const hasSettingsChange = Object.prototype.hasOwnProperty.call(changes, storageKey);
-            if (!hasSettingsChange) {
+            if (changes.moodushConsentV1 && changes.moodushConsentV1.newValue?.accepted !== true) {
+                dataConsent = false;
+                deactivateOpeneduRuntime();
+            }
+            if (!hasSettingsChange && !changes.moodushConsentV1) {
                 return;
             }
 
@@ -16249,7 +16257,9 @@
     }
 
     async function boot() {
-        settings = await window.ParamExtSettings.getSettings();
+        [settings, dataConsent] = await Promise.all([
+            window.ParamExtSettings.getSettings(), window.ParamExtSettings.hasConsent()
+        ]);
         registerTelemetryGate();
         wandsHidden = await loadWandsHiddenState();
         installStorageSync();
