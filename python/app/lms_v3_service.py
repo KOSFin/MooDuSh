@@ -27,23 +27,26 @@ SELECTION_STATS_QTYPES = frozenset({
 
 
 def is_closed_selection_qtype(q):
-    if q.qtype not in SELECTION_STATS_QTYPES:
-        return False
-    return not (q.qtype == 'multianswer' and not q.options)
+    return q.qtype in SELECTION_STATS_QTYPES and bool(q.options)
 
 
 def is_closed_selection_response(q, response):
     if not is_closed_selection_qtype(q) or response is None:
         return False
-    if q.qtype == 'multianswer':
-        if not isinstance(response, dict) or not q.options:
+    allowed = set(q.options)
+    if isinstance(response, str):
+        return response in allowed
+    if isinstance(response, list):
+        return bool(response) and all(isinstance(v, str) and v in allowed for v in response)
+    if isinstance(response, dict):
+        if not response:
             return False
-        allowed = set(q.options)
         for part in response.values():
             values = part if isinstance(part, list) else [part]
             if not values or not all(isinstance(v, str) and v in allowed for v in values):
                 return False
-    return True
+        return True
+    return False
 
 
 def canonical(value):
@@ -140,7 +143,7 @@ def response_for(q, value):
     return value
 
 
-def contributions(item):
+def contributions(item, *, platform='moodle'):
     q = item.question
     selected = response_for(q, item.selected)
     votes = {}
@@ -182,8 +185,9 @@ def contributions(item):
             v['conflicts'] = int(whole_group(q)) or v['conflicts']
         elif verdict == 'partial':
             partial = True
-            # Record partial credit as a reversible contradiction on the exact selected response.
-            v['conflicts'] = 1
+            if platform == 'moodle':
+                # Record partial credit as a reversible contradiction on the exact selected response.
+                v['conflicts'] = 1
         else:
             conflict = True
             v['conflicts'] = 1
@@ -221,6 +225,7 @@ class Observation:
     selected_json: str | None = None
     has_graded: bool = False
     qualifies_selection: bool = False
+    platform: str = 'moodle'
 
 
 def prepare(item, scope, profile, actor):
@@ -229,7 +234,8 @@ def prepare(item, scope, profile, actor):
     reason = invalid_question(q, fp, key)
     if reason:
         raise ValueError(reason)
-    selected, votes, verdict = contributions(item)
+    platform = scope[0] if scope else 'moodle'
+    selected, votes, verdict = contributions(item, platform=platform)
     selected_key = digest([q.qtype, q.variant, selected]) if selected is not None else None
     selected_json = canonical(selected) if selected is not None else None
     has_graded = verdict != 'unknown'
@@ -237,7 +243,7 @@ def prepare(item, scope, profile, actor):
     selected_contradicted = bool(sel_vote and (sel_vote['incorrect'] or sel_vote['conflicts']))
     qualifies_selection = (
         bool(scope)
-        and scope[0] == 'moodle'
+        and platform == 'moodle'
         and item.selectionOrigin == 'independent_submitted'
         and item.attemptSubmitted is True
         and selected_key is not None
@@ -246,6 +252,8 @@ def prepare(item, scope, profile, actor):
     )
     fp_parts = [scope, actor, item.attemptRef, item.slot, item.stage,
                 digest([key, selected]), item.revision]
+    if platform == 'moodle' and not has_graded:
+        fp_parts.append('ungraded')
     if item.selectionOrigin is not None or item.attemptSubmitted is not None:
         fp_parts.extend([item.selectionOrigin, item.attemptSubmitted, verdict])
     fingerprint = digest(fp_parts)
@@ -256,7 +264,7 @@ def prepare(item, scope, profile, actor):
         votes, canonical(votes), verdict, canonical(item.model_dump(
             include={'revision', 'slot', 'selected', 'evidence', 'selectionOrigin', 'attemptSubmitted'}
         )),
-        selected_key, selected_json, has_graded, qualifies_selection,
+        selected_key, selected_json, has_graded, qualifies_selection, platform,
     )
 
 
@@ -283,44 +291,80 @@ async def _decrement_selection_stat(conn, qid, answer_key):
         await conn.execute(sql.DELETE_ZERO_SELECTION_STAT, qid, answer_key)
 
 
-async def _upsert_independent_selection(conn, qid, obs):
+async def _swap_selection_stat(conn, qid, old_key, new_key, new_json):
+    if old_key < new_key:
+        await _decrement_selection_stat(conn, qid, old_key)
+        await conn.execute(sql.INCREMENT_SELECTION_STAT, qid, new_key, new_json)
+    else:
+        await conn.execute(sql.INCREMENT_SELECTION_STAT, qid, new_key, new_json)
+        await _decrement_selection_stat(conn, qid, old_key)
+
+
+async def _update_selection_channel(conn, qid, obs):
+    """Apply independent selection updates and same-attempt review retractions.
+
+    Returns True when the selection channel actually mutated state.
+    """
     item = obs.item
+    if not (obs.scope and obs.platform == 'moodle'):
+        return False
+    check_review_mismatch = (
+        obs.has_graded
+        and item.stage == 'review'
+        and obs.selected_key is not None
+        and bool(item.attemptRef)
+    )
+    if not obs.qualifies_selection and not check_review_mismatch:
+        return False
     prev_sel = await conn.fetchrow(sql.SELECT_PARTICIPANT_SELECTION, qid, obs.actor)
+    same_attempt_mismatch = bool(
+        check_review_mismatch
+        and prev_sel
+        and prev_sel['answer_key']
+        and prev_sel['attempt_ref']
+        and prev_sel['attempt_ref'] == item.attemptRef
+        and prev_sel['answer_key'] != obs.selected_key
+    )
+    if same_attempt_mismatch:
+        old_key = prev_sel['answer_key']
+        new_rev = max(prev_sel['revision'], item.revision)
+        if obs.qualifies_selection:
+            await conn.execute(
+                sql.UPSERT_PARTICIPANT_SELECTION,
+                qid, obs.actor, obs.selected_key, obs.selected_json, item.attemptRef, new_rev,
+            )
+            await _swap_selection_stat(conn, qid, old_key, obs.selected_key, obs.selected_json)
+        else:
+            # Keep a revision tombstone so delayed lower-revision retries cannot resurrect old votes.
+            await conn.execute(
+                sql.UPSERT_PARTICIPANT_SELECTION,
+                qid, obs.actor, '', '{}', '', new_rev,
+            )
+            await _decrement_selection_stat(conn, qid, old_key)
+        return True
+    if not obs.qualifies_selection:
+        return False
     if prev_sel:
         if item.revision <= prev_sel['revision']:
-            return
+            return False
         old_key = prev_sel['answer_key']
         await conn.execute(
             sql.UPSERT_PARTICIPANT_SELECTION,
             qid, obs.actor, obs.selected_key, obs.selected_json, item.attemptRef, item.revision,
         )
         if old_key == obs.selected_key:
-            return
-        if old_key < obs.selected_key:
-            await _decrement_selection_stat(conn, qid, old_key)
-            await conn.execute(sql.INCREMENT_SELECTION_STAT, qid, obs.selected_key, obs.selected_json)
+            return True
+        if old_key:
+            await _swap_selection_stat(conn, qid, old_key, obs.selected_key, obs.selected_json)
         else:
             await conn.execute(sql.INCREMENT_SELECTION_STAT, qid, obs.selected_key, obs.selected_json)
-            await _decrement_selection_stat(conn, qid, old_key)
-        return
+        return True
     await conn.execute(
         sql.UPSERT_PARTICIPANT_SELECTION,
         qid, obs.actor, obs.selected_key, obs.selected_json, item.attemptRef, item.revision,
     )
     await conn.execute(sql.INCREMENT_SELECTION_STAT, qid, obs.selected_key, obs.selected_json)
-
-
-async def _retract_mismatched_selection(conn, qid, obs):
-    item = obs.item
-    prev_sel = await conn.fetchrow(sql.SELECT_PARTICIPANT_SELECTION, qid, obs.actor)
-    if (
-        prev_sel
-        and prev_sel['attempt_ref']
-        and prev_sel['attempt_ref'] == item.attemptRef
-        and prev_sel['answer_key'] != obs.selected_key
-    ):
-        await conn.execute(sql.DELETE_PARTICIPANT_SELECTION, qid, obs.actor)
-        await _decrement_selection_stat(conn, qid, prev_sel['answer_key'])
+    return True
 
 
 async def write_observation(conn, obs):
@@ -358,32 +402,28 @@ async def write_observation(conn, obs):
         if not await conn.fetchval(sql.INSERT_ATTEMPT, qid, actor, item.attemptRef, obs.fingerprint,
                                    item.stage, obs.verdict, obs.evidence_json):
             raise Reject('duplicate', 'fingerprint')
-        if obs.has_graded:
+        should_update_graded = obs.has_graded or obs.platform != 'moodle'
+        graded_stale = False
+        if should_update_graded:
             previous = await conn.fetchrow(
                 'SELECT revision, contribution FROM lms_participant_state WHERE qid=$1 AND actor_hash=$2',
                 qid, actor)
             if previous and item.revision <= previous['revision']:
-                raise Reject('quarantined', 'stale_revision')
-            if await conn.fetchval(sql.UPDATE_STATE, qid, actor, item.revision, obs.state_json) is None:
-                raise Reject('quarantined', 'stale_revision')
-            rows = deltas(qid, json.loads(previous['contribution']) if previous else {},
-                          obs.votes, whole_group(q))
-            if rows:
-                await conn.executemany(sql.UPDATE_ANSWERS, rows)
-            if not previous:
-                await conn.execute("""UPDATE lms_questions SET completed_count=completed_count+1,
-                                    updated_at=now() WHERE id=$1""", qid)
-        if obs.qualifies_selection:
-            await _upsert_independent_selection(conn, qid, obs)
-        elif (
-            obs.has_graded
-            and bool(obs.scope)
-            and obs.scope[0] == 'moodle'
-            and item.stage == 'review'
-            and obs.selected_key is not None
-            and item.attemptRef
-        ):
-            await _retract_mismatched_selection(conn, qid, obs)
+                graded_stale = True
+            else:
+                if await conn.fetchval(sql.UPDATE_STATE, qid, actor, item.revision, obs.state_json) is None:
+                    graded_stale = True
+                else:
+                    rows = deltas(qid, json.loads(previous['contribution']) if previous else {},
+                                  obs.votes, whole_group(q))
+                    if rows:
+                        await conn.executemany(sql.UPDATE_ANSWERS, rows)
+                    if not previous:
+                        await conn.execute("""UPDATE lms_questions SET completed_count=completed_count+1,
+                                            updated_at=now() WHERE id=$1""", qid)
+        selection_changed = await _update_selection_channel(conn, qid, obs)
+        if graded_stale and not selection_changed:
+            raise Reject('quarantined', 'stale_revision')
 
 
 async def ingest_lms_v3_attempts(db, batch: Batch[Attempt], user_id):
@@ -425,13 +465,41 @@ async def ingest_lms_v3_attempts(db, batch: Batch[Attempt], user_id):
     return results
 
 
-async def _load_moodle_stats(conn, qid, q, question_key):
+def _build_moodle_stats_for_question(q, question_key, sel_rows, neg_rows):
     extras = {}
-    sel_rows = await conn.fetch(sql.QUERY_SELECTION_STATS, qid)
+    valid_neg = []
+    neg_skipped = False
+    neg_truncated = bool(neg_rows) and int(neg_rows[0].get('neg_count', 0)) > 20
+    for row in neg_rows:
+        inc_val = int(row.get('incorrect', 0))
+        conf_val = int(row.get('conflicts', 0))
+        if int(row.get('verified', 0)) != 0 or (inc_val <= 0 and conf_val <= 0):
+            continue
+        try:
+            response = json.loads(row['response'])
+            if (
+                response is None
+                or response_for(q, response) != response
+                or not is_closed_selection_response(q, response)
+                or digest([q.qtype, q.variant, response]) != row['answer_key']
+            ):
+                neg_skipped = True
+                continue
+        except (ValueError, TypeError):
+            neg_skipped = True
+            continue
+        valid_neg.append({
+            'answerKey': row['answer_key'],
+            'response': response,
+            'incorrect': inc_val,
+            'conflicts': conf_val,
+        })
+
     if sel_rows:
         total_votes = int(sel_rows[0]['total_votes'])
         distinct_count = int(sel_rows[0]['distinct_count'])
         items = []
+        seen_keys = set()
         skipped = False
         for row in sel_rows:
             if row.get('votes', 0) <= 0:
@@ -449,6 +517,7 @@ async def _load_moodle_stats(conn, qid, q, question_key):
             except (ValueError, TypeError):
                 skipped = True
                 continue
+            seen_keys.add(row['answer_key'])
             items.append({
                 'answerKey': row['answer_key'],
                 'response': response,
@@ -457,52 +526,60 @@ async def _load_moodle_stats(conn, qid, q, question_key):
                 'incorrect': int(row['incorrect']),
                 'conflicts': int(row['conflicts']),
             })
-        if items and total_votes > 0:
+        for neg in valid_neg:
+            if neg['answerKey'] not in seen_keys:
+                items.append({
+                    'answerKey': neg['answerKey'],
+                    'response': neg['response'],
+                    'votes': 0,
+                    'verified': 0,
+                    'incorrect': neg['incorrect'],
+                    'conflicts': neg['conflicts'],
+                })
+        if total_votes > 0:
             extras['selectionStats'] = {
                 'questionKey': question_key,
                 'totalVotes': total_votes,
-                'complete': distinct_count <= 20 and not skipped,
+                'complete': distinct_count <= 20 and not neg_truncated and not skipped and not neg_skipped,
                 'items': items,
             }
 
-    inc_rows = await conn.fetch(sql.QUERY_INCORRECT_STATS, qid)
-    if inc_rows:
-        incorrect_items = []
-        for row in inc_rows:
-            if row.get('incorrect', 0) <= 0 or row.get('verified', 0) != 0:
-                continue
-            try:
-                response = json.loads(row['response'])
-                if (
-                    response is None
-                    or response_for(q, response) != response
-                    or not is_closed_selection_response(q, response)
-                    or digest([q.qtype, q.variant, response]) != row['answer_key']
-                ):
-                    continue
-            except (ValueError, TypeError):
-                continue
-            incorrect_items.append({
-                'answerKey': row['answer_key'],
-                'response': response,
-                'incorrect': int(row['incorrect']),
-            })
-        if incorrect_items:
-            extras['incorrectStats'] = incorrect_items
+    if valid_neg:
+        extras['incorrectStats'] = valid_neg
     return extras
 
 
-async def lookup(conn, scope, profile, q):
-    """Return the public result, verified hit and coverage eligibility."""
+async def _attach_batched_moodle_stats(conn, results, stats_targets):
+    if not stats_targets:
+        return
+    qids = sorted({qid for _, qid, _, _ in stats_targets})
+    sel_by_qid = {}
+    for row in await conn.fetch(sql.QUERY_SELECTION_STATS_BATCH, qids):
+        if 'qid' in row:
+            sel_by_qid.setdefault(row['qid'], []).append(row)
+    neg_by_qid = {}
+    for row in await conn.fetch(sql.QUERY_NEGATIVE_STATS_BATCH, qids):
+        if 'qid' in row:
+            neg_by_qid.setdefault(row['qid'], []).append(row)
+    for idx, qid, q, question_key in stats_targets:
+        results[idx].update(
+            _build_moodle_stats_for_question(
+                q, question_key, sel_by_qid.get(qid, ()), neg_by_qid.get(qid, ())
+            )
+        )
+
+
+async def _lookup_one(conn, scope, profile, q):
+    """Return the public result, verified hit, coverage eligibility, and optional stats target."""
     result = dict(ref=q.ref, status='miss', matchSource='miss', answers=[], autoAllowed=False)
     body, fp, key = identity(q, profile)
     if invalid_question(q, fp, key):
-        return result, False, False
+        return result, False, False, None
     row = await conn.fetchrow(sql.EXACT, *scope, key)
     source = 'exact'
     if row:
         if row['fingerprint'] != fp or not compatible(row, q, body):
-            return result, False, False
+            return result, False, False, None
     else:
         candidates = await conn.fetch(sql.CANDIDATES, *scope, fp, digest(q.segments))
         strong = {c['id']: c for c in candidates if c['source'] == 'fingerprint'
@@ -511,49 +588,62 @@ async def lookup(conn, scope, profile, q):
             if any(c['source'] == 'prompt_only' and json.loads(c['body']).get('segments') == q.segments
                    for c in candidates):
                 result['matchSource'] = 'prompt_only'
-            return result, False, True
+            return result, False, True, None
         if len(strong) != 1:
-            return dict(result, status='ambiguous', matchSource='fingerprint'), False, True
+            return dict(result, status='ambiguous', matchSource='fingerprint'), False, True, None
         row, source = next(iter(strong.values())), 'fingerprint'
     answers = await conn.fetch("""
         SELECT answer_key, response, verified, incorrect, conflicts FROM lms_answers
         WHERE qid=$1 AND verified > 0 ORDER BY verified DESC, answer_key LIMIT 51
     """, row['id'])
-    include_stats = bool(scope) and scope[0] == 'moodle' and source == 'exact' and is_closed_selection_qtype(q)
+    stats_target = (
+        (row['id'], q, row['question_key'])
+        if bool(scope) and scope[0] == 'moodle' and source == 'exact' and is_closed_selection_qtype(q)
+        else None
+    )
     if not answers:
-        if include_stats:
-            result.update(await _load_moodle_stats(conn, row['id'], q, row['question_key']))
-        return result, False, True
+        return result, False, True, stats_target
     result.update(matchSource=source, matchedQuestionKey=row['question_key'])
     if len(answers) > 50:
-        return dict(result, status='ambiguous'), False, True
+        return dict(result, status='ambiguous'), False, True, stats_target
     for a in answers:
         response = json.loads(a['response'])
         try:
             if response is None or response_for(q, response) != response:
-                return dict(result, status='ambiguous', answers=[]), False, True
+                return dict(result, status='ambiguous', answers=[]), False, True, stats_target
         except ValueError:
-            return dict(result, status='ambiguous', answers=[]), False, True
+            return dict(result, status='ambiguous', answers=[]), False, True, stats_target
         result['answers'].append(dict(answerKey=a['answer_key'], response=response,
                                       verified=a['verified'], incorrect=a['incorrect'],
                                       conflicts=a['conflicts']))
     only = answers[0]
     clean = len(answers) == 1 and not only['incorrect'] and not only['conflicts']
     result.update(status='hit' if clean else 'ambiguous', autoAllowed=clean and only['verified'] >= 2)
-    if include_stats:
-        result.update(await _load_moodle_stats(conn, row['id'], q, row['question_key']))
-    return result, clean, True
+    return result, clean, True, stats_target
+
+
+async def lookup(conn, scope, profile, q):
+    """Return the public result, verified hit and coverage eligibility."""
+    result, clean, eligible, stats_target = await _lookup_one(conn, scope, profile, q)
+    if stats_target is not None:
+        await _attach_batched_moodle_stats(conn, [result], [(0, *stats_target)])
+    return result, clean, eligible
 
 
 async def query_lms_v3_solutions(db, batch: Batch[QueryItem], user_id):
     actor, scope = actor_hash(user_id), batch.scope.params()
-    results, exposures = [], []
+    results, exposures, stats_targets = [], [], []
     async with db.pool.acquire(timeout=2) as conn:
-        for q in batch.items:
-            result, verified, eligible = await lookup(conn, scope, batch.client.profileVersion, q)
+        for idx, q in enumerate(batch.items):
+            result, verified, eligible, stats_target = await _lookup_one(
+                conn, scope, batch.client.profileVersion, q
+            )
             results.append(result)
+            if stats_target is not None:
+                stats_targets.append((idx, *stats_target))
             exposures.append((*scope, q.eventId, q.questionKey, q.qtype, actor, eligible,
                               verified, result['matchSource'], q.mode, batch.client.parserVersion))
+        await _attach_batched_moodle_stats(conn, results, stats_targets)
         await conn.executemany(sql.EXPOSURE, sorted(exposures, key=lambda row: row[4]))
         await db._touch_user_client_meta(conn, user_id, batch.client.model_dump())
     return results

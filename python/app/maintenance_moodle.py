@@ -330,18 +330,23 @@ async def rekey(conn, row, plan, target):
     removed_sel_counts = Counter()
     for sel in selections:
         old_key = sel['answer_key']
-        if old_key not in sel_keys:
-            response = json.loads(sel['response_json'])
-            if digest([row['qtype'], row['variant'], response]) != old_key:
-                raise ValueError('inconsistent selection')
-            sel_keys[old_key] = digest([row['qtype'], plan['variant'], response])
-        new_key = sel_keys[old_key]
+        if old_key == '':
+            new_key = ''
+        else:
+            if old_key not in sel_keys:
+                response = json.loads(sel['response_json'])
+                if digest([row['qtype'], row['variant'], response]) != old_key:
+                    raise ValueError('inconsistent selection')
+                sel_keys[old_key] = digest([row['qtype'], plan['variant'], response])
+            new_key = sel_keys[old_key]
         other = other_sels.get(sel['actor_hash'])
         if other:
             if (other['revision'], other['updated_at']) >= (sel['revision'], sel['updated_at']):
-                removed_sel_counts[new_key] += 1
+                if new_key:
+                    removed_sel_counts[new_key] += 1
                 continue
-            removed_sel_counts[other['answer_key']] += 1
+            if other['answer_key']:
+                removed_sel_counts[other['answer_key']] += 1
         pending_sels.append(
             (
                 dst,

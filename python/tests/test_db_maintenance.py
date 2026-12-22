@@ -1111,3 +1111,35 @@ async def test_rekey_merges_selection_stats_and_participant_selections(pg):
         )
         == 1
     )
+
+    # Case 5: tombstone retraction survives rekey/merge and still blocks delayed lower-revision retries.
+    await vote(STEM, 'sel-tombstone-merge', actor=2, revision=5, country='France')
+    retract_review = {
+        'ref': 'rev6',
+        'attemptRef': 'att-sel-tombstone-merge-2-5',
+        'slot': 's1',
+        'stage': 'review',
+        'question': make_question(STEM),
+        'selected': {'p1': 'Spain'},
+        'revision': 6,
+        'evidence': [{'scope': 'question', 'kind': 'state', 'verdict': 'incorrect'}],
+    }
+    res_ret = await svc.ingest_lms_v3_attempts(
+        database, Batch[Attempt](**make_batch([retract_review], 'sel-tombstone-merge')), 2
+    )
+    assert res_ret[0]['status'] == 'accepted'
+    # Clean target has older live vote (rev 5) for the same actor; source's rev 6 tombstone must win on merge.
+    await vote(clean_stem, 'sel-tombstone-merge', actor=2, revision=5, country='France')
+    applied_tomb = (await cleanup(client, [action], dry_run=False))['results'][action]
+    assert applied_tomb['affected'] == 1 and applied_tomb['merged'] == 1
+    assert 'selectionStats' not in await query_clean('sel-tombstone-merge')
+    # Delayed lower-revision retry (rev 4) against merged clean question must still be blocked by the tombstone.
+    await vote(clean_stem, 'sel-tombstone-merge', actor=2, revision=4, country='France')
+    assert 'selectionStats' not in await query_clean('sel-tombstone-merge')
+    assert (
+        await pool.fetchval(
+            """SELECT count(*) FROM lms_selection_stats s
+               JOIN lms_questions q ON q.id=s.qid WHERE q.test_key='sel-tombstone-merge'"""
+        )
+        == 0
+    )

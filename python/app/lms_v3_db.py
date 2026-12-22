@@ -259,10 +259,6 @@ UPSERT_PARTICIPANT_SELECTION = """
         revision=excluded.revision,
         updated_at=now()
 """
-DELETE_PARTICIPANT_SELECTION = """
-    DELETE FROM lms_participant_selections
-    WHERE qid=$1 AND actor_hash=$2
-"""
 INCREMENT_SELECTION_STAT = """
     INSERT INTO lms_selection_stats AS s (qid, answer_key, response_json, votes)
     VALUES ($1,$2,$3::jsonb,1)
@@ -280,27 +276,47 @@ DELETE_ZERO_SELECTION_STAT = """
     DELETE FROM lms_selection_stats
     WHERE qid=$1 AND answer_key=$2 AND votes=0
 """
-QUERY_SELECTION_STATS = """
-    SELECT s.answer_key,
-           s.response_json,
-           s.votes,
-           coalesce(a.verified, 0) AS verified,
-           coalesce(a.incorrect, 0) AS incorrect,
-           coalesce(a.conflicts, 0) AS conflicts,
-           sum(s.votes) OVER ()::bigint AS total_votes,
-           count(*) OVER ()::int AS distinct_count
-    FROM lms_selection_stats s
-    LEFT JOIN lms_answers a ON a.qid=s.qid AND a.answer_key=s.answer_key
-    WHERE s.qid=$1 AND s.votes > 0
-    ORDER BY s.votes DESC, s.answer_key ASC
-    LIMIT 20
+QUERY_SELECTION_STATS_BATCH = """
+    WITH ranked AS (
+        SELECT s.qid,
+               s.answer_key,
+               s.response_json,
+               s.votes,
+               coalesce(a.verified, 0) AS verified,
+               coalesce(a.incorrect, 0) AS incorrect,
+               coalesce(a.conflicts, 0) AS conflicts,
+               sum(s.votes) OVER (PARTITION BY s.qid)::bigint AS total_votes,
+               count(*) OVER (PARTITION BY s.qid)::int AS distinct_count,
+               row_number() OVER (PARTITION BY s.qid ORDER BY s.votes DESC, s.answer_key ASC) AS rn
+        FROM lms_selection_stats s
+        LEFT JOIN lms_answers a ON a.qid=s.qid AND a.answer_key=s.answer_key
+        WHERE s.qid = ANY($1::bigint[]) AND s.votes > 0
+    )
+    SELECT qid, answer_key, response_json, votes, verified, incorrect, conflicts, total_votes, distinct_count
+    FROM ranked
+    WHERE rn <= 20
+    ORDER BY qid ASC, rn ASC
 """
-QUERY_INCORRECT_STATS = """
-    SELECT answer_key, response, verified, incorrect
-    FROM lms_answers
-    WHERE qid=$1 AND incorrect > 0 AND verified = 0
-    ORDER BY incorrect DESC, answer_key ASC
-    LIMIT 20
+QUERY_NEGATIVE_STATS_BATCH = """
+    WITH ranked AS (
+        SELECT qid,
+               answer_key,
+               response,
+               verified,
+               incorrect,
+               conflicts,
+               count(*) OVER (PARTITION BY qid)::int AS neg_count,
+               row_number() OVER (
+                   PARTITION BY qid
+                   ORDER BY (incorrect + conflicts) DESC, incorrect DESC, conflicts DESC, answer_key ASC
+               ) AS rn
+        FROM lms_answers
+        WHERE qid = ANY($1::bigint[]) AND verified = 0 AND (incorrect > 0 OR conflicts > 0)
+    )
+    SELECT qid, answer_key, response, verified, incorrect, conflicts, neg_count
+    FROM ranked
+    WHERE rn <= 20
+    ORDER BY qid ASC, rn ASC
 """
 UNKNOWN = """
     WITH fresh AS (
