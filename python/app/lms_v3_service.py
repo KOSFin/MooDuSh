@@ -157,6 +157,8 @@ def contributions(item):
             v['conflicts'] = int(whole_group(q)) or v['conflicts']
         elif verdict == 'partial':
             partial = True
+            # Record partial credit as a reversible contradiction on the exact selected response.
+            v['conflicts'] = 1
         else:
             conflict = True
             v['conflicts'] = 1

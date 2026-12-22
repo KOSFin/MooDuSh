@@ -881,3 +881,178 @@ def test_complete_moodle_response_maps(qtype):
         scalar.question.variant = ''
         with pytest.raises(ValueError, match='missing_variant'):
             svc.prepare(scalar, (), 'moodle-v2', 'actor')
+
+
+def test_partial_contradiction_contributions_and_rightanswer():
+    cloze_fields = {'qtype': 'multianswer', 'slots': ['p1', 'p2'], 'options': ['A', 'B', 'C']}
+    selected_x = {'p1': 'A', 'p2': 'B'}
+    ref_y = {'p1': 'A', 'p2': 'C'}
+
+    item = Attempt(**attempt(selected=selected_x, verdict='partial', **cloze_fields))
+    _, votes, verdict = svc.contributions(item)
+    assert verdict == 'partial'
+    (vote_x,) = votes.values()
+    assert vote_x['selected'] == 1 and vote_x['conflicts'] == 1
+    assert vote_x['verified'] == 0 and vote_x['incorrect'] == 0
+
+    grade_item = Attempt(**attempt(selected=['B', 'A'], verdict='partial', multi=True, options=['A', 'B', 'C']))
+    grade_item.evidence[0].kind = 'grade'
+    grade_item.evidence[0].grade = 0.5
+    _, grade_votes, grade_verdict = svc.contributions(grade_item)
+    assert grade_verdict == 'partial'
+    (grade_vote,) = grade_votes.values()
+    assert grade_vote['conflicts'] == 1 and grade_vote['incorrect'] == 0 and grade_vote['verified'] == 0
+
+    with_ref = Attempt(**attempt(selected=selected_x, verdict='partial', **cloze_fields))
+    with_ref.evidence.append(
+        with_ref.evidence[0].model_copy(
+            update={'scope': 'group', 'kind': 'rightanswer', 'verdict': 'correct', 'response': ref_y}
+        )
+    )
+    _, ref_votes, ref_verdict = svc.contributions(with_ref)
+    assert ref_verdict == 'correct'
+    by_resp = {json.loads(v['response'])['p2']: v for v in ref_votes.values()}
+    assert by_resp['B']['conflicts'] == 1 and by_resp['B']['verified'] == 0 and by_resp['B']['incorrect'] == 0
+    assert by_resp['C']['verified'] == 1 and by_resp['C']['conflicts'] == 0 and by_resp['C']['incorrect'] == 0
+
+    same_ref = Attempt(**attempt(selected=selected_x, verdict='partial', **cloze_fields))
+    same_ref.evidence.append(
+        same_ref.evidence[0].model_copy(
+            update={'scope': 'group', 'kind': 'rightanswer', 'verdict': 'correct', 'response': selected_x}
+        )
+    )
+    _, same_votes, same_verdict = svc.contributions(same_ref)
+    assert same_verdict == 'conflict'
+    (same_vote,) = same_votes.values()
+    assert same_vote['verified'] == 0 and same_vote['conflicts'] == 1
+
+    local_only = Attempt(**attempt(selected=selected_x, verdict='partial', **cloze_fields))
+    local_only.evidence[0].scope = 'slot'
+    _, local_votes, local_verdict = svc.contributions(local_only)
+    assert local_verdict == 'unknown'
+    assert next(iter(local_votes.values()))['conflicts'] == 0
+
+
+@pg
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('fields', 'ans_x', 'ans_y'),
+    [
+        (
+            {'qtype': 'multianswer', 'slots': ['p1', 'p2'], 'options': ['A', 'B', 'C']},
+            {'p1': 'A', 'p2': 'B'},
+            {'p1': 'A', 'p2': 'C'},
+        ),
+        (
+            {'qtype': 'multichoice', 'multi': True, 'options': ['A', 'B', 'C']},
+            ['B', 'A'],
+            ['C', 'A'],
+        ),
+    ],
+    ids=['multianswer', 'multichoice-multi'],
+)
+async def test_pg_partial_contradiction_reversibility_and_rightanswer(fields, ans_x, ans_y):
+    async with pg_database() as db:
+        pool = db.pool
+
+        async def submit(item, actor):
+            res = await svc.ingest_lms_v3_attempts(db, Batch[Attempt](**payload(item)), actor)
+            return res[0]['status']
+
+        async def lookup(**extra):
+            q_item = query(**(fields | extra))
+            return (await svc.query_lms_v3_solutions(db, Batch[QueryItem](**payload(q_item)), 1))[0]
+
+        # 1 correct + 1 partial on the exact same complete response -> ambiguous, conflicts == 1.
+        assert await submit(attempt(1, ans_x, 'correct', **fields), actor=1) == 'accepted'
+        hit1 = await lookup()
+        assert hit1['status'] == 'hit' and not hit1['autoAllowed']
+        assert hit1['answers'][0]['verified'] == 1 and hit1['answers'][0]['conflicts'] == 0
+
+        assert await submit(attempt(1, ans_x, 'partial', **fields), actor=2) == 'accepted'
+        amb1 = await lookup()
+        assert amb1['status'] == 'ambiguous' and not amb1['autoAllowed']
+        assert amb1['answers'][0]['verified'] == 1
+        assert amb1['answers'][0]['incorrect'] == 0
+        assert amb1['answers'][0]['conflicts'] == 1
+        verdicts = {r['verdict'] for r in await pool.fetch('SELECT verdict FROM lms_attempts')}
+        assert verdicts == {'correct', 'partial'}
+
+        # 2 correct + 1 partial on the exact same complete response -> still ambiguous, autoAllowed False.
+        assert await submit(attempt(1, ans_x, 'correct', **fields), actor=3) == 'accepted'
+        amb2 = await lookup()
+        assert amb2['status'] == 'ambiguous' and not amb2['autoAllowed']
+        assert amb2['answers'][0]['verified'] == 2
+        assert amb2['answers'][0]['incorrect'] == 0
+        assert amb2['answers'][0]['conflicts'] == 1
+
+        # Actor 2 revises from partial on X to correct on X -> conflicts returns to 0, autoAllowed True.
+        assert await submit(attempt(2, ans_x, 'correct', **fields), actor=2) == 'accepted'
+        restored = await lookup()
+        assert restored['status'] == 'hit' and restored['autoAllowed']
+        assert restored['answers'][0]['verified'] == 3
+        assert restored['answers'][0]['incorrect'] == 0
+        assert restored['answers'][0]['conflicts'] == 0
+
+        # Actor 2 switches back to partial on X, then revises to a different response Y -> X recovers cleanly.
+        assert await submit(attempt(3, ans_x, 'partial', **fields), actor=2) == 'accepted'
+        assert (await lookup())['status'] == 'ambiguous'
+        assert await submit(attempt(4, ans_y, 'incorrect', **fields), actor=2) == 'accepted'
+        switched = await lookup()
+        assert switched['status'] == 'hit' and switched['autoAllowed']
+        assert switched['answers'][0]['verified'] == 2 and switched['answers'][0]['conflicts'] == 0
+
+        # Explicit rightanswer Y on a partial attempt for X keeps Y clean while recording conflict on X.
+        ref_fields = fields | {'bank': 'partial_ref'}
+        partial_with_ref = attempt(1, ans_x, 'partial', **ref_fields)
+        partial_with_ref['evidence'].append(
+            {'scope': 'group', 'kind': 'rightanswer', 'verdict': 'correct', 'response': ans_y}
+        )
+        assert await submit(partial_with_ref, actor=2) == 'accepted'
+        ref_hit = await lookup(bank='partial_ref')
+        assert ref_hit['status'] == 'hit' and not ref_hit['autoAllowed']
+        expected_y = sorted(ans_y) if isinstance(ans_y, list) else ans_y
+        expected_x = sorted(ans_x) if isinstance(ans_x, list) else ans_x
+        assert ref_hit['answers'][0]['response'] == expected_y
+        assert ref_hit['answers'][0]['verified'] == 1
+        assert ref_hit['answers'][0]['conflicts'] == 0
+
+        ref_qid = await pool.fetchval(
+            'SELECT id FROM lms_questions WHERE question_key=$1',
+            question(**ref_fields)['questionKey'],
+        )
+        rows = await pool.fetch(
+            'SELECT response, verified, incorrect, selected, conflicts FROM lms_answers WHERE qid=$1',
+            ref_qid,
+        )
+        by_resp = {svc.canonical(json.loads(r['response'])): r for r in rows}
+        row_x = by_resp[svc.canonical(expected_x)]
+        row_y = by_resp[svc.canonical(expected_y)]
+        assert (row_x['verified'], row_x['incorrect'], row_x['selected'], row_x['conflicts']) == (0, 0, 1, 1)
+        assert (row_y['verified'], row_y['incorrect'], row_y['selected'], row_y['conflicts']) == (1, 0, 0, 0)
+
+        # Even if a later actor verifies X on a whole_group question, UPDATE_ANSWERS must preserve conflicts on X.
+        assert await submit(attempt(1, ans_x, 'correct', **ref_fields), actor=1) == 'accepted'
+        ref_amb = await lookup(bank='partial_ref')
+        assert ref_amb['status'] == 'ambiguous' and not ref_amb['autoAllowed']
+        by_ans = {svc.canonical(a['response']): a for a in ref_amb['answers']}
+        assert by_ans[svc.canonical(expected_x)]['conflicts'] == 1
+        assert by_ans[svc.canonical(expected_x)]['incorrect'] == 0
+        assert by_ans[svc.canonical(expected_y)]['conflicts'] == 0
+
+        # Revising both actors to correct on Y removes X's partial conflict and yields a clean autoAllowed hit on Y.
+        assert await submit(attempt(2, ans_y, 'correct', **ref_fields), actor=2) == 'accepted'
+        assert await submit(attempt(2, ans_y, 'correct', **ref_fields), actor=1) == 'accepted'
+        final_hit = await lookup(bank='partial_ref')
+        assert final_hit['status'] == 'hit' and final_hit['autoAllowed']
+        assert len(final_hit['answers']) == 1
+        assert final_hit['answers'][0]['response'] == expected_y
+        assert final_hit['answers'][0]['verified'] == 2 and final_hit['answers'][0]['conflicts'] == 0
+        assert (
+            await pool.fetchval(
+                'SELECT conflicts FROM lms_answers WHERE qid=$1 AND response=$2::jsonb',
+                ref_qid,
+                svc.canonical(expected_x),
+            )
+            == 0
+        )

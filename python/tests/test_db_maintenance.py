@@ -908,3 +908,99 @@ def test_dialog_after_question_text_is_not_part_of_bar(bar, modal):
     assert 'Look at the six sentences...' in cleaned
     kind, _, plan, why = maintenance.moodle.classify_with_reason(dirty_row([stem], host=KET_HOST))
     assert (kind, plan, why) == ('review', None, 'residual_noise')
+
+
+@pytest.mark.asyncio
+async def test_rekey_preserves_and_reconciles_partial_conflicts(pg):
+    from app import lms_v3_service as svc
+    from app.lms_v3_schemas import Attempt, Batch, QueryItem
+
+    pool, client = pg
+    clean_stem = maintenance.moodle.normalize_segment(STEM, 'a.edu', True)
+
+    def make_question(stem):
+        schema = [['text', []]]
+        variant = digest([[stem], schema])
+        fp = digest(['moodle-v2', 'multianswer', [stem], ['p1'], [], variant])
+        return {
+            'qtype': 'multianswer',
+            'segments': [stem],
+            'slots': ['p1'],
+            'options': [],
+            'variant': variant,
+            'fingerprint': fp,
+            'questionKey': 'mq2_' + digest([fp, None]),
+            'multi': False,
+        }
+
+    def make_batch(items, test_key):
+        return {
+            'scope': {'platform': 'moodle', 'siteHost': 'a.edu', 'courseKey': 'c', 'testKey': test_key},
+            'client': {'extensionVersion': '3.5.1', 'parserVersion': '2', 'profileVersion': 'moodle-v2'},
+            'items': items,
+        }
+
+    async def submit(stem, test_key, actor, revision, verdict):
+        item = {
+            'ref': f'r{revision}',
+            'attemptRef': f'att-{test_key}-{actor}-{revision}',
+            'slot': 's1',
+            'stage': 'review',
+            'question': make_question(stem),
+            'selected': {'p1': 'Spain'},
+            'revision': revision,
+            'evidence': [{'scope': 'question', 'kind': 'state', 'verdict': verdict}],
+        }
+        res = await svc.ingest_lms_v3_attempts(database, Batch[Attempt](**make_batch([item], test_key)), actor)
+        assert res[0]['status'] == 'accepted'
+
+    async def query_clean(test_key):
+        q_item = make_question(clean_stem) | {'ref': 'q', 'eventId': str(uuid4())}
+        res = await svc.query_lms_v3_solutions(database, Batch[QueryItem](**make_batch([q_item], test_key)), 1)
+        return res[0]
+
+    # Case 1: non-overlapping actors (dirty src has partial from actor 2, clean dst has correct from actor 1).
+    await submit(STEM, 't-nonoverlap', actor=2, revision=1, verdict='partial')
+    await submit(clean_stem, 't-nonoverlap', actor=1, revision=1, verdict='correct')
+
+    # Case 2: overlapping actor where clean target has newer correct revision (rev 2 > rev 1 partial).
+    await submit(STEM, 't-target-wins', actor=2, revision=1, verdict='partial')
+    await submit(clean_stem, 't-target-wins', actor=1, revision=1, verdict='correct')
+    await submit(clean_stem, 't-target-wins', actor=2, revision=2, verdict='correct')
+
+    # Case 3: overlapping actor where dirty source has newer partial revision (rev 2 > rev 1 correct).
+    await submit(STEM, 't-source-wins', actor=2, revision=2, verdict='partial')
+    await submit(clean_stem, 't-source-wins', actor=1, revision=1, verdict='correct')
+    await submit(clean_stem, 't-source-wins', actor=2, revision=1, verdict='correct')
+
+    action = 'rehash_moodle_dirty_verifiable'
+    applied = (await cleanup(client, [action], dry_run=False))['results'][action]
+    assert applied['affected'] == 3 and applied['merged'] == 3
+
+    async def counts(test_key):
+        row = await pool.fetchrow(
+            """SELECT a.verified, a.incorrect, a.selected, a.conflicts
+               FROM lms_answers a JOIN lms_questions q ON q.id=a.qid
+               WHERE q.test_key=$1""",
+            test_key,
+        )
+        return tuple(row)
+
+    # Case 1: non-overlapping partial conflict is preserved and remains reversible on a later revision.
+    assert await counts('t-nonoverlap') == (1, 0, 2, 1)
+    q1 = await query_clean('t-nonoverlap')
+    assert q1['status'] == 'ambiguous' and not q1['autoAllowed'] and q1['answers'][0]['conflicts'] == 1
+    await submit(clean_stem, 't-nonoverlap', actor=2, revision=2, verdict='correct')
+    assert await counts('t-nonoverlap') == (2, 0, 2, 0)
+    q1_fixed = await query_clean('t-nonoverlap')
+    assert q1_fixed['status'] == 'hit' and q1_fixed['autoAllowed']
+
+    # Case 2: superseded partial conflict from older source revision was subtracted cleanly.
+    assert await counts('t-target-wins') == (2, 0, 2, 0)
+    q2 = await query_clean('t-target-wins')
+    assert q2['status'] == 'hit' and q2['autoAllowed']
+
+    # Case 3: newer partial conflict from source superseded older correct revision in target.
+    assert await counts('t-source-wins') == (1, 0, 2, 1)
+    q3 = await query_clean('t-source-wins')
+    assert q3['status'] == 'ambiguous' and not q3['autoAllowed'] and q3['answers'][0]['conflicts'] == 1
