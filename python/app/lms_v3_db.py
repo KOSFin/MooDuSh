@@ -310,14 +310,18 @@ QUERY_NEGATIVE_STATS_BATCH = """
                row_number() OVER (
                    PARTITION BY a.qid
                    ORDER BY (a.incorrect + a.conflicts) DESC, a.incorrect DESC, a.conflicts DESC, a.answer_key ASC
-               ) AS rn
+               ) AS rn,
+               row_number() OVER (
+                   PARTITION BY a.qid
+                   ORDER BY (coalesce(s.votes, 0) > 0), a.answer_key ASC
+               ) AS zero_rn
         FROM lms_answers a
         LEFT JOIN lms_selection_stats s ON s.qid=a.qid AND s.answer_key=a.answer_key
         WHERE a.qid = ANY($1::bigint[]) AND a.verified = 0 AND (a.incorrect > 0 OR a.conflicts > 0)
     )
-    SELECT qid, answer_key, response, verified, incorrect, conflicts, votes, neg_count
+    SELECT qid, answer_key, response, verified, incorrect, conflicts, votes, neg_count, rn
     FROM ranked
-    WHERE rn <= 20
+    WHERE rn <= 20 OR (votes = 0 AND zero_rn <= 20)
     ORDER BY qid ASC, rn ASC
 """
 UNKNOWN = """

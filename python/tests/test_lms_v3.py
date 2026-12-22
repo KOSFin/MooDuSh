@@ -1946,3 +1946,45 @@ async def test_pg_round3_cap20_conflict_stats_older_review_malformed_verified_an
             )
         )
         assert set(st_evidence) == {'revision', 'slot', 'selected', 'evidence'}
+
+        # R3-1a: Zero-vote negative items in selectionStats.items sort strictly by votes DESC, answerKey ASC
+        # regardless of unequal negative counts (C [1 vote], B [0 votes, inc=2], A [0 votes, conf=1] -> [C, A, B]).
+        q_order = {'qtype': 'multichoice', 'options': ['A', 'B', 'C'], 'bank': 'r3-1a-zero-vote-order'}
+        key_a = svc.digest(['multichoice', '', 'A'])
+        key_b = svc.digest(['multichoice', '', 'B'])
+        assert key_a < key_b
+        assert (await submit(sel_item(1, 'C', attempt_ref='ord-c', **q_order), actor=1))['status'] == 'accepted'
+        assert (await submit(attempt(1, 'B', 'incorrect', **q_order), actor=2))['status'] == 'accepted'
+        assert (await submit(attempt(1, 'B', 'incorrect', **q_order), actor=3))['status'] == 'accepted'
+        assert (await submit(attempt(1, 'A', 'partial', **q_order), actor=4))['status'] == 'accepted'
+        res_order = await lookup(**q_order)
+        assert res_order['selectionStats']['totalVotes'] == 1
+        assert res_order['selectionStats']['complete'] is True
+        assert [(i['response'], i['votes'], i['incorrect'], i['conflicts']) for i in res_order['selectionStats']['items']] == [
+            ('C', 1, 0, 0),
+            ('A', 0, 0, 1),
+            ('B', 0, 2, 0),
+        ]
+        assert res_order['incorrectStats'] == [{'answerKey': key_b, 'response': 'B', 'incorrect': 2}]
+
+        # R3-1b: With >20 zero-vote negative rows, SQL zero_rn still preserves the lexicographically earliest
+        # answerKeys for selectionStats.items (while incorrectStats keeps incorrect DESC, answerKey ASC).
+        opts_26 = [f'Z{i:02d}' for i in range(26)]
+        q_order25 = {'qtype': 'multichoice', 'options': opts_26, 'bank': 'r3-1b-zero-vote-overflow-order'}
+        assert (await submit(sel_item(1, opts_26[0], attempt_ref='o25-c', **q_order25), actor=1))['status'] == 'accepted'
+        neg_opts = opts_26[1:]
+        neg_by_key = sorted((svc.digest(['multichoice', '', opt]), opt) for opt in neg_opts)
+        # Give higher incorrect counts (2) to the LAST 20 keys and 1 to the FIRST 5 keys so rn <= 20 alone
+        # would drop the earliest 5 keys; zero_rn <= 20 must keep them in selectionStats.items.
+        for idx, (_, opt) in enumerate(neg_by_key):
+            assert (await submit(attempt(1, opt, 'incorrect', **q_order25), actor=2000 + idx))['status'] == 'accepted'
+            if idx >= 5:
+                assert (await submit(attempt(1, opt, 'incorrect', **q_order25), actor=3000 + idx))['status'] == 'accepted'
+        res_o25 = await lookup(**q_order25)
+        sel_o25 = res_o25['selectionStats']
+        assert sel_o25['totalVotes'] == 1 and sel_o25['complete'] is False
+        assert len(sel_o25['items']) == 20
+        assert sel_o25['items'][0]['response'] == opts_26[0] and sel_o25['items'][0]['votes'] == 1
+        assert [i['answerKey'] for i in sel_o25['items'][1:]] == [k for k, _ in neg_by_key[:19]]
+        assert len(res_o25['incorrectStats']) == 20
+        assert all(i['incorrect'] == 2 for i in res_o25['incorrectStats'])

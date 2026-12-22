@@ -506,18 +506,22 @@ def _build_moodle_stats_for_question(q, question_key, sel_rows, neg_rows):
             'conflicts': conf_val,
             'votes': int(row.get('votes', 0)),
         })
-        if inc_val > 0:
-            incorrect_items.append({
-                'answerKey': row['answer_key'],
-                'response': response,
-                'incorrect': inc_val,
-            })
-        elif conf_val > 0:
-            conflict_only_items.append({
-                'answerKey': row['answer_key'],
-                'response': response,
-                'conflicts': conf_val,
-            })
+        if int(row.get('rn', 1)) <= 20:
+            if inc_val > 0:
+                incorrect_items.append({
+                    'answerKey': row['answer_key'],
+                    'response': response,
+                    'incorrect': inc_val,
+                })
+            elif conf_val > 0:
+                conflict_only_items.append({
+                    'answerKey': row['answer_key'],
+                    'response': response,
+                    'conflicts': conf_val,
+                })
+
+    incorrect_items.sort(key=lambda item: (-item['incorrect'], item['answerKey']))
+    conflict_only_items.sort(key=lambda item: (-item['conflicts'], item['answerKey']))
 
     seen_keys = set()
     if sel_rows:
@@ -551,13 +555,21 @@ def _build_moodle_stats_for_question(q, question_key, sel_rows, neg_rows):
                 'incorrect': int(row['incorrect']),
                 'conflicts': int(row['conflicts']),
             })
+        zero_vote_negs = []
         for neg in valid_neg:
             if neg['answerKey'] in seen_keys:
                 continue
-            if neg['votes'] > 0 or len(items) >= 20:
-                # Never fabricate votes=0 for an omitted positive bucket and never exceed the 20-item cap.
+            if neg['votes'] > 0:
+                # Never fabricate votes=0 for an omitted positive bucket.
                 overflowed_neg = True
                 continue
+            zero_vote_negs.append(neg)
+        # Preserve frozen selectionStats.items ordering: votes DESC, answerKey ASC.
+        zero_vote_negs.sort(key=lambda neg: neg['answerKey'])
+        for neg in zero_vote_negs:
+            if len(items) >= 20:
+                overflowed_neg = True
+                break
             seen_keys.add(neg['answerKey'])
             items.append({
                 'answerKey': neg['answerKey'],
