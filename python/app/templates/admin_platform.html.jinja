@@ -1,0 +1,630 @@
+{% extends 'admin_base.html' %}
+{% from 'admin_macros.jinja' import number, pct_fmt, percent, rate_pct %}
+{% block title %}{{ metrics.label }}{% endblock %}
+{% block page_title %}
+<span class="plat-cell">
+    <span class="plat-dot {{ metrics.platform }}" aria-hidden="true"></span>
+    <span>{{ metrics.label }}</span>
+</span>
+{% endblock %}
+{% block actions %}
+<div class="header-actions">
+    {% if metrics.platform == 'openedu' %}
+    <a class="btn btn-secondary" href="/admin/v2/courses">Дерево курсов</a>
+    <a class="btn btn-secondary" href="/admin/rules">Правила парсера</a>
+    {% else %}
+    <a class="btn btn-secondary" href="/admin/rules?tab=lms">Правила парсера</a>
+    {% endif %}
+</div>
+{% endblock %}
+{% block content %}
+{% set p = metrics.platform %}
+{% set base_url = metrics.url %}
+
+<section class="cards" aria-label="Ключевые метрики {{ metrics.label }}">
+    <div class="card">
+        <p>Вопросы в базе</p>
+        <h3>{{ number(metrics.questions_total) }}</h3>
+        <small>Ответов: {{ number(metrics.answers_total) }}</small>
+    </div>
+    <div class="card">
+        <p>Подтверждено</p>
+        <h3 class="good">{{ number(metrics.verified_total) }}</h3>
+        <small>{{ pct_fmt(metrics.verified_pct) }} от вопросов</small>
+    </div>
+    <div class="card">
+        <p>Запросы за 24ч</p>
+        <h3>{{ number(metrics.queries_24h) }}</h3>
+        <small>За 7 дней: {{ number(metrics.queries_7d) }}</small>
+    </div>
+    <div class="card">
+        <p>Hit Rate 24ч</p>
+        <h3 class="good">{{ pct_fmt(metrics.hit_rate_24h) }}</h3>
+        <small>7д: {{ pct_fmt(metrics.hit_rate_7d) }} · Попыток 24ч: {{ number(metrics.attempts_24h) }}</small>
+    </div>
+    <div class="card">
+        <p>Неизвестные задания</p>
+        <h3 class="{% if metrics.unknown_open %}warn{% endif %}">{{ number(metrics.unknown_open) }}</h3>
+        <small>Открытые к разбору</small>
+    </div>
+    <div class="card">
+        <p>Карантин / Конфликты</p>
+        <h3 class="{% if metrics.quarantine_pending or metrics.contradictions_open %}warn{% endif %}">{{ number(metrics.quarantine_pending) }} / {{ number(metrics.contradictions_open) }}</h3>
+        <small>Ожидают проверки</small>
+    </div>
+</section>
+
+<nav class="tabs" aria-label="Разделы платформы {{ metrics.label }}">
+    <a href="{{ base_url }}?tab=overview" {% if tab == 'overview' %}aria-current="page"{% endif %}>Обзор платформы</a>
+    <a href="{{ base_url }}?tab=questions" {% if tab == 'questions' %}aria-current="page"{% endif %}>
+        База вопросов
+        <span class="tab-count">{{ number(metrics.questions_total) }}</span>
+    </a>
+    <a href="{{ base_url }}?tab=unknown" {% if tab == 'unknown' %}aria-current="page"{% endif %}>
+        Неизвестные задания
+        {% if metrics.unknown_open %}<span class="tab-count warn">{{ number(metrics.unknown_open) }}</span>{% endif %}
+    </a>
+    <a href="{{ base_url }}?tab=quarantine" {% if tab == 'quarantine' %}aria-current="page"{% endif %}>
+        Карантин
+        {% if metrics.quarantine_pending %}<span class="tab-count warn">{{ number(metrics.quarantine_pending) }}</span>{% endif %}
+    </a>
+    <a href="{{ base_url }}?tab=contradictions" {% if tab == 'contradictions' %}aria-current="page"{% endif %}>
+        Противоречия
+        {% if metrics.contradictions_open %}<span class="tab-count danger">{{ number(metrics.contradictions_open) }}</span>{% endif %}
+    </a>
+</nav>
+
+{% if op_notice %}
+<div class="notice notice-good">{{ op_notice }}</div>
+{% endif %}
+
+{# ── TAB 1: OVERVIEW ─────────────────────────────────────────────── #}
+{% if tab == 'overview' %}
+    {% if p == 'moodle' %}
+    <section class="panel">
+        <div class="bar">
+            <div>
+                <strong>Независимые выборы студентов (крауд-голосование)</strong>
+                <small>Уникальные голоса участников по вопросам Moodle без раскрытия ответов</small>
+            </div>
+            <div class="header-actions">
+                <span class="badge badge-green">Голосов: {{ number(metrics.selection_votes_total) }}</span>
+                <span class="badge">Вопросов с голосами: {{ number(metrics.selection_questions_count) }}</span>
+            </div>
+        </div>
+    </section>
+    {% endif %}
+
+    <section class="panel">
+        <div class="panel-head">
+            <div>
+                <h2>{{ metrics.scope_label }}</h2>
+                <small>Топ по трафику за 7 дней и объёму базы</small>
+            </div>
+            <a href="{{ base_url }}?tab=questions">Перейти в базу вопросов</a>
+        </div>
+        <table class="stats compact">
+            <thead>
+                <tr>
+                    <th class="label">{{ metrics.scope_col }}</th>
+                    <th>Вопросы</th>
+                    <th>Подтверждено</th>
+                    <th>Запросы 7д</th>
+                    <th>Hit Rate 7д</th>
+                    <th>Попытки 24ч</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for s in metrics.top_scopes %}
+                <tr>
+                    <td class="label">
+                        {% if p == 'openedu' %}
+                        <a href="/admin/v2/courses/{{ s.scope_id|urlencode }}">{{ s.title }}</a>
+                        <small class="mono">{{ s.subtitle }}</small>
+                        {% elif p == 'moodle' %}
+                        <a href="{{ base_url }}?tab=questions&amp;site_host={{ s.scope_id|urlencode }}">{{ s.title }}</a>
+                        <small>{{ s.subtitle }}</small>
+                        {% else %}
+                        <a href="{{ base_url }}?tab=questions&amp;q={{ s.scope_id|urlencode }}">{{ s.title }}</a>
+                        <small>{{ s.subtitle }}</small>
+                        {% endif %}
+                    </td>
+                    <td class="num">{{ number(s.questions_total) }}</td>
+                    <td class="num">
+                        <strong>{{ number(s.verified_total) }}</strong>
+                        <small>{{ pct_fmt(s.verified_pct) }}</small>
+                    </td>
+                    <td class="num">{{ number(s.queries_7d) }}</td>
+                    <td>{{ rate_pct(s.hit_rate_7d) }}</td>
+                    <td class="num">{{ number(s.attempts_24h) }}</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="6" class="empty">Записей пока нет</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
+
+    <section class="panel">
+        <div class="panel-head">
+            <div>
+                <h2>Типы заданий</h2>
+                <small>Распределение вопросов, покрытие и качество автовставки за 7 дней</small>
+            </div>
+        </div>
+        <table class="stats compact">
+            <thead>
+                <tr>
+                    <th class="label">Тип задания</th>
+                    <th>Вопросы</th>
+                    <th>Подтверждено</th>
+                    <th>Запросы 7д</th>
+                    <th>Hit Rate 7д</th>
+                    <th>Применения 7д</th>
+                    <th>Полностью</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for t in metrics.question_types %}
+                <tr>
+                    <td class="label">
+                        <a href="{{ base_url }}?tab=questions&amp;qtype={{ t.qtype|urlencode }}">{{ t.qtype }}</a>
+                    </td>
+                    <td class="num">{{ number(t.questions_total) }}</td>
+                    <td class="num">
+                        <strong>{{ number(t.verified_total) }}</strong>
+                        <small>{{ pct_fmt(t.verified_pct) }}</small>
+                    </td>
+                    <td class="num">{{ number(t.queries_7d) }}</td>
+                    <td>{{ rate_pct(t.hit_rate_7d) }}</td>
+                    <td class="num">{{ number(t.applies_7d) }}</td>
+                    <td>{{ rate_pct(t.apply_rate_7d) }}</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="7" class="empty">Нет данных по типам заданий</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
+
+{# ── TAB 2: QUESTIONS ────────────────────────────────────────────── #}
+{% elif tab == 'questions' %}
+    <form class="search-row" method="get" action="{{ base_url }}">
+        <input type="hidden" name="tab" value="questions">
+        {% if p == 'openedu' %}
+        <input name="course_id" list="course-choices" value="{{ filters.course_id }}" placeholder="Курс…" aria-label="Курс">
+        <datalist id="course-choices">{% for c in tab_data.choices.courses %}<option value="{{ c }}">{% endfor %}</datalist>
+        <input name="qtype" list="qtype-choices" value="{{ filters.qtype }}" placeholder="Тип задания…" aria-label="Тип задания">
+        <datalist id="qtype-choices">{% for qt in tab_data.choices.qtypes %}<option value="{{ qt }}">{% endfor %}</datalist>
+        {% else %}
+        <input name="site_host" list="host-choices" value="{{ filters.site_host }}" placeholder="Портал…" aria-label="Портал">
+        <datalist id="host-choices">{% for h in tab_data.choices.site_host %}<option value="{{ h }}">{% endfor %}</datalist>
+        <input name="qtype" list="qtype-choices" value="{{ filters.qtype }}" placeholder="Тип задания…" aria-label="Тип задания">
+        <datalist id="qtype-choices">{% for qt in tab_data.choices.qtype %}<option value="{{ qt }}">{% endfor %}</datalist>
+        {% endif %}
+        <select name="status" aria-label="Статус">
+            {% for val, lbl in [('', 'Все статусы'), ('verified', 'Подтверждённые'), ('unverified', 'Без подтверждения'), ('conflict', 'С противоречиями')] %}
+            <option value="{{ val }}" {% if filters.status == val %}selected{% endif %}>{{ lbl }}</option>
+            {% endfor %}
+        </select>
+        <input name="q" type="search" value="{{ filters.q }}" placeholder="Поиск по тексту вопроса…" aria-label="Поиск">
+        <button class="btn" type="submit">Применить</button>
+        <a class="btn btn-secondary" href="{{ base_url }}?tab=questions">Сбросить</a>
+    </form>
+
+    <section class="panel">
+        <div class="panel-head">
+            <h2>Вопросы и ответы <span class="text-muted">({{ number(tab_data.total) }})</span></h2>
+            <small>Страница {{ page }}</small>
+        </div>
+        <table class="catalog">
+            <thead>
+                <tr>
+                    <th>Источник</th>
+                    <th>Тип</th>
+                    <th>Вопрос и ответы</th>
+                    <th>Обновлено</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for r in tab_data.rows %}
+                <tr>
+                    {% if p == 'openedu' %}
+                    <td>
+                        {% if r.course_id %}
+                        <a href="/admin/v2/courses/{{ r.course_id|urlencode }}"><strong>{{ r.course_title or r.course_id }}</strong></a>
+                        <small class="mono">{{ r.course_id }}</small>
+                        {% else %}
+                        <span class="text-muted">Без курса</span>
+                        {% endif %}
+                    </td>
+                    <td><span class="badge">{{ r.question_type }}</span></td>
+                    <td class="prompt">
+                        <strong>{{ r.prompt or 'Без текста' }}</strong>
+                        {% for a in r.answers %}
+                        <div class="answer-item">
+                            <span class="answer-text">{{ a.text }}</span>
+                            <div class="answer-stats">
+                                {% if a.verified %}<span class="good">Верно {{ a.verified }}</span>{% endif %}
+                                {% if a.incorrect %}<span class="danger">Неверно {{ a.incorrect }}</span>{% endif %}
+                                {% if a.fallback %}<small>Запасной {{ a.fallback }}</small>{% endif %}
+                            </div>
+                        </div>
+                        {% else %}<small>Ответов пока нет</small>{% endfor %}
+                    </td>
+                    <td class="text-muted">{{ r.updated_at.strftime('%d.%m.%Y %H:%M') if r.updated_at else '—' }}</td>
+                    {% else %}
+                    <td>
+                        <strong>{{ r.site_host }}</strong>
+                        <small class="mono">{{ r.course_key }} / {{ r.test_key }}</small>
+                    </td>
+                    <td><span class="badge">{{ r.qtype }}</span></td>
+                    <td class="prompt">
+                        <strong>{{ r.prompt or 'Без текста' }}</strong>
+                        {% for a in r.answers %}
+                        <div class="answer-item">
+                            <span class="answer-text">{{ a.text }}</span>
+                            <div class="answer-stats">
+                                {% if a.verified %}<span class="good">Верно {{ a.verified }}</span>{% endif %}
+                                {% if a.incorrect %}<span class="danger">Неверно {{ a.incorrect }}</span>{% endif %}
+                                {% if a.conflicts %}<span class="warn">Конфликты {{ a.conflicts }}</span>{% endif %}
+                                <small>Выбрали {{ a.selected }}</small>
+                            </div>
+                        </div>
+                        {% else %}<small>Ответов пока нет</small>{% endfor %}
+                    </td>
+                    <td class="text-muted">{{ r.updated_at.strftime('%d.%m.%Y %H:%M') if r.updated_at else '—' }}</td>
+                    {% endif %}
+                </tr>
+                {% else %}
+                <tr><td colspan="4" class="empty">Записей нет. Измените фильтры или сбросьте поиск.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
+
+    <div class="pagination">
+        {% if page > 1 %}<a href="{{ base_url }}?tab=questions&amp;{{ filter_query }}&amp;page={{ page - 1 }}">Назад</a>{% endif %}
+        {% if page * page_size < tab_data.total %}<a href="{{ base_url }}?tab=questions&amp;{{ filter_query }}&amp;page={{ page + 1 }}">Далее</a>{% endif %}
+    </div>
+
+{# ── TAB 3: UNKNOWN TASKS ────────────────────────────────────────── #}
+{% elif tab == 'unknown' %}
+    {% if p == 'openedu' %}
+    {% set labels = {'new':'Новые','triaged':'На разборе','supported':'Решены','ignored':'Игнорируются'} %}
+    <form class="search-row" method="get" action="{{ base_url }}">
+        <input type="hidden" name="tab" value="unknown">
+        <select name="status" aria-label="Статус">
+            <option value="" {% if not filters.status %}selected{% endif %}>Все статусы</option>
+            {% for st in ('new', 'triaged', 'supported', 'ignored') %}
+            <option value="{{ st }}" {% if filters.status == st %}selected{% endif %}>{{ labels[st] }}</option>
+            {% endfor %}
+        </select>
+        <input name="reason" value="{{ filters.reason }}" placeholder="Причина…" aria-label="Причина">
+        <input name="course_id" value="{{ filters.course_id }}" placeholder="Курс…" aria-label="Курс">
+        <button class="btn" type="submit">Применить</button>
+        <a class="btn btn-secondary" href="{{ base_url }}?tab=unknown">Сбросить</a>
+        <a class="btn btn-secondary" href="/admin/rules">Правила парсеров</a>
+    </form>
+
+    <section class="panel">
+        <div class="panel-head">
+            <h2>Неизвестные задания OpenEdu <span class="text-muted">({{ number(tab_data.total) }})</span></h2>
+            <a class="btn btn-secondary btn-small" href="/admin/unknown-tasks.json" target="_blank">Экспорт JSON</a>
+        </div>
+        <table class="catalog">
+            <thead>
+                <tr>
+                    <th>Повторы</th>
+                    <th>Причина / Тип</th>
+                    <th>Курс</th>
+                    <th>Обезличенный DOM и структура</th>
+                    <th>Статус</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for item in tab_data['items'] %}
+                <tr>
+                    <td>
+                        <span class="badge badge-blue">×{{ item.occurrence_count }}</span>
+                        <small>{{ item.last_seen_at.strftime('%d.%m.%Y %H:%M') if item.last_seen_at else '—' }}</small>
+                    </td>
+                    <td>
+                        <span class="badge badge-amber">{{ item.reason }}</span>
+                        <div style="margin-top:4px;"><strong>{{ item.block_type or '—' }}</strong></div>
+                    </td>
+                    <td>
+                        {% if item.course_id %}<a href="/admin/v2/courses/{{ item.course_id|urlencode }}">{{ item.course_id }}</a>{% else %}<span class="text-muted">—</span>{% endif %}
+                        <small>{{ item.extension_version or '—' }}</small>
+                    </td>
+                    <td class="prompt">
+                        {% if item.prompt_preview %}<div style="margin-bottom:6px;">{{ item.prompt_preview }}</div>{% endif %}
+                        <details>
+                            <summary>Схема структуры</summary>
+                            <pre>{{ item.structure_summary_pretty }}</pre>
+                        </details>
+                        {% if item.sanitized_dom %}
+                        <details>
+                            <summary>Обезличенный DOM ({{ item.sanitized_dom|length }} симв.)</summary>
+                            <button type="button" class="btn btn-secondary btn-small copy-pre" style="margin-top:6px;">Скопировать DOM</button>
+                            <pre>{{ item.sanitized_dom }}</pre>
+                        </details>
+                        {% endif %}
+                    </td>
+                    <td>
+                        <form method="post" action="/admin/unknown-tasks/status" style="display:grid; gap:6px;">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                            <input type="hidden" name="structure_hash" value="{{ item.structure_hash }}">
+                            <input type="hidden" name="return_to" value="{{ base_url }}?tab=unknown">
+                            <select name="status" aria-label="Статус">
+                                {% for st in ('new', 'triaged', 'supported', 'ignored') %}
+                                <option value="{{ st }}" {% if item.status == st %}selected{% endif %}>{{ labels[st] }}</option>
+                                {% endfor %}
+                            </select>
+                            <button class="btn btn-secondary btn-small" type="submit">Сохранить</button>
+                        </form>
+                    </td>
+                </tr>
+                {% else %}
+                <tr><td colspan="5" class="empty">Неизвестных заданий по фильтру нет</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
+    {% else %}
+    <form class="search-row" method="get" action="{{ base_url }}">
+        <input type="hidden" name="tab" value="unknown">
+        <input name="site_host" value="{{ filters.site_host }}" placeholder="Портал…" aria-label="Портал">
+        <input name="qtype" value="{{ filters.qtype }}" placeholder="Тип задания…" aria-label="Тип задания">
+        <input name="reason" value="{{ filters.reason }}" placeholder="Причина…" aria-label="Причина">
+        <button class="btn" type="submit">Применить</button>
+        <a class="btn btn-secondary" href="{{ base_url }}?tab=unknown">Сбросить</a>
+        <a class="btn btn-secondary" href="/admin/rules?tab=lms">Правила парсеров</a>
+    </form>
+
+    <section class="panel">
+        <div class="panel-head">
+            <h2>Неизвестные задания {{ metrics.label }} <span class="text-muted">({{ number(tab_data.total) }})</span></h2>
+        </div>
+        <table class="catalog">
+            <thead>
+                <tr>
+                    <th>Источник</th>
+                    <th>Тип</th>
+                    <th>Причина</th>
+                    <th>Повторы</th>
+                    <th>DOM-скелет и диагностика</th>
+                    <th>Обновлено</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for r in tab_data.rows %}
+                <tr>
+                    <td><strong>{{ r.site_host }}</strong><small class="mono">{{ r.course_key }} / {{ r.test_key }}</small></td>
+                    <td><span class="badge">{{ r.qtype }}</span></td>
+                    <td><span class="badge badge-amber">{{ r.reason }}</span></td>
+                    <td class="num">{{ number(r.occurrences) }}</td>
+                    <td>
+                        <details>
+                            <summary>Схема полей</summary>
+                            <button type="button" class="btn btn-secondary btn-small copy-pre" style="margin-top:6px;">Скопировать</button>
+                            <pre>{{ r.diagnostic }}</pre>
+                        </details>
+                        {% if r.dom %}
+                        <details>
+                            <summary>DOM-скелет</summary>
+                            <button type="button" class="btn btn-secondary btn-small copy-pre" style="margin-top:6px;">Скопировать DOM</button>
+                            <pre>{{ r.dom }}</pre>
+                        </details>
+                        {% endif %}
+                    </td>
+                    <td class="text-muted">{{ r.last_seen_at.strftime('%d.%m.%Y %H:%M') }}</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="6" class="empty">Неизвестных заданий пока нет</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
+    {% endif %}
+
+{# ── TAB 4: QUARANTINE ───────────────────────────────────────────── #}
+{% elif tab == 'quarantine' %}
+    {% if p == 'openedu' %}
+    <section class="panel">
+        <div class="panel-head">
+            <div>
+                <h2>Карантин OpenEdu <span class="text-muted">({{ number(tab_data.parse_reports_total) }})</span></h2>
+                <small>Отфильтрованные попытки с низкой уверенностью или спорным разбором</small>
+            </div>
+            <form method="post" action="/admin/v2/quarantine/recover" class="header-actions">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="limit" value="5000">
+                <input type="hidden" name="return_to" value="/admin/openedu?tab=quarantine">
+                <button type="submit" name="dry_run" value="true" class="btn btn-secondary btn-small">Проверить (dry-run)</button>
+                <button type="submit" name="dry_run" value="false" class="btn btn-small" onclick="return confirm('Восстановить подходящие записи из карантина в базу?');">Восстановить в базу</button>
+            </form>
+        </div>
+        <table>
+            <thead>
+                <tr>
+                    <th>Время</th>
+                    <th>Причина</th>
+                    <th>Тип / Уверенность</th>
+                    <th>Курс</th>
+                    <th>Промпт</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for rep in tab_data.parse_reports %}
+                <tr>
+                    <td class="text-muted">
+                        {{ rep.created_at.strftime('%d.%m.%Y %H:%M') if rep.created_at else '—' }}
+                        {% if rep.get('recovered_at') %}<div><span class="badge badge-green">восстановлено</span></div>{% endif %}
+                    </td>
+                    <td><span class="badge badge-amber">{{ rep.reason }}</span></td>
+                    <td>{{ rep.question_type }}<small>conf={{ '%.2f'|format(rep.parse_confidence or 0) }}</small></td>
+                    <td>{% if rep.course_id %}<a href="/admin/v2/courses/{{ rep.course_id|urlencode }}">{{ rep.course_id }}</a>{% else %}—{% endif %}</td>
+                    <td>{{ rep.prompt_preview or '—' }}</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="5" class="empty">Записей карантина нет</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
+    {% else %}
+    <section class="panel">
+        <div class="panel-head">
+            <div>
+                <h2>Карантин {{ metrics.label }} <span class="text-muted">({{ number(tab_data.total) }})</span></h2>
+                <small>Отложенные записи с возможностью безопасного восстановления в базу</small>
+            </div>
+            <form method="post" action="/admin/lms/quarantine/recover" class="header-actions">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="limit" value="50">
+                <input type="hidden" name="return_to" value="{{ base_url }}?tab=quarantine">
+                <button type="submit" name="dry_run" value="true" class="btn btn-secondary btn-small">Проверить без записи</button>
+                <button type="submit" name="dry_run" value="false" class="btn btn-small">Восстановить в базу</button>
+            </form>
+        </div>
+        <table class="catalog">
+            <thead>
+                <tr>
+                    <th>Источник</th>
+                    <th>Тип</th>
+                    <th>Причина</th>
+                    <th>Повторы</th>
+                    <th>Статус</th>
+                    <th>Данные</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for r in tab_data.rows %}
+                <tr>
+                    <td>#{{ r.id }} · <strong>{{ r.site_host }}</strong><small>{{ r.updated_at.strftime('%d.%m.%Y %H:%M') }}</small></td>
+                    <td><span class="badge">{{ r.qtype }}</span></td>
+                    <td><span class="badge badge-amber">{{ r.reason }}</span></td>
+                    <td class="num">{{ number(r.occurrences) }}</td>
+                    <td>
+                        <span class="badge {% if r.status == 'recovered' %}badge-green{% elif r.status == 'new' %}badge-amber{% else %}badge-gray{% endif %}">
+                            {{ {'new':'Новая','recovered':'Восстановлена','discarded':'Отклонена'}.get(r.status, r.status) }}
+                        </span>
+                        {% if r.recovery_error or r.recovered_question_key %}<small>{{ r.recovery_error or r.recovered_question_key }}</small>{% endif %}
+                    </td>
+                    <td><details><summary>Посмотреть</summary><pre>{{ r.payload }}</pre></details></td>
+                </tr>
+                {% else %}
+                <tr><td colspan="6" class="empty">Записей карантина нет</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
+    {% endif %}
+
+{# ── TAB 5: CONTRADICTIONS ───────────────────────────────────────── #}
+{% elif tab == 'contradictions' %}
+    {% if p == 'openedu' %}
+    <section class="panel">
+        <div class="panel-head">
+            <div>
+                <h2>Противоречия в ответах OpenEdu</h2>
+                <small>Ответов: {{ number(tab_data.summary.contradictory_answers) }} · Требуют проверки: {{ number(tab_data.summary.real_contradictory_answers) }} · Групповых артефактов: {{ number(tab_data.summary.group_graded_artifact_answers) }}</small>
+            </div>
+            <form method="post" action="/admin/v2/contradictions/cleanup-mc" class="header-actions">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="include_tables" value="true">
+                <input type="hidden" name="return_to" value="/admin/openedu?tab=contradictions">
+                <button type="submit" name="dry_run" value="true" class="btn btn-secondary btn-small">Проверить</button>
+                <button type="submit" name="dry_run" value="false" class="btn btn-danger btn-small" onclick="return confirm('Очистить ложные отметки об ошибке у групповых ответов?');">Очистить ложные отметки</button>
+            </form>
+        </div>
+        <table class="stats compact">
+            <thead>
+                <tr>
+                    <th class="label">Вопрос и курс</th>
+                    <th class="label">Тип</th>
+                    <th class="label">Ответ</th>
+                    <th>Верно</th>
+                    <th>Неверно</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for r in tab_data.rows %}
+                <tr>
+                    <td class="label">
+                        <div>{{ r.prompt_preview or r.question_key }}</div>
+                        {% if r.course_id %}<small><a href="/admin/v2/courses/{{ r.course_id|urlencode }}">{{ r.course_id }}</a></small>{% endif %}
+                    </td>
+                    <td class="label"><span class="badge">{{ r.question_type }}</span></td>
+                    <td class="label">{{ r.answer_text }}</td>
+                    <td class="num good">{{ number(r.verified_count) }}</td>
+                    <td class="num danger">{{ number(r.incorrect_count) }}</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="5" class="empty">Противоречий не обнаружено</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
+    {% else %}
+    <section class="panel">
+        <div class="panel-head">
+            <div>
+                <h2>Противоречия {{ metrics.label }} <span class="text-muted">({{ number(tab_data.total) }})</span></h2>
+                <small>Ответы с конфликтами или одновременными отметками «верно» и «неверно»</small>
+            </div>
+        </div>
+        <table class="stats compact">
+            <thead>
+                <tr>
+                    <th class="label">Источник</th>
+                    <th class="label">Вопрос и ответ</th>
+                    <th>Верно</th>
+                    <th>Неверно</th>
+                    <th>Конфликты</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for r in tab_data.rows %}
+                <tr>
+                    <td class="label">
+                        <strong>{{ r.site_host }}</strong>
+                        <small class="mono">{{ r.course_key }} · {{ r.qtype }}</small>
+                    </td>
+                    <td class="label">
+                        <div><strong>{{ r.prompt or 'Без текста' }}</strong></div>
+                        <small>{{ r.answer_text }}</small>
+                    </td>
+                    <td class="num good">{{ number(r.verified) }}</td>
+                    <td class="num danger">{{ number(r.incorrect) }}</td>
+                    <td class="num warn">{{ number(r.conflicts) }}</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="5" class="empty">Противоречий не обнаружено</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
+    {% endif %}
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+for (const btn of document.querySelectorAll('.copy-pre')) {
+    btn.addEventListener('click', async () => {
+        const pre = btn.nextElementSibling;
+        if (!pre) return;
+        try {
+            await navigator.clipboard.writeText(pre.textContent || '');
+            const prev = btn.textContent;
+            btn.textContent = 'Скопировано';
+            setTimeout(() => { btn.textContent = prev; }, 1600);
+        } catch {
+            btn.textContent = 'Скопируйте вручную';
+        }
+    });
+}
+</script>
+{% endblock %}

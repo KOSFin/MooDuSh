@@ -13,7 +13,8 @@ from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from . import admin_lms_queries as reports, devices, lms_quarantine, lms_runtime
+from . import admin_lms_queries as reports, admin_metrics as unified_metrics, devices, lms_quarantine, lms_runtime
+from .announcements import get_announcements_overview_summary, list_admin_announcements
 from .config import settings
 from .database import database, redact_unknown_task_text
 from .lms_v3_db import METRICS as LMS_METRICS
@@ -206,17 +207,254 @@ async def admin_logout(request: Request, csrf_token: str = Form(..., alias=ADMIN
 
 # ── Overview ───────────────────────────────────────────────────────
 
+def _fallback_overview_from_legacy(data: dict) -> dict:
+    c = data.get('counters') or {}
+    empty_moodle = {
+        **unified_metrics.PLATFORM_META['moodle'],
+        'questions_total': 0, 'verified_total': 0, 'verified_pct': None,
+        'answers_total': 0, 'verified_answers_sum': 0, 'scopes_total': 0,
+        'queries_24h': 0, 'eligible_24h': 0, 'hits_24h': 0, 'hit_rate_24h': None,
+        'queries_7d': 0, 'eligible_7d': 0, 'hits_7d': 0, 'hit_rate_7d': None,
+        'attempts_24h': 0, 'unknown_open': 0, 'quarantine_pending': 0,
+        'contradictions_open': 0, 'selection_votes_total': 0, 'selection_questions_count': 0,
+        'top_scopes': [], 'question_types': [],
+    }
+    empty_stepik = {**empty_moodle, **unified_metrics.PLATFORM_META['stepik']}
+    oe_q = int(c.get('v2_questions_count') or 0)
+    oe_att = int(c.get('v2_attempts_24h') or 0)
+    oe_unk = int(c.get('unknown_tasks_new_count') or 0)
+    oe_quar = int(c.get('v2_parse_reports_count') or 0)
+    openedu = {
+        **unified_metrics.PLATFORM_META['openedu'],
+        'questions_total': oe_q, 'verified_total': 0, 'verified_pct': None,
+        'answers_total': int(c.get('v2_verified_answers_count') or 0),
+        'verified_answers_sum': int(c.get('v2_verified_answers_count') or 0),
+        'scopes_total': int(c.get('v2_courses_count') or 0),
+        'queries_24h': 0, 'eligible_24h': 0, 'hits_24h': 0, 'hit_rate_24h': None,
+        'queries_7d': 0, 'eligible_7d': 0, 'hits_7d': 0, 'hit_rate_7d': None,
+        'attempts_24h': oe_att, 'unknown_open': oe_unk, 'quarantine_pending': oe_quar,
+        'contradictions_open': 0, 'selection_votes_total': 0, 'selection_questions_count': 0,
+        'top_scopes': [], 'question_types': [],
+    }
+    platforms = [openedu, empty_moodle, empty_stepik]
+    return {
+        'users_summary': {
+            'total': int(c.get('users_count') or 0),
+            'active_24h': int(c.get('active_users_24h') or 0),
+            'active_7d': int(c.get('active_users_7d') or 0),
+            'new_24h': 0, 'new_7d': 0, 'multi_device_users': 0, 'banned': 0,
+        },
+        'platforms': platforms,
+        'platforms_by_key': {p['platform']: p for p in platforms},
+        'totals': {
+            'questions_total': oe_q, 'verified_total': 0, 'verified_pct': None,
+            'answers_total': openedu['answers_total'],
+            'queries_24h': 0, 'hits_24h': 0, 'hit_rate_24h': None,
+            'queries_7d': 0, 'hits_7d': 0, 'hit_rate_7d': None,
+            'attempts_24h': oe_att, 'unknown_open': oe_unk,
+            'quarantine_pending': oe_quar, 'contradictions_open': 0,
+            'attention_total': oe_unk + oe_quar,
+        },
+        'daily_series': [],
+        'versions': [],
+        'api_errors_7d': 0,
+        'latest_users': data.get('latest_users') or [],
+        'db_ok': True,
+    }
+
+
 @admin_router.get('/admin', response_class=HTMLResponse)
 @admin_router.get('/api/admin', response_class=HTMLResponse)
 async def admin_overview(request: Request):
     _require_admin_or_login(request)
-    data = await database.get_admin_overview()
+    latest_ver = settings.extension_project_version or settings.extension_latest_version or '3.5.2'
+    if database.pool is not None:
+        overview = await unified_metrics.get_overview_dashboard(database.pool)
+        announcements_summary = await get_announcements_overview_summary(database.pool)
+        top_courses_fallback: list[dict] = []
+    else:
+        legacy_data = await database.get_admin_overview()
+        overview = _fallback_overview_from_legacy(legacy_data)
+        announcements_summary = {'counts': {'total': 0, 'active': 0, 'scheduled': 0, 'expired': 0, 'disabled': 0}, 'featured': None}
+        top_courses_fallback = legacy_data.get('top_v2_courses') or []
     return await _render(
         request=request,
         name='admin_overview.html',
-        context=_admin_context(request, 'overview', data=data,
-                               **(await reports.dashboard(section='overview') if database.pool else {})),
+        context=_admin_context(
+            request,
+            'overview',
+            overview=overview,
+            announcements_summary=announcements_summary,
+            latest_extension_version=latest_ver,
+            top_courses_fallback=top_courses_fallback,
+        ),
     )
+
+
+# ── Unified Platform Pages (OpenEdu, Moodle, Stepik) ──────────────
+
+async def _render_platform_page(
+    request: Request,
+    platform: str,
+    tab: str = 'overview',
+    page: int = 1,
+    op_notice: str = '',
+):
+    _require_admin_or_login(request)
+    valid_tabs = ('overview', 'questions', 'unknown', 'quarantine', 'contradictions')
+    active_tab = tab if tab in valid_tabs else 'overview'
+    current_page = max(1, min(page, 10**6))
+    metrics = await unified_metrics.get_platform_dashboard(platform, database.pool)
+    qp = request.query_params
+    filters: dict[str, str] = {}
+    tab_data: dict = {}
+
+    if active_tab == 'questions':
+        if platform == 'openedu':
+            filters = {
+                'course_id': qp.get('course_id', '').strip(),
+                'qtype': qp.get('qtype', '').strip(),
+                'status': qp.get('status', '').strip(),
+                'q': qp.get('q', '').strip(),
+            }
+            tab_data = await unified_metrics.list_openedu_questions(
+                q=filters['q'],
+                course_id=filters['course_id'],
+                qtype=filters['qtype'],
+                status=filters['status'],
+                page=current_page,
+                size=PAGE_SIZE,
+                pool=database.pool,
+            )
+        else:
+            filters = {
+                'platform': platform,
+                'site_host': qp.get('site_host', '').strip(),
+                'qtype': qp.get('qtype', '').strip(),
+                'status': qp.get('status', '').strip(),
+                'q': qp.get('q', '').strip(),
+            }
+            tab_data = await reports.listing(filters, current_page, PAGE_SIZE, tasks=False)
+    elif active_tab == 'unknown':
+        if platform == 'openedu':
+            filters = {
+                'status': _unknown_task_status(qp.get('status', '')),
+                'reason': qp.get('reason', '').strip(),
+                'course_id': qp.get('course_id', '').strip(),
+            }
+            tab_data = await database.get_admin_unknown_tasks_page(
+                status_filter=filters['status'],
+                reason=filters['reason'],
+                course_id=filters['course_id'],
+                limit=PAGE_SIZE,
+                offset=(current_page - 1) * PAGE_SIZE,
+            )
+        else:
+            filters = {
+                'platform': platform,
+                'site_host': qp.get('site_host', '').strip(),
+                'qtype': qp.get('qtype', '').strip(),
+                'reason': qp.get('reason', '').strip(),
+                'sort': qp.get('sort', 'occurrences').strip() or 'occurrences',
+            }
+            tab_data = await reports.listing(filters, current_page, PAGE_SIZE, tasks=True)
+    elif active_tab == 'quarantine':
+        if platform == 'openedu':
+            tab_data = await database.get_admin_logs_page(
+                tab='parse_reports',
+                reason=qp.get('reason', '').strip(),
+                limit=PAGE_SIZE,
+                offset=(current_page - 1) * PAGE_SIZE,
+            )
+        else:
+            tab_data = await unified_metrics.list_lms_quarantine_for_platform(
+                platform,
+                site_host=qp.get('site_host', '').strip(),
+                qtype=qp.get('qtype', '').strip(),
+                reason=qp.get('reason', '').strip(),
+                status=qp.get('status', '').strip(),
+                page=current_page,
+                size=PAGE_SIZE,
+                pool=database.pool,
+            )
+    elif active_tab == 'contradictions':
+        if platform == 'openedu':
+            tab_data = await unified_metrics.list_openedu_contradictions(limit=50, pool=database.pool)
+        else:
+            tab_data = await unified_metrics.list_lms_contradictions(platform, limit=50, pool=database.pool)
+
+    filter_query = urlencode({k: v for k, v in filters.items() if v and k != 'platform'})
+    return await _render(
+        request=request,
+        name='admin_platform.html.jinja',
+        context=_admin_context(
+            request,
+            platform,
+            metrics=metrics,
+            tab=active_tab,
+            tab_data=tab_data,
+            filters=filters,
+            filter_query=filter_query,
+            page=current_page,
+            page_size=PAGE_SIZE,
+            op_notice=str(op_notice or '')[:400],
+        ),
+    )
+
+
+@admin_router.get('/admin/openedu', response_class=HTMLResponse)
+@admin_router.get('/api/admin/openedu', response_class=HTMLResponse)
+async def admin_openedu_page(request: Request, tab: str = 'overview', page: int = 1, op_notice: str = ''):
+    return await _render_platform_page(request, 'openedu', tab=tab, page=page, op_notice=op_notice)
+
+
+@admin_router.get('/admin/moodle', response_class=HTMLResponse)
+@admin_router.get('/api/admin/moodle', response_class=HTMLResponse)
+async def admin_moodle_page(request: Request, tab: str = 'overview', page: int = 1, op_notice: str = ''):
+    return await _render_platform_page(request, 'moodle', tab=tab, page=page, op_notice=op_notice)
+
+
+@admin_router.get('/admin/stepik', response_class=HTMLResponse)
+@admin_router.get('/api/admin/stepik', response_class=HTMLResponse)
+async def admin_stepik_page(request: Request, tab: str = 'overview', page: int = 1, op_notice: str = ''):
+    return await _render_platform_page(request, 'stepik', tab=tab, page=page, op_notice=op_notice)
+
+
+# ── Extension Announcements Management UI ─────────────────────────
+
+@admin_router.get('/admin/announcements', response_class=HTMLResponse)
+async def admin_announcements_page(request: Request):
+    _require_admin_or_login(request)
+    initial_data = (
+        await list_admin_announcements(database.pool)
+        if database.pool is not None
+        else {'items': [], 'counts': {'total': 0, 'active': 0, 'scheduled': 0, 'expired': 0, 'disabled': 0}}
+    )
+    return await _render(
+        request=request,
+        name='admin_announcements.html.jinja',
+        context=_admin_context(request, 'announcements', initial_data=initial_data),
+    )
+
+
+# ── Friendly Legacy Aliases ───────────────────────────────────────
+
+@admin_router.get('/admin/quarantine')
+async def admin_quarantine_alias(request: Request):
+    _require_admin_or_login(request)
+    return RedirectResponse(url='/admin/openedu?tab=quarantine', status_code=303)
+
+
+@admin_router.get('/admin/unknown')
+async def admin_unknown_alias(request: Request):
+    _require_admin_or_login(request)
+    return RedirectResponse(url='/admin/openedu?tab=unknown', status_code=303)
+
+
+@admin_router.get('/admin/contradictions')
+async def admin_contradictions_alias(request: Request):
+    _require_admin_or_login(request)
+    return RedirectResponse(url='/admin/openedu?tab=contradictions', status_code=303)
 
 
 # ── Logs & Quarantine ─────────────────────────────────────────────
@@ -381,6 +619,7 @@ async def admin_v2_quarantine_recover(request: Request):
         raw_after_id = raw_body.get('after_id', request.query_params.get('after_id', 0))
         raw_reasons = raw_body.get('reasons', request.query_params.get('reasons', ''))
         raw_qtypes = raw_body.get('question_types', request.query_params.get('question_types', ''))
+        raw_return_to = ''
     else:
         form = await request.form()
         csrf_token = str(form.get(ADMIN_CSRF_FIELD) or request.headers.get('x-csrf-token') or '')
@@ -389,6 +628,7 @@ async def admin_v2_quarantine_recover(request: Request):
         raw_after_id = form.get('after_id', request.query_params.get('after_id', 0))
         raw_reasons = form.get('reasons', request.query_params.get('reasons', ''))
         raw_qtypes = form.get('question_types', request.query_params.get('question_types', ''))
+        raw_return_to = str(form.get('return_to') or '').strip()
 
     verify_admin_csrf(request, csrf_token)
     is_dry_run = _parse_bool_flag(raw_dry_run, default=True)
@@ -438,6 +678,10 @@ async def admin_v2_quarantine_recover(request: Request):
         redirect_params['recover_reasons'] = ','.join(clean_reasons_list)
     if clean_qtypes_list:
         redirect_params['recover_question_types'] = ','.join(clean_qtypes_list)
+    if raw_return_to:
+        safe_base = _safe_admin_redirect(raw_return_to, '/admin/logs')
+        sep = '&' if '?' in safe_base else '?'
+        return RedirectResponse(url=f"{safe_base}{sep}{urlencode({'op_notice': notice})}", status_code=303)
     return RedirectResponse(
         url='/admin/logs?' + urlencode(redirect_params),
         status_code=303,
@@ -450,6 +694,7 @@ async def admin_v2_contradictions_cleanup_mc(
     request: Request,
     dry_run: str = Form('true'),
     include_tables: str = Form('true'),
+    return_to: str = Form(''),
     csrf_token: str = Form(..., alias=ADMIN_CSRF_FIELD),
 ):
     if _wants_json(request):
@@ -470,6 +715,10 @@ async def admin_v2_contradictions_cleanup_mc(
         f"{mode_label}: кандидатов {result['candidate_answers']} ответов в {result['candidate_questions']} вопросах"
         + ('' if is_dry_run else f", очищено {result['updated_answers']}")
     )
+    if return_to:
+        safe_base = _safe_admin_redirect(return_to, '/admin/logs')
+        sep = '&' if '?' in safe_base else '?'
+        return RedirectResponse(url=f"{safe_base}{sep}{urlencode({'op_notice': notice})}", status_code=303)
     return RedirectResponse(
         url='/admin/logs?' + urlencode({'tab': 'parse_reports', 'op_notice': notice}),
         status_code=303,
@@ -1036,6 +1285,7 @@ async def admin_lms_recover(request: Request):
         if not isinstance(values, dict):
             raise ValueError
         token = values.pop(ADMIN_CSRF_FIELD, request.headers.get('x-csrf-token', ''))
+        return_to = str(values.pop('return_to', '') or '').strip() if not api else ''
         verify_admin_csrf(request, token)
         params = lms_quarantine.Recovery.model_validate(values, strict=api)
     except (ValueError, TypeError):
@@ -1043,4 +1293,13 @@ async def admin_lms_recover(request: Request):
     result = await lms_quarantine.recover(database.pool, params)
     if api:
         return result
+    if return_to:
+        safe_base = _safe_admin_redirect(return_to, '/admin/unknown-tasks?tab=lms_quarantine')
+        sep = '&' if '?' in safe_base else '?'
+        mode = 'Проверка без записи' if result.get('dry_run') else 'Восстановление'
+        notice = (
+            f"{mode}: обработано {result.get('processed', 0)}, "
+            f"пропущено {result.get('skipped', 0)}, записано {result.get('recovered', 0)}"
+        )
+        return RedirectResponse(url=f"{safe_base}{sep}{urlencode({'op_notice': notice})}", status_code=303)
     return await _quarantine_page(request, values, report=result)

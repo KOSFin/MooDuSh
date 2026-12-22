@@ -1358,6 +1358,8 @@ class Database:
                 await upgrade_rules_profile(conn)
                 await self._execute_schema_step(conn, LMS_SCHEMA)
                 await self._execute_schema_step(conn, devices.SCHEMA)
+                from .announcements import ANNOUNCEMENTS_SCHEMA
+                await self._execute_schema_step(conn, ANNOUNCEMENTS_SCHEMA)
                 await self._execute_schema_step(conn, """
                     INSERT INTO lms_runtime_rules(id,rules_json) VALUES(1,$1::jsonb)
                     ON CONFLICT(id) DO NOTHING

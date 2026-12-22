@@ -159,7 +159,7 @@ async def check_pages(pool):
             assert '/admin/questions' not in nav and '/admin/tests' not in nav
             visible = re.sub(r'<[^>]+>', '', html)
             assert not re.search(r'\bV[123]\b|legacy', visible, re.I)
-            assert 'Moodle и Stepik' in nav and 'localStorage' in html
+            assert all(label in nav for label in ('OpenEdu', 'Moodle', 'Stepik', 'Новости в расширении')) and 'localStorage' in html
             return html
 
         for path in ('', '/lms', '/lms/questions', '/metrics', '/unknown-tasks',
@@ -170,7 +170,7 @@ async def check_pages(pool):
             await page(path)
 
         overview = await page('')
-        assert '17 + 1 + 1' in overview and '60,0%' in overview
+        assert 'Пользователи' in overview and '60,0%' in overview and 'OpenEdu' in overview and 'Moodle' in overview and 'Stepik' in overview
         assert '50,0%' in await page('/lms?platform=moodle')
         assert '100,0%' in await page('/lms?days=1')
         assert 'stepik.org' not in await page('/lms?site_host=exam1.urfu.ru')

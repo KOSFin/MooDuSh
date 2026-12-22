@@ -1,13 +1,18 @@
 <!doctype html>
-<html lang="ru" data-theme="dark">
+<html lang="ru" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:,">
-<title>{% block title %}Управление{% endblock %} · MooDuSh</title>
+<title>{% block title %}Управление{% endblock %} — MooDuSh</title>
 <script>
 try {
-    if (localStorage.getItem('moodush.admin.theme') === 'light') document.documentElement.dataset.theme = 'light';
+    const saved = localStorage.getItem('moodush.admin.theme');
+    if (saved === 'dark' || saved === 'light') {
+        document.documentElement.dataset.theme = saved;
+    } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+        document.documentElement.dataset.theme = 'dark';
+    }
 } catch {}
 </script>
 <style>{% include 'admin.css' %}</style>
@@ -18,42 +23,77 @@ try {
 {%- endmacro %}
 {% macro brand() %}
 <a class="brand" href="/admin">
-<svg width="27" height="27" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="7" fill="var(--green)"/><path d="M6 20V8l8 9 8-9v12" fill="none" stroke="#102c25" stroke-width="3" stroke-linejoin="round"/></svg>MooDuSh
+<svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+  <rect width="28" height="28" rx="8" fill="var(--accent)"/>
+  <path d="M6.5 20V8l7.5 8.8L21.5 8v12" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
+<span>MooDuSh<span class="brand-sub">Панель управления</span></span>
 </a>
 {% endmacro %}
 {% macro theme() %}
-<button class="theme" type="button" id="theme">{{ icon('M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1') }}
-<span class="dark-only">Светлая тема</span><span class="light-only">Тёмная тема</span></button>
+<button class="theme" type="button" id="theme">
+  <span class="dark-only">{{ icon('M12 3v2m0 14v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M3 12h2m14 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0z') }}</span>
+  <span class="light-only">{{ icon('M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z') }}</span>
+  <span class="dark-only">Светлая тема</span>
+  <span class="light-only">Тёмная тема</span>
+</button>
 {% endmacro %}
 {% block layout %}
-<a href="#main" class="skip">К содержанию</a>
+<a href="#main" class="skip">Перейти к содержанию</a>
 <aside id="sidebar">
     {{ brand() }}
     <nav aria-label="Разделы">
-    {% for key, path, label, glyph in [
-      ('overview','','Обзор','M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z'),
-      ('metrics','/metrics','Метрики','M2 13h5l3-9 4 16 3-10 2 3h3'),
-      ('v2_courses','/v2/courses','OpenEdu','M2 5q5-2 10 1 5-3 10-1v14q-5-2-10 1-5-3-10-1zM12 6v14'),
-      ('lms','/lms','Moodle и Stepik','M2 8l10-5 10 5-10 5zM6 11v6q6 5 12 0v-6m4-3v8'),
-      ('unknown_tasks','/unknown-tasks','Неизвестные задания','M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M9 9a3 3 0 1 1 4 3q-1 .5-1 2m0 3h.01'),
-      ('rules','/rules','Правила парсера','M3 7h3m5 0h10M3 17h10m5 0h3M6 5h5v4H6zM13 15h5v4h-5z'),
-      ('logs','/logs','Логи и карантин','M4 3h16v18H4zM8 8h8m-8 4h8m-8 4h4'),
-      ('users','/users','Пользователи','M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M2 20q0-5 7-5t7 5M17 5q5 3 0 6m1 4q4 1 4 5')] %}
-        {% if loop.index in (3,5) %}<hr>{% endif %}
-        <a href="/admin{{ path }}" {% if active_page == key %}aria-current="page"{% endif %}>{{ icon(glyph) }}{{ label }}</a>
-    {% endfor %}
+        <a href="/admin" {% if active_page == 'overview' %}aria-current="page"{% endif %}>
+            {{ icon('M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z') }}
+            <span>Обзор</span>
+        </a>
+
+        <div class="nav-group">Платформы</div>
+        <a href="/admin/openedu" {% if active_page in ('openedu', 'v2_courses') %}aria-current="page"{% endif %}>
+            {{ icon('M2 5q5-2 10 1 5-3 10-1v14q-5-2-10 1-5-3-10-1zM12 6v14') }}
+            <span>OpenEdu</span>
+            <span class="nav-dot" style="background:var(--plat-openedu)" aria-hidden="true"></span>
+        </a>
+        <a href="/admin/moodle" {% if active_page == 'moodle' %}aria-current="page"{% endif %}>
+            {{ icon('M2 8l10-5 10 5-10 5zM6 11v6q6 4.5 12 0v-6m4-3v8') }}
+            <span>Moodle</span>
+            <span class="nav-dot" style="background:var(--plat-moodle)" aria-hidden="true"></span>
+        </a>
+        <a href="/admin/stepik" {% if active_page == 'stepik' %}aria-current="page"{% endif %}>
+            {{ icon('M4 6h16M4 12h10M4 18h14M18 11l3 3-3 3') }}
+            <span>Stepik</span>
+            <span class="nav-dot" style="background:var(--plat-stepik)" aria-hidden="true"></span>
+        </a>
+
+        <div class="nav-group">Управление</div>
+        <a href="/admin/users" {% if active_page == 'users' %}aria-current="page"{% endif %}>
+            {{ icon('M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M2 20q0-5 7-5t7 5M17 5q4.5 2.5 0 6m1 4q4 1 4 5') }}
+            <span>Пользователи</span>
+        </a>
+        <a href="/admin/announcements" {% if active_page == 'announcements' %}aria-current="page"{% endif %}>
+            {{ icon('M3 11l14-6v14l-14-6v-2zM7 13v5a2 2 0 0 0 2 2h1') }}
+            <span>Новости в расширении</span>
+        </a>
+        <a href="/admin/rules" {% if active_page == 'rules' %}aria-current="page"{% endif %}>
+            {{ icon('M3 7h3m5 0h10M3 17h10m5 0h3M6 5h5v4H6zM13 15h5v4h-5z') }}
+            <span>Правила парсеров</span>
+        </a>
+        <a href="/admin/logs" {% if active_page in ('logs', 'metrics', 'unknown_tasks', 'lms') %}aria-current="page"{% endif %}>
+            {{ icon('M4 3h16v18H4zM8 8h8m-8 4h8m-8 4h4') }}
+            <span>Логи и система</span>
+        </a>
     </nav>
     <footer>
         {{ theme() }}
         <form method="post" action="/admin/logout">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <button>{{ icon('M10 4H4v16h6M9 12h12m-5-5 5 5-5 5') }}Выйти</button>
+            <button type="submit">{{ icon('M10 4H4v16h6M9 12h12m-5-5 5 5-5 5') }}<span>Выйти</span></button>
         </form>
     </footer>
 </aside>
 <main id="main">
     <header>
-        <button id="menu" aria-label="Меню" aria-controls="sidebar" aria-expanded="false">{{ icon('M3 5h18M3 12h18M3 19h18') }}</button>
+        <button id="menu" type="button" aria-label="Меню" aria-controls="sidebar" aria-expanded="false">{{ icon('M3 5h18M3 12h18M3 19h18') }}</button>
         <h1>{% block page_title %}Управление{% endblock %}</h1>
         {% block actions %}{% endblock %}
     </header>
@@ -61,16 +101,22 @@ try {
 </main>
 {% endblock %}
 <script>
-document.querySelector('#theme').onclick = () => {
-    const root = document.documentElement;
-    root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
-    try { localStorage.setItem('moodush.admin.theme', root.dataset.theme); } catch {}
-};
+const themeBtn = document.querySelector('#theme');
+if (themeBtn) {
+    themeBtn.onclick = () => {
+        const root = document.documentElement;
+        root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+        try { localStorage.setItem('moodush.admin.theme', root.dataset.theme); } catch {}
+    };
+}
 const menu = document.getElementById('menu');
 function toggleMenu(open) {
     document.body.classList.toggle('open', open);
-    menu.setAttribute('aria-expanded', open);
-    if (open) document.querySelector('nav a').focus();
+    if (menu) menu.setAttribute('aria-expanded', String(open));
+    if (open) {
+        const firstLink = document.querySelector('nav a');
+        if (firstLink) firstLink.focus();
+    }
 }
 if (menu) {
     menu.onclick = () => toggleMenu(!document.body.classList.contains('open'));
@@ -84,57 +130,50 @@ if (menu) {
         if (!e.target.closest('aside,#menu')) toggleMenu(false);
     });
 }
-</script>
-    <script>
-    (() => {
-        document.addEventListener('click', (event) => {
-            if (event.target.closest('[data-no-toggle]')) {
-                event.stopPropagation();
-            }
-        }, true);
+(() => {
+    document.addEventListener('click', (event) => {
+        if (event.target.closest('[data-no-toggle]')) {
+            event.stopPropagation();
+        }
+    }, true);
 
-        document.addEventListener('submit', async (event) => {
-            const form = event.target instanceof HTMLFormElement ? event.target : null;
-            if (!form || !form.matches('[data-ajax-delete]')) {
-                return;
-            }
-
-            const confirmMessage = form.getAttribute('data-confirm') || '';
-            if (confirmMessage && !window.confirm(confirmMessage)) {
-                event.preventDefault();
-                return;
-            }
-
+    document.addEventListener('submit', async (event) => {
+        const form = event.target instanceof HTMLFormElement ? event.target : null;
+        if (!form || !form.matches('[data-ajax-delete]')) {
+            return;
+        }
+        const confirmMessage = form.getAttribute('data-confirm') || '';
+        if (confirmMessage && !window.confirm(confirmMessage)) {
             event.preventDefault();
-            const removeSelector = form.getAttribute('data-remove-target') || '[data-admin-delete-row]';
-            const target = form.closest(removeSelector) || form.closest('[data-admin-delete-row]');
-            form.classList.add('is-removing');
-            target?.classList.add('is-removing');
-
-            try {
-                const response = await fetch(form.action, {
-                    method: form.method || 'POST',
-                    body: new FormData(form),
-                    headers: {
-                        'Accept': 'application/json',
-                        'X-Requested-With': 'fetch'
-                    }
-                });
-                const payload = await response.json().catch(() => ({}));
-                if (!response.ok || payload.ok === false) {
-                    throw new Error(payload.detail || payload.error || 'delete_failed');
+            return;
+        }
+        event.preventDefault();
+        const removeSelector = form.getAttribute('data-remove-target') || '[data-admin-delete-row]';
+        const target = form.closest(removeSelector) || form.closest('[data-admin-delete-row]');
+        form.classList.add('is-removing');
+        if (target) target.classList.add('is-removing');
+        try {
+            const response = await fetch(form.action, {
+                method: form.method || 'POST',
+                body: new FormData(form),
+                headers: {
+                    'Accept': 'application/json',
+                    'X-Requested-With': 'fetch'
                 }
-                if (target) {
-                    target.remove();
-                }
-            } catch (_) {
-                alert('Не удалось удалить запись. Обновите страницу и повторите попытку.');
-                form.classList.remove('is-removing');
-                target?.classList.remove('is-removing');
+            });
+            const payload = await response.json().catch(() => ({}));
+            if (!response.ok || payload.ok === false) {
+                throw new Error(payload.detail || payload.error || 'delete_failed');
             }
-        });
-    })();
-    </script>
-    {% block scripts %}{% endblock %}
+            if (target) target.remove();
+        } catch (_) {
+            alert('Не удалось удалить запись. Обновите страницу и повторите попытку.');
+            form.classList.remove('is-removing');
+            if (target) target.classList.remove('is-removing');
+        }
+    });
+})();
+</script>
+{% block scripts %}{% endblock %}
 </body>
 </html>

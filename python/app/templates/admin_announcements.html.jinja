@@ -1,0 +1,733 @@
+{% extends 'admin_base.html' %}
+{% from 'admin_macros.jinja' import number %}
+{% block title %}Новости в расширении{% endblock %}
+{% block page_title %}Новости в расширении{% endblock %}
+{% block actions %}
+<button type="button" class="btn btn-secondary" id="ann-reset-btn">Новая запись</button>
+{% endblock %}
+{% block content %}
+{% set counts = initial_data.counts %}
+<section class="cards" aria-label="Статистика новостей">
+    <div class="card"><p>Всего новостей</p><h3 id="stat-total">{{ number(counts.total) }}</h3><small>В базе сервера</small></div>
+    <div class="card"><p>Активны сейчас</p><h3 class="good" id="stat-active">{{ number(counts.active) }}</h3><small>Отдаются расширению</small></div>
+    <div class="card"><p>Запланированы</p><h3 id="stat-scheduled">{{ number(counts.scheduled) }}</h3><small>Ожидают даты старта</small></div>
+    <div class="card"><p>Выключены / Истекли</p><h3 id="stat-inactive">{{ number(counts.disabled + counts.expired) }}</h3><small>Скрыты от пользователей</small></div>
+</section>
+
+<div id="ann-feedback" class="notice is-hidden" role="status" aria-live="polite"></div>
+
+<div class="ann-workspace">
+    <section class="panel">
+        <div class="panel-head">
+            <div>
+                <h2 id="form-heading">Новое объявление</h2>
+                <small>Показывается в окне расширения (popup), не вмешивается в страницы курсов</small>
+            </div>
+            <span id="form-mode-badge" class="badge badge-info">Создание</span>
+        </div>
+        <form id="ann-form" class="ann-form" autocomplete="off">
+            <input type="hidden" id="ann-id" value="">
+            <input type="hidden" id="ann-image-id" value="">
+            <input type="hidden" id="ann-image-path" value="">
+
+            <div class="field">
+                <div class="field-head">
+                    <label for="ann-title">Заголовок</label>
+                    <span class="field-hint"><span id="cnt-title">0</span> / 120</span>
+                </div>
+                <input id="ann-title" type="text" maxlength="120" required placeholder="Например: Вышло обновление MooDuSh">
+            </div>
+
+            <div class="field">
+                <div class="field-head">
+                    <label for="ann-body">Текст сообщения</label>
+                    <span class="field-hint"><span id="cnt-body">0</span> / 600</span>
+                </div>
+                <textarea id="ann-body" rows="3" maxlength="600" placeholder="Кратко расскажите, что изменилось или на что обратить внимание. Поддерживаются переносы строк."></textarea>
+            </div>
+
+            <div class="field">
+                <label>Уровень важности</label>
+                <div class="severity-group" id="severity-group">
+                    <label class="severity-opt is-selected" data-sev="info">
+                        <input type="radio" name="severity" value="info" checked>
+                        <span>Новость</span>
+                    </label>
+                    <label class="severity-opt" data-sev="warning">
+                        <input type="radio" name="severity" value="warning">
+                        <span>Предупреждение</span>
+                    </label>
+                    <label class="severity-opt" data-sev="critical">
+                        <input type="radio" name="severity" value="critical">
+                        <span>Срочно</span>
+                    </label>
+                </div>
+            </div>
+
+            <div class="field">
+                <div class="field-head">
+                    <label for="ann-file">Изображение (необязательно)</label>
+                    <span class="field-hint">PNG, JPEG, WEBP или GIF до 1,5 МБ</span>
+                </div>
+                <div class="dropzone" id="ann-dropzone">
+                    <div class="dropzone-preview" id="dropzone-preview">
+                        <img id="dropzone-thumb" class="dropzone-thumb is-hidden" alt="">
+                        <div>
+                            <div id="dropzone-label">Перетащите картинку сюда или выберите файл</div>
+                            <small id="dropzone-meta">Хранится в PostgreSQL, переживает любые редеплои</small>
+                        </div>
+                    </div>
+                    <div class="header-actions">
+                        <input type="file" id="ann-file" accept="image/png,image/jpeg,image/webp,image/gif" class="is-hidden">
+                        <button type="button" class="btn btn-secondary btn-small" id="btn-choose-file">Выбрать файл</button>
+                        <button type="button" class="btn btn-danger btn-small is-hidden" id="btn-remove-file">Убрать</button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="field-row-2">
+                <div class="field">
+                    <label for="ann-cta-label">Текст кнопки (необязательно)</label>
+                    <input id="ann-cta-label" type="text" maxlength="48" placeholder="Например: Скачать обновление">
+                </div>
+                <div class="field">
+                    <label for="ann-cta-url">Ссылка кнопки (http/https)</label>
+                    <input id="ann-cta-url" type="url" maxlength="500" placeholder="https://github.com/...">
+                </div>
+            </div>
+
+            <div class="field-row-3">
+                <div class="field">
+                    <label for="ann-min-ver">От версии</label>
+                    <input id="ann-min-ver" type="text" placeholder="3.5.0" pattern="^\d+\.\d+\.\d+$">
+                </div>
+                <div class="field">
+                    <label for="ann-max-ver">До версии</label>
+                    <input id="ann-max-ver" type="text" placeholder="3.9.9" pattern="^\d+\.\d+\.\d+$">
+                </div>
+                <div class="field">
+                    <label for="ann-priority">Приоритет</label>
+                    <input id="ann-priority" type="number" value="100" min="-10000" max="10000">
+                </div>
+            </div>
+
+            <div class="field-row-2">
+                <div class="field">
+                    <label for="ann-starts">Начало показа (UTC)</label>
+                    <input id="ann-starts" type="datetime-local">
+                </div>
+                <div class="field">
+                    <label for="ann-ends">Окончание показа (UTC)</label>
+                    <input id="ann-ends" type="datetime-local">
+                </div>
+            </div>
+
+            <div class="check-list">
+                <label class="check-item">
+                    <input type="checkbox" id="ann-dismissible" checked>
+                    <span>Разрешить закрывать крестиком</span>
+                </label>
+                <label class="check-item">
+                    <input type="checkbox" id="ann-show-stick">
+                    <span>Показывать тонкой строкой внутри открытой палочки (только для срочных уведомлений)</span>
+                </label>
+                <label class="check-item">
+                    <input type="checkbox" id="ann-is-active" checked>
+                    <span>Активно (опубликовать сразу после сохранения)</span>
+                </label>
+            </div>
+
+            <div class="header-actions" style="justify-content:space-between; padding-top:4px;">
+                <button type="button" class="btn btn-secondary is-hidden" id="btn-cancel-edit">Отменить редактирование</button>
+                <button type="submit" class="btn" id="btn-save">Опубликовать новость</button>
+            </div>
+        </form>
+    </section>
+
+    <section class="panel preview-sticky" aria-label="Живой предпросмотр баннера">
+        <div class="panel-head">
+            <div>
+                <h2>Предпросмотр в расширении</h2>
+                <small>Обновляется в реальном времени</small>
+            </div>
+            <div class="tabs period" id="preview-theme-tabs">
+                <a href="#" data-ptheme="light" aria-current="true">Светлый</a>
+                <a href="#" data-ptheme="dark">Тёмный</a>
+            </div>
+        </div>
+        <div class="popup-stage">
+            <div class="popup-shell" id="popup-shell" data-preview-theme="light">
+                <div class="popup-topbar">
+                    <span class="plat-cell">
+                        <span class="plat-dot openedu" aria-hidden="true"></span>
+                        <span>MooDuSh</span>
+                    </span>
+                    <small class="text-muted">Расширение</small>
+                </div>
+                <div class="popup-body-mock">
+                    <div class="ext-banner" id="preview-banner" data-sev="info">
+                        <div class="ext-banner-head">
+                            <span class="ext-banner-title" id="preview-title">Заголовок новости</span>
+                            <button type="button" class="ext-banner-close" id="preview-close" aria-label="Закрыть">×</button>
+                        </div>
+                        <img class="ext-banner-img is-hidden" id="preview-img" alt="">
+                        <div class="ext-banner-body" id="preview-body">Текст объявления появится здесь по мере ввода.</div>
+                        <span class="ext-banner-cta is-hidden" id="preview-cta"></span>
+                    </div>
+                    <div class="popup-placeholder-rows" aria-hidden="true">
+                        <div class="popup-placeholder-line" style="width:70%"></div>
+                        <div class="popup-placeholder-line" style="width:92%"></div>
+                        <div class="popup-placeholder-line" style="width:55%"></div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="stick-preview is-hidden" id="preview-stick">
+                <span id="preview-stick-text">Тонкая строка внутри открытой палочки</span>
+                <span class="badge badge-critical">Палочка</span>
+            </div>
+        </div>
+    </section>
+</div>
+
+<section class="panel" aria-label="Список всех новостей">
+    <div class="panel-head">
+        <div>
+            <h2>Все новости и баннеры</h2>
+            <small>Отсортированы по активности и приоритету (расширение получает до 5 активных записей)</small>
+        </div>
+    </div>
+    <table>
+        <thead>
+            <tr>
+                <th>Статус</th>
+                <th>Баннер</th>
+                <th>Важность</th>
+                <th>Версии и расписание</th>
+                <th>Приоритет</th>
+                <th>Действия</th>
+            </tr>
+        </thead>
+        <tbody id="ann-list-body">
+            <tr><td colspan="6" class="empty">Загрузка…</td></tr>
+        </tbody>
+    </table>
+</section>
+
+<script id="ann-initial-data" type="application/json">{{ initial_data|tojson }}</script>
+<script id="ann-csrf" type="application/json">{{ csrf_token|tojson }}</script>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(() => {
+    const csrfToken = JSON.parse(document.getElementById('ann-csrf').textContent || '""');
+    let state = JSON.parse(document.getElementById('ann-initial-data').textContent || '{"items":[],"counts":{}}');
+
+    const el = (id) => document.getElementById(id);
+    const form = el('ann-form');
+    const feedback = el('ann-feedback');
+    const idInput = el('ann-id');
+    const titleInput = el('ann-title');
+    const bodyInput = el('ann-body');
+    const ctaLabelInput = el('ann-cta-label');
+    const ctaUrlInput = el('ann-cta-url');
+    const minVerInput = el('ann-min-ver');
+    const maxVerInput = el('ann-max-ver');
+    const priorityInput = el('ann-priority');
+    const startsInput = el('ann-starts');
+    const endsInput = el('ann-ends');
+    const dismissibleInput = el('ann-dismissible');
+    const showStickInput = el('ann-show-stick');
+    const isActiveInput = el('ann-is-active');
+    const imageIdInput = el('ann-image-id');
+    const imagePathInput = el('ann-image-path');
+    const fileInput = el('ann-file');
+    const dropzone = el('ann-dropzone');
+    const dropzoneThumb = el('dropzone-thumb');
+    const dropzoneLabel = el('dropzone-label');
+    const dropzoneMeta = el('dropzone-meta');
+    const btnRemoveFile = el('btn-remove-file');
+    const btnCancelEdit = el('btn-cancel-edit');
+    const btnSave = el('btn-save');
+    const formHeading = el('form-heading');
+    const formModeBadge = el('form-mode-badge');
+
+    const STATUS_LABELS = {
+        active: 'Активно',
+        scheduled: 'Запланировано',
+        expired: 'Истекло',
+        disabled: 'Выключено',
+    };
+    const SEV_LABELS = {
+        info: 'Новость',
+        warning: 'Предупреждение',
+        critical: 'Срочно',
+    };
+
+    function showFeedback(text, isError = false) {
+        feedback.textContent = text;
+        feedback.className = 'notice ' + (isError ? 'notice-danger' : 'notice-good');
+    }
+
+    function clearFeedback() {
+        feedback.className = 'notice is-hidden';
+        feedback.textContent = '';
+    }
+
+    function getSeverity() {
+        const checked = form.querySelector('input[name="severity"]:checked');
+        return checked ? checked.value : 'info';
+    }
+
+    function setSeverity(val) {
+        const safe = ['info', 'warning', 'critical'].includes(val) ? val : 'info';
+        for (const opt of form.querySelectorAll('.severity-opt')) {
+            const radio = opt.querySelector('input[name="severity"]');
+            const match = radio && radio.value === safe;
+            if (radio) radio.checked = match;
+            opt.classList.toggle('is-selected', match);
+        }
+    }
+
+    function formatBytes(n) {
+        if (!n) return '';
+        if (n < 1024) return n + ' Б';
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' КБ';
+        return (n / (1024 * 1024)).toFixed(2) + ' МБ';
+    }
+
+    function toDatetimeLocal(iso) {
+        if (!iso) return '';
+        return iso.slice(0, 16);
+    }
+
+    function updatePreview() {
+        const title = titleInput.value.trim();
+        const body = bodyInput.value.trim();
+        const sev = getSeverity();
+        const ctaLabel = ctaLabelInput.value.trim();
+        const imgPath = imagePathInput.value.trim();
+
+        el('cnt-title').textContent = String(titleInput.value.length);
+        el('cnt-body').textContent = String(bodyInput.value.length);
+
+        const banner = el('preview-banner');
+        banner.dataset.sev = sev;
+        el('preview-title').textContent = title || 'Заголовок новости';
+
+        const bodyNode = el('preview-body');
+        if (body) {
+            bodyNode.textContent = body;
+            bodyNode.classList.remove('is-hidden');
+        } else if (!title) {
+            bodyNode.textContent = 'Текст объявления появится здесь по мере ввода.';
+            bodyNode.classList.remove('is-hidden');
+        } else {
+            bodyNode.textContent = '';
+            bodyNode.classList.add('is-hidden');
+        }
+
+        const imgNode = el('preview-img');
+        if (imgPath) {
+            imgNode.src = imgPath;
+            imgNode.classList.remove('is-hidden');
+        } else {
+            imgNode.removeAttribute('src');
+            imgNode.classList.add('is-hidden');
+        }
+
+        const ctaNode = el('preview-cta');
+        if (ctaLabel) {
+            ctaNode.textContent = ctaLabel;
+            ctaNode.classList.remove('is-hidden');
+        } else {
+            ctaNode.textContent = '';
+            ctaNode.classList.add('is-hidden');
+        }
+
+        el('preview-close').classList.toggle('is-hidden', !dismissibleInput.checked);
+
+        const stickBox = el('preview-stick');
+        stickBox.classList.toggle('is-hidden', !showStickInput.checked);
+        el('preview-stick-text').textContent = title || 'Срочное уведомление в открытой палочке';
+    }
+
+    function setImageState(id, path, metaText) {
+        imageIdInput.value = id || '';
+        imagePathInput.value = path || '';
+        if (id && path) {
+            dropzoneThumb.src = path;
+            dropzoneThumb.classList.remove('is-hidden');
+            dropzoneLabel.textContent = 'Изображение прикреплено';
+            dropzoneMeta.textContent = metaText || path;
+            btnRemoveFile.classList.remove('is-hidden');
+        } else {
+            dropzoneThumb.removeAttribute('src');
+            dropzoneThumb.classList.add('is-hidden');
+            dropzoneLabel.textContent = 'Перетащите картинку сюда или выберите файл';
+            dropzoneMeta.textContent = 'Хранится в PostgreSQL, переживает любые редеплои';
+            btnRemoveFile.classList.add('is-hidden');
+        }
+        updatePreview();
+    }
+
+    function resetForm() {
+        idInput.value = '';
+        titleInput.value = '';
+        bodyInput.value = '';
+        ctaLabelInput.value = '';
+        ctaUrlInput.value = '';
+        minVerInput.value = '';
+        maxVerInput.value = '';
+        priorityInput.value = '100';
+        startsInput.value = '';
+        endsInput.value = '';
+        dismissibleInput.checked = true;
+        showStickInput.checked = false;
+        isActiveInput.checked = true;
+        setSeverity('info');
+        setImageState('', '', '');
+        formHeading.textContent = 'Новое объявление';
+        formModeBadge.textContent = 'Создание';
+        formModeBadge.className = 'badge badge-info';
+        btnSave.textContent = 'Опубликовать новость';
+        btnCancelEdit.classList.add('is-hidden');
+        updatePreview();
+    }
+
+    function startEdit(item) {
+        clearFeedback();
+        idInput.value = String(item.id);
+        titleInput.value = item.title || '';
+        bodyInput.value = item.body || '';
+        ctaLabelInput.value = item.ctaLabel || '';
+        ctaUrlInput.value = item.ctaUrl || '';
+        minVerInput.value = item.minVersion || '';
+        maxVerInput.value = item.maxVersion || '';
+        priorityInput.value = String(item.priority ?? 100);
+        startsInput.value = toDatetimeLocal(item.startsAt);
+        endsInput.value = toDatetimeLocal(item.endsAt);
+        dismissibleInput.checked = Boolean(item.dismissible);
+        showStickInput.checked = Boolean(item.showInStick);
+        isActiveInput.checked = Boolean(item.isActive);
+        setSeverity(item.severity || 'info');
+        const meta = item.imageContentType
+            ? item.imageContentType + (item.imageSizeBytes ? ' · ' + formatBytes(item.imageSizeBytes) : '')
+            : '';
+        setImageState(item.imageId || '', item.imagePath || '', meta);
+        formHeading.textContent = 'Редактирование #' + item.id;
+        formModeBadge.textContent = 'Редактирование';
+        formModeBadge.className = 'badge badge-amber';
+        btnSave.textContent = 'Сохранить изменения';
+        btnCancelEdit.classList.remove('is-hidden');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        titleInput.focus();
+    }
+
+    async function uploadFile(file) {
+        if (!file) return;
+        clearFeedback();
+        if (file.size > 1572864) {
+            showFeedback('Файл слишком большой: максимум 1,5 МБ.', true);
+            return;
+        }
+        const fd = new FormData();
+        fd.append('file', file);
+        dropzoneLabel.textContent = 'Загрузка изображения…';
+        try {
+            const resp = await fetch('/api/admin/announcements/media', {
+                method: 'POST',
+                headers: { 'X-CSRF-Token': csrfToken },
+                body: fd,
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) {
+                throw new Error(data.detail || 'Не удалось загрузить файл');
+            }
+            setImageState(data.id, data.imagePath, data.contentType + ' · ' + formatBytes(data.sizeBytes));
+            showFeedback('Изображение загружено и готово к публикации.');
+        } catch (err) {
+            setImageState(imageIdInput.value, imagePathInput.value, '');
+            showFeedback(err.message || 'Ошибка загрузки изображения.', true);
+        } finally {
+            fileInput.value = '';
+        }
+    }
+
+    async function reloadList() {
+        const resp = await fetch('/api/admin/announcements', { headers: { 'Accept': 'application/json' } });
+        if (!resp.ok) return;
+        state = await resp.json();
+        renderList();
+    }
+
+    function renderStats() {
+        const c = state.counts || {};
+        el('stat-total').textContent = String(c.total || 0);
+        el('stat-active').textContent = String(c.active || 0);
+        el('stat-scheduled').textContent = String(c.scheduled || 0);
+        el('stat-inactive').textContent = String((c.disabled || 0) + (c.expired || 0));
+    }
+
+    function renderList() {
+        renderStats();
+        const tbody = el('ann-list-body');
+        tbody.textContent = '';
+        const items = state.items || [];
+        if (!items.length) {
+            const tr = document.createElement('tr');
+            const td = document.createElement('td');
+            td.colSpan = 6;
+            td.className = 'empty';
+            td.textContent = 'Новостей пока нет. Создайте первое объявление с помощью формы выше.';
+            tr.appendChild(td);
+            tbody.appendChild(tr);
+            return;
+        }
+
+        for (const item of items) {
+            const tr = document.createElement('tr');
+
+            // Status
+            const tdStatus = document.createElement('td');
+            const stBadge = document.createElement('span');
+            stBadge.className = 'badge badge-' + item.status;
+            stBadge.textContent = STATUS_LABELS[item.status] || item.status;
+            tdStatus.appendChild(stBadge);
+            if (item.showInStick) {
+                const sm = document.createElement('small');
+                sm.textContent = 'В палочке';
+                tdStatus.appendChild(sm);
+            }
+            tr.appendChild(tdStatus);
+
+            // Banner content
+            const tdBanner = document.createElement('td');
+            const wrap = document.createElement('div');
+            wrap.style.display = 'flex';
+            wrap.style.gap = '10px';
+            wrap.style.alignItems = 'flex-start';
+            if (item.imagePath) {
+                const img = document.createElement('img');
+                img.src = item.imagePath;
+                img.className = 'ann-thumb';
+                img.alt = '';
+                wrap.appendChild(img);
+            }
+            const txt = document.createElement('div');
+            const strong = document.createElement('strong');
+            strong.textContent = item.title;
+            txt.appendChild(strong);
+            if (item.body) {
+                const p = document.createElement('small');
+                p.textContent = item.body.length > 140 ? item.body.slice(0, 140) + '…' : item.body;
+                txt.appendChild(p);
+            }
+            if (item.ctaLabel && item.ctaUrl) {
+                const ctaSmall = document.createElement('small');
+                ctaSmall.textContent = 'Кнопка: ' + item.ctaLabel + ' → ' + item.ctaUrl;
+                txt.appendChild(ctaSmall);
+            }
+            wrap.appendChild(txt);
+            tdBanner.appendChild(wrap);
+            tr.appendChild(tdBanner);
+
+            // Severity
+            const tdSev = document.createElement('td');
+            const sevBadge = document.createElement('span');
+            sevBadge.className = 'badge badge-' + item.severity;
+            sevBadge.textContent = SEV_LABELS[item.severity] || item.severity;
+            tdSev.appendChild(sevBadge);
+            tr.appendChild(tdSev);
+
+            // Targeting & schedule
+            const tdTarget = document.createElement('td');
+            const verText = (item.minVersion || item.maxVersion)
+                ? (item.minVersion || '0.0.0') + ' — ' + (item.maxVersion || '∞')
+                : 'Все версии';
+            const verDiv = document.createElement('div');
+            verDiv.className = 'mono';
+            verDiv.textContent = verText;
+            tdTarget.appendChild(verDiv);
+            if (item.startsAt || item.endsAt) {
+                const sched = document.createElement('small');
+                const s = item.startsAt ? item.startsAt.slice(0, 16).replace('T', ' ') : 'сразу';
+                const e = item.endsAt ? item.endsAt.slice(0, 16).replace('T', ' ') : 'бессрочно';
+                sched.textContent = s + ' → ' + e;
+                tdTarget.appendChild(sched);
+            }
+            tr.appendChild(tdTarget);
+
+            // Priority
+            const tdPrio = document.createElement('td');
+            tdPrio.className = 'num';
+            tdPrio.textContent = String(item.priority);
+            tr.appendChild(tdPrio);
+
+            // Actions
+            const tdAct = document.createElement('td');
+            const actWrap = document.createElement('div');
+            actWrap.className = 'ann-actions';
+
+            const btnToggle = document.createElement('button');
+            btnToggle.type = 'button';
+            btnToggle.className = 'btn btn-secondary btn-small';
+            btnToggle.textContent = item.isActive ? 'Выключить' : 'Включить';
+            btnToggle.addEventListener('click', async () => {
+                clearFeedback();
+                const r = await fetch('/api/admin/announcements/' + item.id + '/toggle', {
+                    method: 'POST',
+                    headers: { 'X-CSRF-Token': csrfToken, 'Content-Type': 'application/json' },
+                    body: '{}',
+                });
+                if (!r.ok) {
+                    const err = await r.json().catch(() => ({}));
+                    showFeedback(err.detail || 'Не удалось переключить статус.', true);
+                    return;
+                }
+                showFeedback(item.isActive ? 'Новость выключена.' : 'Новость включена.');
+                await reloadList();
+            });
+
+            const btnEdit = document.createElement('button');
+            btnEdit.type = 'button';
+            btnEdit.className = 'btn btn-secondary btn-small';
+            btnEdit.textContent = 'Редактировать';
+            btnEdit.addEventListener('click', () => startEdit(item));
+
+            const btnDel = document.createElement('button');
+            btnDel.type = 'button';
+            btnDel.className = 'btn btn-danger btn-small';
+            btnDel.textContent = 'Удалить';
+            btnDel.addEventListener('click', async () => {
+                if (!window.confirm('Удалить новость «' + item.title + '»?')) return;
+                clearFeedback();
+                const r = await fetch('/api/admin/announcements/' + item.id, {
+                    method: 'DELETE',
+                    headers: { 'X-CSRF-Token': csrfToken },
+                });
+                if (!r.ok) {
+                    const err = await r.json().catch(() => ({}));
+                    showFeedback(err.detail || 'Не удалось удалить новость.', true);
+                    return;
+                }
+                if (idInput.value === String(item.id)) resetForm();
+                showFeedback('Новость удалена.');
+                await reloadList();
+            });
+
+            actWrap.appendChild(btnToggle);
+            actWrap.appendChild(btnEdit);
+            actWrap.appendChild(btnDel);
+            tdAct.appendChild(actWrap);
+            tr.appendChild(tdAct);
+
+            tbody.appendChild(tr);
+        }
+    }
+
+    // Event bindings
+    for (const input of [titleInput, bodyInput, ctaLabelInput, ctaUrlInput, dismissibleInput, showStickInput]) {
+        input.addEventListener('input', updatePreview);
+        input.addEventListener('change', updatePreview);
+    }
+    el('severity-group').addEventListener('change', (e) => {
+        if (e.target && e.target.name === 'severity') {
+            setSeverity(e.target.value);
+            updatePreview();
+        }
+    });
+
+    el('btn-choose-file').addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', () => {
+        if (fileInput.files && fileInput.files[0]) uploadFile(fileInput.files[0]);
+    });
+    btnRemoveFile.addEventListener('click', () => setImageState('', '', ''));
+    dropzone.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        dropzone.classList.add('is-dragover');
+    });
+    dropzone.addEventListener('dragleave', () => dropzone.classList.remove('is-dragover'));
+    dropzone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        dropzone.classList.remove('is-dragover');
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+            uploadFile(e.dataTransfer.files[0]);
+        }
+    });
+
+    el('preview-theme-tabs').addEventListener('click', (e) => {
+        const link = e.target.closest('a[data-ptheme]');
+        if (!link) return;
+        e.preventDefault();
+        const theme = link.dataset.ptheme;
+        el('popup-shell').dataset.previewTheme = theme;
+        for (const a of el('preview-theme-tabs').querySelectorAll('a')) {
+            if (a.dataset.ptheme === theme) a.setAttribute('aria-current', 'true');
+            else a.removeAttribute('aria-current');
+        }
+    });
+
+    el('ann-reset-btn').addEventListener('click', () => { clearFeedback(); resetForm(); });
+    btnCancelEdit.addEventListener('click', () => { clearFeedback(); resetForm(); });
+
+    form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        clearFeedback();
+        const editingId = idInput.value.trim();
+        const payload = {
+            title: titleInput.value.trim(),
+            body: bodyInput.value,
+            severity: getSeverity(),
+            imageId: imageIdInput.value.trim() || null,
+            ctaLabel: ctaLabelInput.value.trim() || null,
+            ctaUrl: ctaUrlInput.value.trim() || null,
+            minVersion: minVerInput.value.trim() || null,
+            maxVersion: maxVerInput.value.trim() || null,
+            priority: Number(priorityInput.value || 100),
+            startsAt: startsInput.value ? startsInput.value + ':00Z' : null,
+            endsAt: endsInput.value ? endsInput.value + ':00Z' : null,
+            dismissible: dismissibleInput.checked,
+            showInStick: showStickInput.checked,
+            isActive: isActiveInput.checked,
+        };
+        const url = editingId ? '/api/admin/announcements/' + editingId : '/api/admin/announcements';
+        const method = editingId ? 'PUT' : 'POST';
+        btnSave.disabled = true;
+        try {
+            const resp = await fetch(url, {
+                method,
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-CSRF-Token': csrfToken,
+                },
+                body: JSON.stringify(payload),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) {
+                throw new Error(data.detail || 'Не удалось сохранить новость');
+            }
+            showFeedback(editingId ? 'Изменения сохранены.' : 'Новость опубликована.');
+            resetForm();
+            await reloadList();
+        } catch (err) {
+            showFeedback(err.message || 'Ошибка сохранения.', true);
+        } finally {
+            btnSave.disabled = false;
+        }
+    });
+
+    // Initialize preview & list
+    if (document.documentElement.dataset.theme === 'dark') {
+        el('popup-shell').dataset.previewTheme = 'dark';
+        for (const a of el('preview-theme-tabs').querySelectorAll('a')) {
+            if (a.dataset.ptheme === 'dark') a.setAttribute('aria-current', 'true');
+            else a.removeAttribute('aria-current');
+        }
+    }
+    updatePreview();
+    renderList();
+})();
+</script>
+{% endblock %}

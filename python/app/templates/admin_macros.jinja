@@ -1,7 +1,11 @@
 {% macro number(n) -%}{{ '{:,}'.format(n|int).replace(',', ' ') }}{%- endmacro %}
+{% macro pct_fmt(val) -%}{{ ('%.1f'|format(val)).replace('.', ',') ~ '%' if val is not none else '—' }}{%- endmacro %}
 {% macro percent(h,n) -%}{{ ('%.1f'|format(100*h/n)).replace('.',',') ~ '%' if n else '—' }}{%- endmacro %}
 {% macro rate(h,n) %}
-<div class="rate">{% if n %}<b class="track"><i style="width:{{ 100*h/n }}%"></i></b>{% endif %}<span>{{ percent(h,n) }}</span></div>
+<div class="rate">{% if n %}<b class="track"><i style="width:{{ [100*h/n, 100]|min }}%"></i></b>{% endif %}<span>{{ percent(h,n) }}</span></div>
+{% endmacro %}
+{% macro rate_pct(val) %}
+<div class="rate">{% if val is not none %}<b class="track"><i style="width:{{ [val, 100]|min }}%"></i></b>{% endif %}<span>{{ pct_fmt(val) }}</span></div>
 {% endmacro %}
 {% macro kpi(label,value,note='',tone='') %}
 <div class="card"><p>{{ label }}</p><h3 class="{{ tone }}">{{ value }}</h3>{% if note %}<small>{{ note }}</small>{% endif %}</div>
@@ -13,9 +17,9 @@
 {% endmacro %}
 {% macro versions(rows) %}
 <section class="panel">
-<div class="panel-head"><h2>Версии расширения</h2><small>Активные пользователи</small></div>
+<div class="panel-head"><h2>Версии расширения</h2><small>Активные за 7 дней</small></div>
 {% for r in rows %}
-<div class="bar"><span class="num">{{ r.version or 'Без версии' }}</span><b class="track"><i style="width:{{ 100*r.n/r.total }}%"></i></b>{{ number(r.n) }}<span class="num">{{ percent(r.n,r.total) }}</span></div>
+<div class="bar"><span class="mono">{{ r.version or 'Без версии' }}</span><b class="track"><i style="width:{{ 100*r.n/r.total if r.total else 0 }}%"></i></b><span class="num">{{ number(r.n) }}</span><span class="num text-muted">{{ percent(r.n,r.total) }}</span></div>
 {% else %}<div class="empty">Нет активных пользователей</div>{% endfor %}
 </section>
 {% endmacro %}
