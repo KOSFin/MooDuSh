@@ -22,11 +22,12 @@
 {% set base_url = metrics.url %}
 
 {% macro pager(total, page, page_size, base_url, tab, filter_query) %}
-{% if total > page_size %}
-{% set total_pages = (total + page_size - 1) // page_size %}
+{% if total > page_size or page > 1 %}
+{% set total_pages = [((total + page_size - 1) // page_size), 1]|max %}
+{% set prev_page = [page - 1, total_pages]|min %}
 <div class="pagination" aria-label="Страницы">
     {% if page > 1 %}
-    <a href="{{ base_url }}?tab={{ tab }}{% if filter_query %}&amp;{{ filter_query }}{% endif %}&amp;page={{ page - 1 }}">Назад</a>
+    <a href="{{ base_url }}?tab={{ tab }}{% if filter_query %}&amp;{{ filter_query }}{% endif %}&amp;page={{ prev_page }}">Назад</a>
     {% endif %}
     <span class="text-muted">Страница {{ page }} из {{ total_pages }}</span>
     {% if page < total_pages %}
@@ -515,18 +516,22 @@
                 <h2>Карантин {{ metrics.label }} <span class="text-muted">({{ number(tab_data.total) }})</span></h2>
                 <small>Обрабатываются строго записи платформы {{ metrics.label }} по активным фильтрам</small>
             </div>
+            {% if filters.get('status', '') in ('recovered', 'discarded') %}
+            <span class="text-muted">Восстановление доступно только для записей со статусом «Новые»</span>
+            {% else %}
             <form method="post" action="/admin/lms/quarantine/recover" class="header-actions">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="platform" value="{{ p }}">
                 <input type="hidden" name="site_host" value="{{ filters.get('site_host', '') }}">
                 <input type="hidden" name="qtype" value="{{ filters.get('qtype', '') }}">
                 <input type="hidden" name="reason" value="{{ filters.get('reason', '') }}">
-                {% if filters.get('status') in ('', 'new') %}<input type="hidden" name="status" value="{{ filters.get('status', '') }}">{% endif %}
+                <input type="hidden" name="status" value="{{ filters.get('status', '') }}">
                 <input type="hidden" name="limit" value="50">
                 <input type="hidden" name="return_to" value="{{ base_url }}?tab=quarantine{% if filter_query %}&amp;{{ filter_query }}{% endif %}">
                 <button type="submit" name="dry_run" value="true" class="btn btn-secondary btn-small">Проверить без записи</button>
                 <button type="submit" name="dry_run" value="false" class="btn btn-small">Восстановить в базу</button>
             </form>
+            {% endif %}
         </div>
         <table class="catalog">
             <thead>

@@ -260,6 +260,7 @@ def _fallback_overview_from_legacy(data: dict) -> dict:
         'api_errors_7d': 0,
         'latest_users': data.get('latest_users') or [],
         'db_ok': True,
+        'is_utc_calendar': False,
     }
 
 
@@ -1303,6 +1304,14 @@ async def admin_lms_recover(request: Request):
         token = values.pop(ADMIN_CSRF_FIELD, request.headers.get('x-csrf-token', ''))
         return_to = str(values.pop('return_to', '') or '').strip() if not api else ''
         verify_admin_csrf(request, token)
+        raw_status = str(values.get('status') or '').strip().lower()
+        if raw_status in ('recovered', 'discarded'):
+            err_msg = 'Восстановление доступно только для записей со статусом «Новые»'
+            if api or not return_to:
+                raise HTTPException(http_status.HTTP_400_BAD_REQUEST, err_msg)
+            safe_base = _safe_admin_redirect(return_to, '/admin/unknown-tasks?tab=lms_quarantine')
+            sep = '&' if '?' in safe_base else '?'
+            return RedirectResponse(url=f"{safe_base}{sep}{urlencode({'op_notice': err_msg})}", status_code=303)
         params = lms_quarantine.Recovery.model_validate(values, strict=api)
     except (ValueError, TypeError):
         raise HTTPException(422, 'Проверьте фильтры и размер пакета от 1 до 200') from None

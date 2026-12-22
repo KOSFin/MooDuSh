@@ -806,6 +806,7 @@ async def get_overview_dashboard(pool: asyncpg.Pool | None = None) -> dict[str, 
         'api_errors_7d': int(api_errors_7d or 0),
         'latest_users': [dict(r) for r in latest_users],
         'db_ok': True,
+        'is_utc_calendar': True,
     }
 
 
@@ -830,9 +831,35 @@ async def list_openedu_questions(
 ) -> dict[str, Any]:
     page = max(1, page)
     offset = (page - 1) * size
+    c_filter = course_id.strip()
+    qt_filter = qtype.strip()
+    q_filter = q.strip()
+    st_filter = status.strip()
+    where_sql = """
+        WHERE ($1::text = '' OR q.course_id = $1)
+          AND ($2::text = '' OR q.question_type = $2)
+          AND ($3::text = '' OR strpos(lower(q.prompt), lower($3)) > 0
+               OR strpos(lower(q.question_key), lower($3)) > 0
+               OR strpos(lower(q.course_id), lower($3)) > 0)
+          AND CASE $4::text
+              WHEN 'verified' THEN EXISTS (
+                  SELECT 1 FROM openedu_v2_answers a
+                  WHERE a.test_key = q.test_key AND a.question_key = q.question_key AND a.verified_count > 0
+              )
+              WHEN 'unverified' THEN NOT EXISTS (
+                  SELECT 1 FROM openedu_v2_answers a
+                  WHERE a.test_key = q.test_key AND a.question_key = q.question_key AND a.verified_count > 0
+              )
+              WHEN 'conflict' THEN EXISTS (
+                  SELECT 1 FROM openedu_v2_answers a
+                  WHERE a.test_key = q.test_key AND a.question_key = q.question_key
+                    AND a.verified_count > 0 AND a.incorrect_count > 0
+              )
+              ELSE TRUE END
+    """
     async with _conn_from(pool) as conn:
         rows = await conn.fetch(
-            """
+            f"""
             WITH page AS (
                 SELECT q.test_key, q.question_key, q.course_id, q.question_type,
                        q.prompt, q.completed_count, q.updated_at,
@@ -840,26 +867,7 @@ async def list_openedu_questions(
                        COUNT(*) OVER () AS total
                 FROM openedu_v2_questions q
                 LEFT JOIN openedu_v2_courses c ON c.course_id = q.course_id
-                WHERE ($1::text = '' OR q.course_id = $1)
-                  AND ($2::text = '' OR q.question_type = $2)
-                  AND ($3::text = '' OR strpos(lower(q.prompt), lower($3)) > 0
-                       OR strpos(lower(q.question_key), lower($3)) > 0
-                       OR strpos(lower(q.course_id), lower($3)) > 0)
-                  AND CASE $4::text
-                      WHEN 'verified' THEN EXISTS (
-                          SELECT 1 FROM openedu_v2_answers a
-                          WHERE a.test_key = q.test_key AND a.question_key = q.question_key AND a.verified_count > 0
-                      )
-                      WHEN 'unverified' THEN NOT EXISTS (
-                          SELECT 1 FROM openedu_v2_answers a
-                          WHERE a.test_key = q.test_key AND a.question_key = q.question_key AND a.verified_count > 0
-                      )
-                      WHEN 'conflict' THEN EXISTS (
-                          SELECT 1 FROM openedu_v2_answers a
-                          WHERE a.test_key = q.test_key AND a.question_key = q.question_key
-                            AND a.verified_count > 0 AND a.incorrect_count > 0
-                      )
-                      ELSE TRUE END
+                {where_sql}
                 ORDER BY q.updated_at DESC, q.question_key ASC
                 LIMIT $5 OFFSET $6
             )
@@ -877,14 +885,30 @@ async def list_openedu_questions(
             FROM page p
             ORDER BY p.updated_at DESC, p.question_key ASC
             """,
-            course_id.strip(),
-            qtype.strip(),
-            q.strip(),
-            status.strip(),
+            c_filter,
+            qt_filter,
+            q_filter,
+            st_filter,
             size,
             offset,
             timeout=4,
         )
+        if rows:
+            total = int(rows[0]['total'])
+        elif page > 1:
+            total = int(
+                await conn.fetchval(
+                    f'SELECT COUNT(*)::bigint FROM openedu_v2_questions q {where_sql}',
+                    c_filter,
+                    qt_filter,
+                    q_filter,
+                    st_filter,
+                    timeout=4,
+                )
+                or 0
+            )
+        else:
+            total = 0
         courses = await conn.fetch(
             'SELECT course_id FROM openedu_v2_courses ORDER BY updated_at DESC LIMIT 100',
             timeout=3,
@@ -901,7 +925,7 @@ async def list_openedu_questions(
         items.append(item)
     return {
         'rows': items,
-        'total': int(rows[0]['total']) if rows else 0,
+        'total': total,
         'choices': {
             'courses': [str(r['course_id']) for r in courses],
             'qtypes': [str(r['question_type']) for r in qtypes],
@@ -979,6 +1003,15 @@ async def list_lms_quarantine_for_platform(
 ) -> dict[str, Any]:
     page = max(1, page)
     offset = (page - 1) * size
+    host_filter = site_host.strip()
+    qt_filter = qtype.strip()
+    reason_filter = reason.strip()
+    status_filter = status.strip()
+    where_sql = f"""
+        WHERE platform = $5
+          AND {lms_quarantine.FILTER}
+          AND ($4::text = '' OR status = $4)
+    """
     async with _conn_from(pool) as conn:
         rows = await conn.fetch(
             f"""
@@ -986,24 +1019,39 @@ async def list_lms_quarantine_for_platform(
                    occurrences, payload, recovered_question_key, recovery_error, updated_at,
                    COUNT(*) OVER () AS total
             FROM lms_quarantine
-            WHERE platform = $5
-              AND {lms_quarantine.FILTER}
-              AND ($4::text = '' OR status = $4)
+            {where_sql}
             ORDER BY id DESC
             LIMIT $6 OFFSET $7
             """,
-            site_host.strip(),
-            qtype.strip(),
-            reason.strip(),
-            status.strip(),
+            host_filter,
+            qt_filter,
+            reason_filter,
+            status_filter,
             platform,
             size,
             offset,
             timeout=4,
         )
+        if rows:
+            total = int(rows[0]['total'])
+        elif page > 1:
+            total = int(
+                await conn.fetchval(
+                    f'SELECT COUNT(*)::bigint FROM lms_quarantine {where_sql}',
+                    host_filter,
+                    qt_filter,
+                    reason_filter,
+                    status_filter,
+                    platform,
+                    timeout=4,
+                )
+                or 0
+            )
+        else:
+            total = 0
     return {
         'rows': [dict(r) for r in rows],
-        'total': int(rows[0]['total']) if rows else 0,
+        'total': total,
     }
 
 
@@ -1037,6 +1085,25 @@ async def list_lms_contradictions(
             offset,
             timeout=4,
         )
+        if rows:
+            total = int(rows[0]['total'])
+        elif page > 1:
+            total = int(
+                await conn.fetchval(
+                    """
+                    SELECT COUNT(*)::bigint
+                    FROM lms_answers a
+                    JOIN lms_questions q ON q.id = a.qid
+                    WHERE q.platform = $1
+                      AND a.conflicts > 0
+                    """,
+                    platform,
+                    timeout=4,
+                )
+                or 0
+            )
+        else:
+            total = 0
     items = []
     for r in rows:
         item = dict(r)
@@ -1053,5 +1120,5 @@ async def list_lms_contradictions(
         items.append(item)
     return {
         'rows': items,
-        'total': int(rows[0]['total']) if rows else 0,
+        'total': total,
     }

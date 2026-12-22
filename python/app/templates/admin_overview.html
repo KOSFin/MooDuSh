@@ -67,7 +67,13 @@
     <div class="kpi-card">
         <span class="kpi-label">
             <span>Трафик сегодня (UTC)</span>
-            <span class="kpi-chip good">Hit Rate {{ pct_fmt(t.hit_rate_24h if t.hit_rate_24h is not none else t.hit_rate_7d) }}</span>
+            {% if t.hit_rate_24h is not none %}
+            <span class="kpi-chip good">Hit Rate {{ pct_fmt(t.hit_rate_24h) }}</span>
+            {% elif t.hit_rate_7d is not none %}
+            <span class="kpi-chip">За 7д: {{ pct_fmt(t.hit_rate_7d) }}</span>
+            {% else %}
+            <span class="kpi-chip">Hit Rate —</span>
+            {% endif %}
         </span>
         <span class="kpi-value">{{ number(t.queries_24h) }}</span>
         <div class="kpi-meta">
@@ -75,7 +81,11 @@
             <span>Попыток сегодня: <strong>{{ number(t.attempts_24h) }}</strong></span>
         </div>
         <div class="kpi-meta">
+            {% if ov.get('is_utc_calendar') %}
+            <span>Попытки OpenEdu сегодня (UTC): {{ ov.platforms_by_key.openedu.attempts_24h }}</span>
+            {% else %}
             <span>Попытки OpenEdu за 24 ч: {{ ov.platforms_by_key.openedu.attempts_24h }}</span>
+            {% endif %}
         </div>
     </div>
 

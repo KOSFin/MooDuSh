@@ -1105,3 +1105,164 @@ async def test_p2_6_platform_tabs_pagination_over_50_rows(monkeypatch):
                     assert 'page=1' in p2, tab_name
         finally:
             await pool.execute(f'DROP SCHEMA {schema} CASCADE')
+
+
+@pytest.mark.skipif(not os.getenv('LMS_TEST_DSN'), reason='requires LMS_TEST_DSN')
+@pytest.mark.asyncio
+async def test_r3_p1_1_quarantine_recovery_blocked_for_recovered_and_discarded(monkeypatch):
+    schema = 'test_r3_p1_1_' + uuid4().hex
+    async with asyncpg.create_pool(
+        os.environ['LMS_TEST_DSN'],
+        min_size=1,
+        max_size=3,
+        server_settings={'search_path': schema},
+    ) as pool:
+        monkeypatch.setattr(database, 'pool', pool)
+        await pool.execute(f'CREATE SCHEMA {schema}')
+        try:
+            await database._init_schema()
+            # Insert a valid recoverable Moodle multichoice row and a Stepik row (both status='new')
+            # with zero recovered/discarded rows so filtered views are empty.
+            await pool.execute(
+                """
+                INSERT INTO lms_quarantine(
+                    platform, site_host, course_key, test_key, qtype, reason, status,
+                    fingerprint, actor_hash, attempt_ref, payload
+                )
+                VALUES
+                (
+                    'moodle', 'exam1.urfu.ru', 'c1', 't1', 'multichoice', 'noise', 'new',
+                    'fp-moodle-valid', 'actor-m', 'ref-m',
+                    '{"rawStem":"Choose A","rawOptions":["A","B"],"selectedRaw":"A","rightAnswerRaw":"A","slots":[],"multi":false,"profile":"1.0","fieldSchema":[["radio",["A","B"]]],"slot":"s1","revision":1}'::jsonb
+                ),
+                (
+                    'stepik', 'stepik.org', 'c2', 't2', 'choice', 'noise', 'new',
+                    'fp-stepik-valid', 'actor-s', 'ref-s',
+                    '{"rawStem":"Pick 1","rawOptions":["1","2"],"selectedRaw":"1","rightAnswerRaw":"1","slots":[],"multi":false,"profile":"1.0","bankId":"b1","variant":"v1","slot":"s1","revision":1}'::jsonb
+                );
+                """
+            )
+
+            async def snapshot():
+                return (
+                    [dict(r) for r in await pool.fetch('SELECT id, platform, status, recovery_error, updated_at FROM lms_quarantine ORDER BY id')],
+                    await pool.fetchval('SELECT COUNT(*) FROM lms_questions'),
+                    await pool.fetchval('SELECT COUNT(*) FROM lms_attempts'),
+                    await pool.fetchval('SELECT COUNT(*) FROM lms_answers'),
+                )
+
+            before = await snapshot()
+            transport = httpx.ASGITransport(app=create_app(app_env='development'))
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url='http://test',
+                follow_redirects=False,
+            ) as client:
+                cookie = create_admin_cookie_value()
+                csrf = load_admin_session(SimpleNamespace(cookies={ADMIN_COOKIE: cookie}))['csrf']
+                client.cookies.set(ADMIN_COOKIE, cookie)
+
+                for plat in ('moodle', 'stepik'):
+                    # status=new renders form with hidden status=new
+                    new_page = await client.get(f'/admin/{plat}?tab=quarantine&status=new')
+                    assert new_page.status_code == 200
+                    assert 'action="/admin/lms/quarantine/recover"' in new_page.text
+                    assert '<input type="hidden" name="status" value="new">' in new_page.text
+
+                    for blocked_status in ('discarded', 'recovered'):
+                        # 1. HTML page hides recovery form completely
+                        page = await client.get(f'/admin/{plat}?tab=quarantine&status={blocked_status}')
+                        assert page.status_code == 200
+                        assert 'action="/admin/lms/quarantine/recover"' not in page.text
+                        assert 'Восстановление доступно только для записей со статусом «Новые»' in page.text
+
+                        # 2. Direct HTML POST with blocked status is rejected before recover()
+                        html_post = await client.post(
+                            '/admin/lms/quarantine/recover',
+                            data={
+                                'csrf_token': csrf,
+                                'platform': plat,
+                                'status': blocked_status,
+                                'dry_run': 'false',
+                                'limit': '50',
+                                'return_to': f'/admin/{plat}?tab=quarantine&status={blocked_status}',
+                            },
+                        )
+                        assert html_post.status_code == 303
+                        assert 'op_notice=' in html_post.headers['location']
+                        assert await snapshot() == before
+
+                        # 3. Direct JSON POST with blocked status returns 400 and changes nothing
+                        api_post = await client.post(
+                            '/api/admin/lms/quarantine/recover',
+                            json={'platform': plat, 'status': blocked_status, 'dry_run': False, 'limit': 50},
+                            headers={'X-CSRF-Token': csrf},
+                        )
+                        assert api_post.status_code == 400
+                        assert await snapshot() == before
+        finally:
+            await pool.execute(f'DROP SCHEMA {schema} CASCADE')
+
+
+@pytest.mark.skipif(not os.getenv('LMS_TEST_DSN'), reason='requires LMS_TEST_DSN')
+@pytest.mark.asyncio
+async def test_r3_p2_1_and_p2_2_honest_zero_today_and_empty_page_total(monkeypatch):
+    schema = 'test_r3_p2_' + uuid4().hex
+    async with asyncpg.create_pool(
+        os.environ['LMS_TEST_DSN'],
+        min_size=1,
+        max_size=2,
+        server_settings={'search_path': schema},
+    ) as pool:
+        monkeypatch.setattr(database, 'pool', pool)
+        await pool.execute(f'CREATE SCHEMA {schema}')
+        try:
+            await database._init_schema()
+            await pool.execute(
+                """
+                INSERT INTO openedu_v2_query_metrics_daily(metric_date, course_id, question_type, queries_total, verified_hits, fallback_hits, misses)
+                VALUES ((NOW() AT TIME ZONE 'UTC')::date - 1, 'c1', 'single_choice', 20, 10, 4, 6);
+
+                INSERT INTO openedu_v2_attempts(test_key, completed, fingerprint, created_at)
+                VALUES ('t1', TRUE, 'fp-yest', (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') - INTERVAL '1 minute');
+
+                INSERT INTO lms_questions(platform, site_host, course_key, test_key, question_key, qtype, body)
+                SELECT 'moodle', 'exam1.urfu.ru', 'c1', 't1', 'cq-' || i, 'multichoice', jsonb_build_object('segments', jsonb_build_array('Conflict Q ' || i))
+                FROM generate_series(1, 52) AS i;
+
+                INSERT INTO lms_answers(qid, answer_key, response, verified, incorrect, conflicts)
+                SELECT id, 'a1', '"Ans"', 2, 1, 1 FROM lms_questions WHERE platform = 'moodle';
+
+                INSERT INTO lms_quarantine(platform, site_host, course_key, test_key, qtype, reason, status, fingerprint, actor_hash, attempt_ref, payload)
+                SELECT 'moodle', 'exam1.urfu.ru', 'c1', 't1', 'match', 'noise', 'new', 'qfp-' || i, 'a', 'r-' || i, '{}'
+                FROM generate_series(1, 52) AS i;
+                """
+            )
+
+            # P2-2: page=3 beyond OFFSET still returns real total=52
+            contra_p3 = await admin_metrics.list_lms_contradictions('moodle', page=3, size=50, pool=pool)
+            assert contra_p3['total'] == 52 and contra_p3['rows'] == []
+            quar_p3 = await admin_metrics.list_lms_quarantine_for_platform('moodle', page=3, size=50, pool=pool)
+            assert quar_p3['total'] == 52 and quar_p3['rows'] == []
+
+            transport = httpx.ASGITransport(app=create_app(app_env='development'))
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url='http://test',
+                headers={'Accept': 'text/html'},
+            ) as client:
+                client.cookies.set(ADMIN_COOKIE, create_admin_cookie_value())
+
+                # P2-1: zero today traffic does NOT label 7-day Hit Rate as today's Hit Rate
+                ov_html = (await client.get('/admin')).text
+                assert 'Попытки OpenEdu сегодня (UTC): 0' in ov_html
+                assert 'Попытки OpenEdu за 24 ч' not in ov_html
+                assert 'За 7д: 50,0%' in ov_html
+                assert 'Hit Rate 50,0%' not in ov_html
+
+                # P2-2: page=3 shows Back link to page=2 and real page count
+                p3_html = (await client.get('/admin/moodle?tab=contradictions&page=3')).text
+                assert 'Страница 3 из 2' in p3_html
+                assert 'tab=contradictions&amp;page=2">Назад</a>' in p3_html
+        finally:
+            await pool.execute(f'DROP SCHEMA {schema} CASCADE')
