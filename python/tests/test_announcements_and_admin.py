@@ -1266,3 +1266,49 @@ async def test_r3_p2_1_and_p2_2_honest_zero_today_and_empty_page_total(monkeypat
                 assert 'tab=contradictions&amp;page=2">Назад</a>' in p3_html
         finally:
             await pool.execute(f'DROP SCHEMA {schema} CASCADE')
+
+
+@pytest.mark.skipif(not os.getenv('LMS_TEST_DSN'), reason='requires LMS_TEST_DSN')
+@pytest.mark.asyncio
+async def test_r4_lms_questions_and_unknown_empty_page_total(monkeypatch):
+    schema = 'test_r4_p2_' + uuid4().hex
+    async with asyncpg.create_pool(
+        os.environ['LMS_TEST_DSN'],
+        min_size=1,
+        max_size=2,
+        server_settings={'search_path': schema},
+    ) as pool:
+        monkeypatch.setattr(database, 'pool', pool)
+        await pool.execute(f'CREATE SCHEMA {schema}')
+        try:
+            await database._init_schema()
+            await pool.execute(
+                """
+                INSERT INTO lms_questions(platform, site_host, course_key, test_key, question_key, qtype, body)
+                SELECT p, CASE WHEN p = 'moodle' THEN 'exam1.urfu.ru' ELSE 'stepik.org' END,
+                       'c1', 't1', p || '-q-' || i, 'multichoice',
+                       jsonb_build_object('segments', jsonb_build_array('Prompt ' || i))
+                FROM (VALUES ('moodle'), ('stepik')) AS pl(p)
+                CROSS JOIN generate_series(1, 52) AS i;
+
+                INSERT INTO lms_unknown_tasks(platform, site_host, course_key, test_key, qtype, reason, structure_hash, hits, status, sample)
+                SELECT p, CASE WHEN p = 'moodle' THEN 'exam1.urfu.ru' ELSE 'stepik.org' END,
+                       'c1', 't1', 'match', 'parse_empty', p || '-uh-' || i, 1, 'new', '{}'
+                FROM (VALUES ('moodle'), ('stepik')) AS pl(p)
+                CROSS JOIN generate_series(1, 52) AS i;
+                """
+            )
+            transport = httpx.ASGITransport(app=create_app(app_env='development'))
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url='http://test',
+                headers={'Accept': 'text/html'},
+            ) as client:
+                client.cookies.set(ADMIN_COOKIE, create_admin_cookie_value())
+                for plat in ('moodle', 'stepik'):
+                    for tab_name in ('questions', 'unknown'):
+                        p3 = (await client.get(f'/admin/{plat}?tab={tab_name}&page=3')).text
+                        assert 'Страница 3 из 2' in p3, (plat, tab_name)
+                        assert re.search(rf'href="/admin/{plat}\?tab={tab_name}(?:&amp;[^"]*)?&amp;page=2">Назад</a>', p3), (plat, tab_name)
+        finally:
+            await pool.execute(f'DROP SCHEMA {schema} CASCADE')

@@ -57,17 +57,18 @@ ORDER BY exposures DESC, questions DESC, platform, site_host, qtype
 """
 
 SCOPE = "($1::text='' OR platform=$1) AND ($2::text='' OR site_host=$2) AND ($3::text='' OR qtype=$3)"
-CATALOG = f"""
-WITH page AS (
-    SELECT id, platform, site_host, course_key, test_key, qtype, body->'segments' segments,
-           updated_at, count(*) OVER () total
-    FROM lms_questions q WHERE {SCOPE}
+CATALOG_WHERE = f"""{SCOPE}
       AND ($4::text='' OR strpos(lower(body->>'segments'),lower($4))>0)
       AND CASE $5::text
           WHEN 'verified' THEN EXISTS (SELECT FROM lms_answers WHERE qid=q.id AND verified>0)
           WHEN 'unverified' THEN NOT EXISTS (SELECT FROM lms_answers WHERE qid=q.id AND verified>0)
           WHEN 'conflict' THEN EXISTS (SELECT FROM lms_answers WHERE qid=q.id AND conflicts>0)
-          ELSE true END
+          ELSE true END"""
+CATALOG = f"""
+WITH page AS (
+    SELECT id, platform, site_host, course_key, test_key, qtype, body->'segments' segments,
+           updated_at, count(*) OVER () total
+    FROM lms_questions q WHERE {CATALOG_WHERE}
     ORDER BY updated_at DESC,id DESC LIMIT $6 OFFSET $7
 )
 SELECT p.*, (SELECT count(*) FROM lms_participant_state WHERE qid=p.id) participants,
@@ -78,13 +79,16 @@ SELECT p.*, (SELECT count(*) FROM lms_participant_state WHERE qid=p.id) particip
         FROM lms_answers WHERE qid=p.id) answers
 FROM page p ORDER BY updated_at DESC,id DESC
 """
+CATALOG_COUNT = f"SELECT count(*)::bigint FROM lms_questions q WHERE {CATALOG_WHERE}"
+TASKS_WHERE = f"{SCOPE} AND ($4::text='' OR reason=$4)"
 TASKS = f"""
 SELECT id,platform,site_host,course_key,test_key,qtype,reason,status,hits occurrences,
        first_seen first_seen_at,last_seen last_seen_at,sample,count(*) OVER () total
-FROM lms_unknown_tasks WHERE {SCOPE} AND ($4::text='' OR reason=$4)
+FROM lms_unknown_tasks WHERE {TASKS_WHERE}
 ORDER BY CASE WHEN $5::text='occurrences' THEN hits END DESC,last_seen DESC,id DESC
 LIMIT $6 OFFSET $7
 """
+TASKS_COUNT = f"SELECT count(*)::bigint FROM lms_unknown_tasks WHERE {TASKS_WHERE}"
 
 
 def readable(value):
@@ -110,6 +114,17 @@ async def listing(filters, page, size, tasks=False):
     args.extend(filters[k] for k in (('reason', 'sort') if tasks else ('q', 'status')))
     async with _admin_connection() as conn:
         rows = await conn.fetch(TASKS if tasks else CATALOG, *args, size, (page-1)*size)
+        if rows:
+            total = int(rows[0]['total'])
+        elif page > 1:
+            total = int(
+                await conn.fetchval(
+                    TASKS_COUNT if tasks else CATALOG_COUNT,
+                    *(args[:4] if tasks else args),
+                ) or 0
+            )
+        else:
+            total = 0
         options = await conn.fetch("""
             SELECT DISTINCT platform,site_host,qtype,reason FROM lms_unknown_tasks
             WHERE $1::text='' OR platform=$1
@@ -133,7 +148,7 @@ async def listing(filters, page, size, tasks=False):
             for answer in item['answers']:
                 answer['text'] = readable(answer['value'])
         items.append(item)
-    return dict(rows=items, total=rows[0]['total'] if rows else 0,
+    return dict(rows=items, total=total,
                 choices={k: sorted({r[k] for r in options}) for k in
                          (['site_host','qtype','reason'] if tasks else ['site_host','qtype'])})
 

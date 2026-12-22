@@ -148,11 +148,17 @@
         <div class="panel-head">
             <div>
                 <h2>Предпросмотр в расширении</h2>
-                <small>Обновляется в реальном времени</small>
+                <small>Клик по баннеру открывает полную страницу</small>
             </div>
-            <div class="tabs period" id="preview-theme-tabs">
-                <a href="#" data-ptheme="light" aria-current="true">Светлый</a>
-                <a href="#" data-ptheme="dark">Тёмный</a>
+            <div class="preview-controls">
+                <div class="tabs period" id="preview-mode-tabs">
+                    <a href="#" data-pmode="banner" aria-current="true">Баннер</a>
+                    <a href="#" data-pmode="detail">Полная страница</a>
+                </div>
+                <div class="tabs period" id="preview-theme-tabs">
+                    <a href="#" data-ptheme="light" aria-current="true">Светлый</a>
+                    <a href="#" data-ptheme="dark">Тёмный</a>
+                </div>
             </div>
         </div>
         <div class="popup-stage">
@@ -165,19 +171,35 @@
                     <small class="text-muted">Расширение</small>
                 </div>
                 <div class="popup-body-mock">
-                    <div class="ext-banner" id="preview-banner" data-sev="info">
-                        <div class="ext-banner-head">
-                            <span class="ext-banner-title" id="preview-title">Заголовок новости</span>
-                            <button type="button" class="ext-banner-close" id="preview-close" aria-label="Закрыть">×</button>
+                    <div id="preview-mode-banner">
+                        <div class="ext-banner-compact" id="preview-banner" data-sev="info" role="button" tabindex="0" title="Нажмите, чтобы открыть полную страницу новости">
+                            <img class="ext-banner-bg is-hidden" id="preview-img" alt="">
+                            <span class="ext-banner-scrim is-hidden" id="preview-scrim" aria-hidden="true"></span>
+                            <div class="ext-banner-compact-copy">
+                                <span class="ext-banner-compact-title" id="preview-title">Заголовок новости</span>
+                                <span class="ext-banner-compact-body" id="preview-body">Текст объявления появится здесь по мере ввода.</span>
+                            </div>
+                            <div class="ext-banner-compact-side" aria-hidden="true">
+                                <span class="ext-banner-mini-icon" id="preview-close">×</span>
+                                <span class="ext-banner-mini-icon">›</span>
+                            </div>
                         </div>
-                        <img class="ext-banner-img is-hidden" id="preview-img" alt="">
-                        <div class="ext-banner-body" id="preview-body">Текст объявления появится здесь по мере ввода.</div>
-                        <span class="ext-banner-cta is-hidden" id="preview-cta"></span>
+                        <div class="popup-placeholder-rows" aria-hidden="true" style="margin-top:12px;">
+                            <div class="popup-placeholder-line" style="width:70%"></div>
+                            <div class="popup-placeholder-line" style="width:92%"></div>
+                            <div class="popup-placeholder-line" style="width:55%"></div>
+                        </div>
                     </div>
-                    <div class="popup-placeholder-rows" aria-hidden="true">
-                        <div class="popup-placeholder-line" style="width:70%"></div>
-                        <div class="popup-placeholder-line" style="width:92%"></div>
-                        <div class="popup-placeholder-line" style="width:55%"></div>
+
+                    <div id="preview-mode-detail" class="ext-detail-view is-hidden">
+                        <div class="ext-detail-back">
+                            <button type="button" id="preview-back-btn">‹ Назад</button>
+                            <span class="badge badge-info" id="preview-detail-sev">Новость</span>
+                        </div>
+                        <img class="ext-detail-img is-hidden" id="preview-detail-img" alt="">
+                        <div class="ext-detail-title" id="preview-detail-title">Заголовок новости</div>
+                        <div class="ext-detail-body" id="preview-detail-body">Текст объявления появится здесь по мере ввода.</div>
+                        <span class="ext-banner-cta is-hidden" id="preview-cta" data-sev="info"></span>
                     </div>
                 </div>
             </div>
@@ -302,6 +324,16 @@
         return iso.slice(0, 16);
     }
 
+    function setPreviewMode(mode) {
+        const isDetail = mode === 'detail';
+        el('preview-mode-banner').classList.toggle('is-hidden', isDetail);
+        el('preview-mode-detail').classList.toggle('is-hidden', !isDetail);
+        for (const a of el('preview-mode-tabs').querySelectorAll('a')) {
+            if (a.dataset.pmode === (isDetail ? 'detail' : 'banner')) a.setAttribute('aria-current', 'true');
+            else a.removeAttribute('aria-current');
+        }
+    }
+
     function updatePreview() {
         const title = titleInput.value.trim();
         const body = bodyInput.value.trim();
@@ -314,30 +346,54 @@
 
         const banner = el('preview-banner');
         banner.dataset.sev = sev;
-        el('preview-title').textContent = title || 'Заголовок новости';
+        banner.classList.toggle('has-bg', Boolean(imgPath));
+        const resolvedTitle = title || 'Заголовок новости';
+        el('preview-title').textContent = resolvedTitle;
+        el('preview-detail-title').textContent = resolvedTitle;
+
+        const sevBadge = el('preview-detail-sev');
+        sevBadge.textContent = SEV_LABELS[sev] || sev;
+        sevBadge.className = 'badge badge-' + sev;
 
         const bodyNode = el('preview-body');
+        const detailBodyNode = el('preview-detail-body');
         if (body) {
             bodyNode.textContent = body;
             bodyNode.classList.remove('is-hidden');
+            detailBodyNode.textContent = body;
+            detailBodyNode.classList.remove('is-hidden');
         } else if (!title) {
-            bodyNode.textContent = 'Текст объявления появится здесь по мере ввода.';
+            const placeholder = 'Текст объявления появится здесь по мере ввода.';
+            bodyNode.textContent = placeholder;
             bodyNode.classList.remove('is-hidden');
+            detailBodyNode.textContent = placeholder;
+            detailBodyNode.classList.remove('is-hidden');
         } else {
             bodyNode.textContent = '';
             bodyNode.classList.add('is-hidden');
+            detailBodyNode.textContent = '';
+            detailBodyNode.classList.add('is-hidden');
         }
 
         const imgNode = el('preview-img');
+        const scrimNode = el('preview-scrim');
+        const detailImgNode = el('preview-detail-img');
         if (imgPath) {
             imgNode.src = imgPath;
             imgNode.classList.remove('is-hidden');
+            scrimNode.classList.remove('is-hidden');
+            detailImgNode.src = imgPath;
+            detailImgNode.classList.remove('is-hidden');
         } else {
             imgNode.removeAttribute('src');
             imgNode.classList.add('is-hidden');
+            scrimNode.classList.add('is-hidden');
+            detailImgNode.removeAttribute('src');
+            detailImgNode.classList.add('is-hidden');
         }
 
         const ctaNode = el('preview-cta');
+        ctaNode.dataset.sev = sev;
         if (ctaLabel) {
             ctaNode.textContent = ctaLabel;
             ctaNode.classList.remove('is-hidden');
@@ -346,7 +402,7 @@
             ctaNode.classList.add('is-hidden');
         }
 
-        el('preview-close').classList.toggle('is-hidden', !dismissibleInput.checked);
+        el('preview-close').style.visibility = dismissibleInput.checked ? 'visible' : 'hidden';
 
         const stickBox = el('preview-stick');
         stickBox.classList.toggle('is-hidden', !showStickInput.checked);
@@ -655,6 +711,21 @@
             uploadFile(e.dataTransfer.files[0]);
         }
     });
+
+    el('preview-mode-tabs').addEventListener('click', (e) => {
+        const link = e.target.closest('a[data-pmode]');
+        if (!link) return;
+        e.preventDefault();
+        setPreviewMode(link.dataset.pmode);
+    });
+    el('preview-banner').addEventListener('click', () => setPreviewMode('detail'));
+    el('preview-banner').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            setPreviewMode('detail');
+        }
+    });
+    el('preview-back-btn').addEventListener('click', () => setPreviewMode('banner'));
 
     el('preview-theme-tabs').addEventListener('click', (e) => {
         const link = e.target.closest('a[data-ptheme]');

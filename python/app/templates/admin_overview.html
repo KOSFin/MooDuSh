@@ -270,19 +270,23 @@
             <div class="panel-body">
                 {% if ann.featured %}
                     {% set f = ann.featured %}
-                    <div class="ext-banner" data-sev="{{ f.severity }}">
-                        <div class="ext-banner-head">
-                            <span class="ext-banner-title">{{ f.title }}</span>
-                            <span class="badge badge-{{ f.status }}">{{ {'active':'Активно','scheduled':'Запланировано','expired':'Истекло','disabled':'Выключено'}[f.status] }}</span>
-                        </div>
+                    <a class="ext-banner-compact {% if f.imagePath %}has-bg{% endif %}" data-sev="{{ f.severity }}" href="/admin/announcements">
                         {% if f.imagePath %}
-                        <img class="ext-banner-img" src="{{ f.imagePath }}" alt="" loading="lazy">
+                        <img class="ext-banner-bg" src="{{ f.imagePath }}" alt="" loading="lazy">
+                        <span class="ext-banner-scrim" aria-hidden="true"></span>
                         {% endif %}
-                        {% if f.body %}<div class="ext-banner-body">{{ f.body }}</div>{% endif %}
-                        <div class="header-actions" style="justify-content:space-between; margin-top:4px;">
-                            {% if f.ctaLabel %}<span class="ext-banner-cta">{{ f.ctaLabel }}</span>{% else %}<span></span>{% endif %}
-                            <small class="text-muted">Приоритет {{ f.priority }}</small>
-                        </div>
+                        <span class="ext-banner-compact-copy">
+                            <span class="ext-banner-compact-title">{{ f.title }}</span>
+                            {% if f.body %}<span class="ext-banner-compact-body">{{ f.body }}</span>{% endif %}
+                        </span>
+                        <span class="ext-banner-compact-side" aria-hidden="true">
+                            {% if f.dismissible %}<span class="ext-banner-mini-icon">×</span>{% else %}<span></span>{% endif %}
+                            <span class="ext-banner-mini-icon">›</span>
+                        </span>
+                    </a>
+                    <div class="ext-banner-meta-row">
+                        <span class="badge badge-{{ f.status }}">{{ {'active':'Активно','scheduled':'Запланировано','expired':'Истекло','disabled':'Выключено'}[f.status] }}</span>
+                        <span>{% if f.ctaLabel %}Кнопка: {{ f.ctaLabel }} · {% endif %}Приоритет {{ f.priority }}</span>
                     </div>
                 {% else %}
                     <div class="empty" style="padding:18px 8px;">
