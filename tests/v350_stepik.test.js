@@ -689,7 +689,7 @@ test('v3.5.0 Stepik #6: lms_v3_worker_bridge enforces affirmative technical cons
     const catalogStepikPort = openPort('https://stepik.org/catalog', 'https://stepik.org/catalog');
     const catalogDenied = await call(catalogStepikPort, 1, 'query', {
         scope: Fixtures.metadata.scope,
-        client: { extensionVersion: '3.5.2', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
+        client: { extensionVersion: '3.5.3', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
         items: [],
     });
     assert.equal(catalogDenied.ok, false);
@@ -698,7 +698,7 @@ test('v3.5.0 Stepik #6: lms_v3_worker_bridge enforces affirmative technical cons
     const noTabUrlStepikPort = openPort('https://stepik.org/lesson/9171/step/2', null);
     const noTabUrlDenied = await call(noTabUrlStepikPort, 1, 'query', {
         scope: Fixtures.metadata.scope,
-        client: { extensionVersion: '3.5.2', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
+        client: { extensionVersion: '3.5.3', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
         items: [],
     });
     assert.equal(noTabUrlDenied.ok, false);
@@ -708,7 +708,7 @@ test('v3.5.0 Stepik #6: lms_v3_worker_bridge enforces affirmative technical cons
     const spaStepikPort = openPort('https://stepik.org/catalog', 'https://stepik.org/lesson/9171/step/2?unit=1716');
     const spaRes = await call(spaStepikPort, 1, 'query', {
         scope: Fixtures.metadata.scope,
-        client: { extensionVersion: '3.5.2', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
+        client: { extensionVersion: '3.5.3', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
         items: [],
     });
     assert.equal(spaRes.ok, true, 'SPA pushState from /catalog to lesson allowed when tab.url is lesson route');
@@ -717,7 +717,7 @@ test('v3.5.0 Stepik #6: lms_v3_worker_bridge enforces affirmative technical cons
     const stepikPort = openPort('https://stepik.org/lesson/9171/step/2?unit=1716');
     const qRes = await call(stepikPort, 1, 'query', {
         scope: Fixtures.metadata.scope,
-        client: { extensionVersion: '3.5.2', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
+        client: { extensionVersion: '3.5.3', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
         items: [],
     });
     assert.equal(qRes.ok, true);
@@ -746,7 +746,7 @@ test('v3.5.0 Stepik #6: lms_v3_worker_bridge enforces affirmative technical cons
     delete store.moodushConsentV1;
     const missingTech = await call(stepikPort, 2, 'query', {
         scope: Fixtures.metadata.scope,
-        client: { extensionVersion: '3.5.2', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
+        client: { extensionVersion: '3.5.3', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
         items: [],
     });
     assert.equal(missingTech.ok, false);
@@ -760,7 +760,7 @@ test('v3.5.0 Stepik #6: lms_v3_worker_bridge enforces affirmative technical cons
         op: 'query',
         payload: {
             scope: Fixtures.metadata.scope,
-            client: { extensionVersion: '3.5.2', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
+            client: { extensionVersion: '3.5.3', parserVersion: '1.0.0', profileVersion: 'stepik.1' },
             items: [{ marker: 'slow-abort' }],
         },
     });
@@ -846,9 +846,9 @@ test('v3.5.0 Stepik #7: Live Node -> Python contract test passes python/app/lms_
 
         payloadCases.push({
             name,
-            queryBatch: Parser.batch(Fixtures.metadata.scope, [qItem], { extensionVersion: '3.5.2' }),
-            attemptBatch: Parser.batch(Fixtures.metadata.scope, [wireAttempt], { extensionVersion: '3.5.2' }),
-            applyBatch: Parser.batch(Fixtures.metadata.scope, [applyEvt], { extensionVersion: '3.5.2' }),
+            queryBatch: Parser.batch(Fixtures.metadata.scope, [qItem], { extensionVersion: '3.5.3' }),
+            attemptBatch: Parser.batch(Fixtures.metadata.scope, [wireAttempt], { extensionVersion: '3.5.3' }),
+            applyBatch: Parser.batch(Fixtures.metadata.scope, [applyEvt], { extensionVersion: '3.5.3' }),
             jsAnswerKey: await Parser.answerKey(built.question, decoded.selected),
         });
     }
@@ -866,7 +866,7 @@ for c in cases:
     ab = Batch[Attempt].model_validate(c['attemptBatch'])
     eb = Batch[ApplyEvent].model_validate(c['applyBatch'])
     assert svc._diagnostic_version(qb.client.parserVersion) == '1.0.0', f"non-numeric parserVersion: {qb.client.parserVersion}"
-    assert svc._diagnostic_version(qb.client.extensionVersion) == '3.5.2'
+    assert svc._diagnostic_version(qb.client.extensionVersion) == '3.5.3'
 
     q = qb.items[0]
     body, fp, key = svc.identity(q, qb.client.profileVersion)

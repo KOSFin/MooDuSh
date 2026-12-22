@@ -268,7 +268,7 @@ def _fallback_overview_from_legacy(data: dict) -> dict:
 @admin_router.get('/api/admin', response_class=HTMLResponse)
 async def admin_overview(request: Request):
     _require_admin_or_login(request)
-    latest_ver = settings.extension_project_version or settings.extension_latest_version or '3.5.2'
+    latest_ver = settings.extension_project_version or settings.extension_latest_version or '3.5.3'
     if database.pool is not None:
         overview = await unified_metrics.get_overview_dashboard(database.pool)
         announcements_summary = await get_announcements_overview_summary(database.pool)

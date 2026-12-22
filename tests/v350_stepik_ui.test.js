@@ -298,7 +298,7 @@ test('v3.5.0 Stepik UI #2: Popup renders 3-platform list (OpenEdu, Moodle, Stepi
     const changeListeners = [];
 
     w.chrome = {
-        runtime: { getManifest: () => ({ version: '3.5.2' }), sendMessage: (_m, cb) => cb?.({ ok: true }), lastError: null },
+        runtime: { getManifest: () => ({ version: '3.5.3' }), sendMessage: (_m, cb) => cb?.({ ok: true }), lastError: null },
         storage: {
             local: {
                 get: (keys, cb) => {
@@ -521,7 +521,7 @@ test('v3.5.0 Stepik UI #4: stepik_content enforces account/consent isolation, sc
     const mockChrome = {
         runtime: {
             id: 'ext-1',
-            getManifest: () => ({ version: '3.5.2' }),
+            getManifest: () => ({ version: '3.5.3' }),
             onMessage: { addListener: () => {}, removeListener: () => {} },
             connect: () => ({
                 postMessage: () => {},

@@ -22,7 +22,7 @@ from app.main import create_app
 from conftest import FakeConnection, FakePool
 
 SCOPE = dict(platform='moodle', siteHost='A.EDU.:443', courseKey='/learn|course:42', testKey='cm:731')
-CLIENT = dict(extensionVersion='3.5.2', parserVersion='2', profileVersion='moodle-v2')
+CLIENT = dict(extensionVersion='3.5.3', parserVersion='2', profileVersion='moodle-v2')
 RULES = dict(schema=1, revision=7, platform='generic', siteHost='a.edu', profile='html-choice-v1',
              pathPrefix='/quiz/', selectors={'root': 'form.quiz', 'prompt': 'div.question > .prompt'},
              features={'apply': False, 'collect': True}, ttlSeconds=3600)
@@ -764,14 +764,14 @@ def test_admin_unknown_auth_filters_and_privacy(client, prefix, monkeypatch):
             return [dict(group, total=2)]
         if stmt == sql.UNKNOWN_ITEMS:
             sample = dict(radio=2, text='secret', slots=True, number=12345678, token='secret',
-                          user_id=789, extensionVersion='3.5.2', parserVersion='secret')
+                          user_id=789, extensionVersion='3.5.3', parserVersion='secret')
             return [dict(row, user_id=789, actor_hash='secret', course_key='private', sample=json.dumps(sample))]
 
     database.pool.conn._handler = handle
     response = client.get(url, params=dict(filters, days=180, limit=0))
     assert response.json() == dict(windowDays=90, total=2, summary={'by_qtype_reason': [group]},
                                    items=[dict(row, sample_summary={'radio': 2},
-                                               extension_version='3.5.2', parser_version=None)])
+                                               extension_version='3.5.3', parser_version=None)])
     assert database.pool.conn.fetched[-1][1] == (90, *filters.values(), 1)
     client.get(url, params={'days': 0, 'limit': 501})
     assert database.pool.conn.fetched[-1][1] == (1, None, None, None, None, None, 500)
@@ -832,7 +832,7 @@ async def test_pg_calculated_and_unknown_admin(monkeypatch):
             dict(site_host='a.edu', qtype='calculated', reason='parse_failed', tasks_count=2, occurrences_total=3)]
         item, = filtered['items']
         assert item['sample_summary']['radio'] == 2 and item['occurrences'] == 2
-        assert item['extension_version'] == '3.5.2' and item['parser_version'] == '2'
+        assert item['extension_version'] == '3.5.3' and item['parser_version'] == '2'
         for key in filters:
             assert (await api.get(url, params={key: 'nonmatching'})).json()['total'] == 0
 

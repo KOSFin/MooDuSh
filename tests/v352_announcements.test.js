@@ -329,7 +329,7 @@ test('Chromium MV3 renders a local PNG, CTA and pager on login and main in both 
     assert.equal(calls[0].headers.authorization, undefined);
 });
 
-test('FastAPI + PG16 uploaded announcement reaches the real 3.5.2 MV3 popup and revalidates with 304', {
+test('FastAPI + PG16 uploaded announcement reaches the real 3.5.3 MV3 popup and revalidates with 304', {
     skip: !process.env.MOODUSH_CHROMIUM || !process.env.MOODUSH_PYTHON || !process.env.LMS_TEST_DSN,
     timeout: 60000,
 }, async t => {
@@ -392,7 +392,7 @@ test('FastAPI + PG16 uploaded announcement reaches the real 3.5.2 MV3 popup and 
         await refresh(true);
         return { ...trace, cached: (await chrome.storage.local.get(key))[key] };
     }, news.CACHE);
-    assert.equal(revalidated.url, apiBaseUrl + '/v3/announcements?version=3.5.2');
+    assert.equal(revalidated.url, apiBaseUrl + '/v3/announcements?version=3.5.3');
     assert.equal(revalidated.etag, cache.etag);
     assert.equal(revalidated.status, 304);
     assert.deepEqual(revalidated.cached, { ...cache, fetchedAt: cache.fetchedAt + 121000 });

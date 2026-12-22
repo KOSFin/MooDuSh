@@ -20,9 +20,9 @@ const LmsV3Client = require('../js/core/lms_v3_client.js');
 // =============================================================================
 // 1. Real manifest.json 3-point integration contract & strict parity
 // =============================================================================
-test('v3.4.0 integration #1: manifest.json wires Moodle V2 content scripts, web_accessible_resources, is v3.5.2, and keeps strict Buffer.equals parity', () => {
+test('v3.4.0 integration #1: manifest.json wires Moodle V2 content scripts, web_accessible_resources, is v3.5.3, and keeps strict Buffer.equals parity', () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(REPO, 'manifest.json'), 'utf8'));
-    assert.equal(manifest.version, '3.5.2');
+    assert.equal(manifest.version, '3.5.3');
     assert.deepEqual(manifest.permissions, ['storage', 'contextMenus', 'alarms']);
     assert.deepEqual(manifest.host_permissions, ['<all_urls>']);
 
