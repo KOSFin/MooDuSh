@@ -155,7 +155,7 @@
                 }
             });
             scope.querySelectorAll('img, svg, canvas, object, embed').forEach((node) => {
-                if (!node.getAttribute(ATTR)) {
+                if (!outlined.has(node)) {
                     mark(node, 'prompt');
                 }
             });
@@ -171,7 +171,7 @@
                 }
             });
             rootNode.querySelectorAll('label, input[type="radio"], input[type="checkbox"], textarea.answer, select, .dragAnswer').forEach((node) => {
-                if (!node.getAttribute(ATTR)) {
+                if (!outlined.has(node)) {
                     mark(node, 'answer');
                 }
             });

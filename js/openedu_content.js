@@ -38,6 +38,16 @@
         '[' + LEGACY_HOST_ATTR + ']',
         window.MoodushStickUI?.HOST_SELECTOR
     ].filter(Boolean).join(', ');
+    function widgetSelectorFor(element) {
+        const ownerWindow = element.ownerDocument?.defaultView;
+        const frameSelector = ownerWindow !== window && ownerWindow?.MoodushStickUI?.HOST_SELECTOR;
+        return frameSelector ? PARAMEXT_WIDGET_SELECTOR + ', ' + frameSelector : PARAMEXT_WIDGET_SELECTOR;
+    }
+
+    function isHtmlElement(element) {
+        return element instanceof (element?.ownerDocument?.defaultView?.HTMLElement || HTMLElement);
+    }
+
     const MAX_ANSWERS_PER_QUESTION = 50;
     const RETRY_DELAYS_MS = [0, 350, 900];
     const MIN_CYCLE_GAP_MS = 10000;
@@ -1927,6 +1937,7 @@
 
     function setWandsHidden(hidden, propagateToFrames, excludeSource) {
         wandsHidden = Boolean(hidden);
+        if (wandsHidden) highlightTimersByBlock.forEach((_, block) => clearQuestionHighlight(block));
         if (window.MoodushStickUI) {
             const ui = ensureShadowStickUI();
             if (wandsHidden) ui.closePanel?.({ restoreFocus: false });
@@ -4353,8 +4364,8 @@
     }
 
     function isVisiblePromptAnchorElement(el) {
-        if (!(el instanceof HTMLElement) || !el.isConnected) return false;
-        const excluded = 'label, button, input, select, textarea, script, style, noscript, template, [hidden], [aria-hidden="true"], .sr, .sr-only, ' + PARAMEXT_WIDGET_SELECTOR + ', .submission-feedback, .action, .actions, .problem-action-buttons-wrapper, .problem-progress, .problem-results, .attempts, .status, .notification, .feedback';
+        if (!isHtmlElement(el) || !el.isConnected) return false;
+        const excluded = 'label, button, input, select, textarea, script, style, noscript, template, [hidden], [aria-hidden="true"], .sr, .sr-only, ' + widgetSelectorFor(el) + ', .submission-feedback, .action, .actions, .problem-action-buttons-wrapper, .problem-progress, .problem-results, .attempts, .status, .notification, .feedback';
         if (el.matches(excluded) || el.closest(excluded)) {
             return false;
         }
@@ -7111,44 +7122,44 @@
 
     function locateQuestionBlock(question) {
         if (question?.fromVirtualContent) {
-            if (question.liveRoot instanceof HTMLElement && question.liveRoot.isConnected) {
+            if (isHtmlElement(question.liveRoot) && question.liveRoot.isConnected) {
                 return question.liveRoot;
             }
 
             const virtualHost = question.ownerDocument?.__PARAMEXT_VIRTUAL_HOST;
-            if (virtualHost instanceof HTMLElement && virtualHost.isConnected) {
+            if (isHtmlElement(virtualHost) && virtualHost.isConnected) {
                 return virtualHost;
             }
         }
 
-        if (question.root instanceof HTMLElement && question.root.isConnected) {
+        if (isHtmlElement(question.root) && question.root.isConnected) {
             return question.root;
         }
 
-        if (question.liveRoot instanceof HTMLElement && question.liveRoot.isConnected) {
+        if (isHtmlElement(question.liveRoot) && question.liveRoot.isConnected) {
             return question.liveRoot;
         }
 
         const virtualHost = question.ownerDocument?.__PARAMEXT_VIRTUAL_HOST;
-        if (virtualHost instanceof HTMLElement && virtualHost.isConnected) {
+        if (isHtmlElement(virtualHost) && virtualHost.isConnected) {
             return virtualHost;
         }
 
         const doc = question.ownerDocument || document;
 
         const byKey = question.domSelector ? doc.querySelector(question.domSelector) : null;
-        if (byKey instanceof HTMLElement) {
+        if (isHtmlElement(byKey)) {
             return byKey;
         }
 
         if (question.domId) {
             const byDataId = doc.querySelector('[data-problem-id="' + question.domId.replace(/"/g, '\\"') + '"]');
-            if (byDataId instanceof HTMLElement) {
+            if (isHtmlElement(byDataId)) {
                 return byDataId;
             }
 
             const byId = doc.getElementById(question.domId);
-            if (byId instanceof HTMLElement) {
+            if (isHtmlElement(byId)) {
                 return byId;
             }
         }
@@ -7895,10 +7906,17 @@
         }, 60);
     }
 
-    const highlightTimersByBlock = new WeakMap();
+    const highlightTimersByBlock = new Map();
+
+    function clearQuestionHighlight(block) {
+        const { timer, previous } = highlightTimersByBlock.get(block);
+        clearTimeout(timer);
+        previous.forEach(args => block.style.setProperty(...args));
+        highlightTimersByBlock.delete(block);
+    }
 
     function highlightQuestionBlock(block) {
-        if (wandsHidden || !(block instanceof HTMLElement)) {
+        if (wandsHidden || !isHtmlElement(block)) {
             return;
         }
         const prevTimer = highlightTimersByBlock.get(block);
@@ -7910,10 +7928,7 @@
         ]);
         block.style.setProperty('outline', '2px solid #3a93ff');
         block.style.setProperty('outline-offset', '2px');
-        const nextTimer = setTimeout(() => {
-            previous.forEach(args => block.style.setProperty(...args));
-            highlightTimersByBlock.delete(block);
-        }, 1600);
+        const nextTimer = setTimeout(() => clearQuestionHighlight(block), 1600);
         highlightTimersByBlock.set(block, { timer: nextTimer, previous });
     }
 
@@ -12651,7 +12666,7 @@
 
     function measureSemanticQuestionRect(question, preferGroupContainer) {
         const block = locateQuestionBlock(question);
-        if (!(block instanceof HTMLElement) || !block.isConnected || typeof block.getBoundingClientRect !== 'function') {
+        if (!isHtmlElement(block) || !block.isConnected || typeof block.getBoundingClientRect !== 'function') {
             return null;
         }
         const blockRect = block.getBoundingClientRect();
@@ -12660,14 +12675,14 @@
             || null;
 
         const isExcludedChild = (el) => (
-            !(el instanceof HTMLElement)
+            !isHtmlElement(el)
             || !el.isConnected
-            || Boolean(el.closest(PARAMEXT_WIDGET_SELECTOR + ', .action, .problem-action-buttons-wrapper, .problem-progress, .submission-feedback, .notification'))
+            || Boolean(el.closest(widgetSelectorFor(el) + ', .action, .problem-action-buttons-wrapper, .problem-progress, .submission-feedback, .notification'))
         );
 
         const rects = [blockRect];
 
-        if (problemRoot instanceof HTMLElement && problemRoot.isConnected) {
+        if (isHtmlElement(problemRoot) && problemRoot.isConnected) {
             const responseCount = problemRoot.querySelectorAll('.wrapper-problem-response, fieldset').length;
             const singleProblemScope = Boolean(preferGroupContainer || responseCount <= 1);
             if (singleProblemScope) {
@@ -12683,10 +12698,10 @@
                 }
             } else {
                 // Multi-question problem: include promptElement and immediately preceding non-input intro sibling(s)
-                const promptEl = (question?.promptElement instanceof HTMLElement && question.promptElement.isConnected)
+                const promptEl = (isHtmlElement(question?.promptElement) && question.promptElement.isConnected)
                     ? question.promptElement
                     : resolveQuestionPromptElement(block, question?.prompt || '', question?.visualRoot || problemRoot);
-                if (promptEl instanceof HTMLElement && promptEl.isConnected && problemRoot.contains(promptEl) && !isExcludedChild(promptEl)) {
+                if (isHtmlElement(promptEl) && promptEl.isConnected && problemRoot.contains(promptEl) && !isExcludedChild(promptEl)) {
                     rects.push(promptEl.getBoundingClientRect());
                 }
                 const wrapper = block.closest('.wrapper-problem-response') || block;
@@ -12704,7 +12719,7 @@
                     prev = prev.previousElementSibling;
                 }
             }
-        } else if (question?.promptElement instanceof HTMLElement && question.promptElement.isConnected && !isExcludedChild(question.promptElement)) {
+        } else if (isHtmlElement(question?.promptElement) && question.promptElement.isConnected && !isExcludedChild(question.promptElement)) {
             rects.push(question.promptElement.getBoundingClientRect());
         }
 
