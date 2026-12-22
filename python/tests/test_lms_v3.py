@@ -1270,11 +1270,10 @@ async def test_pg_selection_stats_invariants_and_graded_protection():
         q2_neg = await lookup(**mc2)
         assert q2_neg['selectionStats']['totalVotes'] == 1
         assert q2_neg['selectionStats']['complete'] is True
-        neg_by_resp = {i['response']: i for i in q2_neg['incorrectStats']}
-        assert neg_by_resp == {
-            'C': {'answerKey': svc.digest(['multichoice', '', 'C']), 'response': 'C', 'incorrect': 1, 'conflicts': 0},
-            'A': {'answerKey': svc.digest(['multichoice', '', 'A']), 'response': 'A', 'incorrect': 0, 'conflicts': 1},
-        }
+        assert q2_neg['incorrectStats'] == [
+            {'answerKey': svc.digest(['multichoice', '', 'C']), 'response': 'C', 'incorrect': 1},
+        ]
+        assert q2_neg['incorrectStatsQuestionKey'] == question(**mc2)['questionKey']
         sel_by_resp = {i['response']: i for i in q2_neg['selectionStats']['items']}
         assert sel_by_resp['B']['votes'] == 1
         assert sel_by_resp['C']['votes'] == 0 and sel_by_resp['C']['incorrect'] == 1
@@ -1292,7 +1291,8 @@ async def test_pg_selection_stats_invariants_and_graded_protection():
         assert q2_joined['selectionStats']['items'][0]['response'] == 'B'
         assert q2_joined['selectionStats']['items'][0]['votes'] == 1
         assert q2_joined['selectionStats']['items'][0]['incorrect'] == 1
-        assert {i['response'] for i in q2_joined['incorrectStats']} == {'A', 'B', 'C'}
+        assert {i['response'] for i in q2_joined['incorrectStats']} == {'B', 'C'}
+        assert all(i['incorrect'] > 0 for i in q2_joined['incorrectStats'])
 
         # Review mismatch retraction: actor 9 submits independent A for att-retract, then review shows B -> A retracted.
         assert await submit(sel_item(1, 'A', attempt_ref='att-retract', **mc2), actor=9) == 'accepted'
@@ -1544,8 +1544,8 @@ async def test_pg_p0_batched_query_constant_stats_roundtrips():
             assert by_resp['A']['votes'] == 1 and by_resp['B']['votes'] == 0 and by_resp['B']['incorrect'] == 1
             assert res['incorrectStats'][0]['response'] == 'B'
 
-        sel_queries = [q for q in log_queries if 'FROM lms_selection_stats' in q]
-        neg_queries = [q for q in log_queries if 'incorrect > 0 OR conflicts > 0' in q]
+        sel_queries = [q for q in log_queries if q == sql.QUERY_SELECTION_STATS_BATCH]
+        neg_queries = [q for q in log_queries if q == sql.QUERY_NEGATIVE_STATS_BATCH]
         assert len(sel_queries) == 1
         assert len(neg_queries) == 1
         assert len(sel_queries) + len(neg_queries) <= 2
@@ -1594,7 +1594,8 @@ async def test_pg_p1_zero_vote_conflicts_tombstone_review_dedup_stepik_and_ambig
                 item['attemptSubmitted'] = submitted
             return item
 
-        # P1-1: Vote on A + partial conflict (0 votes) on B must surface B in selectionStats.items & incorrectStats.
+        # P1-1 + R2-2: Vote on A + partial conflict (0 votes) on B surfaces B in selectionStats.items (votes=0)
+        # without polluting incorrectStats (which strictly requires incorrect > 0).
         p1_q = {'qtype': 'multichoice', 'options': ['A', 'B'], 'bank': 'p1-1-zero-vote-conflict'}
         assert (await submit(sel_item(1, 'A', attempt_ref='a1', **p1_q), actor=1))['status'] == 'accepted'
         assert (await submit(attempt(1, 'B', 'partial', **p1_q), actor=2))['status'] == 'accepted'
@@ -1604,9 +1605,8 @@ async def test_pg_p1_zero_vote_conflicts_tombstone_review_dedup_stepik_and_ambig
         items_p1 = {i['response']: i for i in res_p1['selectionStats']['items']}
         assert items_p1['A']['votes'] == 1 and items_p1['A']['conflicts'] == 0
         assert items_p1['B']['votes'] == 0 and items_p1['B']['conflicts'] == 1 and items_p1['B']['incorrect'] == 0
-        assert res_p1['incorrectStats'] == [
-            {'answerKey': svc.digest(['multichoice', '', 'B']), 'response': 'B', 'incorrect': 0, 'conflicts': 1}
-        ]
+        assert 'incorrectStats' not in res_p1
+        assert 'conflictStats' not in res_p1
 
         # P1-2: Retraction keeps a revision tombstone so a delayed lower-revision retry cannot resurrect A.
         p2_q = {'qtype': 'multichoice', 'options': ['A', 'B', 'C'], 'bank': 'p1-2-tombstone'}
@@ -1744,3 +1744,205 @@ async def test_pg_p1_zero_vote_conflicts_tombstone_review_dedup_stepik_and_ambig
             'complete': False,
             'items': [],
         }
+
+
+@pg
+@pytest.mark.asyncio
+async def test_pg_round3_cap20_conflict_stats_older_review_malformed_verified_and_stepik_evidence():
+    async with pg_database() as db:
+        pool = db.pool
+
+        async def submit(item, actor, *, platform='moodle'):
+            data = payload(item)
+            data['scope']['platform'] = platform
+            return (await svc.ingest_lms_v3_attempts(db, Batch[Attempt](**data), actor))[0]
+
+        async def lookup_batch(items, *, platform='moodle'):
+            data = payload(*items)
+            data['scope']['platform'] = platform
+            return await svc.query_lms_v3_solutions(db, Batch[QueryItem](**data), 1)
+
+        async def lookup(*, platform='moodle', **q_kwargs):
+            return (await lookup_batch([query(**q_kwargs)], platform=platform))[0]
+
+        def sel_item(
+            revision,
+            selected,
+            *,
+            origin='independent_submitted',
+            submitted=True,
+            evidence=None,
+            stage='attempt',
+            attempt_ref='att1',
+            **q_kwargs,
+        ):
+            item = {
+                'ref': f'r{revision}',
+                'attemptRef': attempt_ref,
+                'slot': 'slot1',
+                'stage': stage,
+                'question': question(**q_kwargs),
+                'selected': selected,
+                'revision': revision,
+                'evidence': [] if evidence is None else evidence,
+            }
+            if origin is not None:
+                item['selectionOrigin'] = origin
+            if submitted is not None:
+                item['attemptSubmitted'] = submitted
+            return item
+
+        # R2-1a: 20 positive answers + 1 separate zero-vote incorrect -> len(items) == 20, complete == False.
+        opts_21 = [f'Opt{i:02d}' for i in range(1, 22)]
+        q_cap = {'qtype': 'multichoice', 'options': opts_21, 'bank': 'r2-1a-cap20'}
+        for idx in range(20):
+            assert (
+                await submit(sel_item(1, opts_21[idx], attempt_ref=f'c-{idx}', **q_cap), actor=100 + idx)
+            )['status'] == 'accepted'
+        assert (await submit(attempt(1, opts_21[20], 'incorrect', **q_cap), actor=200))['status'] == 'accepted'
+        res_cap = await lookup(**q_cap)
+        assert len(res_cap['selectionStats']['items']) == 20
+        assert res_cap['selectionStats']['totalVotes'] == 20
+        assert res_cap['selectionStats']['complete'] is False
+        assert res_cap['incorrectStats'] == [
+            {'answerKey': svc.digest(['multichoice', '', opts_21[20]]), 'response': opts_21[20], 'incorrect': 1}
+        ]
+        assert res_cap['incorrectStatsQuestionKey'] == question(**q_cap)['questionKey']
+
+        # R2-1b: 21 positive answers with negative mark on the 21st (lowest-voted) -> never fabricated as votes=0.
+        q_21 = {'qtype': 'multichoice', 'options': opts_21, 'bank': 'r2-1b-21st-pos'}
+        actor_seq = 300
+        for idx in range(20):
+            for _ in range(2):
+                actor_seq += 1
+                assert (
+                    await submit(sel_item(1, opts_21[idx], attempt_ref=f'p21-{actor_seq}', **q_21), actor=actor_seq)
+                )['status'] == 'accepted'
+        assert (await submit(sel_item(1, opts_21[20], attempt_ref='p21-tail', **q_21), actor=900))['status'] == 'accepted'
+        assert (await submit(attempt(1, opts_21[20], 'incorrect', **q_21), actor=901))['status'] == 'accepted'
+        res_21 = await lookup(**q_21)
+        assert len(res_21['selectionStats']['items']) == 20
+        assert res_21['selectionStats']['totalVotes'] == 41
+        assert res_21['selectionStats']['complete'] is False
+        assert all(i['response'] != opts_21[20] for i in res_21['selectionStats']['items'])
+        assert all(i['votes'] > 0 for i in res_21['selectionStats']['items'])
+        assert res_21['incorrectStats'][0]['response'] == opts_21[20]
+
+        # R2-1c + R2-2: 20 positive answers + 1 zero-vote partial conflict -> len(items) == 20, complete == False,
+        # conflictStats + conflictStatsQuestionKey exposes the overflow conflict-only row without polluting incorrectStats.
+        q_ov_conf = {'qtype': 'multichoice', 'options': opts_21, 'bank': 'r2-1c-ov-conf'}
+        for idx in range(20):
+            assert (
+                await submit(sel_item(1, opts_21[idx], attempt_ref=f'oc-{idx}', **q_ov_conf), actor=1000 + idx)
+            )['status'] == 'accepted'
+        assert (await submit(attempt(1, opts_21[20], 'partial', **q_ov_conf), actor=1100))['status'] == 'accepted'
+        res_ov_conf = await lookup(**q_ov_conf)
+        assert len(res_ov_conf['selectionStats']['items']) == 20
+        assert res_ov_conf['selectionStats']['complete'] is False
+        assert 'incorrectStats' not in res_ov_conf
+        assert res_ov_conf['conflictStats'] == [
+            {'answerKey': svc.digest(['multichoice', '', opts_21[20]]), 'response': opts_21[20], 'conflicts': 1}
+        ]
+        assert res_ov_conf['conflictStatsQuestionKey'] == question(**q_ov_conf)['questionKey']
+
+        # R2-2 + R2-5: Negative-only miss cases (incorrect-only and conflict-only) include exact keys while keeping miss.
+        q_neg_inc = {'qtype': 'multichoice', 'options': ['A', 'B'], 'bank': 'r2-5-inc-only'}
+        assert (await submit(attempt(1, 'A', 'incorrect', **q_neg_inc), actor=1))['status'] == 'accepted'
+        res_neg_inc = await lookup(**q_neg_inc)
+        assert res_neg_inc['status'] == 'miss' and res_neg_inc['matchSource'] == 'miss'
+        assert res_neg_inc['answers'] == [] and res_neg_inc['autoAllowed'] is False
+        assert 'selectionStats' not in res_neg_inc
+        assert res_neg_inc['incorrectStats'] == [
+            {'answerKey': svc.digest(['multichoice', '', 'A']), 'response': 'A', 'incorrect': 1}
+        ]
+        assert res_neg_inc['incorrectStatsQuestionKey'] == question(**q_neg_inc)['questionKey']
+        assert not await pool.fetchval(
+            'SELECT verified_hit FROM lms_query_exposures WHERE question_key=$1 ORDER BY created_at DESC LIMIT 1',
+            question(**q_neg_inc)['questionKey'],
+        )
+
+        q_neg_conf = {'qtype': 'multichoice', 'options': ['A', 'B'], 'bank': 'r2-2-conf-only'}
+        assert (await submit(attempt(1, 'B', 'partial', **q_neg_conf), actor=1))['status'] == 'accepted'
+        res_neg_conf = await lookup(**q_neg_conf)
+        assert res_neg_conf['status'] == 'miss' and res_neg_conf['matchSource'] == 'miss'
+        assert res_neg_conf['answers'] == [] and res_neg_conf['autoAllowed'] is False
+        assert 'selectionStats' not in res_neg_conf and 'incorrectStats' not in res_neg_conf
+        assert res_neg_conf['conflictStats'] == [
+            {'answerKey': svc.digest(['multichoice', '', 'B']), 'response': 'B', 'conflicts': 1}
+        ]
+        assert res_neg_conf['conflictStatsQuestionKey'] == question(**q_neg_conf)['questionKey']
+
+        # R2-3: Strictly older reviews (rev 4 and rev 3 after rev 10) must NOT override or retract newer selection A.
+        q_old_rev = {'qtype': 'multichoice', 'options': ['A', 'B'], 'bank': 'r2-3-older-review'}
+        rev10_a = sel_item(
+            10,
+            'A',
+            stage='review',
+            attempt_ref='att-r23',
+            evidence=[{'scope': 'question', 'kind': 'state', 'verdict': 'correct'}],
+            **q_old_rev,
+        )
+        assert (await submit(rev10_a, actor=1))['status'] == 'accepted'
+        rev4_b = sel_item(
+            4,
+            'B',
+            stage='review',
+            attempt_ref='att-r23',
+            evidence=[{'scope': 'question', 'kind': 'state', 'verdict': 'correct'}],
+            **q_old_rev,
+        )
+        res_rev4 = await submit(rev4_b, actor=1)
+        assert res_rev4['status'] == 'quarantined' and res_rev4['reason'] == 'stale_revision'
+        rev3_b = attempt(3, 'B', 'incorrect', **q_old_rev) | {'attemptRef': 'att-r23', 'stage': 'review'}
+        res_rev3 = await submit(rev3_b, actor=1)
+        assert res_rev3['status'] == 'quarantined' and res_rev3['reason'] == 'stale_revision'
+        after_old = await lookup(**q_old_rev)
+        assert after_old['status'] == 'hit' and after_old['answers'][0]['response'] == 'A'
+        assert [(i['response'], i['votes']) for i in after_old['selectionStats']['items']] == [('A', 1)]
+
+        # Also when no prior graded state exists, a strictly older non-qualifying review (rev 3 < sel rev 10)
+        # must NOT retract the newer independent selection A.
+        q_old_ungraded = {'qtype': 'multichoice', 'options': ['A', 'B'], 'bank': 'r2-3-older-ungraded'}
+        assert (await submit(sel_item(10, 'A', attempt_ref='att-r23u', **q_old_ungraded), actor=1))['status'] == 'accepted'
+        old_review_b = attempt(3, 'B', 'incorrect', **q_old_ungraded) | {'attemptRef': 'att-r23u', 'stage': 'review'}
+        assert (await submit(old_review_b, actor=1))['status'] == 'accepted'
+        after_old_u = await lookup(**q_old_ungraded)
+        assert after_old_u['selectionStats']['totalVotes'] == 1
+        assert {i['response']: i['votes'] for i in after_old_u['selectionStats']['items']}['A'] == 1
+
+        # R2-4: Malformed stored verified JSONB [{}] on multichoice multi must return ambiguous + selectionStats
+        # instead of crashing the batch with TypeError.
+        q_mal = {'qtype': 'multichoice', 'multi': True, 'options': ['A', 'B'], 'bank': 'r2-4-malformed-jsonb'}
+        q_ok = {'qtype': 'multichoice', 'options': ['A', 'B'], 'bank': 'r2-4-healthy-sibling'}
+        assert (await submit(sel_item(1, ['A', 'B'], attempt_ref='mal-s', **q_mal), actor=1))['status'] == 'accepted'
+        assert (await submit(attempt(1, 'A', 'correct', **q_ok), actor=1))['status'] == 'accepted'
+        mal_qid = await pool.fetchval(
+            'SELECT id FROM lms_questions WHERE question_key=$1',
+            question(**q_mal)['questionKey'],
+        )
+        await pool.execute(
+            """INSERT INTO lms_answers(qid, answer_key, response, verified)
+               VALUES($1, 'malformed-key', '[{}]'::jsonb, 1)""",
+            mal_qid,
+        )
+        r_mal, r_ok = await lookup_batch([query(**q_mal) | {'ref': 'm1'}, query(**q_ok) | {'ref': 'm2'}])
+        assert r_mal['status'] == 'ambiguous' and r_mal['answers'] == [] and r_mal['autoAllowed'] is False
+        assert r_mal['selectionStats']['totalVotes'] == 1
+        assert r_mal['selectionStats']['items'][0]['response'] == ['A', 'B']
+        assert r_ok['status'] == 'hit' and r_ok['answers'][0]['response'] == 'A'
+
+        # P2: Stepik attempts serialize exact origin/main evidence keys and ignore optional Moodle fingerprint suffix.
+        q_st = {'qtype': 'multichoice', 'options': ['A', 'B'], 'bank': 'r2-p2-stepik'}
+        st_legacy = attempt(1, 'A', 'correct', **q_st)
+        st_with_opt = st_legacy | {'selectionOrigin': 'independent_submitted', 'attemptSubmitted': True}
+        assert (await submit(st_legacy, actor=1, platform='stepik'))['status'] == 'accepted'
+        assert (await submit(st_with_opt, actor=1, platform='stepik'))['status'] == 'duplicate'
+        st_evidence = json.loads(
+            await pool.fetchval(
+                """SELECT a.evidence FROM lms_attempts a
+                   JOIN lms_questions q ON q.id=a.qid
+                   WHERE q.platform='stepik' AND q.question_key=$1""",
+                question(**q_st)['questionKey'],
+            )
+        )
+        assert set(st_evidence) == {'revision', 'slot', 'selected', 'evidence'}

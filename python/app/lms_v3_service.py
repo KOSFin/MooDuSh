@@ -116,14 +116,18 @@ def response_for(q, value):
         return None
     if q.qtype in CHOICES:
         if whole_group(q):
-            if (not isinstance(value, list) or not value or len(set(value)) != len(value)
+            if (not isinstance(value, list) or not value
+                    or not all(isinstance(v, str) for v in value)
+                    or len(set(value)) != len(value)
                     or not set(value) <= set(q.options)):
                 raise ValueError('invalid_combination')
             return sorted(value)
         if not isinstance(value, str) or value not in q.options:
             raise ValueError('invalid_choice')
     elif q.qtype == 'ordering':
-        if not isinstance(value, list) or sorted(value) != sorted(q.options):
+        if (not isinstance(value, list)
+                or not all(isinstance(v, str) for v in value)
+                or sorted(value) != sorted(q.options)):
             raise ValueError('invalid_order')
     elif q.slots or whole_group(q):
         if not isinstance(value, dict) or set(value) != set(q.slots):
@@ -136,7 +140,8 @@ def response_for(q, value):
             if q.qtype == 'multianswer' and isinstance(part, str):
                 continue
             values = part if isinstance(part, list) else [part]
-            if not values or (q.options and not set(values) <= set(q.options)):
+            if (not values or not all(isinstance(v, str) for v in values)
+                    or (q.options and not set(values) <= set(q.options))):
                 raise ValueError('invalid_slot')
     elif not isinstance(value, str):
         raise ValueError('invalid_scalar')
@@ -252,18 +257,20 @@ def prepare(item, scope, profile, actor):
     )
     fp_parts = [scope, actor, item.attemptRef, item.slot, item.stage,
                 digest([key, selected]), item.revision]
-    if platform == 'moodle' and not has_graded:
-        fp_parts.append('ungraded')
-    if item.selectionOrigin is not None or item.attemptSubmitted is not None:
-        fp_parts.extend([item.selectionOrigin, item.attemptSubmitted, verdict])
+    if platform == 'moodle':
+        if not has_graded:
+            fp_parts.append('ungraded')
+        if item.selectionOrigin is not None or item.attemptSubmitted is not None:
+            fp_parts.extend([item.selectionOrigin, item.attemptSubmitted, verdict])
     fingerprint = digest(fp_parts)
     if not fingerprint:
         raise ValueError('empty_fingerprint')
+    evidence_fields = {'revision', 'slot', 'selected', 'evidence'}
+    if platform == 'moodle' and (item.selectionOrigin is not None or item.attemptSubmitted is not None):
+        evidence_fields |= {'selectionOrigin', 'attemptSubmitted'}
     return Observation(
         item, scope, actor, fingerprint, body, canonical(body), digest(q.segments),
-        votes, canonical(votes), verdict, canonical(item.model_dump(
-            include={'revision', 'slot', 'selected', 'evidence', 'selectionOrigin', 'attemptSubmitted'}
-        )),
+        votes, canonical(votes), verdict, canonical(item.model_dump(include=evidence_fields)),
         selected_key, selected_json, has_graded, qualifies_selection, platform,
     )
 
@@ -317,6 +324,8 @@ async def _update_selection_channel(conn, qid, obs):
     if not obs.qualifies_selection and not check_review_mismatch:
         return False
     prev_sel = await conn.fetchrow(sql.SELECT_PARTICIPANT_SELECTION, qid, obs.actor)
+    if prev_sel and item.revision < prev_sel['revision']:
+        return False
     same_attempt_mismatch = bool(
         check_review_mismatch
         and prev_sel
@@ -468,6 +477,8 @@ async def ingest_lms_v3_attempts(db, batch: Batch[Attempt], user_id):
 def _build_moodle_stats_for_question(q, question_key, sel_rows, neg_rows):
     extras = {}
     valid_neg = []
+    incorrect_items = []
+    conflict_only_items = []
     neg_skipped = False
     neg_truncated = bool(neg_rows) and int(neg_rows[0].get('neg_count', 0)) > 20
     for row in neg_rows:
@@ -493,14 +504,28 @@ def _build_moodle_stats_for_question(q, question_key, sel_rows, neg_rows):
             'response': response,
             'incorrect': inc_val,
             'conflicts': conf_val,
+            'votes': int(row.get('votes', 0)),
         })
+        if inc_val > 0:
+            incorrect_items.append({
+                'answerKey': row['answer_key'],
+                'response': response,
+                'incorrect': inc_val,
+            })
+        elif conf_val > 0:
+            conflict_only_items.append({
+                'answerKey': row['answer_key'],
+                'response': response,
+                'conflicts': conf_val,
+            })
 
+    seen_keys = set()
     if sel_rows:
         total_votes = int(sel_rows[0]['total_votes'])
         distinct_count = int(sel_rows[0]['distinct_count'])
         items = []
-        seen_keys = set()
         skipped = False
+        overflowed_neg = False
         for row in sel_rows:
             if row.get('votes', 0) <= 0:
                 continue
@@ -527,25 +552,44 @@ def _build_moodle_stats_for_question(q, question_key, sel_rows, neg_rows):
                 'conflicts': int(row['conflicts']),
             })
         for neg in valid_neg:
-            if neg['answerKey'] not in seen_keys:
-                items.append({
-                    'answerKey': neg['answerKey'],
-                    'response': neg['response'],
-                    'votes': 0,
-                    'verified': 0,
-                    'incorrect': neg['incorrect'],
-                    'conflicts': neg['conflicts'],
-                })
+            if neg['answerKey'] in seen_keys:
+                continue
+            if neg['votes'] > 0 or len(items) >= 20:
+                # Never fabricate votes=0 for an omitted positive bucket and never exceed the 20-item cap.
+                overflowed_neg = True
+                continue
+            seen_keys.add(neg['answerKey'])
+            items.append({
+                'answerKey': neg['answerKey'],
+                'response': neg['response'],
+                'votes': 0,
+                'verified': 0,
+                'incorrect': neg['incorrect'],
+                'conflicts': neg['conflicts'],
+            })
         if total_votes > 0:
             extras['selectionStats'] = {
                 'questionKey': question_key,
                 'totalVotes': total_votes,
-                'complete': distinct_count <= 20 and not neg_truncated and not skipped and not neg_skipped,
+                'complete': (
+                    distinct_count <= 20
+                    and not neg_truncated
+                    and not skipped
+                    and not neg_skipped
+                    and not overflowed_neg
+                ),
                 'items': items,
             }
 
-    if valid_neg:
-        extras['incorrectStats'] = valid_neg
+    if incorrect_items:
+        extras['incorrectStats'] = incorrect_items
+        extras['incorrectStatsQuestionKey'] = question_key
+    if conflict_only_items and (
+        'selectionStats' not in extras
+        or any(item['answerKey'] not in seen_keys for item in conflict_only_items)
+    ):
+        extras['conflictStats'] = conflict_only_items
+        extras['conflictStatsQuestionKey'] = question_key
     return extras
 
 
@@ -607,11 +651,11 @@ async def _lookup_one(conn, scope, profile, q):
     if len(answers) > 50:
         return dict(result, status='ambiguous'), False, True, stats_target
     for a in answers:
-        response = json.loads(a['response'])
         try:
+            response = json.loads(a['response'])
             if response is None or response_for(q, response) != response:
                 return dict(result, status='ambiguous', answers=[]), False, True, stats_target
-        except ValueError:
+        except (ValueError, TypeError):
             return dict(result, status='ambiguous', answers=[]), False, True, stats_target
         result['answers'].append(dict(answerKey=a['answer_key'], response=response,
                                       verified=a['verified'], incorrect=a['incorrect'],

@@ -299,21 +299,23 @@ QUERY_SELECTION_STATS_BATCH = """
 """
 QUERY_NEGATIVE_STATS_BATCH = """
     WITH ranked AS (
-        SELECT qid,
-               answer_key,
-               response,
-               verified,
-               incorrect,
-               conflicts,
-               count(*) OVER (PARTITION BY qid)::int AS neg_count,
+        SELECT a.qid,
+               a.answer_key,
+               a.response,
+               a.verified,
+               a.incorrect,
+               a.conflicts,
+               coalesce(s.votes, 0) AS votes,
+               count(*) OVER (PARTITION BY a.qid)::int AS neg_count,
                row_number() OVER (
-                   PARTITION BY qid
-                   ORDER BY (incorrect + conflicts) DESC, incorrect DESC, conflicts DESC, answer_key ASC
+                   PARTITION BY a.qid
+                   ORDER BY (a.incorrect + a.conflicts) DESC, a.incorrect DESC, a.conflicts DESC, a.answer_key ASC
                ) AS rn
-        FROM lms_answers
-        WHERE qid = ANY($1::bigint[]) AND verified = 0 AND (incorrect > 0 OR conflicts > 0)
+        FROM lms_answers a
+        LEFT JOIN lms_selection_stats s ON s.qid=a.qid AND s.answer_key=a.answer_key
+        WHERE a.qid = ANY($1::bigint[]) AND a.verified = 0 AND (a.incorrect > 0 OR a.conflicts > 0)
     )
-    SELECT qid, answer_key, response, verified, incorrect, conflicts, neg_count
+    SELECT qid, answer_key, response, verified, incorrect, conflicts, votes, neg_count
     FROM ranked
     WHERE rn <= 20
     ORDER BY qid ASC, rn ASC
