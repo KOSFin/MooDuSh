@@ -1328,6 +1328,16 @@ a:focus-visible {
     font-weight: 400;
 }
 
+.ms-answer:not([data-source="selection"]) + .ms-answer[data-source="selection"] {
+    border-top: 1px solid var(--ms-border);
+    padding-top: 4px;
+}
+
+.ms-answer[data-source="selection"] .ms-ans-row:disabled {
+    opacity: 1;
+    background: transparent;
+}
+
 .ms-answer[data-source="incorrect"] .ms-answer__text {
     color: var(--ms-text-secondary);
     text-decoration: line-through;
@@ -1846,6 +1856,7 @@ a:focus-visible {
 
     const ANSWER_SOURCES = Object.freeze({
         VERIFIED: 'verified',
+        SELECTION: 'selection',
         FALLBACK: 'fallback',
         SIMILAR: 'similar',
         INCORRECT: 'incorrect',
@@ -2387,7 +2398,7 @@ a:focus-visible {
         const hasSimilar = answers.some((a) => a.source === ANSWER_SOURCES.SIMILAR)
             || q.matchKind === 'similar'
             || q.matchKind === 'course_fallback';
-        const hasFallback = answers.some((a) => a.source === ANSWER_SOURCES.FALLBACK);
+        const hasFallback = answers.some((a) => [ANSWER_SOURCES.FALLBACK, ANSWER_SOURCES.SELECTION].includes(a.source));
         const hasIncorrect = answers.some((a) => a.source === ANSWER_SOURCES.INCORRECT);
 
         let kind = 'missing';
@@ -3244,6 +3255,7 @@ a:focus-visible {
                 if (!openPopoverQuestionId) return;
                 const q = questionsById.get(openPopoverQuestionId);
                 const qFeedback = questionApplyFeedbackById.get(openPopoverQuestionId);
+                if (qFeedback?.batch) return runUndoOperation(qFeedback.batch);
                 if (q && qFeedback && qFeedback.canUndo && qFeedback.undoToken) {
                     runUndoOperation({
                         scope: qFeedback.singleAnswer ? 'answer' : 'question',
@@ -3821,7 +3833,7 @@ a:focus-visible {
         }
 
         function getBulkApplyTargetQuestions() {
-            return questions.filter((q) => !q.validationError && !q.manualOnly && q.canApplyEmpty && getQuestionVerifiedAnswers(q).length > 0);
+            return questions.filter((q) => !q.validationError && !q.manualOnly && q.canApplyEmpty && (q.raw.popularityEligible || getQuestionVerifiedAnswers(q).length > 0));
         }
 
         function getReplaceableFilledQuestions() {
@@ -3892,6 +3904,7 @@ a:focus-visible {
                     }
                 } else if (usefulAnswers.length > 0 && !q.validationError) {
                     unverifiedOnly += 1;
+                    if (q.raw.popularityEligible && q.canApplyEmpty) applyableVerified += 1;
                 }
                 if (q.kind === 'similar') {
                     similar += 1;
@@ -4219,7 +4232,7 @@ a:focus-visible {
                         applyAllBtn.disabled = false;
                         setAttrIfChanged(applyAllBtn, 'data-variant', 'primary');
                         setTextIfChanged(applyAllBtn, `Применить пустые (${summary.applyableVerified})`);
-                        setAttrIfChanged(applyAllBtn, 'title', 'Вставить проверенные ответы только в пустые вопросы');
+                        setAttrIfChanged(applyAllBtn, 'title', questions.some(q => q.raw.popularityEligible) ? 'Вставить проверенные ответы и варианты по статистике в пустые поля' : 'Вставить проверенные ответы только в пустые вопросы');
                         if (replaceAllBtn) {
                             if (summary.replaceableFilled > 0) {
                                 replaceAllBtn.style.display = 'inline-flex';
@@ -5260,7 +5273,7 @@ a:focus-visible {
             const handleRowClick = () => {
                 const q = rowRec.boundQuestion;
                 const a = rowRec.boundAnswer;
-                if (!q || !a || a.source === ANSWER_SOURCES.INCORRECT || rowRec.isIncorrectRow || typeof opts.onApplyAnswer !== 'function') return;
+                if (!q || !a || a.raw.readOnly || a.source === ANSWER_SOURCES.INCORRECT || rowRec.isIncorrectRow || typeof opts.onApplyAnswer !== 'function') return;
                 if (q.manualOnly) {
                     const manualMsg = { status: 'idle', text: 'Введите ответ вручную', canUndo: false, undoToken: '' };
                     applyFeedbackByKey.set(compositeKey, manualMsg);
@@ -5403,6 +5416,7 @@ a:focus-visible {
                 rowRec.isIncorrectRow = wantsIncorrect;
             }
 
+            if (!wantsIncorrect) rowRec.rowBtn.disabled = !!answer.raw.readOnly;
             const compositeKey = question.id + '::' + answer.id;
             setAttrIfChanged(rowRec.root, 'data-source', answer.source);
 
@@ -5459,7 +5473,7 @@ a:focus-visible {
             let iconName = '';
             if (isAppliedOk) {
                 iconName = 'check';
-            } else if (answer.source !== ANSWER_SOURCES.INCORRECT) {
+            } else if (!answer.raw.readOnly && answer.source !== ANSWER_SOURCES.INCORRECT) {
                 iconName = 'enter';
             }
             const rightSig = countDisplay + '|' + iconName;
@@ -5502,19 +5516,28 @@ a:focus-visible {
                 metaText = similarLabel ? `${similarLabel} · не проверено` : 'не проверено';
             } else if (answer.source === ANSWER_SOURCES.INCORRECT) {
                 metaTone = 'muted';
-                metaText = 'неверный';
+                metaText = answer.raw.note || 'неверный';
+            } else if (answer.source === ANSWER_SOURCES.SELECTION) {
+                const last = positiveCount % 10, pair = positiveCount % 100;
+                const teens = pair >= 11 && pair <= 14;
+                const voters = !teens && last === 1 ? `Выбрал ${positiveCount} участник` :
+                    !teens && last >= 2 && last <= 4 ? `Выбрали ${positiveCount} участника` :
+                        `Выбрали ${positiveCount} участников`;
+                metaText = voters + ' · правильность не проверена';
             } else {
                 metaTone = 'muted';
                 metaText = SOURCE_LABELS[answer.source] || '';
             }
 
-            const ariaParts = answer.source === ANSWER_SOURCES.INCORRECT
+            const ariaParts = answer.source === ANSWER_SOURCES.SELECTION
+                ? [answer.raw.readOnly ? answer.text : 'Выбрать вариант из статистики: ' + answer.text]
+                : answer.source === ANSWER_SOURCES.INCORRECT
                 ? [`Неверный ответ на вопрос ${question.number}: ${answer.text}`]
                 : [`Вставить ответ на вопрос ${question.number}: ${answer.text}`];
             if (isAppliedOk) ariaParts.push('вставлено');
             if (answer.source === ANSWER_SOURCES.VERIFIED) ariaParts.push('проверенный');
             else if (metaText && answer.source !== ANSWER_SOURCES.INCORRECT) ariaParts.push(metaText);
-            if (positiveCount > 0) {
+            if (positiveCount > 0 && answer.source !== ANSWER_SOURCES.SELECTION) {
                 ariaParts.push(answer.source === ANSWER_SOURCES.INCORRECT
                     ? `отмечен неверным: ${positiveCount}`
                     : `подтверждений: ${positiveCount}`);
@@ -5805,6 +5828,7 @@ a:focus-visible {
                 const q = rec.boundQuestion;
                 if (!q) return;
                 const qFeedback = questionApplyFeedbackById.get(q.id);
+                if (qFeedback?.batch) return runUndoOperation(qFeedback.batch);
                 if (qFeedback && qFeedback.canUndo && qFeedback.undoToken) {
                     runUndoOperation({
                         scope: qFeedback.singleAnswer ? 'answer' : 'question',
@@ -5983,6 +6007,11 @@ a:focus-visible {
                 }
             }
 
+            if (question.raw.autoStatus) {
+                cardRec.questionStatusEl.style.display = 'inline-block';
+                setAttrIfChanged(cardRec.questionStatusEl, 'data-tone', 'muted');
+                setTextIfChanged(cardRec.questionStatusEl, question.raw.autoStatus);
+            }
             const showQuestionUndo = Boolean(
                 qFeedback
                 && (qFeedback.status === 'ok' || qFeedback.status === 'partial')
@@ -5990,6 +6019,7 @@ a:focus-visible {
                 && qFeedback.undoToken
                 && typeof opts.onUndo === 'function'
             );
+            setTextIfChanged(cardRec.undoQuestionBtn, qFeedback?.batch ? 'Отменить все' : 'Отменить');
             cardRec.undoQuestionBtn.style.display = showQuestionUndo ? 'inline-block' : 'none';
 
             updateCardAnswers(cardRec, question);
@@ -6078,6 +6108,7 @@ a:focus-visible {
             setAttrIfChanged(rec.button, 'aria-expanded', String(openPopoverQuestionId === rec.questionId && !isHidden));
             setAttrIfChanged(rec.button, 'data-hidden', String(isHidden));
             setTextIfChanged(rec.countEl, countLabel);
+            setTextIfChanged(rec.statusEl, q?.raw.autoStatus || '');
 
             const ariaLabel = mergedMeta.ariaLabel
                 || (q ? `Ответы для вопроса ${q.number}` : `Ответы для вопроса ${rec.questionId}`);
@@ -6110,6 +6141,7 @@ a:focus-visible {
             if (question.isStale || currentState.status === STATES.OFFLINE_WITH_CACHE) {
                 metaParts.push('Локальный кэш');
             }
+            if (question.raw.autoStatus) metaParts.push(question.raw.autoStatus);
             setTextIfChanged(popoverMetaEl, metaParts.join(' · '));
             popoverMetaEl.style.display = metaParts.length > 0 ? 'block' : 'none';
 
@@ -6128,6 +6160,7 @@ a:focus-visible {
                 && quickInfo.count >= 2
                 && (typeof opts.onApplyQuestion === 'function' || typeof opts.onApplyAnswer === 'function')
             );
+            setTextIfChanged(popoverUndoBtn, qFeedback?.batch ? 'Отменить все' : 'Отменить');
             const showPopoverUndo = Boolean(
                 qFeedback
                 && (qFeedback.status === 'ok' || qFeedback.status === 'partial')
@@ -6709,6 +6742,9 @@ a:focus-visible {
             });
 
             tShadow.appendChild(btn);
+            const statusEl = doc.createElement('small');
+            statusEl.style.cssText = 'align-self:center;white-space:normal;font:12px/1.35 system-ui;color:var(--ms-text-secondary);max-width:22em';
+            tShadow.appendChild(statusEl);
 
             const handle = {
                 questionId: qId,
@@ -6731,6 +6767,7 @@ a:focus-visible {
                 host,
                 shadowRoot: tShadow,
                 button: btn,
+                statusEl,
                 countEl,
                 meta: meta || {},
                 handle,
@@ -7013,6 +7050,14 @@ a:focus-visible {
             setState,
             getState,
             setQuestions,
+            registerBatchUndo(undoToken, questionIds) {
+                const context = { scope: 'batch', undoToken, questionIds };
+                lastUndoContext = { ...context, run: () => runUndoOperation(context) };
+                for (const id of questionIds) questionApplyFeedbackById.set(id, {
+                    status: 'ok', canUndo: true, undoToken, batch: context,
+                });
+                renderHeaderAndFooter();
+            },
             getQuestions,
             mountInlineTrigger,
             unmountInlineTrigger,

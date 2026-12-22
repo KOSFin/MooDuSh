@@ -6,6 +6,61 @@
     const parser = common ? require('./moodle_v2_parser.js') : root.MoodushMoodleV2Parser;
     const gate = common ? require('./moodle_legacy_gate.js') : root.MoodushMoodleLegacyGate;
     const transport = common ? require('../core/lms_v3_client.js') : root.MoodushLmsV3Client;
+    const policy = common ? require('../core/moodle_auto_policy') : root.MoodushMoodleAutoPolicy;
+    const submissions = common ? require('./moodle_v2_summary') : root.MoodushMoodleSubmissions;
+    const count = n => Number.isSafeInteger(n) && n >= 0;
+    async function readHit(q, hit) {
+        const key = q.question.questionKey;
+        const exact = hit.matchedQuestionKey === key;
+        const valid = async row => row?.response != null &&
+            row.answerKey === await parser.answerKey(q, row.response);
+        const answers = hit.answers || [];
+        if (!Array.isArray(answers) || hit.ref !== q.ref) return;
+        const verified = answers[0];
+        const clean = hit.status === 'hit' && answers.length === 1 &&
+            (hit.matchSource === 'fingerprint' || (hit.matchSource === 'exact' && exact)) &&
+            /^mq2_[a-f0-9]{64}$/.test(hit.matchedQuestionKey) && count(verified?.verified) &&
+            verified.verified > 0 && !verified.incorrect && !verified.conflicts && await valid(verified);
+        const stats = hit.selectionStats;
+        const items = stats?.items || [];
+        const negatives = hit.incorrectStats || [];
+        const base = clean ? { ...hit, selectionStats: null, incorrectStats: [] } : null;
+        if ((!stats && !negatives.length) || !submissions.eligible(q) ||
+            (!exact && (hit.matchedQuestionKey || stats?.questionKey !== key)) ||
+            (stats && (stats.questionKey !== key || !count(stats.totalVotes) || !stats.totalVotes ||
+                typeof stats.complete !== 'boolean')) ||
+            !Array.isArray(items) || items.length > 20 || !Array.isArray(negatives) || negatives.length > 20)
+            return base;
+        if (!['exact', 'miss'].includes(hit.matchSource)) return base;
+        const seen = new Set();
+        for (const row of items) {
+            if (!(await valid(row)) || !parser.validSelection(q, row.response) || seen.has(row.answerKey) ||
+                ![row.votes, row.verified, row.incorrect, row.conflicts].every(count)) return base;
+            seen.add(row.answerKey);
+        }
+        for (const row of negatives)
+            if (!(await valid(row)) || !parser.validSelection(q, row.response) ||
+                !count(row.incorrect) || !row.incorrect) return base;
+        const sum = items.reduce((n, r) => n + r.votes, 0);
+        if (stats && (sum > stats.totalVotes || (stats.complete && sum !== stats.totalVotes))) return base;
+        return { ...hit, answers: clean ? answers : [], incorrectStats: negatives,
+            blocked: hit.status === 'ambiguous' || (!clean && (answers.length || hit.status !== 'miss')),
+            selectionStats: stats, matchedQuestionKey: key, matchSource: 'exact' };
+    }
+    function decide(hit, settings) {
+        const stats = hit?.selectionStats;
+        const candidates = [
+            ...(hit?.answers || []).map(a => ({ ...a, data: a.response, status: 'correct' })),
+            ...(stats?.items || []).map(a => ({ ...a, data: a.response, status: a.verified ? 'correct' : 'unknown' })),
+            ...(hit?.incorrectStats || []).map(a => ({ ...a, data: a.response, status: 'incorrect' })),
+        ];
+        return policy.decideMoodleAutoAnswer({
+            source: 'moodush_v2', candidates, locked: hit?.blocked,
+            autoAllowed: hit?.answers?.length === 1 && hit.autoAllowed === true &&
+                hit.answers[0].verified >= 2 && hit.answers[0].incorrect === 0 && hit.answers[0].conflicts === 0,
+            distributionComplete: stats?.complete, totalVotes: stats?.totalVotes,
+        }, settings);
+    }
     const DRAFTS = 'moodush.v3.moodle.drafts';
     const host = '[data-moodush-host],[data-moodush-inline-host]';
     const sameAttempt = (a, b) => a.origin === b.origin && a.prefix === b.prefix && a.id === b.id;
@@ -53,8 +108,13 @@
                     host: win.location.host,
                     enabled,
                     canShow,
+                    ...(activeUI?.solving() ? { autoSolving: true } : {}),
                     hidden: canShow && activeUI.ui.isHidden(),
                 });
+            } else if (['START_AUTO_SOLVE', 'STOP_AUTO_SOLVE'].includes(message?.type)) {
+                const start = message.type === 'START_AUTO_SOLVE';
+                const active = activeUI?.toggleSolve(start) || false;
+                reply({ ok: !!activeUI && (!start || activeUI.canSolve), autoSolving: active });
             } else if (message?.type === 'MOODUSH_SHOW_STICK') {
                 if (canShow) {
                     activeUI.ui.setHidden(false);
@@ -159,6 +219,105 @@
                     ? client.send(op, parser.batch(scope, items), { signal })
                     : Promise.resolve([]);
             };
+            const skipped = new Map(), attempted = new Set(), resolved = new Map();
+            const manualEdits = new WeakSet(), writing = new WeakSet();
+            // Native click() can generate trusted input/change events even from a script.
+            function ownWrite(node, fn) {
+                writing.add(node);
+                try { return fn(); }
+                finally { writing.delete(node); }
+            }
+            const uncovered = new Map();
+            let solving = false, nextTimer, applying = false, record, showUncovered = false;
+            const persist = () => {
+                if (doc.URL === url && !signal.aborted) record?.(questions.values());
+            };
+            const worker = async action => {
+                try {
+                    return await chrome.runtime.sendMessage?.({ type: 'MOODUSH_MOODLE_AUTOSOLVE_STATE',
+                        action, attemptId: ctx.origin + new URL(url).pathname + '#' + ctx.id });
+                } catch { return null; }
+            };
+            function stop() {
+                solving = false;
+                clearTimeout(nextTimer);
+                void worker('stop');
+            }
+            async function advance() {
+                check();
+                const parsed = await parser.parseQuestions(doc);
+                check();
+                if (!solving) return;
+                if (!parsed.length || parsed.length !== questions.size || parsed.some(q =>
+                    !q.question || q.question.questionKey !== questions.get(q.ref)?.question.questionKey ||
+                    q.selected == null || parser.canonical(q.selected) !== resolved.get(q.ref))) return stop();
+                if (!parser.matchPage(doc.URL, doc) ||
+                    parser.canonical(parser.extractScope(doc.URL, doc)) !== parser.canonical(scope)) return stop();
+                const next = [...doc.querySelectorAll('input[name=next],button[name=next]')].filter(el =>
+                    !el.disabled && !el.closest('[hidden]') && !el.form?.querySelector('[name=finishattempt][value="1"]') &&
+                    [opts.nextButtonText, 'Next page', 'Следующая страница'].includes((el.value || el.textContent).trim()) &&
+                    !/finish|submit all|заверш|отправить/i.test(el.value || el.textContent));
+                if (next.length !== 1) return stop();
+                persist();
+                next[0].click();
+            }
+            async function applyAll({ questions: targets, automatic = false } = {}) {
+                if (applying || signal.aborted) return false;
+                applying = true;
+                showUncovered = true;
+                const undo = [], results = [];
+                const list = targets ? targets.map(t => questions.get(t.id)).filter(Boolean) : [...questions.values()];
+                try {
+                    for (const q of list) {
+                        check();
+                        const choice = decide(hits.get(q.ref), opts.autoPolicy);
+                        const result = !manualEdits.has(q.node) && choice.action === 'apply' &&
+                            await apply({ questionId: q.ref, answer: choice.candidate, bulk: true });
+                        if (result?.ok) {
+                            undo.push(undos.get(result.undoToken));
+                            undos.delete(result.undoToken);
+                            results.push({ questionId: q.ref, ok: true, appliedCount: 1, totalCount: 1,
+                                appliedAnswerIds: [(choice.tier === 'popularity' ? 'selection-' : '') + choice.candidate.answerKey] });
+                        } else if (!resolved.has(q.ref)) skipped.set(q.ref, policy.explain(choice, opts.autoPolicy));
+                    }
+                    check();
+                    if (solving) {
+                        clearTimeout(nextTimer);
+                        if (!questions.size || parser.nodes(doc).length !== questions.size ||
+                            [...questions.keys()].some(id => !resolved.has(id))) stop();
+                        else nextTimer = setTimeout(() => advance().catch(stop), 4000);
+                    }
+                    const undoToken = undo.length ? parser.uuid() : '';
+                    if (undoToken) {
+                        undos.set(undoToken, () => {
+                            if (solving) stop();
+                            return undo.reverse().map(fn => fn()).every(Boolean);
+                        });
+                        if (automatic) ui?.registerBatchUndo?.(undoToken, results.map(r => r.questionId));
+                    }
+                    render();
+                    return { ok: !!undo.length, undoToken, results, appliedCount: undo.length,
+                        totalCount: list.length, skippedCount: list.length - undo.length, failedCount: 0 };
+                } finally {
+                    applying = false;
+                    if (dirty && !running) {
+                        dirty = false;
+                        schedule();
+                    }
+                }
+            }
+            function runAuto() {
+                void applyAll({ automatic: true }).catch(() => { if (solving) stop(); });
+            }
+            function toggleSolve(start) {
+                if (!start) stop();
+                else if (opts.mode === 'autoSolve' && !applying) {
+                    solving = true;
+                    void worker('start');
+                    runAuto();
+                }
+                return solving;
+            }
             function onKey(e) {
                 if (
                     e.repeat ||
@@ -171,6 +330,12 @@
                     )
                 )
                     return;
+                if (facade?.hotkeyMatches?.(e, opts.insertHotkey) ??
+                    (e.altKey && e.code === 'KeyA' && !e.ctrlKey && !e.shiftKey && !e.metaKey)) {
+                    e.preventDefault();
+                    runAuto();
+                    return;
+                }
                 const matches =
                     facade?.hotkeyMatches?.(e, opts.hotkey) ??
                     (e.altKey && e.code === 'KeyS' && !e.ctrlKey && !e.metaKey && !e.shiftKey);
@@ -181,7 +346,7 @@
                     if (!nextHidden && opts.displayMode === 'sidebar') openSidebar(ui);
                 }
             }
-            async function apply({ questionId, answer }) {
+            async function apply({ questionId, answer, bulk = false }) {
                 check();
                 const q = questions.get(questionId),
                     hit = hits.get(questionId);
@@ -192,15 +357,36 @@
                     parser.canonical(parser.extractScope(doc.URL, doc)) !== parser.canonical(scope)
                 )
                     return false;
-                if (hit.answers[0].answerKey !== answer.answerKey) return false;
+                const candidate = hit.answers.find(a => a.answerKey === answer.answerKey) ||
+                    (bulk || opts.mode === 'wand') && hit.selectionStats?.items.find(a =>
+                        a.answerKey === answer.answerKey && a.votes && !a.incorrect && !a.conflicts &&
+                        !hit.incorrectStats.some(n => n.answerKey === a.answerKey));
+                if (!candidate) return false;
                 const fresh = await parser.parseQuestion(q.node);
                 check();
                 if (fresh?.question?.questionKey !== q.question.questionKey) return false;
                 const start = Date.now();
-                const result = await parser.applyMoodleAnswer(q, hit.answers[0].response, { signal });
+                if (bulk && manualEdits.has(q.node)) return false;
+                if (parser.canonical(fresh.initial) !== parser.canonical(q.initial)) return false;
+                const result = await ownWrite(q.node, () => parser.applyMoodleAnswer(fresh, candidate.response, {
+                    signal, beforeWrite: () => submissions.mark(q.node),
+                }));
+                if (result.undo) {
+                    const verified = await parser.parseQuestion(q.node);
+                    if (verified?.question?.questionKey !== q.question.questionKey ||
+                        parser.canonical(verified.selected) !== parser.canonical(candidate.response)) {
+                        ownWrite(q.node, result.undo);
+                        return false;
+                    }
+                    resolved.set(q.ref, parser.canonical(verified.selected));
+                    skipped.delete(q.ref);
+                }
                 check();
                 const undoToken = result.undo ? parser.uuid() : '';
-                if (result.undo) undos.set(undoToken, result.undo);
+                if (result.undo) undos.set(undoToken, () => {
+                    resolved.delete(q.ref);
+                    return ownWrite(q.node, result.undo);
+                });
                 if (collect && result.reason !== 'manual_only')
                     send('apply_events', [parser.applyEvent(q, hit, result, Date.now() - start)]).catch(
                         () => {},
@@ -404,20 +590,33 @@
                         },
                         hotkeyHint: opts.hotkey,
                         onApplyAnswer: apply,
+                        onApplyAll: applyAll,
                         onUndo: ({ undoToken }) => {
                             const undo = undos.get(undoToken);
                             undos.delete(undoToken);
                             return !!undo?.();
                         },
                     });
-                    activeUI = { ui, mode: opts.displayMode };
+                    activeUI = { ui, mode: opts.displayMode, toggleSolve, canSolve: opts.mode === 'autoSolve',
+                        solving: () => solving };
                     if (opts.displayMode === 'sidebar') openSidebar(ui);
                     if (opts.screenshotButtonEnabled === true) ensureMoodleCaptureClient();
                     doc.addEventListener('keydown', onKey, true);
                 }
+                const covered = new Set([...questions.values()].map(q => q.node));
+                const missing = showUncovered || (opts.mode === 'autoInsert' && opts.autoInsertOnLoad)
+                    ? parser.nodes(doc).filter(node => !covered.has(node) && parser.typeOf(node) !== 'description') : [];
+                for (const [node, id] of uncovered) {
+                    if (missing.includes(node)) continue;
+                    ui.unmountInlineTrigger(id);
+                    uncovered.delete(node);
+                }
+                for (const node of missing)
+                    if (!uncovered.has(node)) uncovered.set(node, parser.uuid());
                 ui.setQuestions(
                     [...questions.values()].map((q) => {
                         const hit = hits.get(q.ref);
+                        const choice = decide(hit, opts.autoPolicy);
                         const manual =
                             typeof parser.isQuestionManualOnly === 'function'
                                 ? parser.isQuestionManualOnly(q)
@@ -432,9 +631,12 @@
                             id: q.ref,
                             questionKey: q.question.questionKey,
                             manualOnly: manual,
-                            canApplyEmpty: !manual,
+                            canApplyEmpty: !manual && !manualEdits.has(q.node) && !resolved.has(q.ref) && q.selected == null &&
+                                choice.action === 'apply',
+                            popularityEligible: choice.tier === 'popularity',
+                            autoStatus: skipped.get(q.ref) || '',
                             prompt: q.question.segments.join(' · '),
-                            answers: (hit?.answers || []).map((a) => ({
+                            answers: [...(hit?.answers || []).map((a) => ({
                                 ...a,
                                 id: a.answerKey,
                                 text: (manual ? 'Введите вручную · ' : '') + format(a.response),
@@ -442,9 +644,23 @@
                                 count: a.verified,
                                 note: manual ? 'Введите вручную' : '',
                             })),
+                            ...(hit?.selectionStats?.items || []).filter(a => a.votes && !a.incorrect &&
+                                !a.conflicts && !a.verified).map(a => ({
+                                ...a, id: 'selection-' + a.answerKey, source: 'selection', count: a.votes,
+                                text: format(a.response), readOnly: opts.mode !== 'wand' || manual,
+                            })),
+                            ...(hit?.incorrectStats || []).map(a => ({
+                                ...a, id: 'incorrect-' + a.answerKey, source: 'incorrect', note: 'Отмечено неверным',
+                                text: format(a.response), count: a.incorrect,
+                            }))],
                         };
-                    }),
+                    }).concat([...uncovered.values()].map(id => ({
+                        id, manualOnly: true, prompt: 'Вопрос без подсказки',
+                        autoStatus: 'Выберите ответ вручную', answers: [],
+                    }))),
                 );
+                for (const [node, id] of uncovered)
+                    ui.mountInlineTrigger(node.querySelector('.qtext') || node, id);
                 ui.setState(hits.size ? 'ready' : 'empty');
                 for (const q of questions.values()) {
                     const anchor =
@@ -494,6 +710,8 @@
                     questions.set(q.ref, q);
                     const id = q.ref + q.question.questionKey;
                     if (!sync && stage === 'attempt' && queried.get(q.ref) !== id) {
+                        resolved.delete(q.ref);
+                        skipped.delete(q.ref);
                         hits.delete(q.ref);
                         queries.push(parser.queryItem(q, uiOwner ? 'stick' : 'shadow'));
                         queried.delete(q.ref);
@@ -529,32 +747,30 @@
                 check();
                 if (query.status === 'fulfilled') {
                     for (const hit of query.value) {
-                        const q = questions.get(hit.ref),
-                            a = hit.answers?.[0];
-                        if (q && ['hit', 'miss', 'ambiguous'].includes(hit.status))
-                            queried.set(q.ref, q.ref + q.question.questionKey);
-                        if (
-                            uiOwner &&
-                            q &&
-                            hit.status === 'hit' &&
-                            ['exact', 'fingerprint'].includes(hit.matchSource) &&
-                            (hit.matchSource !== 'exact' ||
-                                hit.matchedQuestionKey === q.question.questionKey) &&
-                            /^mq2_[a-f0-9]{64}$/.test(hit.matchedQuestionKey) &&
-                            hit.answers?.length === 1 &&
-                            a.verified > 0 &&
-                            !a.conflicts &&
-                            !a.incorrect &&
-                            a.answerKey === (await parser.answerKey(q, a.response))
-                        )
-                            hits.set(hit.ref, hit);
+                        const q = questions.get(hit.ref);
+                        if (!q || !['hit', 'miss', 'ambiguous'].includes(hit.status)) continue;
+                        queried.set(q.ref, q.ref + q.question.questionKey);
+                        if (uiOwner) {
+                            const accepted = await readHit(q, hit);
+                            if (accepted) hits.set(hit.ref, accepted);
+                        }
                     }
                 }
                 check();
+                if (stage === 'attempt' && submissions.enabled(opts) && client.supportsSelectionStats === true) {
+                    record ||= await submissions.recorder(doc, storage, revision, opts, scope, ref, signal);
+                    record?.(parsed);
+                }
                 render();
+                if (uiOwner && (solving || (opts.mode === 'autoInsert' && opts.autoInsertOnLoad))) {
+                    const fresh = [...questions.values()].filter(q => !attempted.has(q.ref + q.question.questionKey));
+                    for (const q of fresh) attempted.add(q.ref + q.question.questionKey);
+                    if (fresh.length || (solving && !questions.size))
+                        await applyAll({ automatic: true, questions: fresh.map(q => ({ id: q.ref })) });
+                }
             }
             async function scan(initial) {
-                if (running) {
+                if (running || applying) {
                     dirty = true;
                     return;
                 }
@@ -577,6 +793,19 @@
                 timer = setTimeout(() => scan(), 150);
             }
             function edited(e) {
+                persist();
+                if (e.isTrusted && e.target.closest?.('.que') && !writing.has(e.target.closest('.que'))) {
+                    const q = [...questions.values()].find(q => q.node.contains(e.target));
+                    if (q) {
+                        manualEdits.add(q.node);
+                        const value = parser.selectedOf(q);
+                        if (value != null) {
+                            skipped.delete(q.ref);
+                            resolved.set(q.ref, parser.canonical(value));
+                        } else resolved.delete(q.ref);
+                        if (solving) stop();
+                    }
+                }
                 if (e.target.closest?.('.que .formulation') && !e.target.closest(host)) schedule();
             }
             observer = new win.MutationObserver((records) => {
@@ -606,6 +835,8 @@
             });
             if (stage === 'attempt')
                 for (const event of ['change', 'input']) doc.addEventListener(event, edited, true);
+            for (const event of ['submit', 'moodush-assisted']) doc.addEventListener(event, persist, true);
+            win.addEventListener('pagehide', persist, true);
             win.addEventListener('popstate', onPopState);
             signal.addEventListener(
                 'abort',
@@ -613,6 +844,9 @@
                     clearTimeout(timer);
                     clearTimeout(urlChangeAbortTimer);
                     urlChangeAbortTimer = null;
+                    clearTimeout(nextTimer);
+                    for (const event of ['submit', 'moodush-assisted']) doc.removeEventListener(event, persist, true);
+                    win.removeEventListener('pagehide', persist, true);
                     observer.disconnect();
                     client.dispose();
                     captureClient?.disconnect();
@@ -626,6 +860,9 @@
                 },
                 { once: true },
             );
+            if (uiOwner && opts.mode === 'autoSolve') solving = (await worker('get'))?.active === true;
+            if (stage === 'review' && submissions.enabled(opts))
+                await submissions.processPage(doc, storage, revision, opts, stage, client, signal, scope).catch(() => {});
             await scan(initial);
         }
         win.addEventListener('pagehide', dispose);

@@ -16,6 +16,7 @@
     ]);
     function owner(stage, doc, settings) {
         if (!stage || settings.enabled === false) return 'none';
+        if (['view', 'summary'].includes(stage)) return settings.providerMode === 'moodush' ? 'none' : 'legacy';
         if (settings.providerMode === 'syncshare') return 'legacy';
         if (settings.providerMode === 'moodush') return stage === 'attempt' ? 'moodush' : 'none';
         if (stage === 'review') return 'legacy';
@@ -38,6 +39,11 @@
             providerMode: ['syncshare', 'moodush'].includes(m.providerMode) ? m.providerMode : 'auto',
             displayMode: m.displayMode === 'sidebar' ? 'sidebar' : 'popover',
             hotkey: hotkey || 'Alt+KeyS',
+            mode: m.mode || 'wand',
+            autoInsertOnLoad: m.autoInsertOnLoad !== false,
+            insertHotkey: m.insertHotkey || 'Alt+KeyA',
+            autoPolicy: m.autoPolicy,
+            nextButtonText: m.nextButtonText || 'Следующая страница',
             collectEnabled: m.collectEnabled,
             screenshotButtonEnabled: m.screenshotButtonEnabled === true,
             connected: !!(safe?.backend?.openedu?.hasToken ?? raw.backend?.openedu?.hasToken),
@@ -58,6 +64,10 @@
                     await (commons ||= load('js/commons.js'));
                     if (signal.aborted) return 'none';
                     claimed = 'legacy';
+                    if (stage === 'view' || stage === 'summary') {
+                        await load(stage === 'view' ? 'js/quiz_board.js' : 'js/quiz_overview.js');
+                        return claimed;
+                    }
                     await load('js/quiz_attempt.js');
                     // Once the entry point has run, its companion owns legacy hotkeys,
                     // disabled-state cleanup and popup replies for this document.
@@ -70,7 +80,13 @@
             return wanted;
         };
     }
-    const api = { owner, createGate, publicOptions };
+    // Recheck after asynchronous imports or network waits on board and summary pages.
+    async function legacyEnabled() {
+        const key = root.MoodushSettingsFacade.STORAGE_KEY;
+        const settings = publicOptions((await root.chrome.storage.local.get(key))[key]);
+        return settings.enabled && settings.providerMode !== 'moodush';
+    }
+    const api = { owner, createGate, publicOptions, legacyEnabled };
     if (typeof module !== 'undefined') module.exports = api;
     else root.MoodushMoodleLegacyGate = api;
 })(globalThis);

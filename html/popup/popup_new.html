@@ -277,6 +277,7 @@
                         <option value="moodush">Только MooDuSh</option>
                         <option value="syncshare">Только SyncShare</option>
                     </select>
+                    <span id="moodleReload" class="setting-subhint hidden">Обновите вкладку Moodle, чтобы применить новый источник.</span>
                     <span id="moodleProviderHint" class="setting-subhint">SyncShare помогает решать, а твои проверенные ответы пополняют базу MooDuSh</span>
                 </div>
 
@@ -292,7 +293,7 @@
                 <div class="setting-row setting-row--toggle">
                     <div class="setting-label-stack">
                         <span class="setting-row-label" id="moodleCollectLabel">Пополнять базу MooDuSh</span>
-                        <span class="setting-subhint">Сохраняет проверенные ответы со страницы результатов теста, без личных данных</span>
+                        <span class="setting-subhint">Сохраняет проверенные ответы и анонимную статистику самостоятельного выбора после сдачи теста.</span>
                     </div>
                     <button type="button" id="moodleCollectToggle" class="switch" role="switch" aria-checked="true" aria-labelledby="moodleCollectLabel"></button>
                 </div>
@@ -333,6 +334,18 @@
                 <div class="setting-row hidden" id="moodleInsertKeyRow">
                     <label for="moodleInsertKey">Клавиша вставки</label>
                     <input type="text" id="moodleInsertKey" class="hotkey-input" readonly aria-label="Клавиша вставки Moodle">
+                </div>
+                <div id="moodlePolicy" class="hidden">
+                    <div class="setting-row setting-row--toggle">
+                        <span class="setting-row-label" id="popularityLabel">Вставлять по статистике, если нет проверенного ответа</span>
+                        <button type="button" class="switch" id="allowPopularity" role="switch" aria-checked="true" aria-labelledby="popularityLabel"></button>
+                    </div>
+                    <div id="moodleThresholds">
+                        <label>Мин. голосов<input type="number" id="minVotes" min="2" max="50"></label>
+                        <label>Мин. отрыв<input type="number" id="minDiff" min="1" max="50"></label>
+                        <label>Мин. доля, %<input type="number" id="minPercent" min="51" max="100"></label>
+                        <span class="setting-subhint">Если голосов меньше или разброс слишком мал — вопрос пропустится и позовёт вас.</span>
+                    </div>
                 </div>
                 <div class="setting-row setting-row--stack hidden" id="moodleNextBtnRow">
                     <label for="nextBtnSelector">Текст кнопки «Далее»</label>
@@ -559,6 +572,7 @@
     </main>
 
     <script src="../../js/build_config.js"></script>
+    <script src="../../js/core/moodle_auto_policy.js"></script>
     <script src="../../js/core/settings_facade.js"></script>
     <script src="../../js/platform_settings.js"></script>
     <script src="../../js/telemetry.js"></script>

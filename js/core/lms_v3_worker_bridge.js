@@ -82,6 +82,7 @@
             trusted = null;
         }
         const activeConnections = new Set();
+        const statsOrigins = new Set();
 
         function onStorageChanged(changes, area) {
             if (area !== 'local' || !changes?.[key]) return;
@@ -93,6 +94,12 @@
             const nextRev = Number(next?.meta?.connectionRevision || 0);
             const credentialReplaced = (prevToken && nextToken !== prevToken) || nextRev !== prevRev;
 
+            if (credentialReplaced || next.moodle?.collectEnabled !== true ||
+                next.platforms?.moodle?.enabled === false || next.moodle?.providerMode === 'syncshare') {
+                statsOrigins.clear();
+                const local = chrome.storage.local;
+                local.getKeys?.().then(keys => local.remove(keys.filter(k => k.startsWith('moodush.pending.')))).catch(() => {});
+            }
             for (const entry of activeConnections) {
                 for (const req of entry.pending.values()) {
                     const policy = PLATFORM_POLICIES[req.platform];
@@ -174,6 +181,12 @@
                 base.password
             )
                 return { ok: false, status: 403, authError: true };
+            if (platform === 'moodle' && op === 'attempts' && payload.items?.some(item =>
+                item.selectionOrigin === 'independent_submitted' || item.evidence?.every(e => e.verdict === 'unknown')) &&
+                (!statsOrigins.has(base.origin) || settings?.moodle?.collectEnabled !== true ||
+                    settings.moodle.providerMode === 'syncshare' ||
+                    !/\/mod\/quiz\/(review|view)\.php$/.test(effectiveTabUrl?.pathname || senderUrl.pathname)))
+                return { ok: false, status: 400 };
             const url = new URL('/api/v3/lms/' + paths.get(op), base);
             const init = {
                 method: 'GET',
@@ -184,7 +197,11 @@
                 referrerPolicy: 'no-referrer',
                 cache: 'no-store',
             };
-            if (op === 'rules') {
+            // The unscoped public document exists even when this campus has no signed profile.
+            const probe = op === 'rules' && payload.capabilitiesOnly === true;
+            if (probe) {
+                init.headers = {};
+            } else if (op === 'rules') {
                 if (
                     typeof payload.profileVersion !== 'string' ||
                     !/^[a-zA-Z0-9_.+-]{1,64}$/.test(payload.profileVersion)
@@ -208,11 +225,17 @@
                 init.headers['Content-Type'] = 'application/json';
                 init.body = JSON.stringify(payload);
             }
-            if (root.MoodushSettingsFacade?.installHeaders)
+            if (!probe && root.MoodushSettingsFacade?.installHeaders)
                 init.headers = await root.MoodushSettingsFacade.installHeaders(url.href, init.headers);
             signal.throwIfAborted();
             const response = await fetcher(url.href, init);
             const { status } = response;
+            const supportsSelectionStats = platform === 'moodle' && (response.ok || status === 304) &&
+                !!response.headers?.get?.('X-Moodush-Lms-Capabilities')?.split(/[,\s]+/).includes('selection-stats-v1');
+            if (platform === 'moodle' && ['rules', 'query', 'attempts'].includes(op)) {
+                if (supportsSelectionStats) statsOrigins.add(base.origin);
+                else statsOrigins.delete(base.origin);
+            }
             if (status === 401 || status === 403) return { ok: false, status, authError: true };
             if (status === 413) return { ok: false, status, splitRequired: true };
             if (status === 429 || status === 503) {
@@ -234,12 +257,13 @@
                     ok: true,
                     status,
                     etag,
+                    supportsSelectionStats,
                     notModified: status === 304,
-                    data: status === 304 ? null : await response.json(),
+                    data: probe || status === 304 ? null : await response.json(),
                 };
             }
             if (!response.ok) return { ok: false, status };
-            return { ok: true, status, data: await response.json() };
+            return { ok: true, status, supportsSelectionStats, data: await response.json() };
         }
 
         function connect(port) {

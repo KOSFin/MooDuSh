@@ -92,13 +92,16 @@
    "syncshare": {
       "message": "MooDuSh"
    },
+   "close": {
+      "message": "Close"
+   },
    "update": {
       "message": "Update"
    },
    "updateAvailableContent": {
-      "message": "Please be advised that a new version of MooDuSh is available. For some reason your browser has not installed the update automatically. We recommend doing the update manually, as the current version will soon stop working."
+      "message": "The built-in SyncShare service reports an update to its module. This notice does not concern a MooDuSh update."
    },
    "updateAvailableTitle": {
-      "message": "MooDuSh: Update Available"
+      "message": "SyncShare: Update Available"
    }
 }

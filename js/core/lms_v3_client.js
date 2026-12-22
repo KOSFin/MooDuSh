@@ -47,6 +47,7 @@
             typeof deps.cachePartition === 'string' && /^[a-z0-9._:-]{1,64}$/i.test(deps.cachePartition)
                 ? deps.cachePartition + ':'
                 : '';
+        let supportsSelectionStats = false;
         let port,
             seq = 0,
             stopped = 0,
@@ -107,6 +108,8 @@
                     }
                     throw e;
                 }
+                if (['rules', 'attempts', 'query'].includes(op))
+                    supportsSelectionStats = response.ok && response.supportsSelectionStats === true;
                 if (response.ok) {
                     if (op === 'rules')
                         return {
@@ -140,6 +143,9 @@
                     await request(op, { ...payload, items: part }, signal);
                 return [];
             }
+            if (op === 'attempts' && payload.scope.platform === 'moodle' && !supportsSelectionStats &&
+                payload.items.some(item => item.selectionOrigin === 'independent_submitted' ||
+                    item.evidence?.every(e => e.verdict === 'unknown'))) return [];
             const persistent = ['attempts', 'unknown_tasks', 'apply_events'].includes(op);
             const sent = persistent ? writes : queries;
             const disk = persistent ? (await storage?.get(CACHE).catch(() => null))?.[CACHE] : null;
@@ -212,6 +218,7 @@
             return items.map((item) => results.get(item));
         }
         return {
+            get supportsSelectionStats() { return supportsSelectionStats; },
             send(op, payload, { signal } = {}) {
                 const active = signal ? AbortSignal.any([signal, life.signal]) : life.signal;
                 if (active.aborted) return Promise.reject(active.reason);

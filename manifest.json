@@ -25,6 +25,7 @@
          ],
          "js": [
             "js/build_config.js",
+            "js/core/moodle_auto_policy.js",
             "js/core/settings_facade.js",
             "js/platform_settings.js",
             "js/telemetry.js",
@@ -34,6 +35,8 @@
             "js/adapters/moodle_legacy_gate.js",
             "js/ui/moodush_screenshot.js",
             "js/ui/moodush_stick_ui.js",
+            "js/adapters/moodle_legacy_auto.js",
+            "js/adapters/moodle_v2_summary.js",
             "js/adapters/moodle_v2_content.js"
          ],
          "matches": [
@@ -47,10 +50,13 @@
          ],
          "js": [
             "js/build_config.js",
+            "js/core/moodle_auto_policy.js",
             "js/core/settings_facade.js",
             "js/platform_settings.js",
-            "js/commons.js",
-            "js/quiz_overview.js"
+            "js/core/lms_v3_client.js",
+            "js/adapters/moodle_v2_parser.js",
+            "js/adapters/moodle_legacy_gate.js",
+            "js/adapters/moodle_v2_summary.js"
          ],
          "matches": [
             "*://*/*"
@@ -63,10 +69,13 @@
          ],
          "js": [
             "js/build_config.js",
+            "js/core/moodle_auto_policy.js",
             "js/core/settings_facade.js",
             "js/platform_settings.js",
-            "js/commons.js",
-            "js/quiz_board.js"
+            "js/core/lms_v3_client.js",
+            "js/adapters/moodle_v2_parser.js",
+            "js/adapters/moodle_legacy_gate.js",
+            "js/adapters/moodle_v2_summary.js"
          ],
          "matches": [
             "*://*/*"
@@ -183,7 +192,9 @@
             "css/widgets/context_menu.css",
             "js/commons.js",
             "js/quiz_attempt.js",
-            "js/content_logic.js"
+            "js/content_logic.js",
+            "js/quiz_board.js",
+            "js/quiz_overview.js"
          ],
          "use_dynamic_url": true
       }

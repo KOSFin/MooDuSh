@@ -88,7 +88,7 @@
     function extractMoodleSettings(merged) {
         if (merged && merged.moodle) {
             return {
-                enabled: merged.platforms?.moodle?.enabled !== false,
+                enabled: merged.platforms?.moodle?.enabled !== false && merged.moodle.providerMode !== 'moodush',
                 mode: merged.moodle.mode || settings.mode,
                 wandHotkey: normalizeToggleHotkey(merged.moodle.wandHotkey, settings.wandHotkey),
                 insertHotkey: merged.moodle.insertHotkey || settings.insertHotkey,
@@ -287,6 +287,7 @@
         if (options && options.fromUser) {
             userHiddenWands = !show;
         }
+        window.MoodushLegacyAuto?.setVisible(show);
         window.MoodushStickUI?.getRegistry?.().setAllHidden(!show);
         getMagicButtons().forEach((button) => {
             button.style.display = show ? '' : 'none';
@@ -334,6 +335,7 @@
     }
 
     function clickNextButton() {
+        if (/finish|submit all|заверш|отправить/i.test(settings.nextButtonText)) return;
         const byValue = document.querySelector('input[type="submit"][value="' + settings.nextButtonText + '"]');
         if (byValue) {
             byValue.click();
@@ -367,7 +369,9 @@
         }
 
         try {
-            return Number(api.apply()) || 0;
+            const applied = Number(api.apply()) || 0;
+            document.querySelectorAll('.que:not(.description)').forEach(q => window.MoodushLegacyAuto?.unresolved(q, true));
+            return applied;
         } catch (error) {
             console.error(error);
             return 0;
@@ -376,13 +380,14 @@
 
     function isQuestionAnswered(q) {
         if (!q || typeof q.querySelectorAll !== 'function') return false;
+        if (window.MoodushLegacyAuto?.unresolved(q, tabAutoSolving)) return false;
         const fields = Array.from(q.querySelectorAll('textarea, input[type="text"], input[type="number"], select')).filter(e => !e.disabled);
         if (fields.some(e => !String(e.value || '').trim() || (e.tagName === 'SELECT' && e.selectedIndex <= 0))) return false;
         const choices = Array.from(q.querySelectorAll('input[type="radio"], input[type="checkbox"]')).filter(e => !e.disabled);
         const radios = choices.filter(e => e.type === 'radio');
         const groups = new Set(radios.map(e => e.name));
         const checks = choices.filter(e => e.type === 'checkbox');
-        return [...groups].every(name => radios.some(e => e.name === name && e.checked))
+        return (fields.length + choices.length > 0) && [...groups].every(name => radios.some(e => e.name === name && e.checked))
             && (!checks.length || checks.some(e => e.checked));
     }
 
@@ -813,8 +818,9 @@
 
     function hasAnsweredDataOnPage() {
         if (typeof document === 'undefined' || !document) return false;
-        const questions = Array.from(document.querySelectorAll('.que')).filter(q => q.querySelector('input:not([type="hidden"]), textarea, select'));
-        return questions.length > 0 && questions.every(isQuestionAnswered);
+        const questions = Array.from(document.querySelectorAll('.que:not(.description)')).filter(q =>
+            window.MoodushLegacyAuto || q.querySelector('input:not([type="hidden"]), textarea, select'));
+        return questions.length > 0 && questions.map(isQuestionAnswered).every(Boolean);
     }
 
     function deactivateMoodleRuntime(options) {
@@ -944,6 +950,14 @@
         } else {
             stopDisabledHideObserver();
         }
+        if (window.MoodushLegacyAuto && settings.mode === 'wand')
+            document.querySelectorAll('[data-moodush-manual]').forEach(line => line.remove());
+        if (window.MoodushLegacyAuto && settings.mode === 'autoInsert' && settings.autoInsertOnLoad) {
+            setTimeout(() => {
+                if (settings.enabled && settings.mode === 'autoInsert' && !userHiddenWands)
+                    document.querySelectorAll('.que:not(.description)').forEach(q => window.MoodushLegacyAuto.unresolved(q, true));
+            }, 2000);
+        }
 
         // P1-10: Do not unhide wands on unrelated setting changes (e.g. theme switch)
         // when the user explicitly hid them with Esc or toggle hotkey.
@@ -1055,6 +1069,7 @@
             const rawNew = changes[watchKey]?.newValue;
             const syncDisabled = Boolean(
                 (rawNew && rawNew.platforms && rawNew.platforms.moodle && rawNew.platforms.moodle.enabled === false)
+                || rawNew?.moodle?.providerMode === 'moodush'
                 || (rawNew && rawNew.moodleEnabled === false)
             );
             const syncMode = rawNew?.moodle?.mode || rawNew?.mode || null;

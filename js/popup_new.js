@@ -100,6 +100,13 @@ document.addEventListener('DOMContentLoaded', async () => {
         moodleDisplayModeHint: $('moodleDisplayModeHint'),
         moodleCollectToggle: $('moodleCollectToggle'),
         moodleScreenshotToggle: $('moodleScreenshotToggle'),
+        moodlePolicy: $('moodlePolicy'),
+        moodleThresholds: $('moodleThresholds'),
+        allowPopularity: $('allowPopularity'),
+        minVotes: $('minVotes'),
+        minDiff: $('minDiff'),
+        minPercent: $('minPercent'),
+        moodleReload: $('moodleReload'),
         moodleMode: $('moodleMode'),
         autoSolveControls: $('autoSolveControls'),
         btnMoodleAutoToggle: $('btnMoodleAutoToggle'),
@@ -715,6 +722,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.autoSolveControls.classList.toggle('hidden', moodleMode !== 'autoSolve');
         refs.moodleNextBtnRow.classList.toggle('hidden', moodleMode !== 'autoSolve');
         refs.moodleAutoInsertRow.classList.toggle('hidden', moodleMode !== 'autoInsert');
+        refs.moodlePolicy.classList.toggle('hidden', moodleMode === 'wand');
+        refs.moodleThresholds.classList.toggle('hidden', refs.allowPopularity.getAttribute('aria-checked') !== 'true');
         refs.moodleInsertKeyRow.classList.toggle('hidden', moodleMode === 'wand');
 
         const moodleProvider = refs.moodleProviderMode?.value || settings.moodle.providerMode || 'auto';
@@ -801,6 +810,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.moodleDisplaySidebar?.setAttribute('aria-checked', String(moodleDisplayMode === 'sidebar'));
         refs.moodleCollectToggle?.setAttribute('aria-checked', String(settings.moodle.collectEnabled !== false));
         refs.moodleScreenshotToggle?.setAttribute('aria-checked', String(settings.moodle.screenshotButtonEnabled === true));
+        const policy = settings.moodle.autoPolicy || { minVotes: 5, minDiff: 3, minPercent: 70 };
+        refs.allowPopularity.setAttribute('aria-checked', String(policy.allowPopularity !== false));
+        for (const field of ['minVotes', 'minDiff', 'minPercent']) refs[field].value = policy[field];
         refs.moodleMode.value = settings.moodle.mode || 'wand';
         setHotkeyInputValue(refs.wandKey, settings.moodle.wandHotkey || 'Alt+KeyS');
         refs.moodleAutoInsertOnLoad.checked = settings.moodle.autoInsertOnLoad !== false;
@@ -1426,8 +1438,26 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.openeduScreenshotToggle.setAttribute('aria-checked', String(nextVal));
         void patchSettings({ openedu: { screenshotButtonEnabled: nextVal } }, 'openedu-screenshot-toggle');
     });
+    refs.allowPopularity.addEventListener('click', () => {
+        const allowPopularity = refs.allowPopularity.getAttribute('aria-checked') !== 'true';
+        refs.allowPopularity.setAttribute('aria-checked', String(allowPopularity));
+        updateModeVisibility();
+        void patchSettings({ moodle: { autoPolicy: { allowPopularity } } }, 'moodle-policy');
+    });
+    for (const field of ['minVotes', 'minDiff', 'minPercent']) {
+        refs[field].addEventListener('change', () => {
+            const input = refs[field];
+            if (!Number.isInteger(input.valueAsNumber)) {
+                input.value = settings.moodle.autoPolicy[field];
+                return;
+            }
+            void patchSettings({ moodle: { autoPolicy: { [field]: input.valueAsNumber } } }, 'moodle-policy');
+        });
+    }
     refs.moodleProviderMode?.addEventListener('change', () => {
         const val = refs.moodleProviderMode.value;
+        if (detectedTab.platform === 'moodle' && settings.moodle.providerMode !== 'moodush' &&
+            settings.moodle.providerMode !== val) refs.moodleReload.classList.remove('hidden');
         updateModeVisibility();
         void patchSettings({ moodle: { providerMode: val } }, 'moodle-provider-mode');
     });

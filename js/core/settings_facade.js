@@ -7,6 +7,8 @@
 })(typeof globalThis !== 'undefined' ? globalThis : (typeof self !== 'undefined' ? self : this), function (global) {
     'use strict';
 
+    const policy = global.MoodushMoodleAutoPolicy ||
+        (typeof require === 'function' ? require('./moodle_auto_policy.js') : null);
     const STORAGE_KEY = 'paramExtPlatformSettingsV2';
     const LEGACY_KEY = 'paramExtSettings';
     const OLD_SETTINGS_KEY = 'settings';
@@ -239,6 +241,7 @@
                 wandHotkey: 'Alt+KeyS',
                 insertHotkey: 'Alt+KeyA',
                 autoInsertOnLoad: true,
+                autoPolicy: { allowPopularity: true, minVotes: 5, minDiff: 3, minPercent: 70 },
                 nextButtonText: 'Следующая страница',
                 autoSolving: false,
                 hideWidgetByDefault: false
@@ -479,6 +482,8 @@
             }
             next.moodle.wandHotkey = normalizeToggleHotkey(moodle.wandHotkey, next.moodle.wandHotkey);
             next.moodle.insertHotkey = normalizeHotkey(moodle.insertHotkey, next.moodle.insertHotkey);
+            next.moodle.autoPolicy = policy?.normalizeAutoPolicySettings(moodle.autoPolicy) ||
+                { ...next.moodle.autoPolicy, ...moodle.autoPolicy };
             next.moodle.autoInsertOnLoad = moodle.autoInsertOnLoad !== false;
             if (typeof moodle.nextButtonText === 'string' && moodle.nextButtonText.trim().length > 0) {
                 next.moodle.nextButtonText = moodle.nextButtonText.trim();

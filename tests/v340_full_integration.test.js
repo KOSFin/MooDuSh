@@ -31,6 +31,7 @@ test('v3.4.0 integration #1: manifest.json wires Moodle V2 content scripts, web_
     assert.ok(moodleEntry, 'Moodle attempt/review content script registration exists');
     assert.deepEqual(moodleEntry.js, [
         'js/build_config.js',
+        'js/core/moodle_auto_policy.js',
         'js/core/settings_facade.js',
         'js/platform_settings.js',
         'js/telemetry.js',
@@ -40,6 +41,8 @@ test('v3.4.0 integration #1: manifest.json wires Moodle V2 content scripts, web_
         'js/adapters/moodle_legacy_gate.js',
         'js/ui/moodush_screenshot.js',
         'js/ui/moodush_stick_ui.js',
+        'js/adapters/moodle_legacy_auto.js',
+        'js/adapters/moodle_v2_summary.js',
         'js/adapters/moodle_v2_content.js'
     ]);
     assert.equal(moodleEntry.run_at, 'document_idle');

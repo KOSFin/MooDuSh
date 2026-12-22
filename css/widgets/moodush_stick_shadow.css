@@ -1299,6 +1299,16 @@ a:focus-visible {
     font-weight: 400;
 }
 
+.ms-answer:not([data-source="selection"]) + .ms-answer[data-source="selection"] {
+    border-top: 1px solid var(--ms-border);
+    padding-top: 4px;
+}
+
+.ms-answer[data-source="selection"] .ms-ans-row:disabled {
+    opacity: 1;
+    background: transparent;
+}
+
 .ms-answer[data-source="incorrect"] .ms-answer__text {
     color: var(--ms-text-secondary);
     text-decoration: line-through;

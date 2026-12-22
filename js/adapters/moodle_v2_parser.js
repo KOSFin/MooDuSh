@@ -1372,7 +1372,26 @@
             const homes = visible('.draghome[class*="choice"]:not(.dragplaceholder)', excludedDragInside);
             const groupOf = (n) => [...(n?.classList || [])].find((c) => /^group\d+$/.test(c)) || null;
             const homeGroups = new Set(homes.map(groupOf).filter(Boolean));
-            for (const el of visible('input.placeinput', excludedDragInside)) {
+            const inputs = visible('input.placeinput', excludedDragInside);
+            const drops = visible('.qtext .drop', excludedDragInside);
+            const place = el => {
+                const keys = [...el.classList].filter(c => /^place[1-9]\d*$/.test(c));
+                ensure(keys.length === 1, 'parse_no_slot');
+                return keys[0];
+            };
+            const ordered = inputs.slice();
+            if (drops.length || inputs.length > 1) {
+                const byPlace = new Map(inputs.map(el => [place(el), el]));
+                ensure(byPlace.size === inputs.length, 'parse_no_slot');
+                if (drops.some(drop => [...drop.classList].some(c => /^place[0-9]+$/.test(c)))) {
+                    ensure(drops.length === inputs.length && new Set(drops.map(place)).size === drops.length, 'parse_no_slot');
+                    drops.forEach((drop, i) => {
+                        ordered[i] = byPlace.get(place(drop));
+                        ensure(ordered[i], 'parse_no_slot');
+                    });
+                } else ordered.sort((a, b) => Number(place(a).slice(5)) - Number(place(b).slice(5)));
+            }
+            for (const el of ordered) {
                 const options = new Map();
                 const inputGroup = groupOf(el);
                 const placeClass = [...el.classList].find((c) => /^place[1-9]\d*$/.test(c)) || null;
@@ -1814,6 +1833,8 @@
                 if (/\bincorrect\s+answer\b/iu.test(line)) continue;
                 const m = line.match(CLOZE_SLOT_RIGHT_LINE_RE);
                 if (!m) continue;
+                if (lines.slice(lines.indexOf(line) + 1).some(next =>
+                    !/^(?:Баллов|Баллы|Оценка|Marks?)\s*:?\s*\d/iu.test(next))) return null;
                 let ans = clean(m[1])
                     .replace(/\s*(?:Баллов|Баллы|Оценка)\s*:\s*\d+(?:[.,]\d+)?\s+(?:из|з)\s+\d+(?:[.,]\d+)?.*$/iu, '')
                     .replace(/\s*Mark\s+\d+(?:[.,]\d+)?\s+out\s+of\s+\d+(?:[.,]\d+)?.*$/iu, '')
@@ -1851,16 +1872,8 @@
             const sub = findExclusiveClozeContainer(f, box);
             if (!sub || usedContainers.has(sub)) return null;
             usedContainers.add(sub);
-            const isNonCorrect =
-                f.el.matches('.incorrect,.partiallycorrect,.notanswered,.notyetanswered,.invalid') ||
-                Boolean(sub.matches('.incorrect,.partiallycorrect,.notanswered,.notyetanswered,.invalid')) ||
-                Boolean(
-                    sub.querySelector(
-                        '.incorrect,.partiallycorrect,.notanswered,.invalid,.feedbackspan.incorrect,.icon.text-danger,.icon.text-warning,img[src*="/grade_incorrect"],img[src*="/grade_partiallycorrect"]',
-                    ),
-                );
+            const isNonCorrect = hasNonCorrectIndicator(sub);
             const isCorrect =
-                !isNonCorrect &&
                 (f.el.matches('.correct') ||
                     Boolean(sub.matches('.correct')) ||
                     Boolean(
@@ -1870,6 +1883,7 @@
                     ) ||
                     Boolean(f.el.nextElementSibling?.matches('.feedbackspan.correct')));
             const val = valueOf(f);
+            if (isCorrect && isNonCorrect) return null;
             if (isCorrect && val != null) {
                 map[f.slot] = val;
                 continue;
@@ -1915,6 +1929,7 @@
             for (const f of q.fields) {
                 const part = entries.filter((n) => n.dataset.slot === f.slot);
                 if (part.length !== 1) return null;
+                if (qtype === 'multianswer' && part[0].querySelector('br')) return null;
                 const value = readText(part[0], null, 'option', el);
                 if (
                     f.kind === 'checkbox' ||
@@ -1942,7 +1957,7 @@
         );
         if (!valid(text)) return null;
         if (qtype === 'shortanswer') {
-            if (text === prose || /[*\n]/.test(text)) return null;
+            if (el.querySelector('br') || text === prose || /[*\n]/.test(text)) return null;
             // Moodle collapses whitespace in prose. Preserve the exact graded input.
             if (typeof q.selected === 'string' && clean(q.selected) === text && q.selected !== text)
                 return null;
@@ -2041,7 +2056,8 @@
         if (state === 'correct' && hasLocalNonCorrectSignal) return [];
         const marksGenuinelyHidden =
             !gradeText || (nums?.length === 1 && GRADE_HIDDEN_MARKS_RE.test(gradeText));
-        const stateText = clean(node.querySelector('.info .state')?.textContent || '');
+        const stateText = all(node, '.info .state').map(el => clean(el.textContent)).join(' ');
+        if (grade === 1 && STATE_NEGATIVE_RE.test(stateText)) return [];
         const hasAuthoritativeCorrectState =
             state === 'correct' &&
             grade === null &&
@@ -2258,6 +2274,21 @@
         const ownChip = drop.querySelector('[data-moodush-ddwtos-placed]');
         if (nativePlaced && ownChip) ownChip.remove();
     }
+    function validSelection(q, response) {
+        try {
+            const values = q.question.slots.length ? q.question.slots.map(slot => response[slot]) : [response];
+            if (values.length !== q.fields.length || (q.question.slots.length &&
+                Object.keys(response).length !== values.length)) return false;
+            return q.fields.every((field, i) => {
+                const value = values[i];
+                const options = field.kind === 'drag' ? new Set(field.options.values()) : field.options;
+                if (['order', 'checkbox'].includes(field.kind))
+                    return Array.isArray(value) && value.length > 0 && new Set(value).size === value.length &&
+                        (field.kind !== 'order' || value.length === options.size) && value.every(v => options.has(v));
+                return typeof value === 'string' && options.has(value);
+            });
+        } catch { return false; }
+    }
     function plan(q, response) {
         let parts = [response];
         if (q.question.slots.length) {
@@ -2325,7 +2356,7 @@
         Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), prop).set.call(el, v);
         for (const name of ['input', 'change']) el.dispatchEvent(new win.Event(name, { bubbles: true }));
     }
-    async function applyOrderingAnswer(q, response, live, fail) {
+    async function applyOrderingAnswer(q, response, live, fail, beforeWrite) {
         const total = q.fields.length;
         const f = q.fields[0];
         const listEl = f.el;
@@ -2369,6 +2400,7 @@
             for (const name of ['input', 'change'])
                 hiddenInput.dispatchEvent(new win.Event(name, { bubbles: true }));
         };
+        beforeWrite?.();
         applyOrder(targetItems, targetHiddenVal);
         await new Promise((resolve) => setTimeout(resolve, 0));
         if (!hiddenLive() || !same(valueOf(f), response) || hiddenInput.value !== targetHiddenVal) {
@@ -2402,7 +2434,7 @@
             },
         };
     }
-    async function applyMoodleAnswer(q, response, { signal } = {}) {
+    async function applyMoodleAnswer(q, response, { signal, beforeWrite } = {}) {
         const total = q.fields.length;
         const fail = (reason) => ({ status: 'failed', reason, applied: 0, total });
         const elements = q.fields.flatMap((f) => f.elements);
@@ -2426,7 +2458,7 @@
         if (!same(q.initial, snapshot(q)) || q.fields.some(isFieldPopulated))
             return fail('manual_input');
         if (q.question.qtype === 'ordering') {
-            return applyOrderingAnswer(q, response, live, fail);
+            return applyOrderingAnswer(q, response, live, fail, beforeWrite);
         }
         let target;
         try {
@@ -2487,6 +2519,7 @@
                 rollback();
                 return fail('changed');
             }
+            if (!i) beforeWrite?.();
             write(el, target[i]);
             if (isDdwtos && !syncDdwtosDropVisual(q, q.fields[i], target[i])) {
                 rollback();
@@ -2529,6 +2562,9 @@
         matchPage,
         context,
         extractScope,
+        extractOwnUserId,
+        selectedOf,
+        validSelection,
         parseQuestions,
         quarantineItem,
         parseQuestion,

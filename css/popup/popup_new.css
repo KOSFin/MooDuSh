@@ -1228,3 +1228,28 @@ html[data-resolved-theme="dark"] .segmented-btn[aria-checked="true"] {
         transition-duration: 0.01ms !important;
     }
 }
+
+#moodleThresholds {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 7px 10px;
+    padding: 2px 0 10px;
+}
+#moodleThresholds label {
+    display: grid;
+    gap: 5px;
+    font-size: 12px;
+}
+#moodleThresholds input {
+    width: 100%;
+    min-width: 0;
+    height: 28px;
+    padding-inline: 8px;
+    border: 1px solid var(--control);
+    border-radius: var(--radius-xs);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    font-variant-numeric: tabular-nums;
+}
+#moodleThresholds .setting-subhint { grid-column: 1 / -1; }
