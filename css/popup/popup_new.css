@@ -1369,3 +1369,37 @@ html[data-resolved-theme="dark"] .segmented-btn[aria-checked="true"] {
 .news-detail .btn { padding: 9px 14px; white-space: normal; }
 .news-hide { color: var(--sub); font-size: 13px; padding: 6px; margin-top: 10px; }
 .news-hide:hover { color: var(--ink); }
+
+/* Chromium rounds the action popup's preferred height down to whole pixels. */
+.popup-shell { height: calc-size(auto, round(up, size, 1px)); }
+
+/* Keep the expanded Moodle controls within the action popup's 600px limit. */
+#moodleScreen:has(#moodlePolicy:not(.hidden)) {
+    .block { padding-block: 6px; }
+    .setting-row { min-height: 32px; padding-block: 2px; }
+    .setting-row--stack { gap: 3px; }
+    #moodleSettings > .setting-row:first-of-type {
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr);
+        column-gap: 8px;
+        align-items: center;
+    }
+    #moodleSettings > .setting-row:first-of-type .setting-subhint { grid-column: 1 / -1; }
+    #moodleProviderMode, #nextBtnSelector { height: 30px; }
+    #moodleNextBtnRow { flex-direction: row; align-items: center; }
+    #nextBtnSelector { width: 52%; }
+    #moodleThresholds { padding-bottom: 4px; row-gap: 4px; }
+    #moodleThresholds label { gap: 3px; }
+}
+
+/* Leave room to wrap a full university hostname alongside both notices. */
+#appScreen:has(.platform-open-badge:not(.hidden)) .site-title {
+    word-break: break-all;
+    font-weight: 500;
+    font-size: 13px;
+    line-height: 16px;
+}
+.news-banner:not([hidden]) ~ #appScreen:has(.update-notice:not(.hidden)) {
+    .site-banner { padding-block: 8px; }
+    .platform-list { gap: 0; }
+}

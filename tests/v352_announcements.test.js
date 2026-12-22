@@ -207,6 +207,34 @@ test('Chromium MV3 renders a local PNG, CTA and pager on login and main in both 
     t.after(() => server.close());
     const apiBaseUrl = 'http://127.0.0.1:' + server.address().port + '/api';
     const url = new URL('/html/popup/popup_new.html', worker.url()).href;
+    async function checkLayout(expectedScrollers = []) {
+        const layout = await page.evaluate(() => {
+            const root = document.documentElement;
+            const scrollers = [];
+            for (const el of document.body.querySelectorAll('*')) {
+                const { overflowX, overflowY } = getComputedStyle(el);
+                if (el.scrollWidth > el.clientWidth + 1 && /auto|scroll/.test(overflowX))
+                    scrollers.push(el.id + ':x');
+                if (el.scrollHeight > el.clientHeight + 1 && /auto|scroll/.test(overflowY))
+                    scrollers.push(el.id + ':y');
+            }
+            return { width: Math.max(root.scrollWidth, document.body.scrollWidth),
+                height: Math.max(root.scrollHeight, document.body.scrollHeight), scrollers };
+        });
+        assert.ok(layout.width <= 380 && layout.height <= 600, JSON.stringify(layout));
+        assert.deepEqual(layout.scrollers, expectedScrollers);
+    }
+    for (const theme of ['light', 'dark']) {
+        await page.goto('about:blank');
+        await worker.evaluate(async ({ theme, apiBaseUrl }) => chrome.storage.local.set({
+            moodushConsentV1: { accepted: false }, paramExtPlatformSettingsV2: {
+                ui: { theme }, backend: { openedu: { apiBaseUrl } },
+            },
+        }), { theme, apiBaseUrl });
+        await page.goto(url);
+        await page.locator('#acceptConsentBtn').waitFor();
+        await checkLayout();
+    }
     for (const theme of ['', 'light', 'dark']) {
         await page.goto('about:blank');
         await worker.evaluate(async ({ theme, apiBaseUrl }) => chrome.storage.local.set({
@@ -235,12 +263,21 @@ test('Chromium MV3 renders a local PNG, CTA and pager on login and main in both 
         assert.equal(await page.locator('#moodleGearBtn').isVisible(), !!theme);
         if (theme && process.env.MOODUSH_SCREENSHOTS)
             await page.screenshot({ path: process.env.MOODUSH_SCREENSHOTS + '/' + theme + '-popup-banner.png' });
-        assert.ok(await page.evaluate(() => document.documentElement.scrollHeight <= 600 &&
-            document.documentElement.scrollWidth <= 380));
+        await checkLayout();
+        if (theme) {
+            await page.evaluate(() => {
+                document.querySelector('#currentSiteTitle').textContent = ('w'.repeat(62) + '.').repeat(4) + 'z';
+                document.querySelector('#openBadgeMoodle').classList.remove('hidden');
+                document.querySelector('#updateNoticeTitle').textContent = 'Доступна новая версия 3.5.3';
+                document.querySelector('#updateNoticeBanner').classList.remove('hidden');
+            });
+            await checkLayout();
+        }
         if (!theme) await page.locator('#backendApiToken').fill('unsaved');
         if (!theme) await host.locator('.news-open').press('Enter');
         else await host.click();
         await detail.waitFor();
+        await checkLayout();
         assert.equal(await origin.isVisible(), false);
         assert.equal(await detail.locator('h2').textContent(), item.title);
         assert.equal(await detail.locator('p').textContent(), body);
@@ -260,7 +297,7 @@ test('Chromium MV3 renders a local PNG, CTA and pager on login and main in both 
         assert.equal(await detail.isVisible(), false);
         await host.locator('.news-open').press('Space');
         assert.equal(await detail.locator('.news-badge').textContent(), 'Важно');
-        assert.ok(await detail.evaluate(el => el.scrollHeight > el.clientHeight));
+        await checkLayout(['newsDetail:y']);
         await page.locator('#newsBackBtn').click();
         await host.getByLabel('Предыдущая новость').click();
         assert.equal(await detail.isVisible(), false);
@@ -275,6 +312,14 @@ test('Chromium MV3 renders a local PNG, CTA and pager on login and main in both 
             assert.equal(await host.getByLabel('Скрыть новость').count(), 0);
         }
     }
+    await page.locator('#moodleGearBtn').click();
+    for (const mode of ['autoInsert', 'autoSolve']) {
+        await page.selectOption('#moodleMode', mode);
+        await page.locator('#minVotes').waitFor();
+        await checkLayout();
+    }
+    await page.selectOption('#moodleProviderMode', 'auto');
+    await checkLayout();
     assert.equal(calls.length, 1);
     assert.equal(calls[0].headers.authorization, undefined);
 });
