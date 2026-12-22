@@ -11,6 +11,11 @@ from fastapi import HTTPException
 from . import lms_quarantine
 from .database import database, limited_admin_query
 
+# Unified UTC calendar boundaries so KPI cards, platform matrix and 7-day chart match exactly.
+UTC_TODAY = "(NOW() AT TIME ZONE 'UTC')::date"
+UTC_TODAY_START = "(date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')"
+UTC_7D_START = "((date_trunc('day', NOW() AT TIME ZONE 'UTC') - INTERVAL '6 days') AT TIME ZONE 'UTC')"
+
 PLATFORM_META: dict[str, dict[str, str]] = {
     'openedu': {
         'platform': 'openedu',
@@ -56,25 +61,25 @@ async def _conn_from(pool: asyncpg.Pool | None):
 
 async def fetch_users_summary(conn: asyncpg.Connection) -> dict[str, int]:
     row = await conn.fetchrow(
-        """
+        f"""
         SELECT
             COUNT(*)::bigint AS total,
-            COUNT(*) FILTER (WHERE last_active_at > NOW() - INTERVAL '24 hours')::bigint AS active_24h,
-            COUNT(*) FILTER (WHERE last_active_at > NOW() - INTERVAL '7 days')::bigint AS active_7d,
-            COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours')::bigint AS new_24h,
-            COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '7 days')::bigint AS new_7d,
+            COUNT(*) FILTER (WHERE last_active_at >= {UTC_TODAY_START})::bigint AS active_24h,
+            COUNT(*) FILTER (WHERE last_active_at >= {UTC_7D_START})::bigint AS active_7d,
+            COUNT(*) FILTER (WHERE created_at >= {UTC_TODAY_START})::bigint AS new_24h,
+            COUNT(*) FILTER (WHERE created_at >= {UTC_7D_START})::bigint AS new_7d,
             COUNT(*) FILTER (WHERE NOT is_active)::bigint AS banned
         FROM users
         """,
         timeout=4,
     )
     multi = await conn.fetchval(
-        """
+        f"""
         SELECT COUNT(*)::bigint
         FROM (
             SELECT user_id
             FROM user_install_devices
-            WHERE last_seen_at >= NOW() - INTERVAL '7 days'
+            WHERE last_seen_at >= {UTC_7D_START}
             GROUP BY user_id
             HAVING COUNT(DISTINCT install_id) > 1
         ) sub
@@ -98,12 +103,12 @@ async def fetch_openedu_metrics(
     include_breakdowns: bool = True,
 ) -> dict[str, Any]:
     counts = await conn.fetchrow(
-        """
+        f"""
         SELECT
             (SELECT COUNT(*)::bigint FROM openedu_v2_questions) AS questions_total,
             (SELECT COUNT(*)::bigint FROM openedu_v2_courses) AS scopes_total,
             (SELECT COUNT(*)::bigint FROM openedu_v2_attempts
-             WHERE created_at >= NOW() - INTERVAL '24 hours') AS attempts_24h,
+             WHERE created_at >= {UTC_TODAY_START}) AS attempts_24h,
             (SELECT COUNT(*)::bigint FROM openedu_v2_unknown_tasks
              WHERE status IN ('new', 'triaged')) AS unknown_open,
             (SELECT COUNT(*)::bigint FROM openedu_v2_parse_reports
@@ -125,14 +130,17 @@ async def fetch_openedu_metrics(
         timeout=4,
     )
     qm = await conn.fetchrow(
-        """
+        f"""
         SELECT
-            COALESCE(SUM(queries_total) FILTER (WHERE metric_date >= CURRENT_DATE), 0)::bigint AS queries_24h,
-            COALESCE(SUM(verified_hits + fallback_hits) FILTER (WHERE metric_date >= CURRENT_DATE), 0)::bigint AS hits_24h,
+            COALESCE(SUM(queries_total) FILTER (WHERE metric_date = {UTC_TODAY}), 0)::bigint AS queries_24h,
+            COALESCE(SUM(verified_hits) FILTER (WHERE metric_date = {UTC_TODAY}), 0)::bigint AS hits_24h,
+            COALESCE(SUM(verified_hits + fallback_hits) FILTER (WHERE metric_date = {UTC_TODAY}), 0)::bigint AS cov_hits_24h,
             COALESCE(SUM(queries_total), 0)::bigint AS queries_7d,
-            COALESCE(SUM(verified_hits + fallback_hits), 0)::bigint AS hits_7d
+            COALESCE(SUM(verified_hits), 0)::bigint AS hits_7d,
+            COALESCE(SUM(verified_hits + fallback_hits), 0)::bigint AS cov_hits_7d
         FROM openedu_v2_query_metrics_daily
-        WHERE metric_date > CURRENT_DATE - 7
+        WHERE metric_date >= {UTC_TODAY} - 6
+          AND metric_date <= {UTC_TODAY}
         """,
         timeout=4,
     )
@@ -141,15 +149,17 @@ async def fetch_openedu_metrics(
     verified_total = int(ans['verified_total'] or 0)
     q24 = int(qm['queries_24h'] or 0)
     h24 = int(qm['hits_24h'] or 0)
+    ch24 = int(qm['cov_hits_24h'] or 0)
     q7 = int(qm['queries_7d'] or 0)
     h7 = int(qm['hits_7d'] or 0)
+    ch7 = int(qm['cov_hits_7d'] or 0)
 
     top_scopes: list[dict[str, Any]] = []
     question_types: list[dict[str, Any]] = []
 
     if include_breakdowns:
         scope_rows = await conn.fetch(
-            """
+            f"""
             WITH q_agg AS (
                 SELECT q.course_id,
                        COUNT(*)::bigint AS questions_total,
@@ -166,16 +176,19 @@ async def fetch_openedu_metrics(
             m_agg AS (
                 SELECT course_id,
                        COALESCE(SUM(queries_total), 0)::bigint AS queries_7d,
-                       COALESCE(SUM(verified_hits + fallback_hits), 0)::bigint AS hits_7d
+                       COALESCE(SUM(verified_hits), 0)::bigint AS hits_7d,
+                       COALESCE(SUM(verified_hits + fallback_hits), 0)::bigint AS cov_hits_7d
                 FROM openedu_v2_query_metrics_daily
-                WHERE metric_date > CURRENT_DATE - 7 AND course_id != ''
+                WHERE metric_date >= {UTC_TODAY} - 6
+                  AND metric_date <= {UTC_TODAY}
+                  AND course_id != ''
                 GROUP BY course_id
             ),
             a_agg AS (
                 SELECT t.course_id, COUNT(a.id)::bigint AS attempts_24h
                 FROM openedu_v2_tests t
                 JOIN openedu_v2_attempts a ON a.test_key = t.test_key
-                WHERE t.course_id != '' AND a.created_at >= NOW() - INTERVAL '24 hours'
+                WHERE t.course_id != '' AND a.created_at >= {UTC_TODAY_START}
                 GROUP BY t.course_id
             )
             SELECT c.course_id,
@@ -185,6 +198,7 @@ async def fetch_openedu_metrics(
                    COALESCE(q.verified_total, 0)::bigint AS verified_total,
                    COALESCE(m.queries_7d, 0)::bigint AS queries_7d,
                    COALESCE(m.hits_7d, 0)::bigint AS hits_7d,
+                   COALESCE(m.cov_hits_7d, 0)::bigint AS cov_hits_7d,
                    COALESCE(a.attempts_24h, 0)::bigint AS attempts_24h
             FROM openedu_v2_courses c
             LEFT JOIN q_agg q ON q.course_id = c.course_id
@@ -202,6 +216,7 @@ async def fetch_openedu_metrics(
             vt = int(r['verified_total'] or 0)
             qs = int(r['queries_7d'] or 0)
             hs = int(r['hits_7d'] or 0)
+            chs = int(r['cov_hits_7d'] or 0)
             top_scopes.append({
                 'scope_id': str(r['course_id']),
                 'title': str(r['title']),
@@ -213,11 +228,12 @@ async def fetch_openedu_metrics(
                 'queries_7d': qs,
                 'hits_7d': hs,
                 'hit_rate_7d': _pct(hs, qs),
+                'coverage_rate_7d': _pct(chs, qs),
                 'attempts_24h': int(r['attempts_24h'] or 0),
             })
 
         type_rows = await conn.fetch(
-            """
+            f"""
             WITH q_types AS (
                 SELECT COALESCE(NULLIF(q.question_type, ''), 'unknown') AS qtype,
                        COUNT(*)::bigint AS questions_total,
@@ -233,9 +249,11 @@ async def fetch_openedu_metrics(
             m_types AS (
                 SELECT COALESCE(NULLIF(question_type, ''), 'unknown') AS qtype,
                        COALESCE(SUM(queries_total), 0)::bigint AS queries_7d,
-                       COALESCE(SUM(verified_hits + fallback_hits), 0)::bigint AS hits_7d
+                       COALESCE(SUM(verified_hits), 0)::bigint AS hits_7d,
+                       COALESCE(SUM(verified_hits + fallback_hits), 0)::bigint AS cov_hits_7d
                 FROM openedu_v2_query_metrics_daily
-                WHERE metric_date > CURRENT_DATE - 7
+                WHERE metric_date >= {UTC_TODAY} - 6
+                  AND metric_date <= {UTC_TODAY}
                 GROUP BY 1
             ),
             ap_types AS (
@@ -244,7 +262,8 @@ async def fetch_openedu_metrics(
                        COALESCE(SUM(full_success_count), 0)::bigint AS successes_7d,
                        COALESCE(SUM(partial_count), 0)::bigint AS partial_7d
                 FROM openedu_v2_apply_metrics_daily
-                WHERE metric_date > CURRENT_DATE - 7
+                WHERE metric_date >= {UTC_TODAY} - 6
+                  AND metric_date <= {UTC_TODAY}
                 GROUP BY 1
             )
             SELECT COALESCE(q.qtype, m.qtype, ap.qtype) AS qtype,
@@ -252,6 +271,7 @@ async def fetch_openedu_metrics(
                    COALESCE(q.verified_total, 0)::bigint AS verified_total,
                    COALESCE(m.queries_7d, 0)::bigint AS queries_7d,
                    COALESCE(m.hits_7d, 0)::bigint AS hits_7d,
+                   COALESCE(m.cov_hits_7d, 0)::bigint AS cov_hits_7d,
                    COALESCE(ap.applies_7d, 0)::bigint AS applies_7d,
                    COALESCE(ap.successes_7d, 0)::bigint AS successes_7d,
                    COALESCE(ap.partial_7d, 0)::bigint AS partial_7d
@@ -268,6 +288,7 @@ async def fetch_openedu_metrics(
             vt = int(r['verified_total'] or 0)
             qs = int(r['queries_7d'] or 0)
             hs = int(r['hits_7d'] or 0)
+            chs = int(r['cov_hits_7d'] or 0)
             ap = int(r['applies_7d'] or 0)
             sc = int(r['successes_7d'] or 0)
             question_types.append({
@@ -278,6 +299,7 @@ async def fetch_openedu_metrics(
                 'queries_7d': qs,
                 'hits_7d': hs,
                 'hit_rate_7d': _pct(hs, qs),
+                'coverage_rate_7d': _pct(chs, qs),
                 'applies_7d': ap,
                 'successes_7d': sc,
                 'partial_7d': int(r['partial_7d'] or 0),
@@ -296,10 +318,12 @@ async def fetch_openedu_metrics(
         'eligible_24h': q24,
         'hits_24h': h24,
         'hit_rate_24h': _pct(h24, q24),
+        'coverage_rate_24h': _pct(ch24, q24),
         'queries_7d': q7,
         'eligible_7d': q7,
         'hits_7d': h7,
         'hit_rate_7d': _pct(h7, q7),
+        'coverage_rate_7d': _pct(ch7, q7),
         'attempts_24h': int(counts['attempts_24h'] or 0),
         'unknown_open': int(counts['unknown_open'] or 0),
         'quarantine_pending': int(counts['quarantine_pending'] or 0),
@@ -321,14 +345,14 @@ async def fetch_lms_platform_metrics(
         raise ValueError(f'Unsupported LMS platform: {platform}')
 
     counts = await conn.fetchrow(
-        """
+        f"""
         SELECT
             (SELECT COUNT(*)::bigint FROM lms_questions WHERE platform = $1) AS questions_total,
             (SELECT COUNT(DISTINCT CASE WHEN $1 = 'moodle' THEN site_host ELSE course_key END)::bigint
              FROM lms_questions WHERE platform = $1) AS scopes_total,
             (SELECT COUNT(*)::bigint
              FROM lms_attempts a JOIN lms_questions q ON q.id = a.qid
-             WHERE q.platform = $1 AND a.created_at >= NOW() - INTERVAL '24 hours') AS attempts_24h,
+             WHERE q.platform = $1 AND a.created_at >= {UTC_TODAY_START}) AS attempts_24h,
             (SELECT COUNT(*)::bigint FROM lms_unknown_tasks
              WHERE platform = $1 AND status IN ('new', 'triaged')) AS unknown_open,
             (SELECT COUNT(*)::bigint FROM lms_quarantine
@@ -343,9 +367,7 @@ async def fetch_lms_platform_metrics(
             COUNT(*)::bigint AS answers_total,
             COUNT(DISTINCT a.qid) FILTER (WHERE a.verified > 0)::bigint AS verified_total,
             COALESCE(SUM(a.verified), 0)::bigint AS verified_answers_sum,
-            COUNT(DISTINCT a.qid) FILTER (
-                WHERE a.conflicts > 0 OR (a.verified > 0 AND a.incorrect > 0)
-            )::bigint AS contradictions_open
+            COUNT(DISTINCT a.qid) FILTER (WHERE a.conflicts > 0)::bigint AS contradictions_open
         FROM lms_answers a
         JOIN lms_questions q ON q.id = a.qid
         WHERE q.platform = $1
@@ -354,16 +376,16 @@ async def fetch_lms_platform_metrics(
         timeout=4,
     )
     exp = await conn.fetchrow(
-        """
+        f"""
         SELECT
-            COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '24 hours')::bigint AS queries_24h,
-            COUNT(*) FILTER (WHERE eligible AND created_at >= NOW() - INTERVAL '24 hours')::bigint AS eligible_24h,
-            COUNT(*) FILTER (WHERE eligible AND verified_hit AND created_at >= NOW() - INTERVAL '24 hours')::bigint AS hits_24h,
+            COUNT(*) FILTER (WHERE created_at >= {UTC_TODAY_START})::bigint AS queries_24h,
+            COUNT(*) FILTER (WHERE eligible AND created_at >= {UTC_TODAY_START})::bigint AS eligible_24h,
+            COUNT(*) FILTER (WHERE eligible AND verified_hit AND created_at >= {UTC_TODAY_START})::bigint AS hits_24h,
             COUNT(*)::bigint AS queries_7d,
             COUNT(*) FILTER (WHERE eligible)::bigint AS eligible_7d,
             COUNT(*) FILTER (WHERE eligible AND verified_hit)::bigint AS hits_7d
         FROM lms_query_exposures
-        WHERE platform = $1 AND created_at >= NOW() - INTERVAL '7 days'
+        WHERE platform = $1 AND created_at >= {UTC_7D_START}
         """,
         platform,
         timeout=4,
@@ -396,7 +418,7 @@ async def fetch_lms_platform_metrics(
     if include_breakdowns:
         if platform == 'moodle':
             scope_rows = await conn.fetch(
-                """
+                f"""
                 WITH q_agg AS (
                     SELECT q.site_host AS scope_id,
                            COUNT(DISTINCT q.course_key)::bigint AS courses_count,
@@ -414,14 +436,14 @@ async def fetch_lms_platform_metrics(
                            COUNT(*) FILTER (WHERE eligible)::bigint AS eligible_7d,
                            COUNT(*) FILTER (WHERE eligible AND verified_hit)::bigint AS hits_7d
                     FROM lms_query_exposures
-                    WHERE platform = 'moodle' AND created_at >= NOW() - INTERVAL '7 days'
+                    WHERE platform = 'moodle' AND created_at >= {UTC_7D_START}
                     GROUP BY site_host
                 ),
                 a_agg AS (
                     SELECT q.site_host AS scope_id, COUNT(a.id)::bigint AS attempts_24h
                     FROM lms_attempts a
                     JOIN lms_questions q ON q.id = a.qid
-                    WHERE q.platform = 'moodle' AND a.created_at >= NOW() - INTERVAL '24 hours'
+                    WHERE q.platform = 'moodle' AND a.created_at >= {UTC_TODAY_START}
                     GROUP BY q.site_host
                 )
                 SELECT q.scope_id,
@@ -446,6 +468,7 @@ async def fetch_lms_platform_metrics(
                 qs = int(r['queries_7d'] or 0)
                 es = int(r['eligible_7d'] or 0)
                 hs = int(r['hits_7d'] or 0)
+                hr = _pct(hs, es)
                 top_scopes.append({
                     'scope_id': str(r['scope_id']),
                     'title': str(r['scope_id']),
@@ -456,12 +479,13 @@ async def fetch_lms_platform_metrics(
                     'verified_pct': _pct(vt, qt),
                     'queries_7d': qs,
                     'hits_7d': hs,
-                    'hit_rate_7d': _pct(hs, es),
+                    'hit_rate_7d': hr,
+                    'coverage_rate_7d': hr,
                     'attempts_24h': int(r['attempts_24h'] or 0),
                 })
         else:
             scope_rows = await conn.fetch(
-                """
+                f"""
                 WITH q_agg AS (
                     SELECT q.course_key AS scope_id,
                            MIN(q.site_host) AS site_host,
@@ -479,14 +503,14 @@ async def fetch_lms_platform_metrics(
                            COUNT(*) FILTER (WHERE eligible)::bigint AS eligible_7d,
                            COUNT(*) FILTER (WHERE eligible AND verified_hit)::bigint AS hits_7d
                     FROM lms_query_exposures
-                    WHERE platform = 'stepik' AND created_at >= NOW() - INTERVAL '7 days'
+                    WHERE platform = 'stepik' AND created_at >= {UTC_7D_START}
                     GROUP BY course_key
                 ),
                 a_agg AS (
                     SELECT q.course_key AS scope_id, COUNT(a.id)::bigint AS attempts_24h
                     FROM lms_attempts a
                     JOIN lms_questions q ON q.id = a.qid
-                    WHERE q.platform = 'stepik' AND a.created_at >= NOW() - INTERVAL '24 hours'
+                    WHERE q.platform = 'stepik' AND a.created_at >= {UTC_TODAY_START}
                     GROUP BY q.course_key
                 )
                 SELECT q.scope_id,
@@ -511,6 +535,7 @@ async def fetch_lms_platform_metrics(
                 qs = int(r['queries_7d'] or 0)
                 es = int(r['eligible_7d'] or 0)
                 hs = int(r['hits_7d'] or 0)
+                hr = _pct(hs, es)
                 top_scopes.append({
                     'scope_id': str(r['scope_id']),
                     'title': str(r['scope_id']),
@@ -521,12 +546,13 @@ async def fetch_lms_platform_metrics(
                     'verified_pct': _pct(vt, qt),
                     'queries_7d': qs,
                     'hits_7d': hs,
-                    'hit_rate_7d': _pct(hs, es),
+                    'hit_rate_7d': hr,
+                    'coverage_rate_7d': hr,
                     'attempts_24h': int(r['attempts_24h'] or 0),
                 })
 
         type_rows = await conn.fetch(
-            """
+            f"""
             WITH q_types AS (
                 SELECT q.qtype,
                        COUNT(*)::bigint AS questions_total,
@@ -543,7 +569,7 @@ async def fetch_lms_platform_metrics(
                        COUNT(*) FILTER (WHERE eligible)::bigint AS eligible_7d,
                        COUNT(*) FILTER (WHERE eligible AND verified_hit)::bigint AS hits_7d
                 FROM lms_query_exposures
-                WHERE platform = $1 AND created_at >= NOW() - INTERVAL '7 days'
+                WHERE platform = $1 AND created_at >= {UTC_7D_START}
                 GROUP BY qtype
             ),
             ap_types AS (
@@ -553,7 +579,7 @@ async def fetch_lms_platform_metrics(
                        COUNT(*) FILTER (WHERE e.result = 'partial')::bigint AS partial_7d
                 FROM lms_apply_events e
                 JOIN lms_questions q ON q.id = e.qid
-                WHERE e.platform = $1 AND e.created_at >= NOW() - INTERVAL '7 days'
+                WHERE e.platform = $1 AND e.created_at >= {UTC_7D_START}
                 GROUP BY q.qtype
             )
             SELECT COALESCE(q.qtype, e.qtype, ap.qtype) AS qtype,
@@ -582,6 +608,7 @@ async def fetch_lms_platform_metrics(
             hs = int(r['hits_7d'] or 0)
             ap = int(r['applies_7d'] or 0)
             sc = int(r['successes_7d'] or 0)
+            hr = _pct(hs, es)
             question_types.append({
                 'qtype': str(r['qtype']),
                 'questions_total': qt,
@@ -589,13 +616,16 @@ async def fetch_lms_platform_metrics(
                 'verified_pct': _pct(vt, qt),
                 'queries_7d': qs,
                 'hits_7d': hs,
-                'hit_rate_7d': _pct(hs, es),
+                'hit_rate_7d': hr,
+                'coverage_rate_7d': hr,
                 'applies_7d': ap,
                 'successes_7d': sc,
                 'partial_7d': int(r['partial_7d'] or 0),
                 'apply_rate_7d': _pct(sc, ap),
             })
 
+    hr24 = _pct(h24, e24)
+    hr7 = _pct(h7, e7)
     return {
         **PLATFORM_META[platform],
         'questions_total': q_total,
@@ -607,11 +637,13 @@ async def fetch_lms_platform_metrics(
         'queries_24h': q24,
         'eligible_24h': e24,
         'hits_24h': h24,
-        'hit_rate_24h': _pct(h24, e24),
+        'hit_rate_24h': hr24,
+        'coverage_rate_24h': hr24,
         'queries_7d': q7,
         'eligible_7d': e7,
         'hits_7d': h7,
-        'hit_rate_7d': _pct(h7, e7),
+        'hit_rate_7d': hr7,
+        'coverage_rate_7d': hr7,
         'attempts_24h': int(counts['attempts_24h'] or 0),
         'unknown_open': int(counts['unknown_open'] or 0),
         'quarantine_pending': int(counts['quarantine_pending'] or 0),
@@ -625,23 +657,25 @@ async def fetch_lms_platform_metrics(
 
 async def fetch_daily_series(conn: asyncpg.Connection, days: int = 7) -> list[dict[str, Any]]:
     rows = await conn.fetch(
-        """
+        f"""
         WITH dates AS (
-            SELECT (CURRENT_DATE - i)::date AS day
+            SELECT ({UTC_TODAY} - i)::date AS day
             FROM generate_series($1::int - 1, 0, -1) AS i
         ),
         u_daily AS (
             SELECT activity_date AS day, COUNT(DISTINCT user_id)::bigint AS active_users
             FROM user_daily_activity
-            WHERE activity_date > CURRENT_DATE - $1::int
+            WHERE activity_date >= {UTC_TODAY} - ($1::int - 1)
+              AND activity_date <= {UTC_TODAY}
             GROUP BY activity_date
         ),
         oe_daily AS (
             SELECT metric_date AS day,
                    COALESCE(SUM(queries_total), 0)::bigint AS queries,
-                   COALESCE(SUM(verified_hits + fallback_hits), 0)::bigint AS hits
+                   COALESCE(SUM(verified_hits), 0)::bigint AS hits
             FROM openedu_v2_query_metrics_daily
-            WHERE metric_date > CURRENT_DATE - $1::int
+            WHERE metric_date >= {UTC_TODAY} - ($1::int - 1)
+              AND metric_date <= {UTC_TODAY}
             GROUP BY metric_date
         ),
         lms_daily AS (
@@ -651,7 +685,7 @@ async def fetch_daily_series(conn: asyncpg.Connection, days: int = 7) -> list[di
                    COUNT(*) FILTER (WHERE platform = 'stepik')::bigint AS stepik_queries,
                    COUNT(*) FILTER (WHERE platform = 'stepik' AND eligible AND verified_hit)::bigint AS stepik_hits
             FROM lms_query_exposures
-            WHERE created_at >= (CURRENT_DATE - $1::int)::timestamptz
+            WHERE created_at >= ((date_trunc('day', NOW() AT TIME ZONE 'UTC') - (($1::int - 1) * INTERVAL '1 day')) AT TIME ZONE 'UTC')
             GROUP BY 1
         )
         SELECT d.day,
@@ -700,12 +734,12 @@ async def get_overview_dashboard(pool: asyncpg.Pool | None = None) -> dict[str, 
         stepik = await fetch_lms_platform_metrics(conn, 'stepik', include_breakdowns=False)
         daily_series = await fetch_daily_series(conn, days=7)
         versions = await conn.fetch(
-            """
+            f"""
             SELECT COALESCE(NULLIF(latest_extension_version, ''), 'Без версии') AS version,
                    COUNT(*)::bigint AS n,
                    SUM(COUNT(*)) OVER ()::bigint AS total
             FROM users
-            WHERE last_active_at >= NOW() - INTERVAL '7 days'
+            WHERE last_active_at >= {UTC_7D_START}
             GROUP BY 1
             ORDER BY n DESC, 1 ASC
             LIMIT 6
@@ -713,10 +747,10 @@ async def get_overview_dashboard(pool: asyncpg.Pool | None = None) -> dict[str, 
             timeout=3,
         )
         api_errors_7d = await conn.fetchval(
-            """
+            f"""
             SELECT COALESCE(SUM(count), 0)::bigint
             FROM api_error_metrics_daily
-            WHERE metric_date > CURRENT_DATE - 7
+            WHERE metric_date >= {UTC_TODAY} - 6
             """,
             timeout=3,
         )
@@ -876,7 +910,14 @@ async def list_openedu_questions(
 
 
 @limited_admin_query
-async def list_openedu_contradictions(limit: int = 50, pool: asyncpg.Pool | None = None) -> dict[str, Any]:
+async def list_openedu_contradictions(
+    *,
+    page: int = 1,
+    size: int = 50,
+    pool: asyncpg.Pool | None = None,
+) -> dict[str, Any]:
+    page = max(1, page)
+    offset = (page - 1) * size
     async with _conn_from(pool) as conn:
         summary = await conn.fetchrow(
             """
@@ -904,20 +945,23 @@ async def list_openedu_contradictions(limit: int = 50, pool: asyncpg.Pool | None
             FROM openedu_v2_answers a
             LEFT JOIN openedu_v2_questions q ON q.test_key = a.test_key AND q.question_key = a.question_key
             WHERE a.verified_count > 0 AND a.incorrect_count > 0
-            ORDER BY (a.verified_count + a.incorrect_count) DESC
-            LIMIT $1
+            ORDER BY (a.verified_count + a.incorrect_count) DESC, a.test_key ASC, a.question_key ASC, a.answer_key ASC
+            LIMIT $1 OFFSET $2
             """,
-            limit,
+            size,
+            offset,
             timeout=4,
         )
+    summary_dict = dict(summary) if summary else {
+        'contradictory_answers': 0,
+        'contradictory_questions': 0,
+        'real_contradictory_answers': 0,
+        'group_graded_artifact_answers': 0,
+    }
     return {
-        'summary': dict(summary) if summary else {
-            'contradictory_answers': 0,
-            'contradictory_questions': 0,
-            'real_contradictory_answers': 0,
-            'group_graded_artifact_answers': 0,
-        },
+        'summary': summary_dict,
         'rows': [dict(r) for r in rows],
+        'total': int(summary_dict['contradictory_answers'] or 0),
     }
 
 
@@ -967,25 +1011,30 @@ async def list_lms_quarantine_for_platform(
 async def list_lms_contradictions(
     platform: str,
     *,
-    limit: int = 50,
+    page: int = 1,
+    size: int = 50,
     pool: asyncpg.Pool | None = None,
 ) -> dict[str, Any]:
+    page = max(1, page)
+    offset = (page - 1) * size
     async with _conn_from(pool) as conn:
         rows = await conn.fetch(
             """
             SELECT q.id, q.site_host, q.course_key, q.test_key, q.qtype,
                    q.body->'segments' AS segments,
                    a.answer_key, a.response, a.verified, a.incorrect, a.conflicts, a.selected,
-                   a.updated_at
+                   a.updated_at,
+                   COUNT(*) OVER () AS total
             FROM lms_answers a
             JOIN lms_questions q ON q.id = a.qid
             WHERE q.platform = $1
-              AND (a.conflicts > 0 OR (a.verified > 0 AND a.incorrect > 0))
-            ORDER BY a.conflicts DESC, (a.verified + a.incorrect) DESC, a.updated_at DESC
-            LIMIT $2
+              AND a.conflicts > 0
+            ORDER BY a.conflicts DESC, (a.verified + a.incorrect) DESC, a.updated_at DESC, q.id DESC, a.answer_key ASC
+            LIMIT $2 OFFSET $3
             """,
             platform,
-            limit,
+            size,
+            offset,
             timeout=4,
         )
     items = []
@@ -1002,4 +1051,7 @@ async def list_lms_contradictions(
             else str(parsed_resp)
         )
         items.append(item)
-    return {'rows': items, 'total': len(items)}
+    return {
+        'rows': items,
+        'total': int(rows[0]['total']) if rows else 0,
+    }

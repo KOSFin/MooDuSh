@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import time
 from datetime import UTC, datetime
@@ -10,9 +11,11 @@ from typing import Any
 from urllib.parse import urlparse
 
 import asyncpg
-from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi import status as http_status
 from fastapi.responses import JSONResponse
+from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from .database import database
 from .runtime_rules import etag_matches
@@ -23,7 +26,11 @@ from .security import (
     verify_admin_csrf,
 )
 
+logger = logging.getLogger(__name__)
+
 MAX_MEDIA_BYTES = 1_572_864  # 1.5 MiB
+MAX_MULTIPART_OVERHEAD_BYTES = 65_536  # 64 KiB for boundaries and part headers
+MAX_MULTIPART_BODY_BYTES = MAX_MEDIA_BYTES + MAX_MULTIPART_OVERHEAD_BYTES
 MAX_PUBLIC_ANNOUNCEMENTS = 5
 PUBLIC_CACHE_TTL_SECONDS = 30.0
 PUBLIC_RATE_LIMIT_PER_MINUTE = 180
@@ -72,13 +79,14 @@ CREATE INDEX IF NOT EXISTS idx_announcements_image_id
 _active_cache_expires_at: float = 0.0
 _active_cache_pool_id: int | None = None
 _active_cache_rows: list[dict[str, Any]] | None = None
+_cache_generation: int = 0
 
-_UPLOAD_FILE = File(...)
 announcements_router = APIRouter()
 
 
 def invalidate_announcements_cache() -> None:
-    global _active_cache_expires_at, _active_cache_pool_id, _active_cache_rows
+    global _active_cache_expires_at, _active_cache_pool_id, _active_cache_rows, _cache_generation
+    _cache_generation += 1
     _active_cache_expires_at = 0.0
     _active_cache_pool_id = None
     _active_cache_rows = None
@@ -120,6 +128,12 @@ def validate_cta_url(raw_url: str) -> str:
     parsed = urlparse(url)
     if parsed.scheme.lower() not in ('http', 'https'):
         raise ValueError('Ссылка кнопки должна начинаться с http:// или https://')
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError('Ссылка кнопки не должна содержать учётные данные (логин/пароль)')
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError('Укажите корректный порт в ссылке кнопки') from exc
     if not parsed.netloc or not parsed.hostname:
         raise ValueError('Укажите корректный адрес (домен) в ссылке кнопки')
     return url
@@ -147,13 +161,12 @@ def _parse_iso_datetime(value: Any, field_label: str) -> datetime | None:
     return dt
 
 
-def _format_utc(dt: datetime | None) -> str | None:
+def _format_utc(dt: datetime | None, *, include_millis: bool = False) -> str | None:
     if dt is None:
         return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    else:
-        dt = dt.astimezone(UTC)
+    dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    if include_millis:
+        return f'{dt.strftime("%Y-%m-%dT%H:%M:%S")}.{dt.microsecond // 1000:03d}Z'
     return dt.replace(microsecond=0).isoformat().replace('+00:00', 'Z')
 
 
@@ -181,7 +194,7 @@ def _parse_bool(value: Any, default: bool) -> bool:
 
 def validate_announcement_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
-        raise ValueError('Тело запроса должно быть JSON-объектом')
+        raise TypeError('Тело запроса должно быть JSON-объектом')
 
     title = str(_pick_field(payload, 'title', default='') or '').strip()
     if not title:
@@ -302,7 +315,7 @@ def serialize_public_announcement(row: dict[str, Any]) -> dict[str, Any]:
         'dismissible': bool(row['dismissible']),
         'showInStick': bool(row['show_in_stick']),
         'priority': int(row['priority']),
-        'updatedAt': _format_utc(row.get('updated_at')),
+        'updatedAt': _format_utc(row.get('updated_at'), include_millis=True),
     }
 
 
@@ -329,7 +342,7 @@ def serialize_admin_announcement(row: dict[str, Any], now: datetime | None = Non
         'startsAt': _format_utc(row.get('starts_at')),
         'endsAt': _format_utc(row.get('ends_at')),
         'createdAt': _format_utc(row.get('created_at')),
-        'updatedAt': _format_utc(row.get('updated_at')),
+        'updatedAt': _format_utc(row.get('updated_at'), include_millis=True),
         'status': status_code,
     }
 
@@ -366,6 +379,7 @@ async def _load_active_announcements(pool: asyncpg.Pool) -> list[dict[str, Any]]
     ):
         return _active_cache_rows
 
+    generation = _cache_generation
     try:
         async with pool.acquire(timeout=2) as conn:
             rows = await conn.fetch(
@@ -379,13 +393,21 @@ async def _load_active_announcements(pool: asyncpg.Pool) -> list[dict[str, Any]]
                 """,
                 timeout=3,
             )
+    except asyncpg.UndefinedTableError as exc:
+        logger.warning('Announcements schema is not initialized yet: %s', exc)
+        raise HTTPException(
+            status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='Announcements storage not initialized',
+        ) from exc
     except (TimeoutError, asyncpg.QueryCanceledError) as exc:
         raise HTTPException(status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail='Database busy') from exc
 
     parsed = [dict(r) for r in rows]
-    _active_cache_rows = parsed
-    _active_cache_pool_id = pool_id
-    _active_cache_expires_at = now_mono + PUBLIC_CACHE_TTL_SECONDS
+    # Publish to cache only if no invalidation occurred while the query was in flight.
+    if _cache_generation == generation:
+        _active_cache_rows = parsed
+        _active_cache_pool_id = pool_id
+        _active_cache_expires_at = time.monotonic() + PUBLIC_CACHE_TTL_SECONDS
     return parsed
 
 
@@ -415,34 +437,18 @@ async def list_admin_announcements(pool: asyncpg.Pool) -> dict[str, Any]:
 
 
 async def get_announcements_overview_summary(pool: asyncpg.Pool | None) -> dict[str, Any]:
+    empty = {'counts': {'total': 0, 'active': 0, 'scheduled': 0, 'expired': 0, 'disabled': 0}, 'featured': None}
     if pool is None:
-        return {'counts': {'total': 0, 'active': 0, 'scheduled': 0, 'expired': 0, 'disabled': 0}, 'featured': None}
+        return empty
     try:
         data = await list_admin_announcements(pool)
-    except Exception:
-        return {'counts': {'total': 0, 'active': 0, 'scheduled': 0, 'expired': 0, 'disabled': 0}, 'featured': None}
+    except (asyncpg.PostgresError, TimeoutError, OSError):
+        return empty
     active_items = [item for item in data['items'] if item['status'] == 'active']
     return {
         'counts': data['counts'],
         'featured': active_items[0] if active_items else (data['items'][0] if data['items'] else None),
     }
-
-
-async def _cleanup_orphaned_media(conn: asyncpg.Connection, media_id: str | None) -> bool:
-    if not media_id:
-        return False
-    deleted_id = await conn.fetchval(
-        """
-        DELETE FROM extension_announcement_media m
-        WHERE m.id = $1
-          AND NOT EXISTS (
-              SELECT 1 FROM extension_announcements a WHERE a.image_id = m.id
-          )
-        RETURNING m.id
-        """,
-        media_id,
-    )
-    return deleted_id is not None
 
 
 def _extract_admin_csrf(request: Request, body: dict[str, Any] | None = None) -> str:
@@ -452,6 +458,82 @@ def _extract_admin_csrf(request: Request, body: dict[str, Any] | None = None) ->
     if isinstance(body, dict) and body.get(ADMIN_CSRF_FIELD):
         return str(body[ADMIN_CSRF_FIELD]).strip()
     return ''
+
+
+async def _read_bounded_multipart_file(request: Request) -> bytes:
+    """Stream request body with an early hard cap before parsing multipart payload."""
+    content_length = request.headers.get('content-length')
+    if content_length is not None:
+        try:
+            declared = int(content_length.strip())
+        except ValueError:
+            declared = -1
+        if declared > MAX_MULTIPART_BODY_BYTES:
+            raise HTTPException(
+                status_code=http_status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail='Размер изображения превышает 1,5 МБ',
+            )
+
+    content_type = (request.headers.get('content-type') or '').lower()
+    if not content_type.startswith('multipart/form-data'):
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail='Ожидается multipart/form-data с полем file',
+        )
+
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > MAX_MULTIPART_BODY_BYTES:
+            raise HTTPException(
+                status_code=http_status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail='Размер изображения превышает 1,5 МБ',
+            )
+        buf.extend(chunk)
+
+    raw_body = bytes(buf)
+
+    async def _bounded_stream():
+        yield raw_body
+
+    parser = MultiPartParser(
+        headers=request.headers,
+        stream=_bounded_stream(),
+        max_files=2,
+        max_fields=8,
+        max_part_size=MAX_MEDIA_BYTES + 4096,
+    )
+    try:
+        form = await parser.parse()
+    except MultiPartException as exc:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail=f'Некорректный multipart-запрос: {exc}',
+        ) from exc
+
+    try:
+        uploaded = form.get('file')
+        if not isinstance(uploaded, StarletteUploadFile):
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail='Поле file обязательно',
+            )
+        file_bytes = await uploaded.read()
+    finally:
+        await form.close()
+
+    if len(file_bytes) > MAX_MEDIA_BYTES:
+        raise HTTPException(
+            status_code=http_status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail='Размер изображения превышает 1,5 МБ',
+        )
+    if not file_bytes:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail='Файл изображения пуст',
+        )
+    return file_bytes
 
 
 # ── Public Read API (Extension → paramext) ─────────────────────────
@@ -511,6 +593,12 @@ async def get_public_announcement_media(request: Request, media_id: str) -> Resp
                 media_id,
                 timeout=3,
             )
+    except asyncpg.UndefinedTableError as exc:
+        logger.warning('Announcements media schema is not initialized yet: %s', exc)
+        raise HTTPException(
+            status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='Announcements storage not initialized',
+        ) from exc
     except (TimeoutError, asyncpg.QueryCanceledError) as exc:
         raise HTTPException(status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail='Database busy') from exc
 
@@ -546,35 +634,12 @@ async def api_admin_list_announcements(request: Request) -> JSONResponse:
 
 
 @announcements_router.post('/api/admin/announcements/media')
-async def api_admin_upload_announcement_media(
-    request: Request,
-    file: UploadFile = _UPLOAD_FILE,
-) -> JSONResponse:
+async def api_admin_upload_announcement_media(request: Request) -> JSONResponse:
     require_admin_session(request)
     verify_admin_csrf(request, _extract_admin_csrf(request))
     pool = _require_pool()
 
-    # Read up to MAX_MEDIA_BYTES + 1 bytes so oversized uploads fail fast without exhausting RAM.
-    chunks: list[bytes] = []
-    total_read = 0
-    while True:
-        chunk = await file.read(65536)
-        if not chunk:
-            break
-        total_read += len(chunk)
-        if total_read > MAX_MEDIA_BYTES:
-            raise HTTPException(
-                status_code=http_status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail='Размер изображения превышает 1,5 МБ',
-            )
-        chunks.append(chunk)
-    raw_bytes = b''.join(chunks)
-    if not raw_bytes:
-        raise HTTPException(
-            status_code=http_status.HTTP_400_BAD_REQUEST,
-            detail='Файл изображения пуст',
-        )
-
+    raw_bytes = await _read_bounded_multipart_file(request)
     content_type = detect_safe_image_type(raw_bytes)
     if content_type is None:
         raise HTTPException(
@@ -633,54 +698,50 @@ async def api_admin_create_announcement(request: Request) -> JSONResponse:
     require_admin_session(request)
     try:
         raw_body = await request.json()
-    except Exception as exc:
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=f'Некорректный JSON: {exc}') from exc
 
     verify_admin_csrf(request, _extract_admin_csrf(request, raw_body if isinstance(raw_body, dict) else None))
     try:
         cleaned = validate_announcement_payload(raw_body)
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
     pool = _require_pool()
     async with pool.acquire(timeout=2) as conn:
-        if cleaned['image_id']:
-            exists = await conn.fetchval(
-                'SELECT 1 FROM extension_announcement_media WHERE id = $1',
-                cleaned['image_id'],
-            )
-            if not exists:
-                raise HTTPException(
-                    status_code=http_status.HTTP_400_BAD_REQUEST,
-                    detail='Указанное изображение не найдено на сервере',
+        try:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO extension_announcements (
+                    title, body, severity, image_id, cta_label, cta_url,
+                    min_version, max_version, dismissible, show_in_stick,
+                    is_active, priority, starts_at, ends_at
                 )
-        row = await conn.fetchrow(
-            """
-            INSERT INTO extension_announcements (
-                title, body, severity, image_id, cta_label, cta_url,
-                min_version, max_version, dismissible, show_in_stick,
-                is_active, priority, starts_at, ends_at
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                RETURNING id, title, body, severity, image_id, cta_label, cta_url,
+                          min_version, max_version, dismissible, show_in_stick,
+                          is_active, priority, starts_at, ends_at, created_at, updated_at
+                """,
+                cleaned['title'],
+                cleaned['body'],
+                cleaned['severity'],
+                cleaned['image_id'],
+                cleaned['cta_label'],
+                cleaned['cta_url'],
+                cleaned['min_version'],
+                cleaned['max_version'],
+                cleaned['dismissible'],
+                cleaned['show_in_stick'],
+                cleaned['is_active'],
+                cleaned['priority'],
+                cleaned['starts_at'],
+                cleaned['ends_at'],
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-            RETURNING id, title, body, severity, image_id, cta_label, cta_url,
-                      min_version, max_version, dismissible, show_in_stick,
-                      is_active, priority, starts_at, ends_at, created_at, updated_at
-            """,
-            cleaned['title'],
-            cleaned['body'],
-            cleaned['severity'],
-            cleaned['image_id'],
-            cleaned['cta_label'],
-            cleaned['cta_url'],
-            cleaned['min_version'],
-            cleaned['max_version'],
-            cleaned['dismissible'],
-            cleaned['show_in_stick'],
-            cleaned['is_active'],
-            cleaned['priority'],
-            cleaned['starts_at'],
-            cleaned['ends_at'],
-        )
+        except asyncpg.ForeignKeyViolationError as exc:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail='Указанное изображение не найдено на сервере',
+            ) from exc
         media_meta = None
         if row and row['image_id']:
             media_meta = await conn.fetchrow(
@@ -701,79 +762,66 @@ async def api_admin_update_announcement(request: Request, announcement_id: int) 
     require_admin_session(request)
     try:
         raw_body = await request.json()
-    except Exception as exc:
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=f'Некорректный JSON: {exc}') from exc
 
     verify_admin_csrf(request, _extract_admin_csrf(request, raw_body if isinstance(raw_body, dict) else None))
     try:
         cleaned = validate_announcement_payload(raw_body)
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
     pool = _require_pool()
     async with pool.acquire(timeout=2) as conn, conn.transaction():
-        existing = await conn.fetchrow(
-            'SELECT id, image_id FROM extension_announcements WHERE id = $1 FOR UPDATE',
-            announcement_id,
-        )
-        if not existing:
-            raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail='Новость не найдена')
-
-        if cleaned['image_id']:
-            media_exists = await conn.fetchval(
-                'SELECT 1 FROM extension_announcement_media WHERE id = $1',
+        try:
+            row = await conn.fetchrow(
+                """
+                UPDATE extension_announcements
+                SET title = $2,
+                    body = $3,
+                    severity = $4,
+                    image_id = $5,
+                    cta_label = $6,
+                    cta_url = $7,
+                    min_version = $8,
+                    max_version = $9,
+                    dismissible = $10,
+                    show_in_stick = $11,
+                    is_active = $12,
+                    priority = $13,
+                    starts_at = $14,
+                    ends_at = $15,
+                    updated_at = GREATEST(NOW(), updated_at + INTERVAL '1 millisecond')
+                WHERE id = $1
+                RETURNING id, title, body, severity, image_id, cta_label, cta_url,
+                          min_version, max_version, dismissible, show_in_stick,
+                          is_active, priority, starts_at, ends_at, created_at, updated_at
+                """,
+                announcement_id,
+                cleaned['title'],
+                cleaned['body'],
+                cleaned['severity'],
                 cleaned['image_id'],
+                cleaned['cta_label'],
+                cleaned['cta_url'],
+                cleaned['min_version'],
+                cleaned['max_version'],
+                cleaned['dismissible'],
+                cleaned['show_in_stick'],
+                cleaned['is_active'],
+                cleaned['priority'],
+                cleaned['starts_at'],
+                cleaned['ends_at'],
             )
-            if not media_exists:
-                raise HTTPException(
-                    status_code=http_status.HTTP_400_BAD_REQUEST,
-                    detail='Указанное изображение не найдено на сервере',
-                )
-
-        old_image_id = existing['image_id']
-        row = await conn.fetchrow(
-            """
-            UPDATE extension_announcements
-            SET title = $2,
-                body = $3,
-                severity = $4,
-                image_id = $5,
-                cta_label = $6,
-                cta_url = $7,
-                min_version = $8,
-                max_version = $9,
-                dismissible = $10,
-                show_in_stick = $11,
-                is_active = $12,
-                priority = $13,
-                starts_at = $14,
-                ends_at = $15,
-                updated_at = NOW()
-            WHERE id = $1
-            RETURNING id, title, body, severity, image_id, cta_label, cta_url,
-                      min_version, max_version, dismissible, show_in_stick,
-                      is_active, priority, starts_at, ends_at, created_at, updated_at
-            """,
-            announcement_id,
-            cleaned['title'],
-            cleaned['body'],
-            cleaned['severity'],
-            cleaned['image_id'],
-            cleaned['cta_label'],
-            cleaned['cta_url'],
-            cleaned['min_version'],
-            cleaned['max_version'],
-            cleaned['dismissible'],
-            cleaned['show_in_stick'],
-            cleaned['is_active'],
-            cleaned['priority'],
-            cleaned['starts_at'],
-            cleaned['ends_at'],
-        )
-        if old_image_id and old_image_id != cleaned['image_id']:
-            await _cleanup_orphaned_media(conn, old_image_id)
+        except asyncpg.ForeignKeyViolationError as exc:
+            raise HTTPException(
+                status_code=http_status.HTTP_400_BAD_REQUEST,
+                detail='Указанное изображение не найдено на сервере',
+            ) from exc
+        if not row:
+            raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail='Новость не найдена')
         media_meta = None
-        if row and row['image_id']:
+        if row['image_id']:
             media_meta = await conn.fetchrow(
                 'SELECT content_type, size_bytes FROM extension_announcement_media WHERE id = $1',
                 row['image_id'],
@@ -791,13 +839,13 @@ async def api_admin_update_announcement(request: Request, announcement_id: int) 
 async def api_admin_toggle_announcement(request: Request, announcement_id: int) -> JSONResponse:
     require_admin_session(request)
     body: dict[str, Any] | None = None
-    try:
-        if (request.headers.get('content-type') or '').lower().startswith('application/json'):
+    if (request.headers.get('content-type') or '').lower().startswith('application/json'):
+        try:
             parsed = await request.json()
             if isinstance(parsed, dict):
                 body = parsed
-    except Exception:
-        body = None
+        except (json.JSONDecodeError, ValueError, TypeError):
+            body = None
     verify_admin_csrf(request, _extract_admin_csrf(request, body))
 
     pool = _require_pool()
@@ -806,7 +854,7 @@ async def api_admin_toggle_announcement(request: Request, announcement_id: int) 
             """
             UPDATE extension_announcements
             SET is_active = NOT is_active,
-                updated_at = NOW()
+                updated_at = GREATEST(NOW(), updated_at + INTERVAL '1 millisecond')
             WHERE id = $1
             RETURNING id, title, body, severity, image_id, cta_label, cta_url,
                       min_version, max_version, dismissible, show_in_stick,
@@ -837,14 +885,13 @@ async def api_admin_delete_announcement(request: Request, announcement_id: int) 
     verify_admin_csrf(request, _extract_admin_csrf(request))
 
     pool = _require_pool()
-    async with pool.acquire(timeout=2) as conn, conn.transaction():
-        deleted = await conn.fetchrow(
-            'DELETE FROM extension_announcements WHERE id = $1 RETURNING id, image_id',
+    async with pool.acquire(timeout=2) as conn:
+        deleted_id = await conn.fetchval(
+            'DELETE FROM extension_announcements WHERE id = $1 RETURNING id',
             announcement_id,
         )
-        if not deleted:
+        if deleted_id is None:
             raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail='Новость не найдена')
-        media_cleaned = await _cleanup_orphaned_media(conn, deleted['image_id'])
 
     invalidate_announcements_cache()
-    return JSONResponse({'ok': True, 'deleted': True, 'id': announcement_id, 'mediaCleaned': media_cleaned})
+    return JSONResponse({'ok': True, 'deleted': True, 'id': announcement_id})

@@ -1,6 +1,7 @@
 """Integration & unit tests for announcements channel, unified admin metrics, and redesigned /admin* pages."""
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 from datetime import UTC, datetime, timedelta
@@ -11,6 +12,7 @@ import asyncpg
 import httpx
 import pytest
 from app import admin_metrics
+from app import announcements as ann_mod
 from app.announcements import (
     MAX_MEDIA_BYTES,
     detect_safe_image_type,
@@ -45,9 +47,24 @@ def test_magic_bytes_detection_and_rejections():
 def test_cta_url_and_payload_validation():
     assert validate_cta_url('https://github.com/KOSFin/MooDuSh/releases') == 'https://github.com/KOSFin/MooDuSh/releases'
     assert validate_cta_url('http://example.com/path') == 'http://example.com/path'
-    for bad in ('javascript:alert(1)', 'data:text/html,<script>', 'vbscript:msgbox(1)', 'ftp://example.com', 'https://', '/relative'):
+    assert validate_cta_url('https://example.org:8443/ok') == 'https://example.org:8443/ok'
+    for bad in (
+        'javascript:alert(1)',
+        'data:text/html,<script>',
+        'vbscript:msgbox(1)',
+        'ftp://example.com',
+        'https://',
+        '/relative',
+        'https://example.org:bad/news',
+        'https://example.org:99999/news',
+        'https://user:pass@example.org/news',
+        'https://user@example.org/',
+    ):
         with pytest.raises(ValueError):
             validate_cta_url(bad)
+
+    with pytest.raises(TypeError):
+        validate_announcement_payload(['not', 'a', 'dict'])  # type: ignore[arg-type]
 
     assert parse_strict_semver('3.5.2') == (3, 5, 2)
     assert parse_strict_semver('v3.5.2') is None
@@ -83,7 +100,7 @@ def test_cta_url_and_payload_validation():
 UNIFIED_SEED = """
 INSERT INTO users(telegram_id, api_token, telegram_username, telegram_first_name, is_active, latest_extension_version, created_at, last_active_at)
 VALUES
-  (101, 'tok-u1', 'alice', 'Alice', TRUE, '3.5.2', NOW() - INTERVAL '2 hours', NOW() - INTERVAL '10 minutes'),
+  (101, 'tok-u1', 'alice', 'Alice', TRUE, '3.5.2', (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') + INTERVAL '5 minutes', (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') + INTERVAL '10 minutes'),
   (102, 'tok-u2', 'bob', 'Bob', TRUE, '3.5.1', NOW() - INTERVAL '3 days', NOW() - INTERVAL '2 days'),
   (103, 'tok-u3', 'charlie', 'Charlie', FALSE, '3.4.0', NOW() - INTERVAL '15 days', NOW() - INTERVAL '10 days');
 
@@ -95,9 +112,9 @@ VALUES
 
 INSERT INTO user_daily_activity(activity_date, user_id, queries_count, attempts_count)
 VALUES
-  (CURRENT_DATE, 1, 25, 3),
-  (CURRENT_DATE - 1, 1, 12, 1),
-  (CURRENT_DATE - 1, 2, 8, 1);
+  ((NOW() AT TIME ZONE 'UTC')::date, 1, 25, 3),
+  ((NOW() AT TIME ZONE 'UTC')::date - 1, 1, 12, 1),
+  ((NOW() AT TIME ZONE 'UTC')::date - 1, 2, 8, 1);
 
 -- OpenEdu data
 INSERT INTO openedu_v2_courses(course_id, host, title) VALUES ('urfu+PY+2026', 'apps.openedu.ru', 'Python Basics');
@@ -111,11 +128,11 @@ VALUES
   ('oe-t1', 'oe-q1', 'a1', '4', 12, 0, 1),
   ('oe-t1', 'oe-q2', 'a2', '2', 5, 2, 0);
 INSERT INTO openedu_v2_attempts(test_key, user_id, completed, fingerprint, created_at)
-VALUES ('oe-t1', 1, TRUE, 'fp-oe-1', NOW() - INTERVAL '2 hours');
+VALUES ('oe-t1', 1, TRUE, 'fp-oe-1', (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') + INTERVAL '5 minutes');
 INSERT INTO openedu_v2_query_metrics_daily(metric_date, course_id, question_type, queries_total, verified_hits, fallback_hits, misses)
 VALUES
-  (CURRENT_DATE, 'urfu+PY+2026', 'single_choice', 20, 15, 1, 4),
-  (CURRENT_DATE - 2, 'urfu+PY+2026', 'multiple_choice', 10, 5, 0, 5);
+  ((NOW() AT TIME ZONE 'UTC')::date, 'urfu+PY+2026', 'single_choice', 20, 15, 1, 4),
+  ((NOW() AT TIME ZONE 'UTC')::date - 2, 'urfu+PY+2026', 'multiple_choice', 10, 5, 0, 5);
 INSERT INTO openedu_v2_unknown_tasks(structure_hash, platform, course_id, block_type, reason, status, prompt_preview, sanitized_dom)
 VALUES ('oe-unk-1', 'openedu', 'urfu+PY+2026', 'drag_v2', 'unsupported_xblock', 'new', 'Drag task', '<div class="xblock"></div>');
 INSERT INTO openedu_v2_parse_reports(test_key, question_key, course_id, reason, question_type, parse_confidence, prompt_preview)
@@ -141,14 +158,14 @@ VALUES
 
 INSERT INTO lms_attempts(qid, actor_hash, attempt_ref, fingerprint, stage, verdict, created_at)
 VALUES
-  (1, 'actor-1', 'ref-1', 'fp-m1', 'review', 'correct', NOW() - INTERVAL '3 hours'),
-  (3, 'actor-2', 'ref-2', 'fp-s1', 'review', 'correct', NOW() - INTERVAL '4 hours');
+  (1, 'actor-1', 'ref-1', 'fp-m1', 'review', 'correct', (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') + INTERVAL '5 minutes'),
+  (3, 'actor-2', 'ref-2', 'fp-s1', 'review', 'correct', (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') + INTERVAL '6 minutes');
 
 INSERT INTO lms_query_exposures(event_id, platform, site_host, course_key, test_key, question_key, qtype, actor_hash, eligible, verified_hit, created_at)
 VALUES
-  (gen_random_uuid(), 'moodle', 'exam1.urfu.ru', 'c-math', 't1', 'mq1', 'multichoice', 'actor-1', TRUE, TRUE, NOW() - INTERVAL '2 hours'),
-  (gen_random_uuid(), 'moodle', 'exam1.urfu.ru', 'c-math', 't1', 'mq2', 'shortanswer', 'actor-1', TRUE, FALSE, NOW() - INTERVAL '3 hours'),
-  (gen_random_uuid(), 'stepik', 'stepik.org', 'course-99', 'lesson-1', 'sq1', 'choice', 'actor-2', TRUE, TRUE, NOW() - INTERVAL '1 hour');
+  (gen_random_uuid(), 'moodle', 'exam1.urfu.ru', 'c-math', 't1', 'mq1', 'multichoice', 'actor-1', TRUE, TRUE, (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') + INTERVAL '5 minutes'),
+  (gen_random_uuid(), 'moodle', 'exam1.urfu.ru', 'c-math', 't1', 'mq2', 'shortanswer', 'actor-1', TRUE, FALSE, (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') + INTERVAL '6 minutes'),
+  (gen_random_uuid(), 'stepik', 'stepik.org', 'course-99', 'lesson-1', 'sq1', 'choice', 'actor-2', TRUE, TRUE, (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') + INTERVAL '7 minutes');
 
 INSERT INTO lms_unknown_tasks(platform, site_host, course_key, test_key, qtype, reason, structure_hash, hits, status, sample)
 VALUES
@@ -365,7 +382,7 @@ async def test_announcements_full_lifecycle_and_public_api(monkeypatch):
                 pub_after_toggle = await client.get('/api/v3/announcements?version=3.5.2')
                 assert [it['id'] for it in pub_after_toggle.json()['announcements']] == [ann2['id']]
 
-                # Re-enable and clear image via PUT -> orphaned media gets cleaned up
+                # Re-enable and clear image via PUT -> media stays safely preserved (no synchronous GC race)
                 upd = await client.put(
                     f"/api/admin/announcements/{ann1['id']}",
                     json={
@@ -382,7 +399,11 @@ async def test_announcements_full_lifecycle_and_public_api(monkeypatch):
                 assert upd.status_code == 200
                 assert upd.json()['imageId'] is None
                 assert upd.json()['showInStick'] is True
-                assert (await client.get(png_meta['imagePath'])).status_code == 404
+                assert (await client.get(png_meta['imagePath'])).status_code == 200
+
+                # Non-dict JSON body returns 422 (P2-8)
+                non_dict = await client.post('/api/admin/announcements', json=['bad'], headers=headers)
+                assert non_dict.status_code == 422
 
                 pub_after_upd = await client.get('/api/v3/announcements?version=3.5.2')
                 assert pub_after_upd.json()['announcements'][0]['title'] == 'Обновлённый заголовок'
@@ -453,7 +474,8 @@ async def test_unified_metrics_and_redesigned_admin_pages(monkeypatch):
             openedu_m = await admin_metrics.get_platform_dashboard('openedu', pool)
             assert openedu_m['questions_total'] == 2
             assert openedu_m['verified_total'] == 2
-            assert openedu_m['hit_rate_24h'] == 80.0
+            assert openedu_m['hit_rate_24h'] == 75.0
+            assert openedu_m['coverage_rate_24h'] == 80.0
             assert openedu_m['contradictions_open'] == 1
 
             # 2. Render ALL redesigned pages + tabs + legacy aliases & check no V1/V2/V3 in UI
@@ -505,7 +527,7 @@ async def test_unified_metrics_and_redesigned_admin_pages(monkeypatch):
                 ov_html = (await client.get('/admin')).text
                 assert 'Мульти-устройства: 1' in ov_html
                 assert 'Платформы: OpenEdu, Moodle, Stepik' in ov_html
-                assert 'Активность за 7 дней' in ov_html
+                assert 'Активность за 7 дней (UTC)' in ov_html
 
                 # Check Moodle page shows independent votes
                 mo_html = (await client.get('/admin/moodle')).text
@@ -522,4 +544,564 @@ async def test_unified_metrics_and_redesigned_admin_pages(monkeypatch):
                     assert r.headers['location'] == target
         finally:
             invalidate_announcements_cache()
+            await pool.execute(f'DROP SCHEMA {schema} CASCADE')
+
+
+@pytest.mark.skipif(not os.getenv('LMS_TEST_DSN'), reason='requires LMS_TEST_DSN')
+@pytest.mark.asyncio
+async def test_p1_1_quarantine_recovery_isolated_by_platform(monkeypatch):
+    schema = 'test_p1_1_' + uuid4().hex
+    async with asyncpg.create_pool(
+        os.environ['LMS_TEST_DSN'],
+        min_size=1,
+        max_size=3,
+        server_settings={'search_path': schema},
+    ) as pool:
+        monkeypatch.setattr(database, 'pool', pool)
+        await pool.execute(f'CREATE SCHEMA {schema}')
+        try:
+            await database._init_schema()
+            await pool.execute(UNIFIED_SEED)
+            before_stepik = await pool.fetchrow(
+                "SELECT id, status, recovery_error, updated_at FROM lms_quarantine WHERE platform = 'stepik'"
+            )
+            before_moodle = await pool.fetchrow(
+                "SELECT id, status, recovery_error, updated_at FROM lms_quarantine WHERE platform = 'moodle'"
+            )
+
+            transport = httpx.ASGITransport(app=create_app(app_env='development'))
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url='http://test',
+                follow_redirects=False,
+            ) as client:
+                cookie = create_admin_cookie_value()
+                csrf = load_admin_session(SimpleNamespace(cookies={ADMIN_COOKIE: cookie}))['csrf']
+                client.cookies.set(ADMIN_COOKIE, cookie)
+
+                # Verify Moodle quarantine page embeds hidden platform=moodle in recovery form
+                moodle_page = await client.get('/admin/moodle?tab=quarantine')
+                assert moodle_page.status_code == 200
+                assert '<input type="hidden" name="platform" value="moodle">' in moodle_page.text
+
+                # 1. Dry-run from Moodle only processes Moodle row
+                dry = await client.post(
+                    '/api/admin/lms/quarantine/recover',
+                    json={'platform': 'moodle', 'dry_run': True, 'limit': 50},
+                    headers={'X-CSRF-Token': csrf},
+                )
+                assert dry.status_code == 200
+                dry_body = dry.json()
+                assert dry_body['processed'] == 1
+                assert [r['id'] for r in dry_body['results']] == [before_moodle['id']]
+
+                # Stepik row completely untouched after Moodle dry-run
+                mid_stepik = await pool.fetchrow(
+                    "SELECT id, status, recovery_error, updated_at FROM lms_quarantine WHERE platform = 'stepik'"
+                )
+                assert dict(mid_stepik) == dict(before_stepik)
+
+                # 2. Apply (dry_run=false) from Moodle HTML form only touches Moodle row
+                apply_resp = await client.post(
+                    '/admin/lms/quarantine/recover',
+                    data={
+                        'csrf_token': csrf,
+                        'platform': 'moodle',
+                        'dry_run': 'false',
+                        'limit': '50',
+                        'return_to': '/admin/moodle?tab=quarantine',
+                    },
+                )
+                assert apply_resp.status_code == 303
+                assert '/admin/moodle?tab=quarantine' in apply_resp.headers['location']
+
+                after_stepik = await pool.fetchrow(
+                    "SELECT id, status, recovery_error, updated_at FROM lms_quarantine WHERE platform = 'stepik'"
+                )
+                after_moodle = await pool.fetchrow(
+                    "SELECT id, status, recovery_error, updated_at FROM lms_quarantine WHERE platform = 'moodle'"
+                )
+                assert dict(after_stepik) == dict(before_stepik)
+                assert after_moodle['recovery_error'] is not None
+
+                # 3. Symmetrically, Stepik dry-run + apply does not modify Moodle row again
+                moodle_snapshot = dict(after_moodle)
+                stepik_dry = await client.post(
+                    '/api/admin/lms/quarantine/recover',
+                    json={'platform': 'stepik', 'dry_run': True, 'limit': 50},
+                    headers={'X-CSRF-Token': csrf},
+                )
+                assert stepik_dry.status_code == 200
+                assert [r['id'] for r in stepik_dry.json()['results']] == [before_stepik['id']]
+
+                stepik_apply = await client.post(
+                    '/api/admin/lms/quarantine/recover',
+                    json={'platform': 'stepik', 'dry_run': False, 'limit': 50},
+                    headers={'X-CSRF-Token': csrf},
+                )
+                assert stepik_apply.status_code == 200
+                assert [r['id'] for r in stepik_apply.json()['results']] == [before_stepik['id']]
+
+                moodle_after_stepik = await pool.fetchrow(
+                    "SELECT id, status, recovery_error, updated_at FROM lms_quarantine WHERE platform = 'moodle'"
+                )
+                assert dict(moodle_after_stepik) == moodle_snapshot
+        finally:
+            await pool.execute(f'DROP SCHEMA {schema} CASCADE')
+
+
+@pytest.mark.skipif(not os.getenv('LMS_TEST_DSN'), reason='requires LMS_TEST_DSN')
+@pytest.mark.asyncio
+async def test_p1_2_concurrent_delete_preserves_shared_media_and_fk_400(monkeypatch):
+    invalidate_announcements_cache()
+    schema = 'test_p1_2_' + uuid4().hex
+    async with asyncpg.create_pool(
+        os.environ['LMS_TEST_DSN'],
+        min_size=2,
+        max_size=4,
+        server_settings={'search_path': schema},
+    ) as pool:
+        monkeypatch.setattr(database, 'pool', pool)
+        await pool.execute(f'CREATE SCHEMA {schema}')
+        try:
+            await database._init_schema()
+            transport = httpx.ASGITransport(app=create_app(app_env='development'))
+            async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+                cookie = create_admin_cookie_value()
+                csrf = load_admin_session(SimpleNamespace(cookies={ADMIN_COOKIE: cookie}))['csrf']
+                client.cookies.set(ADMIN_COOKIE, cookie)
+                headers = {'X-CSRF-Token': csrf}
+
+                # Non-existent imageId fails cleanly with 400 (ForeignKeyViolationError)
+                missing_id = 'a' * 32
+                bad_create = await client.post(
+                    '/api/admin/announcements',
+                    json={'title': 'Missing media', 'imageId': missing_id},
+                    headers=headers,
+                )
+                assert bad_create.status_code == 400
+
+                # Upload media M and create announcement A referencing M
+                up = await client.post(
+                    '/api/admin/announcements/media',
+                    files={'file': ('shared.png', PNG_BYTES, 'image/png')},
+                    headers=headers,
+                )
+                assert up.status_code == 201
+                media_id = up.json()['id']
+
+                ann_a = (await client.post(
+                    '/api/admin/announcements',
+                    json={'title': 'Announcement A', 'imageId': media_id},
+                    headers=headers,
+                )).json()
+
+                # PUT with unknown imageId also returns 400
+                bad_put = await client.put(
+                    f"/api/admin/announcements/{ann_a['id']}",
+                    json={'title': 'Announcement A', 'imageId': missing_id},
+                    headers=headers,
+                )
+                assert bad_put.status_code == 400
+
+                # Reproduce READ COMMITTED two-connection race:
+                # Conn X inserts announcement C referencing M (uncommitted),
+                # while API deletes A on another connection and commits, then X commits.
+                async with pool.acquire() as conn_x:
+                    tx = conn_x.transaction()
+                    await tx.start()
+                    try:
+                        c_id = await conn_x.fetchval(
+                            """
+                            INSERT INTO extension_announcements (title, body, severity, image_id)
+                            VALUES ('Announcement C', '', 'info', $1)
+                            RETURNING id
+                            """,
+                            media_id,
+                        )
+                        del_resp = await client.delete(
+                            f"/api/admin/announcements/{ann_a['id']}",
+                            headers=headers,
+                        )
+                        assert del_resp.status_code == 200
+                        await tx.commit()
+                    except BaseException:
+                        await tx.rollback()
+                        raise
+
+                c_image_id = await pool.fetchval(
+                    'SELECT image_id FROM extension_announcements WHERE id = $1',
+                    c_id,
+                )
+                assert c_image_id == media_id
+                assert (await client.get(f'/api/v3/announcements/media/{media_id}')).status_code == 200
+        finally:
+            invalidate_announcements_cache()
+            await pool.execute(f'DROP SCHEMA {schema} CASCADE')
+
+
+@pytest.mark.skipif(not os.getenv('LMS_TEST_DSN'), reason='requires LMS_TEST_DSN')
+@pytest.mark.asyncio
+async def test_p1_3_streaming_upload_aborts_early_before_full_5mb_body(monkeypatch):
+    invalidate_announcements_cache()
+    schema = 'test_p1_3_' + uuid4().hex
+    async with asyncpg.create_pool(
+        os.environ['LMS_TEST_DSN'],
+        min_size=1,
+        max_size=2,
+        server_settings={'search_path': schema},
+    ) as pool:
+        monkeypatch.setattr(database, 'pool', pool)
+        await pool.execute(f'CREATE SCHEMA {schema}')
+        try:
+            await database._init_schema()
+            app = create_app(app_env='development')
+            cookie = create_admin_cookie_value()
+            csrf = load_admin_session(SimpleNamespace(cookies={ADMIN_COOKIE: cookie}))['csrf']
+
+            # 1. Real ASGI streaming test: 5 MiB body in 64 KiB chunks (no Content-Length)
+            boundary = b'----MoodushBoundaryTest'
+            prefix = (
+                b'--' + boundary + b'\r\n'
+                b'Content-Disposition: form-data; name="file"; filename="huge.png"\r\n'
+                b'Content-Type: image/png\r\n\r\n' + PNG_BYTES
+            )
+            chunk_size = 65_536
+            total_chunks = 80  # 80 * 64 KiB = 5 MiB
+            bytes_yielded = 0
+            chunk_index = -1
+
+            async def receive():
+                nonlocal bytes_yielded, chunk_index
+                chunk_index += 1
+                if chunk_index == 0:
+                    bytes_yielded += len(prefix)
+                    return {'type': 'http.request', 'body': prefix, 'more_body': True}
+                if chunk_index <= total_chunks:
+                    data = b'\x00' * chunk_size
+                    bytes_yielded += len(data)
+                    return {'type': 'http.request', 'body': data, 'more_body': True}
+                suffix = b'\r\n--' + boundary + b'--\r\n'
+                bytes_yielded += len(suffix)
+                return {'type': 'http.request', 'body': suffix, 'more_body': False}
+
+            sent: list[dict] = []
+
+            async def send(message):
+                sent.append(message)
+
+            scope = {
+                'type': 'http',
+                'asgi': {'version': '3.0'},
+                'http_version': '1.1',
+                'method': 'POST',
+                'scheme': 'http',
+                'path': '/api/admin/announcements/media',
+                'raw_path': b'/api/admin/announcements/media',
+                'query_string': b'',
+                'headers': [
+                    (b'host', b'test'),
+                    (b'content-type', b'multipart/form-data; boundary=' + boundary),
+                    (b'cookie', f'{ADMIN_COOKIE}={cookie}'.encode()),
+                    (b'x-csrf-token', csrf.encode()),
+                ],
+                'client': ('127.0.0.1', 50000),
+                'server': ('test', 80),
+            }
+            await app(scope, receive, send)
+            start_msg = next(m for m in sent if m['type'] == 'http.response.start')
+            assert start_msg['status'] == 413
+            assert bytes_yielded <= 2 * 1024 * 1024, f'Expected early abort <= 2 MiB, read {bytes_yielded} bytes'
+
+            # 2. Valid 1.2 MiB PNG (> Starlette default 1 MiB max_part_size) succeeds
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+                client.cookies.set(ADMIN_COOKIE, cookie)
+                big_valid_png = PNG_BYTES + (b'\x00' * (1_200_000 - len(PNG_BYTES)))
+                ok = await client.post(
+                    '/api/admin/announcements/media',
+                    files={'file': ('valid_1_2mb.png', big_valid_png, 'image/png')},
+                    headers={'X-CSRF-Token': csrf},
+                )
+                assert ok.status_code == 201
+                assert ok.json()['sizeBytes'] == len(big_valid_png)
+        finally:
+            invalidate_announcements_cache()
+            await pool.execute(f'DROP SCHEMA {schema} CASCADE')
+
+
+@pytest.mark.skipif(not os.getenv('LMS_TEST_DSN'), reason='requires LMS_TEST_DSN')
+@pytest.mark.asyncio
+async def test_p2_1_unified_utc_windows_and_honest_hit_rate_and_conflicts(monkeypatch):
+    schema = 'test_p2_1_' + uuid4().hex
+    async with asyncpg.create_pool(
+        os.environ['LMS_TEST_DSN'],
+        min_size=1,
+        max_size=2,
+        server_settings={'search_path': schema},
+    ) as pool:
+        monkeypatch.setattr(database, 'pool', pool)
+        await pool.execute(f'CREATE SCHEMA {schema}')
+        try:
+            await database._init_schema()
+            await pool.execute(
+                """
+                INSERT INTO openedu_v2_query_metrics_daily(metric_date, course_id, question_type, queries_total, verified_hits, fallback_hits, misses)
+                VALUES
+                  ((NOW() AT TIME ZONE 'UTC')::date - 1, 'c1', 'single_choice', 20, 10, 4, 6),
+                  ((NOW() AT TIME ZONE 'UTC')::date, 'c1', 'single_choice', 10, 5, 2, 3);
+
+                INSERT INTO lms_questions(platform, site_host, course_key, test_key, question_key, qtype, body)
+                VALUES
+                  ('moodle', 'm.edu', 'c1', 't1', 'q1', 'multichoice', '{"segments":["Q1"]}'),
+                  ('moodle', 'm.edu', 'c1', 't1', 'q2', 'multichoice', '{"segments":["Q2"]}'),
+                  ('stepik', 'stepik.org', 's1', 'l1', 'sq1', 'choice', '{"segments":["SQ1"]}');
+
+                -- q1 has conflicts=0 even with verified>0 and incorrect>0 -> NOT counted as conflict
+                -- q2 has conflicts=2 -> counted as conflict (aligned with admin_lms_queries filter)
+                INSERT INTO lms_answers(qid, answer_key, response, verified, incorrect, conflicts)
+                VALUES
+                  (1, 'a1', '"A"', 3, 1, 0),
+                  (2, 'a2', '"B"', 4, 2, 2);
+
+                INSERT INTO lms_query_exposures(event_id, platform, site_host, course_key, test_key, question_key, qtype, actor_hash, eligible, verified_hit, created_at)
+                VALUES
+                  (gen_random_uuid(), 'moodle', 'm.edu', 'c1', 't1', 'q1', 'multichoice', 'a', TRUE, TRUE, (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') - INTERVAL '1 minute'),
+                  (gen_random_uuid(), 'moodle', 'm.edu', 'c1', 't1', 'q2', 'multichoice', 'a', TRUE, FALSE, (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') - INTERVAL '2 minutes'),
+                  (gen_random_uuid(), 'stepik', 'stepik.org', 's1', 'l1', 'sq1', 'choice', 'b', TRUE, TRUE, (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') - INTERVAL '1 minute');
+                """
+            )
+            ov = await admin_metrics.get_overview_dashboard(pool)
+            series = ov['daily_series']
+            assert len(series) == 7
+
+            # Today (UTC) and 7-day (UTC) numbers match daily_series identically for all 3 platforms
+            for plat in ('openedu', 'moodle', 'stepik'):
+                pm = ov['platforms_by_key'][plat]
+                assert pm['queries_24h'] == series[-1][f'{plat}_queries'], plat
+                assert pm['queries_7d'] == sum(d[f'{plat}_queries'] for d in series), plat
+
+            # Yesterday's 23:59 UTC LMS exposures are NOT in today (UTC)
+            assert ov['platforms_by_key']['moodle']['queries_24h'] == 0
+            assert ov['platforms_by_key']['moodle']['queries_7d'] == 2
+            assert ov['platforms_by_key']['stepik']['queries_24h'] == 0
+            assert ov['platforms_by_key']['stepik']['queries_7d'] == 1
+
+            # OpenEdu pure verified hit rate vs fallback coverage
+            oe = ov['platforms_by_key']['openedu']
+            assert oe['hit_rate_24h'] == 50.0
+            assert oe['coverage_rate_24h'] == 70.0
+            assert oe['hit_rate_7d'] == 50.0
+            assert oe['coverage_rate_7d'] == 70.0
+
+            # LMS contradictions_open matches conflicts > 0 strictly
+            assert ov['platforms_by_key']['moodle']['contradictions_open'] == 1
+            moodle_contra = await admin_metrics.list_lms_contradictions('moodle', pool=pool)
+            assert moodle_contra['total'] == 1
+            assert len(moodle_contra['rows']) == 1
+        finally:
+            await pool.execute(f'DROP SCHEMA {schema} CASCADE')
+
+
+@pytest.mark.skipif(not os.getenv('LMS_TEST_DSN'), reason='requires LMS_TEST_DSN')
+@pytest.mark.asyncio
+async def test_p2_2_cache_generation_prevents_stale_overwrite(monkeypatch):
+    invalidate_announcements_cache()
+    schema = 'test_p2_2_' + uuid4().hex
+    async with asyncpg.create_pool(
+        os.environ['LMS_TEST_DSN'],
+        min_size=2,
+        max_size=4,
+        server_settings={'search_path': schema},
+    ) as pool:
+        monkeypatch.setattr(database, 'pool', pool)
+        await pool.execute(f'CREATE SCHEMA {schema}')
+        try:
+            await database._init_schema()
+            await pool.execute(
+                "INSERT INTO extension_announcements(title, priority) VALUES ('old_timer', 100)"
+            )
+
+            fetch_done = asyncio.Event()
+            release_fetch = asyncio.Event()
+
+            class DelayedPool:
+                def __init__(self, real_pool):
+                    self._real = real_pool
+                    self._delay_once = True
+
+                def acquire(self, timeout=None):
+                    outer = self
+
+                    class _Ctx:
+                        async def __aenter__(self):
+                            self._ctx = outer._real.acquire(timeout=timeout)
+                            self._conn = await self._ctx.__aenter__()
+                            if outer._delay_once:
+                                outer._delay_once = False
+                                orig_fetch = self._conn.fetch
+
+                                class _DelayedConn:
+                                    async def fetch(self, *args, **kwargs):
+                                        res = await orig_fetch(*args, **kwargs)
+                                        fetch_done.set()
+                                        await release_fetch.wait()
+                                        return res
+
+                                return _DelayedConn()
+                            return self._conn
+
+                        async def __aexit__(self, *exc):
+                            return await self._ctx.__aexit__(*exc)
+
+                    return _Ctx()
+
+            wrapped = DelayedPool(pool)
+            # Start slow read (captures generation 1, fetches old_timer, then pauses before caching)
+            slow_task = asyncio.create_task(ann_mod._load_active_announcements(wrapped))
+            await fetch_done.wait()
+
+            # Concurrent write + invalidation bumps generation to 2
+            await pool.execute(
+                "INSERT INTO extension_announcements(title, priority) VALUES ('newest_high', 9999)"
+            )
+            invalidate_announcements_cache()
+
+            # Release slow read — it must NOT overwrite cache with stale snapshot
+            release_fetch.set()
+            stale_res = await slow_task
+            assert stale_res[0]['title'] == 'old_timer'
+
+            # Next read MUST see newest_high (cache was not poisoned)
+            fresh_res = await ann_mod._load_active_announcements(wrapped)
+            assert fresh_res[0]['title'] == 'newest_high'
+        finally:
+            invalidate_announcements_cache()
+            await pool.execute(f'DROP SCHEMA {schema} CASCADE')
+
+
+@pytest.mark.skipif(not os.getenv('LMS_TEST_DSN'), reason='requires LMS_TEST_DSN')
+@pytest.mark.asyncio
+async def test_p2_3_fast_post_and_put_changes_updated_at_with_millis(monkeypatch):
+    invalidate_announcements_cache()
+    schema = 'test_p2_3_' + uuid4().hex
+    async with asyncpg.create_pool(
+        os.environ['LMS_TEST_DSN'],
+        min_size=1,
+        max_size=2,
+        server_settings={'search_path': schema},
+    ) as pool:
+        monkeypatch.setattr(database, 'pool', pool)
+        await pool.execute(f'CREATE SCHEMA {schema}')
+        try:
+            await database._init_schema()
+            transport = httpx.ASGITransport(app=create_app(app_env='development'))
+            async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+                cookie = create_admin_cookie_value()
+                csrf = load_admin_session(SimpleNamespace(cookies={ADMIN_COOKIE: cookie}))['csrf']
+                client.cookies.set(ADMIN_COOKIE, cookie)
+                headers = {'X-CSRF-Token': csrf}
+
+                created = (await client.post(
+                    '/api/admin/announcements',
+                    json={'title': 'First title'},
+                    headers=headers,
+                )).json()
+                updated = (await client.put(
+                    f"/api/admin/announcements/{created['id']}",
+                    json={'title': 'Second title'},
+                    headers=headers,
+                )).json()
+
+                ms_re = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$')
+                assert ms_re.fullmatch(created['updatedAt'])
+                assert ms_re.fullmatch(updated['updatedAt'])
+                assert updated['updatedAt'] != created['updatedAt']
+
+                pub = (await client.get('/api/v3/announcements')).json()['announcements'][0]
+                assert pub['updatedAt'] == updated['updatedAt']
+        finally:
+            invalidate_announcements_cache()
+            await pool.execute(f'DROP SCHEMA {schema} CASCADE')
+
+
+@pytest.mark.skipif(not os.getenv('LMS_TEST_DSN'), reason='requires LMS_TEST_DSN')
+@pytest.mark.asyncio
+async def test_p2_5_undefined_table_returns_503(monkeypatch):
+    invalidate_announcements_cache()
+    schema = 'test_p2_5_' + uuid4().hex
+    async with asyncpg.create_pool(
+        os.environ['LMS_TEST_DSN'],
+        min_size=1,
+        max_size=2,
+        server_settings={'search_path': schema},
+    ) as pool:
+        monkeypatch.setattr(database, 'pool', pool)
+        await pool.execute(f'CREATE SCHEMA {schema}')
+        try:
+            # Do NOT call database._init_schema(): tables do not exist yet
+            transport = httpx.ASGITransport(app=create_app(app_env='development'))
+            async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+                r_list = await client.get('/api/v3/announcements')
+                assert r_list.status_code == 503
+                r_media = await client.get('/api/v3/announcements/media/' + 'a' * 32)
+                assert r_media.status_code == 503
+        finally:
+            invalidate_announcements_cache()
+            await pool.execute(f'DROP SCHEMA {schema} CASCADE')
+
+
+@pytest.mark.skipif(not os.getenv('LMS_TEST_DSN'), reason='requires LMS_TEST_DSN')
+@pytest.mark.asyncio
+async def test_p2_6_platform_tabs_pagination_over_50_rows(monkeypatch):
+    schema = 'test_p2_6_' + uuid4().hex
+    async with asyncpg.create_pool(
+        os.environ['LMS_TEST_DSN'],
+        min_size=1,
+        max_size=2,
+        server_settings={'search_path': schema},
+    ) as pool:
+        monkeypatch.setattr(database, 'pool', pool)
+        await pool.execute(f'CREATE SCHEMA {schema}')
+        try:
+            await database._init_schema()
+            await pool.execute(
+                """
+                INSERT INTO lms_unknown_tasks(platform, site_host, course_key, test_key, qtype, reason, structure_hash, hits, status, sample)
+                SELECT 'moodle', 'exam1.urfu.ru', 'c1', 't1', 'match', 'parse_empty', 'uh-' || i, 1, 'new', '{}'
+                FROM generate_series(1, 52) AS i;
+
+                INSERT INTO lms_quarantine(platform, site_host, course_key, test_key, qtype, reason, status, fingerprint, actor_hash, attempt_ref, payload)
+                SELECT 'moodle', 'exam1.urfu.ru', 'c1', 't1', 'match', 'noise', 'new', 'qfp-' || i, 'a', 'r-' || i, '{}'
+                FROM generate_series(1, 52) AS i;
+
+                INSERT INTO lms_questions(platform, site_host, course_key, test_key, question_key, qtype, body)
+                SELECT 'moodle', 'exam1.urfu.ru', 'c1', 't1', 'cq-' || i, 'multichoice', jsonb_build_object('segments', jsonb_build_array('Conflict Q ' || i))
+                FROM generate_series(1, 52) AS i;
+
+                INSERT INTO lms_answers(qid, answer_key, response, verified, incorrect, conflicts)
+                SELECT id, 'a1', '"Ans"', 2, 1, 1 FROM lms_questions WHERE platform = 'moodle';
+                """
+            )
+            # Verify real total (52) on contradictions query
+            contra_p1 = await admin_metrics.list_lms_contradictions('moodle', page=1, size=50, pool=pool)
+            contra_p2 = await admin_metrics.list_lms_contradictions('moodle', page=2, size=50, pool=pool)
+            assert contra_p1['total'] == 52 and len(contra_p1['rows']) == 50
+            assert contra_p2['total'] == 52 and len(contra_p2['rows']) == 2
+
+            transport = httpx.ASGITransport(app=create_app(app_env='development'))
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url='http://test',
+                headers={'Accept': 'text/html'},
+            ) as client:
+                client.cookies.set(ADMIN_COOKIE, create_admin_cookie_value())
+                for tab_name in ('unknown', 'quarantine', 'contradictions'):
+                    p1 = (await client.get(f'/admin/moodle?tab={tab_name}')).text
+                    assert 'Страница 1 из 2' in p1, tab_name
+                    assert f'tab={tab_name}' in p1 and 'page=2' in p1, tab_name
+                    p2 = (await client.get(f'/admin/moodle?tab={tab_name}&page=2')).text
+                    assert 'Страница 2 из 2' in p2, tab_name
+                    assert 'page=1' in p2, tab_name
+        finally:
             await pool.execute(f'DROP SCHEMA {schema} CASCADE')

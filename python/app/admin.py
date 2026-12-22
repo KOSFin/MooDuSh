@@ -213,8 +213,8 @@ def _fallback_overview_from_legacy(data: dict) -> dict:
         **unified_metrics.PLATFORM_META['moodle'],
         'questions_total': 0, 'verified_total': 0, 'verified_pct': None,
         'answers_total': 0, 'verified_answers_sum': 0, 'scopes_total': 0,
-        'queries_24h': 0, 'eligible_24h': 0, 'hits_24h': 0, 'hit_rate_24h': None,
-        'queries_7d': 0, 'eligible_7d': 0, 'hits_7d': 0, 'hit_rate_7d': None,
+        'queries_24h': 0, 'eligible_24h': 0, 'hits_24h': 0, 'hit_rate_24h': None, 'coverage_rate_24h': None,
+        'queries_7d': 0, 'eligible_7d': 0, 'hits_7d': 0, 'hit_rate_7d': None, 'coverage_rate_7d': None,
         'attempts_24h': 0, 'unknown_open': 0, 'quarantine_pending': 0,
         'contradictions_open': 0, 'selection_votes_total': 0, 'selection_questions_count': 0,
         'top_scopes': [], 'question_types': [],
@@ -230,8 +230,8 @@ def _fallback_overview_from_legacy(data: dict) -> dict:
         'answers_total': int(c.get('v2_verified_answers_count') or 0),
         'verified_answers_sum': int(c.get('v2_verified_answers_count') or 0),
         'scopes_total': int(c.get('v2_courses_count') or 0),
-        'queries_24h': 0, 'eligible_24h': 0, 'hits_24h': 0, 'hit_rate_24h': None,
-        'queries_7d': 0, 'eligible_7d': 0, 'hits_7d': 0, 'hit_rate_7d': None,
+        'queries_24h': 0, 'eligible_24h': 0, 'hits_24h': 0, 'hit_rate_24h': None, 'coverage_rate_24h': None,
+        'queries_7d': 0, 'eligible_7d': 0, 'hits_7d': 0, 'hit_rate_7d': None, 'coverage_rate_7d': None,
         'attempts_24h': oe_att, 'unknown_open': oe_unk, 'quarantine_pending': oe_quar,
         'contradictions_open': 0, 'selection_votes_total': 0, 'selection_questions_count': 0,
         'top_scopes': [], 'question_types': [],
@@ -360,28 +360,44 @@ async def _render_platform_page(
             tab_data = await reports.listing(filters, current_page, PAGE_SIZE, tasks=True)
     elif active_tab == 'quarantine':
         if platform == 'openedu':
+            filters = {'reason': qp.get('reason', '').strip()}
             tab_data = await database.get_admin_logs_page(
                 tab='parse_reports',
-                reason=qp.get('reason', '').strip(),
+                reason=filters['reason'],
                 limit=PAGE_SIZE,
                 offset=(current_page - 1) * PAGE_SIZE,
             )
         else:
+            filters = {
+                'site_host': qp.get('site_host', '').strip(),
+                'qtype': qp.get('qtype', '').strip(),
+                'reason': qp.get('reason', '').strip(),
+                'status': qp.get('status', '').strip(),
+            }
             tab_data = await unified_metrics.list_lms_quarantine_for_platform(
                 platform,
-                site_host=qp.get('site_host', '').strip(),
-                qtype=qp.get('qtype', '').strip(),
-                reason=qp.get('reason', '').strip(),
-                status=qp.get('status', '').strip(),
+                site_host=filters['site_host'],
+                qtype=filters['qtype'],
+                reason=filters['reason'],
+                status=filters['status'],
                 page=current_page,
                 size=PAGE_SIZE,
                 pool=database.pool,
             )
     elif active_tab == 'contradictions':
         if platform == 'openedu':
-            tab_data = await unified_metrics.list_openedu_contradictions(limit=50, pool=database.pool)
+            tab_data = await unified_metrics.list_openedu_contradictions(
+                page=current_page,
+                size=PAGE_SIZE,
+                pool=database.pool,
+            )
         else:
-            tab_data = await unified_metrics.list_lms_contradictions(platform, limit=50, pool=database.pool)
+            tab_data = await unified_metrics.list_lms_contradictions(
+                platform,
+                page=current_page,
+                size=PAGE_SIZE,
+                pool=database.pool,
+            )
 
     filter_query = urlencode({k: v for k, v in filters.items() if v and k != 'platform'})
     return await _render(

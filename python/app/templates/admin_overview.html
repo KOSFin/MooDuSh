@@ -11,11 +11,11 @@
 {% block content %}
 {% set _c = (data.counters if data is defined and data else {}) %}
 {% set _oe_att = _c.get('v2_attempts_24h', 0) %}
-{% set _empty_plat = {'platform':'moodle','label':'Moodle','url':'/admin/moodle','questions_total':0,'verified_total':0,'verified_pct':none,'answers_total':0,'queries_24h':0,'queries_7d':0,'hit_rate_24h':none,'hit_rate_7d':none,'attempts_24h':0,'unknown_open':0,'quarantine_pending':0,'contradictions_open':0} %}
+{% set _empty_plat = {'platform':'moodle','label':'Moodle','url':'/admin/moodle','questions_total':0,'verified_total':0,'verified_pct':none,'answers_total':0,'queries_24h':0,'queries_7d':0,'hit_rate_24h':none,'hit_rate_7d':none,'coverage_rate_24h':none,'coverage_rate_7d':none,'attempts_24h':0,'unknown_open':0,'quarantine_pending':0,'contradictions_open':0} %}
 {% set _fallback_ov = {
     'users_summary': {'total': _c.get('users_count', 0), 'active_24h': _c.get('active_users_24h', 0), 'active_7d': _c.get('active_users_7d', 0), 'new_24h': 0, 'new_7d': 0, 'multi_device_users': 0, 'banned': 0},
     'totals': {'questions_total': _c.get('v2_questions_count', 0), 'verified_total': 0, 'verified_pct': none, 'answers_total': _c.get('v2_verified_answers_count', 0), 'queries_24h': 0, 'queries_7d': 0, 'hit_rate_24h': none, 'hit_rate_7d': none, 'attempts_24h': _oe_att, 'unknown_open': _c.get('unknown_tasks_new_count', 0), 'quarantine_pending': _c.get('v2_parse_reports_count', 0), 'contradictions_open': 0, 'attention_total': _c.get('unknown_tasks_new_count', 0) + _c.get('v2_parse_reports_count', 0)},
-    'platforms': [{'platform':'openedu','label':'OpenEdu','url':'/admin/openedu','questions_total':_c.get('v2_questions_count',0),'verified_total':0,'verified_pct':none,'answers_total':_c.get('v2_verified_answers_count',0),'queries_24h':0,'queries_7d':0,'hit_rate_24h':none,'hit_rate_7d':none,'attempts_24h':_oe_att,'unknown_open':_c.get('unknown_tasks_new_count',0),'quarantine_pending':_c.get('v2_parse_reports_count',0),'contradictions_open':0}, _empty_plat],
+    'platforms': [{'platform':'openedu','label':'OpenEdu','url':'/admin/openedu','questions_total':_c.get('v2_questions_count',0),'verified_total':0,'verified_pct':none,'answers_total':_c.get('v2_verified_answers_count',0),'queries_24h':0,'queries_7d':0,'hit_rate_24h':none,'hit_rate_7d':none,'coverage_rate_24h':none,'coverage_rate_7d':none,'attempts_24h':_oe_att,'unknown_open':_c.get('unknown_tasks_new_count',0),'quarantine_pending':_c.get('v2_parse_reports_count',0),'contradictions_open':0}, _empty_plat],
     'platforms_by_key': {'openedu': {'attempts_24h': _oe_att}},
     'daily_series': [],
     'versions': [],
@@ -40,7 +40,7 @@
         </span>
         <span class="kpi-value">{{ number(u.total) }}</span>
         <div class="kpi-meta">
-            <span>24ч: <strong>{{ number(u.active_24h) }}</strong></span>
+            <span>Сегодня: <strong>{{ number(u.active_24h) }}</strong></span>
             <span>7д: <strong>{{ number(u.active_7d) }}</strong></span>
             {% if u.new_7d %}<span>+{{ number(u.new_7d) }} за 7д</span>{% endif %}
         </div>
@@ -66,13 +66,13 @@
 
     <div class="kpi-card">
         <span class="kpi-label">
-            <span>Трафик (24ч)</span>
+            <span>Трафик сегодня (UTC)</span>
             <span class="kpi-chip good">Hit Rate {{ pct_fmt(t.hit_rate_24h if t.hit_rate_24h is not none else t.hit_rate_7d) }}</span>
         </span>
         <span class="kpi-value">{{ number(t.queries_24h) }}</span>
         <div class="kpi-meta">
-            <span>За 7 дней: <strong>{{ number(t.queries_7d) }}</strong></span>
-            <span>Попыток 24ч: <strong>{{ number(t.attempts_24h) }}</strong></span>
+            <span>7д (UTC): <strong>{{ number(t.queries_7d) }}</strong></span>
+            <span>Попыток сегодня: <strong>{{ number(t.attempts_24h) }}</strong></span>
         </div>
         <div class="kpi-meta">
             <span>Попытки OpenEdu за 24 ч: {{ ov.platforms_by_key.openedu.attempts_24h }}</span>
@@ -97,7 +97,7 @@
     <div class="panel-head">
         <div>
             <h2>Платформы: OpenEdu, Moodle, Stepik</h2>
-            <small>Единые сопоставимые показатели базы знаний, трафика и очередей разбора</small>
+            <small>Единые календарные окна UTC (Сегодня и 7 дней) · Hit Rate считается по подтверждённым ответам</small>
         </div>
     </div>
     <table class="stats compact">
@@ -106,9 +106,9 @@
                 <th class="label">Платформа</th>
                 <th>Вопросы</th>
                 <th>Подтверждено</th>
-                <th>Запросы 24ч / 7д</th>
-                <th>Hit Rate 24ч</th>
-                <th>Попытки 24ч</th>
+                <th>Запросы сегодня / 7д</th>
+                <th>Hit Rate сегодня</th>
+                <th>Попытки сегодня</th>
                 <th>Неизвестные</th>
                 <th>Карантин</th>
                 <th>Противоречия</th>
@@ -135,7 +135,7 @@
                 </td>
                 <td>
                     {{ rate_pct(p.hit_rate_24h) }}
-                    <small>7д: {{ pct_fmt(p.hit_rate_7d) }}</small>
+                    <small>7д: {{ pct_fmt(p.hit_rate_7d) }}{% if p.platform == 'openedu' and p.coverage_rate_7d is not none and p.coverage_rate_7d != p.hit_rate_7d %} · с запасн. {{ pct_fmt(p.coverage_rate_7d) }}{% endif %}</small>
                 </td>
                 <td class="num">{{ number(p.attempts_24h) }}</td>
                 <td class="num">
@@ -158,7 +158,7 @@
     <section class="panel" aria-label="Динамика за 7 дней">
         <div class="panel-head">
             <div>
-                <h2>Активность за 7 дней</h2>
+                <h2>Активность за 7 дней (UTC)</h2>
                 <small>Запросы по платформам (столбцы) и активные пользователи (линия)</small>
             </div>
         </div>

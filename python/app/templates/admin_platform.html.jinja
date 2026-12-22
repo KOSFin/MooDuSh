@@ -21,6 +21,21 @@
 {% set p = metrics.platform %}
 {% set base_url = metrics.url %}
 
+{% macro pager(total, page, page_size, base_url, tab, filter_query) %}
+{% if total > page_size %}
+{% set total_pages = (total + page_size - 1) // page_size %}
+<div class="pagination" aria-label="Страницы">
+    {% if page > 1 %}
+    <a href="{{ base_url }}?tab={{ tab }}{% if filter_query %}&amp;{{ filter_query }}{% endif %}&amp;page={{ page - 1 }}">Назад</a>
+    {% endif %}
+    <span class="text-muted">Страница {{ page }} из {{ total_pages }}</span>
+    {% if page < total_pages %}
+    <a href="{{ base_url }}?tab={{ tab }}{% if filter_query %}&amp;{{ filter_query }}{% endif %}&amp;page={{ page + 1 }}">Далее</a>
+    {% endif %}
+</div>
+{% endif %}
+{% endmacro %}
+
 <section class="cards" aria-label="Ключевые метрики {{ metrics.label }}">
     <div class="card">
         <p>Вопросы в базе</p>
@@ -33,14 +48,14 @@
         <small>{{ pct_fmt(metrics.verified_pct) }} от вопросов</small>
     </div>
     <div class="card">
-        <p>Запросы за 24ч</p>
+        <p>Запросы сегодня (UTC)</p>
         <h3>{{ number(metrics.queries_24h) }}</h3>
-        <small>За 7 дней: {{ number(metrics.queries_7d) }}</small>
+        <small>7д (UTC): {{ number(metrics.queries_7d) }}</small>
     </div>
     <div class="card">
-        <p>Hit Rate 24ч</p>
+        <p>Hit Rate сегодня (UTC)</p>
         <h3 class="good">{{ pct_fmt(metrics.hit_rate_24h) }}</h3>
-        <small>7д: {{ pct_fmt(metrics.hit_rate_7d) }} · Попыток 24ч: {{ number(metrics.attempts_24h) }}</small>
+        <small>7д: {{ pct_fmt(metrics.hit_rate_7d) }}{% if p == 'openedu' and metrics.coverage_rate_7d is not none and metrics.coverage_rate_7d != metrics.hit_rate_7d %} · с запасн. {{ pct_fmt(metrics.coverage_rate_7d) }}{% endif %} · Попыток: {{ number(metrics.attempts_24h) }}</small>
     </div>
     <div class="card">
         <p>Неизвестные задания</p>
@@ -109,9 +124,9 @@
                     <th class="label">{{ metrics.scope_col }}</th>
                     <th>Вопросы</th>
                     <th>Подтверждено</th>
-                    <th>Запросы 7д</th>
+                    <th>Запросы 7д (UTC)</th>
                     <th>Hit Rate 7д</th>
-                    <th>Попытки 24ч</th>
+                    <th>Попытки сегодня</th>
                 </tr>
             </thead>
             <tbody>
@@ -283,10 +298,7 @@
         </table>
     </section>
 
-    <div class="pagination">
-        {% if page > 1 %}<a href="{{ base_url }}?tab=questions&amp;{{ filter_query }}&amp;page={{ page - 1 }}">Назад</a>{% endif %}
-        {% if page * page_size < tab_data.total %}<a href="{{ base_url }}?tab=questions&amp;{{ filter_query }}&amp;page={{ page + 1 }}">Далее</a>{% endif %}
-    </div>
+    {{ pager(tab_data.total, page, page_size, base_url, 'questions', filter_query) }}
 
 {# ── TAB 3: UNKNOWN TASKS ────────────────────────────────────────── #}
 {% elif tab == 'unknown' %}
@@ -371,6 +383,7 @@
             </tbody>
         </table>
     </section>
+    {{ pager(tab_data.total, page, page_size, base_url, 'unknown', filter_query) }}
     {% else %}
     <form class="search-row" method="get" action="{{ base_url }}">
         <input type="hidden" name="tab" value="unknown">
@@ -426,11 +439,18 @@
             </tbody>
         </table>
     </section>
+    {{ pager(tab_data.total, page, page_size, base_url, 'unknown', filter_query) }}
     {% endif %}
 
 {# ── TAB 4: QUARANTINE ───────────────────────────────────────────── #}
 {% elif tab == 'quarantine' %}
     {% if p == 'openedu' %}
+    <form class="search-row" method="get" action="{{ base_url }}">
+        <input type="hidden" name="tab" value="quarantine">
+        <input name="reason" value="{{ filters.get('reason', '') }}" placeholder="Причина…" aria-label="Причина">
+        <button class="btn" type="submit">Применить</button>
+        <a class="btn btn-secondary" href="{{ base_url }}?tab=quarantine">Сбросить</a>
+    </form>
     <section class="panel">
         <div class="panel-head">
             <div>
@@ -440,7 +460,8 @@
             <form method="post" action="/admin/v2/quarantine/recover" class="header-actions">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="limit" value="5000">
-                <input type="hidden" name="return_to" value="/admin/openedu?tab=quarantine">
+                {% if filters.get('reason') %}<input type="hidden" name="reasons" value="{{ filters.get('reason') }}">{% endif %}
+                <input type="hidden" name="return_to" value="/admin/openedu?tab=quarantine{% if filter_query %}&amp;{{ filter_query }}{% endif %}">
                 <button type="submit" name="dry_run" value="true" class="btn btn-secondary btn-small">Проверить (dry-run)</button>
                 <button type="submit" name="dry_run" value="false" class="btn btn-small" onclick="return confirm('Восстановить подходящие записи из карантина в базу?');">Восстановить в базу</button>
             </form>
@@ -473,17 +494,36 @@
             </tbody>
         </table>
     </section>
+    {{ pager(tab_data.parse_reports_total, page, page_size, base_url, 'quarantine', filter_query) }}
     {% else %}
+    <form class="search-row" method="get" action="{{ base_url }}">
+        <input type="hidden" name="tab" value="quarantine">
+        <input name="site_host" value="{{ filters.get('site_host', '') }}" placeholder="Портал…" aria-label="Портал">
+        <input name="qtype" value="{{ filters.get('qtype', '') }}" placeholder="Тип задания…" aria-label="Тип задания">
+        <input name="reason" value="{{ filters.get('reason', '') }}" placeholder="Причина…" aria-label="Причина">
+        <select name="status" aria-label="Статус">
+            {% for val, lbl in [('', 'Все статусы'), ('new', 'Новые'), ('recovered', 'Восстановленные'), ('discarded', 'Отклонённые')] %}
+            <option value="{{ val }}" {% if filters.get('status', '') == val %}selected{% endif %}>{{ lbl }}</option>
+            {% endfor %}
+        </select>
+        <button class="btn" type="submit">Применить</button>
+        <a class="btn btn-secondary" href="{{ base_url }}?tab=quarantine">Сбросить</a>
+    </form>
     <section class="panel">
         <div class="panel-head">
             <div>
                 <h2>Карантин {{ metrics.label }} <span class="text-muted">({{ number(tab_data.total) }})</span></h2>
-                <small>Отложенные записи с возможностью безопасного восстановления в базу</small>
+                <small>Обрабатываются строго записи платформы {{ metrics.label }} по активным фильтрам</small>
             </div>
             <form method="post" action="/admin/lms/quarantine/recover" class="header-actions">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="platform" value="{{ p }}">
+                <input type="hidden" name="site_host" value="{{ filters.get('site_host', '') }}">
+                <input type="hidden" name="qtype" value="{{ filters.get('qtype', '') }}">
+                <input type="hidden" name="reason" value="{{ filters.get('reason', '') }}">
+                {% if filters.get('status') in ('', 'new') %}<input type="hidden" name="status" value="{{ filters.get('status', '') }}">{% endif %}
                 <input type="hidden" name="limit" value="50">
-                <input type="hidden" name="return_to" value="{{ base_url }}?tab=quarantine">
+                <input type="hidden" name="return_to" value="{{ base_url }}?tab=quarantine{% if filter_query %}&amp;{{ filter_query }}{% endif %}">
                 <button type="submit" name="dry_run" value="true" class="btn btn-secondary btn-small">Проверить без записи</button>
                 <button type="submit" name="dry_run" value="false" class="btn btn-small">Восстановить в базу</button>
             </form>
@@ -520,6 +560,7 @@
             </tbody>
         </table>
     </section>
+    {{ pager(tab_data.total, page, page_size, base_url, 'quarantine', filter_query) }}
     {% endif %}
 
 {# ── TAB 5: CONTRADICTIONS ───────────────────────────────────────── #}
@@ -567,12 +608,13 @@
             </tbody>
         </table>
     </section>
+    {{ pager(tab_data.total, page, page_size, base_url, 'contradictions', filter_query) }}
     {% else %}
     <section class="panel">
         <div class="panel-head">
             <div>
                 <h2>Противоречия {{ metrics.label }} <span class="text-muted">({{ number(tab_data.total) }})</span></h2>
-                <small>Ответы с конфликтами или одновременными отметками «верно» и «неверно»</small>
+                <small>Ответы с зафиксированными конфликтами (согласовано со счётчиком и фильтром каталога)</small>
             </div>
         </div>
         <table class="stats compact">
@@ -606,6 +648,7 @@
             </tbody>
         </table>
     </section>
+    {{ pager(tab_data.total, page, page_size, base_url, 'contradictions', filter_query) }}
     {% endif %}
 {% endif %}
 {% endblock %}

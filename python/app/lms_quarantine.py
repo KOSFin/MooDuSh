@@ -43,6 +43,7 @@ class Intake(Batch[Entry]):
 class Recovery(Model):
     dry_run: bool = True
     limit: int = Field(50, ge=1, le=200)
+    platform: Literal['', 'moodle', 'stepik'] = ''
     site_host: str = Field('', max_length=260)
     qtype: str = Field('', max_length=64)
     reason: str = Field('', max_length=64)
@@ -213,8 +214,9 @@ async def recover(pool, params):
     results = []
     async with pool.acquire(timeout=2) as conn:
         rows = await conn.fetch(f"""SELECT * FROM lms_quarantine WHERE status='new' AND {FILTER}
+            AND ($5::text='' OR platform=$5)
             ORDER BY recovery_error IS NOT NULL, updated_at, id LIMIT $4""",
-            params.site_host, params.qtype, params.reason, params.limit, timeout=3)
+            params.site_host, params.qtype, params.reason, params.limit, params.platform, timeout=3)
         seen = set()
         for row in rows:
             result = dict(id=row['id'])

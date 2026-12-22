@@ -600,8 +600,23 @@ tbody tr:hover td { background: var(--hover); }
 }
 
 .ann-thumb {
-    width: 56px; height: 38px; border-radius: 6px; object-fit: cover;
-    border: 1px solid var(--line); display: block;
+    flex: 0 0 56px;
+    width: 56px;
+    height: 38px;
+    border-radius: 6px;
+    object-fit: cover;
+    border: 1px solid var(--line);
+    display: block;
+}
+.ann-cell-wrap {
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+}
+.ann-cell-text {
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow-wrap: anywhere;
 }
 
 /* Inline alert notice */
