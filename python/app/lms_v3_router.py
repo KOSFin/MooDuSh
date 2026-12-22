@@ -43,6 +43,8 @@ class LMSRoute(APIRoute):
 
 router = APIRouter(prefix='/v3/lms', route_class=LMSRoute)
 Actor = Annotated[int | None, Depends(require_api_token)]
+LMS_CAPABILITIES_HEADER = 'X-Moodush-Lms-Capabilities'
+LMS_CAPABILITIES_VALUE = 'selection-stats-v1'
 
 
 def envelope(results):
@@ -50,14 +52,16 @@ def envelope(results):
 
 
 @router.post('/query')
-async def query(payload: Batch[QueryItem], user_id: Actor):
+async def query(payload: Batch[QueryItem], response: Response, user_id: Actor):
     enforce_lms_site_limit(payload.scope.siteHost)
+    response.headers[LMS_CAPABILITIES_HEADER] = LMS_CAPABILITIES_VALUE
     return envelope(await service.query_lms_v3_solutions(database, payload, user_id))
 
 
 @router.post('/attempts')
-async def attempts(payload: Batch[Attempt], user_id: Actor):
+async def attempts(payload: Batch[Attempt], response: Response, user_id: Actor):
     enforce_lms_site_limit(payload.scope.siteHost)
+    response.headers[LMS_CAPABILITIES_HEADER] = LMS_CAPABILITIES_VALUE
     return envelope(await service.ingest_lms_v3_attempts(database, payload, user_id))
 
 
@@ -84,7 +88,11 @@ async def rules(request: Request):
         await require_api_token(request, request.headers.get('authorization'), request.headers.get('x-api-token'))
     if not request.query_params:
         content, etag, _ = await lms_runtime.read(database.pool)
-        headers = {'ETag': etag, 'Cache-Control': 'public, no-cache'}
+        headers = {
+            'ETag': etag,
+            'Cache-Control': 'public, no-cache',
+            LMS_CAPABILITIES_HEADER: LMS_CAPABILITIES_VALUE,
+        }
         if etag_matches(request.headers.get('if-none-match'), etag):
             return Response(status_code=304, headers=headers)
         return JSONResponse(content, headers=headers)
@@ -119,7 +127,11 @@ async def rules(request: Request):
         raise missing
     content['signature'] = signature
     etag = f'"{service.digest(content)}"'
-    headers = {'ETag': etag, 'Cache-Control': 'private, no-cache'}
+    headers = {
+        'ETag': etag,
+        'Cache-Control': 'private, no-cache',
+        LMS_CAPABILITIES_HEADER: LMS_CAPABILITIES_VALUE,
+    }
     if etag_matches(request.headers.get('if-none-match'), etag):
         return Response(status_code=304, headers=headers)
     return JSONResponse(content, headers=headers)

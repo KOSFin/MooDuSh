@@ -1004,3 +1004,110 @@ async def test_rekey_preserves_and_reconciles_partial_conflicts(pg):
     assert await counts('t-source-wins') == (1, 0, 2, 1)
     q3 = await query_clean('t-source-wins')
     assert q3['status'] == 'ambiguous' and not q3['autoAllowed'] and q3['answers'][0]['conflicts'] == 1
+
+
+@pytest.mark.asyncio
+async def test_rekey_merges_selection_stats_and_participant_selections(pg):
+    from app import lms_v3_service as svc
+    from app.lms_v3_schemas import Attempt, Batch, QueryItem
+
+    pool, client = pg
+    clean_stem = maintenance.moodle.normalize_segment(STEM, 'a.edu', True)
+
+    def make_question(stem):
+        labels = ['France', 'Spain']
+        schema = [['select-one', labels]]
+        variant = digest([[stem], schema])
+        fp = digest(['moodle-v2', 'multianswer', [stem], ['p1'], labels, variant])
+        return {
+            'qtype': 'multianswer',
+            'segments': [stem],
+            'slots': ['p1'],
+            'options': labels,
+            'variant': variant,
+            'fingerprint': fp,
+            'questionKey': 'mq2_' + digest([fp, None]),
+            'multi': False,
+        }
+
+    def make_batch(items, test_key):
+        return {
+            'scope': {'platform': 'moodle', 'siteHost': 'a.edu', 'courseKey': 'c', 'testKey': test_key},
+            'client': {'extensionVersion': '3.5.2', 'parserVersion': '2', 'profileVersion': 'moodle-v2'},
+            'items': items,
+        }
+
+    async def vote(stem, test_key, actor, revision, country):
+        item = {
+            'ref': f's{revision}',
+            'attemptRef': f'att-{test_key}-{actor}-{revision}',
+            'slot': 's1',
+            'stage': 'attempt',
+            'question': make_question(stem),
+            'selected': {'p1': country},
+            'revision': revision,
+            'evidence': [],
+            'selectionOrigin': 'independent_submitted',
+            'attemptSubmitted': True,
+        }
+        res = await svc.ingest_lms_v3_attempts(database, Batch[Attempt](**make_batch([item], test_key)), actor)
+        assert res[0]['status'] == 'accepted'
+
+    async def query_clean(test_key):
+        q_item = make_question(clean_stem) | {'ref': 'q', 'eventId': str(uuid4())}
+        res = await svc.query_lms_v3_solutions(database, Batch[QueryItem](**make_batch([q_item], test_key)), 1)
+        return res[0]
+
+    # Case 1: in-place rekey without target collision preserves selection stats and reversibility.
+    await vote(STEM, 'sel-inplace', actor=1, revision=1, country='Spain')
+    await vote(STEM, 'sel-inplace', actor=2, revision=1, country='France')
+
+    # Case 2: non-overlapping merge sums votes from source and target.
+    await vote(STEM, 'sel-nonoverlap', actor=2, revision=1, country='Spain')
+    await vote(clean_stem, 'sel-nonoverlap', actor=1, revision=1, country='Spain')
+    await vote(clean_stem, 'sel-nonoverlap', actor=3, revision=1, country='France')
+
+    # Case 3: overlapping actor where clean target wins (rev 2 Spain > rev 1 France).
+    await vote(STEM, 'sel-target-wins', actor=2, revision=1, country='France')
+    await vote(clean_stem, 'sel-target-wins', actor=2, revision=2, country='Spain')
+
+    # Case 4: overlapping actor where dirty source wins (rev 2 France > rev 1 Spain).
+    await vote(STEM, 'sel-source-wins', actor=2, revision=2, country='France')
+    await vote(clean_stem, 'sel-source-wins', actor=2, revision=1, country='Spain')
+
+    action = 'rehash_moodle_dirty_verifiable'
+    applied = (await cleanup(client, [action], dry_run=False))['results'][action]
+    assert applied['affected'] == 4 and applied['merged'] == 3
+
+    def summary(result):
+        stats = result['selectionStats']
+        return stats['totalVotes'], [(i['response']['p1'], i['votes']) for i in stats['items']]
+
+    # Case 1: in-place rekeyed keys match clean query and allow later revision switches.
+    total_inplace, items_inplace = summary(await query_clean('sel-inplace'))
+    assert total_inplace == 2 and dict(items_inplace) == {'France': 1, 'Spain': 1}
+    await vote(clean_stem, 'sel-inplace', actor=2, revision=2, country='Spain')
+    assert summary(await query_clean('sel-inplace')) == (2, [('Spain', 2)])
+
+    # Case 2: non-overlapping merge summed Spain=2, France=1.
+    assert summary(await query_clean('sel-nonoverlap')) == (3, [('Spain', 2), ('France', 1)])
+
+    # Case 3: target's newer revision won and source's France vote was subtracted/deleted.
+    assert summary(await query_clean('sel-target-wins')) == (1, [('Spain', 1)])
+    assert (
+        await pool.fetchval(
+            """SELECT count(*) FROM lms_selection_stats s
+               JOIN lms_questions q ON q.id=s.qid WHERE q.test_key='sel-target-wins'"""
+        )
+        == 1
+    )
+
+    # Case 4: source's newer revision won and target's Spain vote was subtracted/deleted.
+    assert summary(await query_clean('sel-source-wins')) == (1, [('France', 1)])
+    assert (
+        await pool.fetchval(
+            """SELECT count(*) FROM lms_selection_stats s
+               JOIN lms_questions q ON q.id=s.qid WHERE q.test_key='sel-source-wins'"""
+        )
+        == 1
+    )

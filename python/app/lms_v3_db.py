@@ -68,6 +68,27 @@ CREATE TABLE IF NOT EXISTS lms_answers (
     CHECK (verified >= 0 AND incorrect >= 0 AND selected >= 0 AND conflicts >= 0)
 );
 
+CREATE TABLE IF NOT EXISTS lms_participant_selections (
+    qid bigint NOT NULL REFERENCES lms_questions(id) ON DELETE CASCADE,
+    actor_hash varchar(64) NOT NULL,
+    answer_key varchar(96) NOT NULL,
+    response_json jsonb NOT NULL,
+    attempt_ref varchar(96) NOT NULL DEFAULT '',
+    revision bigint NOT NULL DEFAULT 0,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (qid, actor_hash)
+);
+CREATE TABLE IF NOT EXISTS lms_selection_stats (
+    qid bigint NOT NULL REFERENCES lms_questions(id) ON DELETE CASCADE,
+    answer_key varchar(96) NOT NULL,
+    response_json jsonb NOT NULL,
+    votes int NOT NULL DEFAULT 0 CHECK (votes >= 0),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (qid, answer_key)
+);
+CREATE INDEX IF NOT EXISTS idx_lms_selection_stats_rank
+    ON lms_selection_stats (qid, votes DESC, answer_key ASC);
+
 CREATE TABLE IF NOT EXISTS lms_unknown_tasks (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     platform varchar(32) NOT NULL, site_host varchar(260) NOT NULL,
@@ -220,6 +241,66 @@ UPDATE_ANSWERS = """
         incorrect=CASE WHEN $8::boolean AND a.verified+$4 > 0 THEN 0
                        ELSE greatest(0,a.incorrect+$5) END,
         selected=greatest(0,a.selected+$6), conflicts=greatest(0,a.conflicts+$7), updated_at=now()
+"""
+SELECT_PARTICIPANT_SELECTION = """
+    SELECT answer_key, attempt_ref, revision
+    FROM lms_participant_selections
+    WHERE qid=$1 AND actor_hash=$2
+    FOR UPDATE
+"""
+UPSERT_PARTICIPANT_SELECTION = """
+    INSERT INTO lms_participant_selections
+        (qid, actor_hash, answer_key, response_json, attempt_ref, revision)
+    VALUES ($1,$2,$3,$4::jsonb,$5,$6)
+    ON CONFLICT (qid, actor_hash) DO UPDATE SET
+        answer_key=excluded.answer_key,
+        response_json=excluded.response_json,
+        attempt_ref=excluded.attempt_ref,
+        revision=excluded.revision,
+        updated_at=now()
+"""
+DELETE_PARTICIPANT_SELECTION = """
+    DELETE FROM lms_participant_selections
+    WHERE qid=$1 AND actor_hash=$2
+"""
+INCREMENT_SELECTION_STAT = """
+    INSERT INTO lms_selection_stats AS s (qid, answer_key, response_json, votes)
+    VALUES ($1,$2,$3::jsonb,1)
+    ON CONFLICT (qid, answer_key) DO UPDATE SET
+        votes=s.votes+1,
+        updated_at=now()
+"""
+DECREMENT_SELECTION_STAT = """
+    UPDATE lms_selection_stats
+    SET votes=greatest(0,votes-1), updated_at=now()
+    WHERE qid=$1 AND answer_key=$2
+    RETURNING votes
+"""
+DELETE_ZERO_SELECTION_STAT = """
+    DELETE FROM lms_selection_stats
+    WHERE qid=$1 AND answer_key=$2 AND votes=0
+"""
+QUERY_SELECTION_STATS = """
+    SELECT s.answer_key,
+           s.response_json,
+           s.votes,
+           coalesce(a.verified, 0) AS verified,
+           coalesce(a.incorrect, 0) AS incorrect,
+           coalesce(a.conflicts, 0) AS conflicts,
+           sum(s.votes) OVER ()::bigint AS total_votes,
+           count(*) OVER ()::int AS distinct_count
+    FROM lms_selection_stats s
+    LEFT JOIN lms_answers a ON a.qid=s.qid AND a.answer_key=s.answer_key
+    WHERE s.qid=$1 AND s.votes > 0
+    ORDER BY s.votes DESC, s.answer_key ASC
+    LIMIT 20
+"""
+QUERY_INCORRECT_STATS = """
+    SELECT answer_key, response, verified, incorrect
+    FROM lms_answers
+    WHERE qid=$1 AND incorrect > 0 AND verified = 0
+    ORDER BY incorrect DESC, answer_key ASC
+    LIMIT 20
 """
 UNKNOWN = """
     WITH fresh AS (

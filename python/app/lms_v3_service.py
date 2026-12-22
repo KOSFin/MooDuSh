@@ -19,6 +19,31 @@ CHOICES = {'wordselect', 'multichoice', 'multichoiceset', 'oumultiresponse', 'tr
 SLOTTED_GROUPS = GROUPS - CHOICES - {'ordering'}
 MANUAL = {'description', 'essay', 'coderunner'}
 SUPPORTED = CHOICES | GROUPS | PARAMETRIC | {'shortanswer', 'numerical'}
+SELECTION_STATS_QTYPES = frozenset({
+    'multichoice', 'multichoiceset', 'oumultiresponse', 'truefalse',
+    'match', 'randomsamatch', 'gapselect', 'ddwtos',
+    'ordering', 'wordselect', 'ddmatch', 'ddimageortext', 'multianswer',
+})
+
+
+def is_closed_selection_qtype(q):
+    if q.qtype not in SELECTION_STATS_QTYPES:
+        return False
+    return not (q.qtype == 'multianswer' and not q.options)
+
+
+def is_closed_selection_response(q, response):
+    if not is_closed_selection_qtype(q) or response is None:
+        return False
+    if q.qtype == 'multianswer':
+        if not isinstance(response, dict) or not q.options:
+            return False
+        allowed = set(q.options)
+        for part in response.values():
+            values = part if isinstance(part, list) else [part]
+            if not values or not all(isinstance(v, str) and v in allowed for v in values):
+                return False
+    return True
 
 
 def canonical(value):
@@ -192,6 +217,10 @@ class Observation:
     state_json: str
     verdict: str
     evidence_json: str
+    selected_key: str | None = None
+    selected_json: str | None = None
+    has_graded: bool = False
+    qualifies_selection: bool = False
 
 
 def prepare(item, scope, profile, actor):
@@ -201,13 +230,34 @@ def prepare(item, scope, profile, actor):
     if reason:
         raise ValueError(reason)
     selected, votes, verdict = contributions(item)
-    fingerprint = digest([scope, actor, item.attemptRef, item.slot, item.stage,
-                          digest([key, selected]), item.revision])
+    selected_key = digest([q.qtype, q.variant, selected]) if selected is not None else None
+    selected_json = canonical(selected) if selected is not None else None
+    has_graded = verdict != 'unknown'
+    sel_vote = votes.get(selected_key) if selected_key else None
+    selected_contradicted = bool(sel_vote and (sel_vote['incorrect'] or sel_vote['conflicts']))
+    qualifies_selection = (
+        bool(scope)
+        and scope[0] == 'moodle'
+        and item.selectionOrigin == 'independent_submitted'
+        and item.attemptSubmitted is True
+        and selected_key is not None
+        and is_closed_selection_response(q, selected)
+        and not selected_contradicted
+    )
+    fp_parts = [scope, actor, item.attemptRef, item.slot, item.stage,
+                digest([key, selected]), item.revision]
+    if item.selectionOrigin is not None or item.attemptSubmitted is not None:
+        fp_parts.extend([item.selectionOrigin, item.attemptSubmitted, verdict])
+    fingerprint = digest(fp_parts)
     if not fingerprint:
         raise ValueError('empty_fingerprint')
-    return Observation(item, scope, actor, fingerprint, body, canonical(body), digest(q.segments),
-                       votes, canonical(votes), verdict, canonical(item.model_dump(
-                           include={'revision', 'slot', 'selected', 'evidence'})))
+    return Observation(
+        item, scope, actor, fingerprint, body, canonical(body), digest(q.segments),
+        votes, canonical(votes), verdict, canonical(item.model_dump(
+            include={'revision', 'slot', 'selected', 'evidence', 'selectionOrigin', 'attemptSubmitted'}
+        )),
+        selected_key, selected_json, has_graded, qualifies_selection,
+    )
 
 
 class Reject(Exception):
@@ -225,6 +275,52 @@ def deltas(qid, previous, current, group):
         if any(changes) or (group and new.get('verified')):
             rows.append((qid, key, (new or old)['response'], *changes, group))
     return rows
+
+
+async def _decrement_selection_stat(conn, qid, answer_key):
+    remaining = await conn.fetchval(sql.DECREMENT_SELECTION_STAT, qid, answer_key)
+    if remaining == 0:
+        await conn.execute(sql.DELETE_ZERO_SELECTION_STAT, qid, answer_key)
+
+
+async def _upsert_independent_selection(conn, qid, obs):
+    item = obs.item
+    prev_sel = await conn.fetchrow(sql.SELECT_PARTICIPANT_SELECTION, qid, obs.actor)
+    if prev_sel:
+        if item.revision <= prev_sel['revision']:
+            return
+        old_key = prev_sel['answer_key']
+        await conn.execute(
+            sql.UPSERT_PARTICIPANT_SELECTION,
+            qid, obs.actor, obs.selected_key, obs.selected_json, item.attemptRef, item.revision,
+        )
+        if old_key == obs.selected_key:
+            return
+        if old_key < obs.selected_key:
+            await _decrement_selection_stat(conn, qid, old_key)
+            await conn.execute(sql.INCREMENT_SELECTION_STAT, qid, obs.selected_key, obs.selected_json)
+        else:
+            await conn.execute(sql.INCREMENT_SELECTION_STAT, qid, obs.selected_key, obs.selected_json)
+            await _decrement_selection_stat(conn, qid, old_key)
+        return
+    await conn.execute(
+        sql.UPSERT_PARTICIPANT_SELECTION,
+        qid, obs.actor, obs.selected_key, obs.selected_json, item.attemptRef, item.revision,
+    )
+    await conn.execute(sql.INCREMENT_SELECTION_STAT, qid, obs.selected_key, obs.selected_json)
+
+
+async def _retract_mismatched_selection(conn, qid, obs):
+    item = obs.item
+    prev_sel = await conn.fetchrow(sql.SELECT_PARTICIPANT_SELECTION, qid, obs.actor)
+    if (
+        prev_sel
+        and prev_sel['attempt_ref']
+        and prev_sel['attempt_ref'] == item.attemptRef
+        and prev_sel['answer_key'] != obs.selected_key
+    ):
+        await conn.execute(sql.DELETE_PARTICIPANT_SELECTION, qid, obs.actor)
+        await _decrement_selection_stat(conn, qid, prev_sel['answer_key'])
 
 
 async def write_observation(conn, obs):
@@ -262,20 +358,32 @@ async def write_observation(conn, obs):
         if not await conn.fetchval(sql.INSERT_ATTEMPT, qid, actor, item.attemptRef, obs.fingerprint,
                                    item.stage, obs.verdict, obs.evidence_json):
             raise Reject('duplicate', 'fingerprint')
-        previous = await conn.fetchrow(
-            'SELECT revision, contribution FROM lms_participant_state WHERE qid=$1 AND actor_hash=$2',
-            qid, actor)
-        if previous and item.revision <= previous['revision']:
-            raise Reject('quarantined', 'stale_revision')
-        if await conn.fetchval(sql.UPDATE_STATE, qid, actor, item.revision, obs.state_json) is None:
-            raise Reject('quarantined', 'stale_revision')
-        rows = deltas(qid, json.loads(previous['contribution']) if previous else {},
-                      obs.votes, whole_group(q))
-        if rows:
-            await conn.executemany(sql.UPDATE_ANSWERS, rows)
-        if not previous:
-            await conn.execute("""UPDATE lms_questions SET completed_count=completed_count+1,
-                                updated_at=now() WHERE id=$1""", qid)
+        if obs.has_graded:
+            previous = await conn.fetchrow(
+                'SELECT revision, contribution FROM lms_participant_state WHERE qid=$1 AND actor_hash=$2',
+                qid, actor)
+            if previous and item.revision <= previous['revision']:
+                raise Reject('quarantined', 'stale_revision')
+            if await conn.fetchval(sql.UPDATE_STATE, qid, actor, item.revision, obs.state_json) is None:
+                raise Reject('quarantined', 'stale_revision')
+            rows = deltas(qid, json.loads(previous['contribution']) if previous else {},
+                          obs.votes, whole_group(q))
+            if rows:
+                await conn.executemany(sql.UPDATE_ANSWERS, rows)
+            if not previous:
+                await conn.execute("""UPDATE lms_questions SET completed_count=completed_count+1,
+                                    updated_at=now() WHERE id=$1""", qid)
+        if obs.qualifies_selection:
+            await _upsert_independent_selection(conn, qid, obs)
+        elif (
+            obs.has_graded
+            and bool(obs.scope)
+            and obs.scope[0] == 'moodle'
+            and item.stage == 'review'
+            and obs.selected_key is not None
+            and item.attemptRef
+        ):
+            await _retract_mismatched_selection(conn, qid, obs)
 
 
 async def ingest_lms_v3_attempts(db, batch: Batch[Attempt], user_id):
@@ -317,6 +425,73 @@ async def ingest_lms_v3_attempts(db, batch: Batch[Attempt], user_id):
     return results
 
 
+async def _load_moodle_stats(conn, qid, q, question_key):
+    extras = {}
+    sel_rows = await conn.fetch(sql.QUERY_SELECTION_STATS, qid)
+    if sel_rows:
+        total_votes = int(sel_rows[0]['total_votes'])
+        distinct_count = int(sel_rows[0]['distinct_count'])
+        items = []
+        skipped = False
+        for row in sel_rows:
+            if row.get('votes', 0) <= 0:
+                continue
+            try:
+                response = json.loads(row['response_json'])
+                if (
+                    response is None
+                    or response_for(q, response) != response
+                    or not is_closed_selection_response(q, response)
+                    or digest([q.qtype, q.variant, response]) != row['answer_key']
+                ):
+                    skipped = True
+                    continue
+            except (ValueError, TypeError):
+                skipped = True
+                continue
+            items.append({
+                'answerKey': row['answer_key'],
+                'response': response,
+                'votes': int(row['votes']),
+                'verified': int(row['verified']),
+                'incorrect': int(row['incorrect']),
+                'conflicts': int(row['conflicts']),
+            })
+        if items and total_votes > 0:
+            extras['selectionStats'] = {
+                'questionKey': question_key,
+                'totalVotes': total_votes,
+                'complete': distinct_count <= 20 and not skipped,
+                'items': items,
+            }
+
+    inc_rows = await conn.fetch(sql.QUERY_INCORRECT_STATS, qid)
+    if inc_rows:
+        incorrect_items = []
+        for row in inc_rows:
+            if row.get('incorrect', 0) <= 0 or row.get('verified', 0) != 0:
+                continue
+            try:
+                response = json.loads(row['response'])
+                if (
+                    response is None
+                    or response_for(q, response) != response
+                    or not is_closed_selection_response(q, response)
+                    or digest([q.qtype, q.variant, response]) != row['answer_key']
+                ):
+                    continue
+            except (ValueError, TypeError):
+                continue
+            incorrect_items.append({
+                'answerKey': row['answer_key'],
+                'response': response,
+                'incorrect': int(row['incorrect']),
+            })
+        if incorrect_items:
+            extras['incorrectStats'] = incorrect_items
+    return extras
+
+
 async def lookup(conn, scope, profile, q):
     """Return the public result, verified hit and coverage eligibility."""
     result = dict(ref=q.ref, status='miss', matchSource='miss', answers=[], autoAllowed=False)
@@ -344,7 +519,10 @@ async def lookup(conn, scope, profile, q):
         SELECT answer_key, response, verified, incorrect, conflicts FROM lms_answers
         WHERE qid=$1 AND verified > 0 ORDER BY verified DESC, answer_key LIMIT 51
     """, row['id'])
+    include_stats = bool(scope) and scope[0] == 'moodle' and source == 'exact' and is_closed_selection_qtype(q)
     if not answers:
+        if include_stats:
+            result.update(await _load_moodle_stats(conn, row['id'], q, row['question_key']))
         return result, False, True
     result.update(matchSource=source, matchedQuestionKey=row['question_key'])
     if len(answers) > 50:
@@ -362,6 +540,8 @@ async def lookup(conn, scope, profile, q):
     only = answers[0]
     clean = len(answers) == 1 and not only['incorrect'] and not only['conflicts']
     result.update(status='hit' if clean else 'ambiguous', autoAllowed=clean and only['verified'] >= 2)
+    if include_stats:
+        result.update(await _load_moodle_stats(conn, row['id'], q, row['question_key']))
     return result, clean, True
 
 

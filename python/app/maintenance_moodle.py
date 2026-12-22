@@ -3,6 +3,7 @@
 import json
 import re
 import unicodedata
+from collections import Counter
 from urllib.parse import quote, urlsplit
 
 from .lms_v3_schemas import Question
@@ -306,6 +307,82 @@ async def rekey(conn, row, plan, target):
             for a in answers
         ],
     )
+    selections = await conn.fetch('SELECT * FROM lms_participant_selections WHERE qid=$1 FOR UPDATE', src)
+    sel_stats = await conn.fetch('SELECT * FROM lms_selection_stats WHERE qid=$1 FOR UPDATE', src)
+    sel_keys = {
+        s['answer_key']: digest([row['qtype'], plan['variant'], json.loads(s['response_json'])])
+        for s in sel_stats
+    }
+    other_sels = {}
+    if target and selections:
+        other_sels = {
+            r['actor_hash']: r
+            for r in await conn.fetch(
+                """
+            SELECT actor_hash, answer_key, revision, updated_at FROM lms_participant_selections
+            WHERE qid=$1 AND actor_hash=ANY($2::varchar[]) FOR UPDATE
+        """,
+                dst,
+                [r['actor_hash'] for r in selections],
+            )
+        }
+    pending_sels = []
+    removed_sel_counts = Counter()
+    for sel in selections:
+        old_key = sel['answer_key']
+        if old_key not in sel_keys:
+            response = json.loads(sel['response_json'])
+            if digest([row['qtype'], row['variant'], response]) != old_key:
+                raise ValueError('inconsistent selection')
+            sel_keys[old_key] = digest([row['qtype'], plan['variant'], response])
+        new_key = sel_keys[old_key]
+        other = other_sels.get(sel['actor_hash'])
+        if other:
+            if (other['revision'], other['updated_at']) >= (sel['revision'], sel['updated_at']):
+                removed_sel_counts[new_key] += 1
+                continue
+            removed_sel_counts[other['answer_key']] += 1
+        pending_sels.append(
+            (
+                dst,
+                sel['actor_hash'],
+                new_key,
+                sel['response_json'],
+                sel['attempt_ref'],
+                sel['revision'],
+                sel['updated_at'],
+            )
+        )
+    if pending_sels:
+        await conn.executemany(
+            """
+            INSERT INTO lms_participant_selections
+                (qid, actor_hash, answer_key, response_json, attempt_ref, revision, updated_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7)
+            ON CONFLICT(qid, actor_hash) DO UPDATE SET
+                answer_key=excluded.answer_key,
+                response_json=excluded.response_json,
+                attempt_ref=excluded.attempt_ref,
+                revision=excluded.revision,
+                updated_at=excluded.updated_at
+        """,
+            pending_sels,
+        )
+    if sel_stats:
+        await conn.execute('DELETE FROM lms_selection_stats WHERE qid=$1', src)
+        await conn.executemany(
+            """
+            INSERT INTO lms_selection_stats AS s(qid, answer_key, response_json, votes, updated_at)
+            VALUES ($1,$2,$3,$4,$5)
+            ON CONFLICT(qid, answer_key) DO UPDATE SET
+                votes=s.votes+excluded.votes,
+                updated_at=greatest(s.updated_at, excluded.updated_at)
+        """,
+            [
+                (dst, sel_keys[s['answer_key']], s['response_json'], s['votes'], s['updated_at'])
+                for s in sel_stats
+            ],
+        )
     if not target:
         await conn.execute(
             """
@@ -320,6 +397,15 @@ async def rekey(conn, row, plan, target):
             canonical(plan['body']),
         )
         return
+    if removed_sel_counts:
+        await conn.executemany(
+            """
+            UPDATE lms_selection_stats SET votes=greatest(0, votes-$3), updated_at=now()
+            WHERE qid=$1 AND answer_key=$2
+        """,
+            [(dst, key, count) for key, count in sorted(removed_sel_counts.items())],
+        )
+        await conn.execute('DELETE FROM lms_selection_stats WHERE qid=$1 AND votes=0', dst)
     await conn.executemany(
         """
         UPDATE lms_answers SET verified=greatest(0,verified-$3), incorrect=greatest(0,incorrect-$4),

@@ -6,7 +6,7 @@ from typing import Annotated, Generic, Literal, TypeVar
 from uuid import UUID
 
 import idna
-from pydantic import AfterValidator, AliasChoices, BaseModel, ConfigDict, Field, StrictInt, model_validator
+from pydantic import AfterValidator, AliasChoices, BaseModel, ConfigDict, Field, StrictBool, StrictInt, model_validator
 
 from .config import settings
 from .lms_privacy import skeleton
@@ -108,6 +108,8 @@ class Attempt(Model):
     selected: ResponseValue | None = None
     evidence: list[Evidence] = Field(default_factory=list, max_length=64)
     revision: StrictInt = Field(ge=0, le=2**63 - 1)
+    selectionOrigin: Literal['none', 'independent_submitted', 'assisted'] | None = None
+    attemptSubmitted: StrictBool | None = None
 
 
 class FieldSchema(Model):
