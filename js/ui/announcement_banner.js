@@ -1,0 +1,75 @@
+(function (root) {
+    'use strict';
+    function mount(host, chrome, news, fetcher = root.fetch.bind(root)) {
+        const doc = host.ownerDocument;
+        let items = [], index = 0, imageRequest, objectUrl;
+        function clear() {
+            imageRequest?.abort();
+            if (objectUrl) URL.revokeObjectURL(objectUrl);
+            objectUrl = null;
+            host.replaceChildren();
+            host.hidden = true;
+        }
+        function element(parent, tag, text = '') {
+            const node = doc.createElement(tag);
+            node.textContent = text;
+            parent.append(node);
+            return node;
+        }
+        function button(parent, text, label, action) {
+            const btn = element(parent, 'button', text);
+            btn.type = 'button';
+            btn.setAttribute('aria-label', label);
+            btn.addEventListener('click', action);
+            return btn;
+        }
+        async function preview(url) {
+            const controller = imageRequest = new AbortController();
+            try {
+                const res = await fetcher(url, { credentials: 'omit', redirect: 'error',
+                    referrerPolicy: 'no-referrer', signal: controller.signal });
+                if (!res.ok) return;
+                const blob = await res.blob();
+                if (controller.signal.aborted || !/^image\/(png|jpeg|webp|gif)$/.test(blob.type) ||
+                    !blob.size || blob.size > 1572864) return;
+                const img = doc.createElement('img');
+                img.alt = '';
+                img.onerror = () => img.remove();
+                img.src = objectUrl = URL.createObjectURL(blob);
+                host.prepend(img);
+            } catch { /* Keep the text and actions available. */ }
+        }
+        function render() {
+            clear();
+            if (!items.length) return;
+            index = Math.min(index, items.length - 1);
+            const item = items[index];
+            host.hidden = false;
+            host.dataset.severity = item.severity;
+            const head = element(host, 'header');
+            element(head, 'h2', item.title);
+            if (items.length > 1) {
+                const move = delta => {
+                    index = (index + delta + items.length) % items.length;
+                    render();
+                };
+                button(head, '←', 'Предыдущая новость', () => move(-1));
+                element(head, 'span', (index + 1) + ' / ' + items.length);
+                button(head, '→', 'Следующая новость', () => move(1));
+            }
+            if (item.dismissible) button(head, '×', 'Скрыть новость', () => news.dismiss(item, chrome.storage.local));
+            if (item.body) element(host, 'p', item.body);
+            if (item.ctaUrl) button(host, item.ctaLabel, item.ctaLabel,
+                () => chrome.tabs.create({ url: item.ctaUrl })).className = 'news-link';
+            if (item.resolvedImageUrl) void preview(item.resolvedImageUrl);
+        }
+        const unsubscribe = news.observe(list => {
+            items = list;
+            render();
+        }, chrome);
+        chrome.runtime.sendMessage({ type: news.REFRESH })?.catch(() => {});
+        return () => { unsubscribe(); clear(); };
+    }
+    if (typeof module !== 'undefined') module.exports = { mount };
+    else root.MoodushAnnouncementBanner = { mount };
+})(globalThis);

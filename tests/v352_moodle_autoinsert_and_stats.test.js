@@ -511,3 +511,71 @@ test('V2 Next requires a live readback and never finishes the attempt', async t 
     await wait(4200);
     assert.deepEqual(cases.map(m => m.clicks()), [1, 0, 0, 0]);
 });
+
+test('Undo restores the unanswered sentinel through Moodle’s clear link when disabled', async () => {
+    const d = doc(markup(0).replace('</label></div>', '</label></div>' +
+        '<div class="qtype_multichoice_clearchoice visually-hidden"><input type="radio" name="r0" value="-1" checked><a href="#">Clear</a></div>'));
+    const sentinel = d.querySelector('input[value="-1"]');
+    d.querySelector('.answer input').onclick = () => { sentinel.disabled = true; };
+    d.querySelector('.qtype_multichoice_clearchoice a').onclick = event => {
+        event.preventDefault();
+        sentinel.disabled = false;
+        sentinel.checked = true;
+    };
+    const [q] = await parser.parseQuestions(d);
+    const result = await parser.applyMoodleAnswer(q, 'Blue');
+    assert.equal(result.status, 'full');
+    assert.equal(sentinel.checked, false);
+    assert.equal(sentinel.disabled, true);
+    assert.ok(result.undo());
+    assert.equal(sentinel.checked, true);
+    assert.equal(sentinel.disabled, false);
+});
+
+test('Moodle client reads real FastAPI/PG selection and negative-only misses with exact keys', {
+    skip: !process.env.LMS_TEST_DSN || !process.env.MOODUSH_PYTHON,
+}, async () => {
+    const d = doc([1, 2, 3].map(n => markup(0).replace('123-1', '123-' + n)
+        .replace('Question 1', 'Color choice ' + n).replaceAll('name="r0"', 'name="r' + n + '"')).join(''));
+    const questions = await parser.parseQuestions(d);
+    assert.equal(questions.length, 3);
+    const batch = parser.batch(parser.extractScope(d.URL, d, []), questions.map(q => parser.queryItem(q, 'stick')));
+    const result = require('node:child_process').execFileSync(process.env.MOODUSH_PYTHON, ['-c', `
+import asyncio, json, sys, httpx
+from test_lms_v3 import pg_database, settings, database, svc, Batch, Attempt, create_app
+
+async def run():
+    settings.api_bearer_token = 'fixture'
+    settings.lms_v3_enabled = True
+    payload = json.load(sys.stdin)
+    async with pg_database() as db:
+        database.pool = db.pool
+        for q, verdict in zip(payload['items'], [None, 'incorrect', 'partial']):
+            item = dict(ref=q['ref'], attemptRef='localdemo', slot=q['ref'], revision=1,
+                        question={k:v for k,v in q.items() if k not in ('ref','eventId','mode')},
+                        selected='Blue', stage='review', evidence=[])
+            if verdict:
+                item['evidence'] = [dict(scope='question', kind='state', verdict=verdict)]
+            else:
+                item.update(stage='attempt', selectionOrigin='independent_submitted', attemptSubmitted=True)
+            ack = await svc.ingest_lms_v3_attempts(db, Batch[Attempt](**dict(payload, items=[item])), 1)
+            assert ack[0]['status'] == 'accepted', ack
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()),
+                                     base_url='https://test', headers={'Authorization':'Bearer fixture'}) as client:
+            response = await client.post('/api/v3/lms/query', json=payload)
+            assert response.status_code == 200, response.text
+            assert 'selection-stats-v1' in response.headers['X-Moodush-Lms-Capabilities']
+            print(json.dumps(response.json()['results']))
+asyncio.run(run())
+`], { input: JSON.stringify(batch), encoding: 'utf8', env: { ...process.env,
+        PYTHONDONTWRITEBYTECODE: '1', PYTHONPATH: ['python', 'python/tests'].join(require('node:path').delimiter) } });
+    const hits = JSON.parse(result.trim().split('\n').at(-1));
+    const parsed = await Promise.all(questions.map((q, i) => content.readHit(q, hits[i])));
+    assert.equal(parsed[0].selectionStats.items[0].votes, 1);
+    for (const [i, field, count] of [[1, 'incorrectStats', 'incorrect'], [2, 'conflictStats', 'conflicts']]) {
+        assert.equal(hits[i].status, 'miss');
+        assert.equal(hits[i][field + 'QuestionKey'], questions[i].question.questionKey);
+        assert.equal(parsed[i][field][0][count], 1);
+        assert.equal(parsed[i].answers.length, 0);
+    }
+});

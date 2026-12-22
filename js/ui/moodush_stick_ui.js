@@ -455,6 +455,19 @@ a:focus-visible {
 }
 
 /* Main Quiet Sheet Panel (resizable on desktop >= 640px, default 336px, top-right pinned) */
+.ms-news {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    padding: 3px 12px;
+    font-size: 12px;
+    color: var(--ms-text-secondary);
+    border-bottom: 1px solid var(--ms-border);
+}
+.ms-news span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ms-news button { background: none; border: 0; cursor: pointer; color: inherit; font: inherit; font-size: 16px; }
+
 .ms-panel {
     pointer-events: auto;
     position: fixed;
@@ -2717,6 +2730,38 @@ a:focus-visible {
         let cardsContainerEl = null;
         let updateNoticeBarEl = null;
         let updateNoticeTextEl = null;
+        let stopNews, newsRow;
+        function syncNews(open) {
+            const news = win?.MoodushAnnouncements;
+            if (!open || !news) {
+                stopNews?.();
+                stopNews = null;
+                newsRow?.remove();
+                newsRow = null;
+                return;
+            }
+            if (stopNews) return;
+            stopNews = news.observe(items => {
+                newsRow?.remove();
+                const item = items.find(row => row.showInStick);
+                if (!item || !panelEl || !isOpen || isHidden || destroyed || isSidebarDisabled()) return;
+                newsRow = doc.createElement('div');
+                newsRow.className = 'ms-news';
+                const title = doc.createElement('span');
+                title.textContent = item.title;
+                title.title = [item.title, item.body].filter(Boolean).join(' — ');
+                newsRow.append(title);
+                if (item.dismissible) {
+                    const close = doc.createElement('button');
+                    close.type = 'button';
+                    close.textContent = '×';
+                    close.setAttribute('aria-label', 'Скрыть новость');
+                    close.addEventListener('click', () => news.dismiss(item));
+                    newsRow.append(close);
+                }
+                panelEl.insertBefore(newsRow, headerBulkRowEl);
+            });
+        }
         let updateNoticeLinkEl = null;
         let updateNoticeDismissBtn = null;
         let footerEl = null;
@@ -4362,6 +4407,7 @@ a:focus-visible {
         function renderVisibility() {
             if (!restorePillBtn || !popoverEl) return;
             const sidebarOff = isSidebarDisabled();
+            syncNews(isOpen && !isHidden && !sidebarOff);
             const toggleHidden = Boolean(isHidden || isOpen || sidebarOff);
             if (toggleBtn) {
                 setAttrIfChanged(toggleBtn, 'data-hidden', String(toggleHidden));
@@ -7018,6 +7064,7 @@ a:focus-visible {
         function destroy() {
             if (destroyed) return;
             destroyed = true;
+            syncNews(false);
             endActiveResizeSession(false);
             clearFocusedCardHighlight();
             if (screenshotStatusTimer) {

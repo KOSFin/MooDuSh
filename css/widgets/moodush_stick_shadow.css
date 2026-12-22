@@ -426,6 +426,19 @@ a:focus-visible {
 }
 
 /* Main Quiet Sheet Panel (resizable on desktop >= 640px, default 336px, top-right pinned) */
+.ms-news {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    padding: 3px 12px;
+    font-size: 12px;
+    color: var(--ms-text-secondary);
+    border-bottom: 1px solid var(--ms-border);
+}
+.ms-news span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ms-news button { background: none; border: 0; cursor: pointer; color: inherit; font: inherit; font-size: 16px; }
+
 .ms-panel {
     pointer-events: auto;
     position: fixed;

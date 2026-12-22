@@ -1,0 +1,215 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { JSDOM } = require('jsdom');
+const news = require('../js/core/announcements');
+const banner = require('../js/ui/announcement_banner');
+const { createMoodushStickUI } = require('../js/ui/moodush_stick_ui');
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const base = 'https://local.test/api';
+const item = { id: 1, title: 'Новое в Moodle', updatedAt: '2026-12-22', ctaLabel: 'Подробнее',
+    ctaUrl: 'https://example.org/news', body: 'Теперь видно, сколько участников выбрали каждый вариант.' };
+const media = '/api/v3/announcements/media/0123456789abcdef';
+function profile(announcements = []) {
+    const listeners = new Set(), tabs = [], messages = [];
+    const data = { moodushConsentV1: { accepted: true },
+        paramExtPlatformSettingsV2: { backend: { openedu: { apiBaseUrl: base } } },
+        [news.CACHE]: { apiBaseUrl: base, announcements } };
+    const local = { get: async () => structuredClone(data), set: async patch => {
+        Object.assign(data, patch);
+        listeners.forEach(fn => fn(patch, 'local'));
+    } };
+    const chrome = { runtime: { getManifest: () => require('../manifest.json'), sendMessage: m => messages.push(m) && Promise.resolve() },
+        tabs: { create: options => tabs.push(options) }, storage: { local,
+            onChanged: { addListener: fn => listeners.add(fn), removeListener: fn => listeners.delete(fn) } } };
+    return { data, chrome, tabs, messages, local };
+}
+
+test('public announcements respect consent, version, ETag, both TTLs, API changes and offline failures', async () => {
+    const { data, chrome } = profile();
+    const calls = [];
+    let now = 1000, reply = () => Response.json({ announcements: [item] }, { headers: { ETag: '"v1"' } });
+    const refresh = news.createRefresh(chrome, async (...args) => { calls.push(args); return reply(); }, () => now);
+    data.moodushConsentV1.accepted = false;
+    await refresh(true);
+    assert.equal(calls.length, 0);
+    data.moodushConsentV1.accepted = true;
+    await Promise.all([refresh(), refresh(true)]);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], base + '/v3/announcements?version=' + require('../manifest.json').version);
+    assert.equal(calls[0][1].credentials, 'omit');
+    assert.deepEqual(calls[0][1].headers, {});
+    reply = () => new Response(null, { status: 304 });
+    now += 119999;
+    await refresh(true);
+    now += 2;
+    await refresh();
+    assert.equal(calls.length, 1);
+    await refresh(true);
+    assert.equal(calls[1][1].headers['If-None-Match'], '"v1"');
+    assert.equal(data[news.CACHE].fetchedAt, now);
+    now += 599999;
+    await refresh();
+    assert.equal(calls.length, 2);
+    now++;
+    const cache = data[news.CACHE];
+    for (reply of [() => new Response('', { status: 404 }), () => new Response('', { status: 503 }),
+        () => new Response('bad json'), () => Response.json({ announcements: [{}] }), () => { throw Error('offline'); }]) {
+        await refresh();
+        assert.equal(data[news.CACHE], cache);
+    }
+    assert.equal(calls.length, 7);
+    now = cache.fetchedAt;
+    data.paramExtPlatformSettingsV2.backend.openedu.apiBaseUrl = 'https://other.test/api';
+    assert.deepEqual(news.visible(data), []);
+    await refresh(true);
+    assert.equal(calls.length, 8);
+    assert.deepEqual(calls.at(-1)[1].headers, {});
+});
+
+test('popup uses literal text, validated media and CTA, paginates, respects locks and reopens edits', async () => {
+    const unsafe = '<img src=x onerror=alert(1)>';
+    const { chrome, data, local, tabs } = profile([{ ...item, title: unsafe, body: unsafe + '\ntext' },
+        { ...item, id: 2, dismissible: false, severity: 'critical' }]);
+    for (const url of ['javascript:alert(1)', 'data:text/html,test', 'https://evil.test/image', media + '/../file']) {
+        const [row] = news.visible({ ...data, [news.CACHE]: { apiBaseUrl: base, announcements: [
+            { ...item, imagePath: url, ctaUrl: url.startsWith('https:') ? 'data:x' : url }] } });
+        assert.equal(row.ctaUrl, '');
+        assert.equal(row.resolvedImageUrl, '');
+    }
+    const host = new JSDOM().window.document.body;
+    const stop = banner.mount(host, chrome, news);
+    await tick();
+    assert.equal(host.querySelector('img'), null);
+    assert.equal(host.querySelector('h2').textContent, unsafe);
+    assert.equal(host.querySelector('p').textContent, unsafe + '\ntext');
+    assert.equal(host.querySelector('span').textContent, '1 / 2');
+    host.querySelector('.news-link').click();
+    assert.deepEqual(tabs, [{ url: item.ctaUrl }]);
+    const button = text => [...host.querySelectorAll('button')].find(el => el.textContent === text);
+    button('→').click();
+    assert.equal(host.dataset.severity, 'critical');
+    assert.equal(button('×'), undefined);
+    button('←').click();
+    data[news.DISMISSED] = Array.from({ length: 50 }, (_, i) => i + ':old');
+    button('×').click();
+    await tick();
+    assert.equal(data[news.DISMISSED].length, 50);
+    assert.equal(data[news.DISMISSED].at(-1), '1:2026-12-22');
+    assert.equal(host.querySelector('span'), null);
+    data[news.CACHE].announcements[0].updatedAt = 'edited';
+    await local.set({ [news.CACHE]: data[news.CACHE] });
+    await tick();
+    assert.equal(host.querySelector('span').textContent, '1 / 2');
+    stop();
+    assert.ok(host.hidden);
+});
+
+test('StickUI only observes local cache in open sidebar and shares dismissals', async t => {
+    const { chrome, data, local, messages } = profile([item]);
+    const w = new JSDOM('', { runScripts: 'outside-only', url: 'https://campus.test' }).window;
+    w.chrome = chrome;
+    w.eval(fs.readFileSync('js/core/announcements.js', 'utf8'));
+    const ui = createMoodushStickUI({ document: w.document, displayMode: 'sidebar', initialOpen: false });
+    t.after(() => { ui.destroy(); w.close(); });
+    const rows = () => ui.getShadowRoot().querySelectorAll('.ms-news');
+    ui.openPanel();
+    await tick();
+    assert.equal(rows().length, 0);
+    ui.closePanel();
+    await local.set({ [news.CACHE]: { apiBaseUrl: base, announcements: [item, { ...item, id: 2, showInStick: true }] } });
+    await tick();
+    assert.equal(rows().length, 0);
+    ui.openPanel();
+    await tick();
+    assert.equal(rows().length, 1);
+    ui.setHidden(true);
+    assert.equal(rows().length, 0);
+    ui.setHidden(false);
+    ui.openPanel();
+    await tick();
+    rows()[0].querySelector('button').click();
+    await tick();
+    assert.equal(rows().length, 0);
+    assert.deepEqual(news.visible(data).map(row => row.id), [1]);
+    assert.deepEqual(messages, []);
+});
+
+test('Chromium MV3 renders a local PNG, CTA and pager on login and main in both themes', {
+    skip: !process.env.MOODUSH_CHROMIUM, timeout: 60000,
+}, async t => {
+    const { chromium } = require('playwright');
+    const root = process.cwd();
+    const context = await chromium.launchPersistentContext('', {
+        executablePath: process.env.MOODUSH_CHROMIUM, headless: true, viewport: { width: 380, height: 600 },
+        args: ['--disable-extensions-except=' + root, '--load-extension=' + root, '--no-proxy-server',
+            '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
+    });
+    t.after(() => context.close());
+    const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
+    const page = await context.newPage();
+    const png = Buffer.from(await page.evaluate(() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 660;
+        canvas.height = 200;
+        const ctx = canvas.getContext('2d');
+        const sky = ctx.createLinearGradient(0, 0, 0, 200);
+        sky.addColorStop(0, '#9edede');
+        sky.addColorStop(1, '#fff0bd');
+        ctx.fillStyle = sky;
+        ctx.fillRect(0, 0, 660, 200);
+        ctx.fillStyle = '#fff4cb';
+        ctx.beginPath();
+        ctx.arc(466, 77, 43, 0, 2 * Math.PI);
+        ctx.fill();
+        for (const [i, color] of ['#75b8b5', '#328885', '#145e62', '#103f4a'].entries()) {
+            ctx.fillStyle = color;
+            ctx.beginPath();
+            ctx.moveTo(0, 200);
+            for (let x = 0; x <= 660; x++)
+                ctx.lineTo(x, 101 + i * 27 + 28 * Math.sin(x / 82 + i) + 10 * Math.cos(x / 36 - i));
+            ctx.lineTo(660, 200);
+            ctx.fill();
+        }
+        return canvas.toDataURL().split(',')[1];
+    }), 'base64');
+    const calls = [];
+    const server = require('node:http').createServer((req, res) => {
+        if (req.url === media) return res.writeHead(200, { 'Content-Type': 'image/png' }).end(png);
+        if (!req.url.startsWith('/api/v3/announcements?')) return res.writeHead(200).end('{}');
+        calls.push(req);
+        res.writeHead(200, { 'Content-Type': 'application/json', ETag: '"news"' }).end(JSON.stringify({
+            announcements: [{ ...item, imagePath: media }, { ...item, id: 2, dismissible: false, severity: 'warning' }],
+        }));
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+    const apiBaseUrl = 'http://127.0.0.1:' + server.address().port + '/api';
+    const url = new URL('/html/popup/popup_new.html', worker.url()).href;
+    for (const theme of ['', 'light', 'dark']) {
+        await page.goto('about:blank');
+        await worker.evaluate(async ({ theme, apiBaseUrl }) => chrome.storage.local.set({
+            moodushConsentV1: { accepted: true }, paramExtPlatformSettingsV2: {
+                ui: { theme: theme || 'light' }, onboarding: { completed: true, privacyAccepted: true },
+                moodle: { providerMode: 'moodush', mode: 'wand' },
+                backend: { openedu: { apiToken: theme ? 'fixture' : '', apiBaseUrl } },
+            },
+        }), { theme, apiBaseUrl });
+        await page.goto(url);
+        await page.waitForFunction(() => document.querySelector('#newsBanner img')?.naturalWidth === 660, null, { timeout: 8000 });
+        const host = page.locator('#newsBanner');
+        assert.equal(await host.locator('header span').textContent(), '1 / 2');
+        assert.equal(await host.locator('.news-link').textContent(), item.ctaLabel);
+        assert.equal(await page.locator('#moodleGearBtn').isVisible(), !!theme);
+        if (theme && process.env.MOODUSH_SCREENSHOTS)
+            await page.screenshot({ path: process.env.MOODUSH_SCREENSHOTS + '/' + theme + '-popup-banner.png' });
+        assert.ok(await page.evaluate(() => document.documentElement.scrollHeight <= 600 &&
+            document.documentElement.scrollWidth <= 380));
+        await host.getByLabel('Следующая новость').click();
+        assert.equal(await host.locator('header span').textContent(), '2 / 2');
+        assert.equal(await host.getByLabel('Скрыть новость').count(), 0);
+    }
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].headers.authorization, undefined);
+});

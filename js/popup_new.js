@@ -635,6 +635,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     }
 
+    let closeNews;
     function showScreen(screenName) {
         if (!accepted) screenName = 'privacy';
         if (currentScreen === 'setup' && screenName !== 'setup') {
@@ -644,6 +645,12 @@ document.addEventListener('DOMContentLoaded', async () => {
             hideOriginChangeBox(true);
         }
         currentScreen = screenName;
+        if (accepted && (screenName === 'app' || (screenName === 'setup' && !setupReturnScreen))) {
+            closeNews ||= window.MoodushAnnouncementBanner?.mount($('newsBanner'), chrome, window.MoodushAnnouncements);
+        } else {
+            closeNews?.();
+            closeNews = null;
+        }
         const isMainHeaderVisible = screenName === 'app' || screenName === 'privacy' || (screenName === 'setup' && !setupReturnScreen);
         refs.mainBrandBar.classList.toggle('hidden', !isMainHeaderVisible);
 

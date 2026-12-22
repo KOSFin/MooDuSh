@@ -22,7 +22,7 @@ const LmsV3Client = require('../js/core/lms_v3_client.js');
 test('v3.4.0 integration #1: manifest.json wires Moodle V2 content scripts, web_accessible_resources, is v3.5.1, and keeps strict Buffer.equals parity', () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(REPO, 'manifest.json'), 'utf8'));
     assert.equal(manifest.version, '3.5.1');
-    assert.deepEqual(manifest.permissions, ['storage', 'contextMenus']);
+    assert.deepEqual(manifest.permissions, ['storage', 'contextMenus', 'alarms']);
     assert.deepEqual(manifest.host_permissions, ['<all_urls>']);
 
     const moodleEntry = manifest.content_scripts.find(
@@ -40,6 +40,7 @@ test('v3.4.0 integration #1: manifest.json wires Moodle V2 content scripts, web_
         'js/adapters/moodle_v2_parser.js',
         'js/adapters/moodle_legacy_gate.js',
         'js/ui/moodush_screenshot.js',
+        'js/core/announcements.js',
         'js/ui/moodush_stick_ui.js',
         'js/adapters/moodle_legacy_auto.js',
         'js/adapters/moodle_v2_summary.js',

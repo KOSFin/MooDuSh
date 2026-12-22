@@ -2480,6 +2480,22 @@
                 }
             }
         }
+        // Moodle's hidden -1 radio represents an unanswered group and is not an answer option.
+        const cleared = elements.some(el => el.type === 'radio')
+            ? [...q.node.querySelectorAll('input[type="radio"][value="-1"]:checked')].filter(el =>
+                !el.disabled && !elements.includes(el) && el.name && elements.some(option =>
+                    option.type === 'radio' && option.name === el.name && option.form === el.form))
+            : [];
+        function restoreCleared() {
+            for (const el of cleared) {
+                if (!q.node.contains(el) || el.checked ||
+                    elements.some(option => option.name === el.name && option.checked)) continue;
+                // Moodle disables the sentinel on selection. Its clear link also resets the visible prompt.
+                const clear = el.closest('.qtype_multichoice_clearchoice')?.querySelector('a[href="#"], button[type="button"]');
+                if (el.disabled && clear) clear.click();
+                if (!el.disabled) el.checked = true;
+            }
+        }
         // Only revert controls still carrying the values written by this operation.
         // Reactive handlers may replace controls or write independent values.
         function rollback() {
@@ -2491,6 +2507,7 @@
                     if (isDdwtos) syncDdwtosDropVisual(q, q.fields[i], before[i]);
                 }
             }
+            restoreCleared();
             if (isDdwtos) {
                 try {
                     q.node.ownerDocument.defaultView?.dispatchEvent(
@@ -2505,6 +2522,7 @@
                 write(el, before[i]);
                 if (isDdwtos) syncDdwtosDropVisual(q, q.fields[i], before[i]);
             });
+            restoreCleared();
             if (isDdwtos) {
                 try {
                     q.node.ownerDocument.defaultView?.dispatchEvent(

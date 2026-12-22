@@ -170,7 +170,7 @@ test('v3.4.0 #1: DESIGN.md exists, manifest is v3.5.1 without extra permissions,
 
     const manifest = JSON.parse(fs.readFileSync(path.join(REPO, 'manifest.json'), 'utf8'));
     assert.equal(manifest.version, '3.5.1', 'version matches v3.5.1 release');
-    assert.deepEqual(manifest.permissions, ['storage', 'contextMenus'], 'zero new scary permissions');
+    assert.deepEqual(manifest.permissions, ['storage', 'contextMenus', 'alarms'], 'zero new scary permissions');
     assert.deepEqual(manifest.host_permissions, ['<all_urls>'], 'MV3 captureVisibleTab requires <all_urls>');
     const openeduScriptEntry = manifest.content_scripts.find(
         (entry) => Array.isArray(entry.include_globs) && entry.include_globs.includes('*://*.openedu.ru/*') && entry.world !== 'MAIN'

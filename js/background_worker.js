@@ -12,7 +12,7 @@ self.addEventListener('unhandledrejection', (event) => {
 
 self.__MOODUSH_SETTINGS_WORKER__ = true;
 if (typeof importScripts === 'function') {
-    importScripts('build_config.js', 'core/moodle_auto_policy.js', 'core/settings_facade.js', 'core/lms_runtime.js', 'core/lms_v3_worker_bridge.js');
+    importScripts('build_config.js', 'core/announcements.js', 'core/moodle_auto_policy.js', 'core/settings_facade.js', 'core/lms_runtime.js', 'core/lms_v3_worker_bridge.js');
     if (
         globalThis.MoodushLmsV3WorkerBridge
         && typeof globalThis.MoodushLmsV3WorkerBridge.registerLmsV3WorkerPort === 'function'
@@ -22,6 +22,7 @@ if (typeof importScripts === 'function') {
         globalThis.MoodushLmsV3WorkerBridge.registerLmsV3WorkerPort();
     }
 }
+if (globalThis.MoodushAnnouncements && chrome.alarms) MoodushAnnouncements.install(chrome);
 importScripts('background.js');
 
 const SETTINGS_PORT_NAME = 'moodush.settings.v3';

@@ -34,6 +34,7 @@
             "js/adapters/moodle_v2_parser.js",
             "js/adapters/moodle_legacy_gate.js",
             "js/ui/moodush_screenshot.js",
+            "js/core/announcements.js",
             "js/ui/moodush_stick_ui.js",
             "js/adapters/moodle_legacy_auto.js",
             "js/adapters/moodle_v2_summary.js",
@@ -116,6 +117,7 @@
             "js/openedu_debug_overlay.js",
             "js/ui/moodush_update_notice.js",
             "js/ui/moodush_screenshot.js",
+            "js/core/announcements.js",
             "js/ui/moodush_stick_ui.js",
             "js/openedu_reminders.js",
             "js/openedu_unknown_capture.js",
@@ -146,6 +148,7 @@
             "js/core/lms_runtime.js",
             "js/core/lms_v3_client.js",
             "js/ui/moodush_screenshot.js",
+            "js/core/announcements.js",
             "js/ui/moodush_stick_ui.js",
             "js/adapters/stepik_parser.js",
             "js/adapters/stepik_apply.js",
@@ -159,7 +162,7 @@
       }
    ],
    "content_security_policy": {
-      "extension_pages": "default-src 'self'; img-src data:; connect-src 'self' https://syncshare.naloaty.me/api/ https: http:;"
+      "extension_pages": "default-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://syncshare.naloaty.me/api/ https: http:;"
    },
    "default_locale": "en",
    "description": "__MSG_extensionDescription__",
@@ -179,7 +182,8 @@
    "name": "MooDuSh",
    "permissions": [
       "storage",
-      "contextMenus"
+      "contextMenus",
+      "alarms"
    ],
    "update_url": "https://clients2.google.com/service/update2/crx",
    "version": "3.5.1",
