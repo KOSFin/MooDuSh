@@ -246,6 +246,7 @@ def handler(op,stmt,args):
     if stmt==sql.EXACT: return questions.get(args[4])
     if stmt==sql.UPDATE_ANSWERS:
         answers[args[0]]=[dict(answer_key=args[1],response=args[2],verified=args[3],incorrect=args[4],conflicts=args[6])]
+    if op=='fetch' and stmt in (sql.QUERY_SELECTION_STATS_BATCH, sql.QUERY_NEGATIVE_STATS_BATCH): return []
     if op=='fetch' and 'FROM lms_answers' in stmt: return answers[args[0]]
     if stmt==sql.UNKNOWN: return dict(status='new',id=1)
     if stmt==sql.APPLY: assert args[4] in questions
