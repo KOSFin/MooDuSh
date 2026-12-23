@@ -530,7 +530,8 @@ const moodleAutoSolveByTab = new Map();
 const moodleAutoSolveOperations = new Map();
 
 function withMoodleAutoSolveTab(tabId, operation) {
-    const pending = (moodleAutoSolveOperations.get(tabId) || Promise.resolve()).then(operation);
+    const pending = (moodleAutoSolveOperations.get(tabId) || Promise.resolve())
+        .catch(() => {}).then(operation);
     moodleAutoSolveOperations.set(tabId, pending);
     return pending.finally(() => {
         if (moodleAutoSolveOperations.get(tabId) === pending) moodleAutoSolveOperations.delete(tabId);
@@ -559,7 +560,10 @@ function clearMoodleAutoSolveTab(tabId) {
 
 chrome.tabs?.onRemoved?.addListener(tabId => { void clearMoodleAutoSolveTab(tabId); });
 chrome.tabs?.onUpdated?.addListener((tabId, change) => {
-    if (change.url && /\/mod\/quiz\/(review|summary)\.php$/.test(new URL(change.url).pathname))
+    if (!change.url) return;
+    let pathname;
+    try { pathname = new URL(change.url).pathname; } catch { return; }
+    if (/\/mod\/quiz\/(review|summary)\.php$/.test(pathname))
         void clearMoodleAutoSolveTab(tabId);
 });
 

@@ -357,7 +357,7 @@
                             [...questions.keys()].some(id => !resolved.has(id))) pausePage();
                         else if (!solvePagePaused) nextTimer = win.setTimeout(() => advance().catch(() => {
                             if (!signal.aborted && solving && command === solveCommand) pausePage();
-                        }), 4000);
+                        }), Math.max(150, opts.autoAdvanceDelayMs));
                     }
                     const undoToken = undo.length ? parser.uuid() : '';
                     if (undoToken) {
@@ -387,6 +387,7 @@
                 if (!start) stop();
                 else if (opts.mode === 'autoSolve' && !solving && !applying) {
                     solveCommand++;
+                    solvePagePaused = false;
                     solving = true;
                     void worker('start');
                     if (queryPending) waitForAnswers();

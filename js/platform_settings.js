@@ -128,6 +128,7 @@
                 wandHotkey: 'Alt+KeyS',
                 insertHotkey: 'Alt+KeyA',
                 autoInsertOnLoad: true,
+                autoAdvanceDelayMs: 1500,
                 nextButtonText: 'Следующая страница',
                 autoSolving: false,
                 hideWidgetByDefault: false
@@ -251,6 +252,11 @@
             next.moodle.wandHotkey = normalizeToggleHotkey(moodle.wandHotkey, next.moodle.wandHotkey);
             next.moodle.insertHotkey = normalizeHotkey(moodle.insertHotkey, next.moodle.insertHotkey);
             next.moodle.autoInsertOnLoad = moodle.autoInsertOnLoad !== false;
+            const delay = moodle.autoAdvanceDelayMs;
+            if (typeof delay === 'number' || (typeof delay === 'string' && delay.trim())) {
+                next.moodle.autoAdvanceDelayMs = Math.min(60000, Math.max(0,
+                    Math.round(toNumberOrFallback(delay, next.moodle.autoAdvanceDelayMs))));
+            }
             if (typeof moodle.nextButtonText === 'string' && moodle.nextButtonText.trim().length > 0) next.moodle.nextButtonText = moodle.nextButtonText.trim();
             next.moodle.autoSolving = false;
             next.moodle.hideWidgetByDefault = Boolean(moodle.hideWidgetByDefault);
@@ -323,6 +329,7 @@
             wandKey: normalized.moodle.wandHotkey,
             insertKey: normalized.moodle.insertHotkey,
             autoInsertOnLoad: moodleEnabled ? normalized.moodle.autoInsertOnLoad : false,
+            autoAdvanceDelayMs: normalized.moodle.autoAdvanceDelayMs,
             nextBtnText: normalized.moodle.nextButtonText,
             autoSolving: false,
             hideWidgetByDefault: moodleEnabled ? normalized.moodle.hideWidgetByDefault : true,

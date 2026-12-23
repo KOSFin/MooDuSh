@@ -126,6 +126,29 @@ async function mountPopup(initialSettings, options = {}) {
     return { dom, w, mock, fetchLog, sentMessages };
 }
 
+test('Moodle delay is visible only in autoSolve and persists seconds as milliseconds', async t => {
+    const { dom, w, mock } = await mountPopup({ moodle: { mode: 'wand' }, backend: { openedu: { apiToken: 'test' } } });
+    t.after(() => dom.window.close());
+    const row = w.document.querySelector('#moodleScreen #moodleAutoAdvanceDelayRow');
+    const input = row.querySelector('#moodleAutoAdvanceDelaySec');
+    assert.deepEqual([input.type, input.min, input.max, input.step, input.value], ['number', '0', '60', '0.1', '1.5']);
+    const change = async (el, value) => {
+        el.value = value;
+        el.dispatchEvent(new w.Event('change', { bubbles: true }));
+        await new Promise(resolve => setTimeout(resolve, 20));
+    };
+    for (const mode of ['wand', 'autoInsert', 'autoSolve']) {
+        await change(w.document.querySelector('#moodleMode'), mode);
+        assert.equal(row.classList.contains('hidden'), mode !== 'autoSolve');
+    }
+    for (const seconds of ['0', '1.5', '2.7']) {
+        await change(input, seconds);
+        const saved = await mock.local.get(SettingsFacade.STORAGE_KEY);
+        assert.equal(saved[SettingsFacade.STORAGE_KEY].moodle.autoAdvanceDelayMs, Number(seconds) * 1000);
+        assert.equal(input.value, seconds);
+    }
+});
+
 test('v3.3.0 migration drops activePlatform without disabling either LMS and preserves all user data', async () => {
     for (const legacyPlatform of ['openedu', 'moodle']) {
         const legacyRaw = {
@@ -2152,7 +2175,7 @@ test('Round-3 P1-11: chrome.runtime.connect(moodush.settings.v3) bypasses legacy
 test('Round-3 P1-4 / P1-5: Moodle storage.onChanged synchronously cancels 3500ms next-page click BEFORE 600ms delayed getSettings resolves (including rapid off->on)', async () => {
     const initial = SettingsFacade.normalizeSettings({
         platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
-        moodle: { mode: 'autoSolve', nextButtonText: 'Следующая страница' }
+        moodle: { mode: 'autoSolve', autoAdvanceDelayMs: 3500, nextButtonText: 'Следующая страница' }
     });
     const mock = createMockStorage({ [SettingsFacade.STORAGE_KEY]: initial });
     let getDelayMs = 0;
@@ -2293,7 +2316,7 @@ test('Round-3 P1-5: Page 2 Moodle drains incrementally arriving 2-question queue
             wA.document.getElementById('q2').value = 'B';
         });
 
-        // Wait for next 200ms poll + 3500ms next-page timer
+        // Wait for next 200ms poll + next-page timer
         await new Promise((r) => setTimeout(r, 3950));
         assert.deepEqual(
             [wA.document.getElementById('q1').value, wA.document.getElementById('q2').value],
@@ -3152,7 +3175,7 @@ test('Round-5 #3: clearing a field during armed transition resumes bounded wait 
                 t2.value = 'EDIT';
                 t2.dispatchEvent(new p.w.Event('input', { bubbles: true }));
 
-                // Wait past the newly armed 3500ms transition timer
+                // Wait past the transition delay
                 await new Promise((r) => setTimeout(r, 3900));
                 assert.deepEqual(
                     [p.w.document.getElementById('t1').value, p.w.document.getElementById('t2').value],

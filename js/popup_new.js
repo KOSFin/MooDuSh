@@ -107,6 +107,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         minPercent: $('minPercent'),
         moodleReload: $('moodleReload'),
         moodleMode: $('moodleMode'),
+        moodleAutoAdvanceDelayRow: $('moodleAutoAdvanceDelayRow'),
+        moodleAutoAdvanceDelaySec: $('moodleAutoAdvanceDelaySec'),
         autoSolveControls: $('autoSolveControls'),
         btnMoodleAutoToggle: $('btnMoodleAutoToggle'),
         wandKey: $('wandKey'),
@@ -742,6 +744,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         // P2-12 #5: Moodle autoInsertOnLoad applies ONLY in autoInsert mode.
         refs.autoSolveControls.classList.toggle('hidden', moodleMode !== 'autoSolve');
+        refs.moodleAutoAdvanceDelayRow.classList.toggle('hidden', moodleMode !== 'autoSolve');
         refs.moodleNextBtnRow.classList.toggle('hidden', moodleMode !== 'autoSolve');
         refs.moodleAutoInsertRow.classList.toggle('hidden', moodleMode !== 'autoInsert');
         refs.moodlePolicy.classList.toggle('hidden', moodleMode === 'wand');
@@ -835,6 +838,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         refs.allowPopularity.setAttribute('aria-checked', String(policy.allowPopularity !== false));
         for (const field of ['minVotes', 'minDiff', 'minPercent']) refs[field].value = policy[field];
         refs.moodleMode.value = settings.moodle.mode || 'wand';
+        refs.moodleAutoAdvanceDelaySec.value = String((settings.moodle.autoAdvanceDelayMs ?? 1500) / 1000);
         setHotkeyInputValue(refs.wandKey, settings.moodle.wandHotkey || 'Alt+KeyS');
         refs.moodleAutoInsertOnLoad.checked = settings.moodle.autoInsertOnLoad !== false;
         setHotkeyInputValue(refs.moodleInsertKey, settings.moodle.insertHotkey || 'Alt+KeyA');
@@ -1917,6 +1921,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         updateModeVisibility();
         void patchSettings({ moodle: { mode: val } }, 'moodle-mode');
+    });
+    refs.moodleAutoAdvanceDelaySec.addEventListener('change', () => {
+        const seconds = refs.moodleAutoAdvanceDelaySec.valueAsNumber;
+        const ms = Number.isFinite(seconds) ? Math.round(Math.min(60, Math.max(0, seconds)) * 1000) : 1500;
+        void patchSettings({ moodle: { autoAdvanceDelayMs: ms } }, 'moodle-advance-delay');
     });
     refs.moodleAutoInsertOnLoad?.addEventListener('change', () => {
         const checked = refs.moodleAutoInsertOnLoad.checked;

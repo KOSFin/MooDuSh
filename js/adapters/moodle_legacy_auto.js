@@ -124,6 +124,7 @@
         const [short, long] = word.length > alternative.length ? [alternative, word] : [word, alternative];
         let at = 0;
         while (at < short.length && short[at] === long[at]) at++;
+        if (at === 0) return 0;
         const offset = short.length === long.length ? 1 : 0;
         if (short.slice(at + offset) !== long.slice(at + 1)) return 0;
         return 1 - 1 / length;

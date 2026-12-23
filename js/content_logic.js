@@ -30,6 +30,7 @@
         wandHotkey: 'Alt+KeyS',
         insertHotkey: 'Alt+KeyA',
         autoInsertOnLoad: true,
+        autoAdvanceDelayMs: 1500,
         nextButtonText: 'Следующая страница',
         hideWidgetByDefault: false
     };
@@ -96,6 +97,7 @@
                 wandHotkey: normalizeToggleHotkey(merged.moodle.wandHotkey, settings.wandHotkey),
                 insertHotkey: merged.moodle.insertHotkey || settings.insertHotkey,
                 autoInsertOnLoad: merged.moodle.autoInsertOnLoad !== false,
+                autoAdvanceDelayMs: merged.moodle.autoAdvanceDelayMs ?? 1500,
                 nextButtonText: merged.moodle.nextButtonText || settings.nextButtonText,
                 hideWidgetByDefault: Boolean(merged.moodle.hideWidgetByDefault)
             };
@@ -126,6 +128,7 @@
                     wandHotkey: normalizeToggleHotkey(data.paramExtSettings.wandKey, settings.wandHotkey),
                     insertHotkey: data.paramExtSettings.insertKey || settings.insertHotkey,
                     autoInsertOnLoad: data.paramExtSettings.autoInsertOnLoad !== false,
+                    autoAdvanceDelayMs: data.paramExtSettings.autoAdvanceDelayMs ?? 1500,
                     nextButtonText: data.paramExtSettings.nextBtnText || settings.nextButtonText,
                     hideWidgetByDefault: Boolean(data.paramExtSettings.hideWidgetByDefault)
                 };
@@ -870,7 +873,7 @@
 
     /**
      * P1-5: Continue draining late-arriving queue items (e.g. 2nd checkbox in a multi-checkbox
-     * .que arriving 380ms after the 1st) while the 3500ms next-page timer is armed.
+     * .que arriving 380ms after the 1st) while the next-page timer is armed.
      */
     function scheduleQueueDrainWhileArmed(expectedGen) {
         if (autoSolveQueueTimer !== null) {
@@ -928,7 +931,7 @@
             } else {
                 runTabAutoSolveStep(0, gen);
             }
-        }, 3500);
+        }, Math.max(150, settings.autoAdvanceDelayMs));
         scheduleQueueDrainWhileArmed(gen);
     }
 
@@ -1053,6 +1056,7 @@
                     wandHotkey: normalizeToggleHotkey(message.settings.wandKey, settings.wandHotkey),
                     insertHotkey: message.settings.insertKey || settings.insertHotkey,
                     autoInsertOnLoad: message.settings.autoInsertOnLoad !== false,
+                    autoAdvanceDelayMs: message.settings.autoAdvanceDelayMs ?? 1500,
                     nextButtonText: message.settings.nextBtnText || settings.nextButtonText,
                     hideWidgetByDefault: Boolean(message.settings.hideWidgetByDefault)
                 };
@@ -1068,6 +1072,8 @@
             }
             moodleRuntimeGeneration += 1;
             tabAutoSolving = true;
+            autoSolvePagePaused = false;
+            autoSolvePageEdited = false;
             appliedFallbackWithoutItems = false;
             void queryWorkerAutoSolve('start');
             applySettings();

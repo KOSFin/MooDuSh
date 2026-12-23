@@ -44,6 +44,8 @@
             autoInsertOnLoad: m.autoInsertOnLoad !== false,
             insertHotkey: m.insertHotkey || 'Alt+KeyA',
             autoPolicy: m.autoPolicy,
+            autoAdvanceDelayMs: safe?.moodle?.autoAdvanceDelayMs ??
+                (Number.isFinite(m.autoAdvanceDelayMs) ? Math.min(60000, Math.max(0, Math.round(m.autoAdvanceDelayMs))) : 1500),
             nextButtonText: m.nextButtonText || 'Следующая страница',
             collectEnabled: enabled,
             screenshotButtonEnabled: m.screenshotButtonEnabled === true,

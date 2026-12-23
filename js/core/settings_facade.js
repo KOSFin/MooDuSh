@@ -246,6 +246,7 @@
                 wandHotkey: 'Alt+KeyS',
                 insertHotkey: 'Alt+KeyA',
                 autoInsertOnLoad: true,
+                autoAdvanceDelayMs: 1500,
                 autoPolicy: { allowPopularity: true, minVotes: 5, minDiff: 3, minPercent: 70 },
                 nextButtonText: 'Следующая страница',
                 autoSolving: false,
@@ -487,6 +488,11 @@
             next.moodle.autoPolicy = policy?.normalizeAutoPolicySettings(moodle.autoPolicy) ||
                 { ...next.moodle.autoPolicy, ...moodle.autoPolicy };
             next.moodle.autoInsertOnLoad = moodle.autoInsertOnLoad !== false;
+            const delay = moodle.autoAdvanceDelayMs;
+            if (typeof delay === 'number' || (typeof delay === 'string' && delay.trim())) {
+                next.moodle.autoAdvanceDelayMs = Math.min(60000, Math.max(0,
+                    Math.round(toNumberOrFallback(delay, next.moodle.autoAdvanceDelayMs))));
+            }
             if (typeof moodle.nextButtonText === 'string' && moodle.nextButtonText.trim().length > 0) {
                 next.moodle.nextButtonText = moodle.nextButtonText.trim();
             }
@@ -624,6 +630,7 @@
             wandKey: normalized.moodle.wandHotkey,
             insertKey: normalized.moodle.insertHotkey,
             autoInsertOnLoad: moodleEnabled ? normalized.moodle.autoInsertOnLoad : false,
+            autoAdvanceDelayMs: normalized.moodle.autoAdvanceDelayMs,
             nextBtnText: normalized.moodle.nextButtonText,
             autoSolving: false,
             hideWidgetByDefault: moodleEnabled ? normalized.moodle.hideWidgetByDefault : true,
@@ -958,6 +965,7 @@
             if (Object.prototype.hasOwnProperty.call(legacy, 'autoInsertOnLoad')) {
                 migrated.moodle.autoInsertOnLoad = legacy.autoInsertOnLoad !== false;
             }
+            if (legacy.autoAdvanceDelayMs != null) migrated.moodle.autoAdvanceDelayMs = legacy.autoAdvanceDelayMs;
             if (typeof legacy.nextBtnText === 'string' && legacy.nextBtnText.trim().length > 0) {
                 migrated.moodle.nextButtonText = legacy.nextBtnText.trim();
             }

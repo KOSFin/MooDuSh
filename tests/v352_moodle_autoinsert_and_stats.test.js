@@ -80,6 +80,7 @@ function worker(session) {
                     { tab: { id: tabId } }, resolve), true);
             });
         },
+        enqueue: ctx.withMoodleAutoSolveTab,
         removed: tabId => removed(tabId),
         updated: (tabId, url) => updated(tabId, { url }),
     };
@@ -171,6 +172,21 @@ function legacy(body, mode = 'autoInsert') {
     const question = { container: d.querySelector('.que'), autofillSupported: true };
     return { d, w, raw, question, handle: solution => w.MoodushLegacyAuto.handleSolution(question, solution) };
 }
+test('Moodle delay defaults and bounds agree across facade, fallback and gate', () => {
+    const context = vm.createContext({});
+    vm.runInContext(read('js/platform_settings.js'), context);
+    vm.runInContext(read('js/core/settings_facade.js'), context);
+    for (const api of [context.MoodushSettingsFacade, context.ParamExtSettings]) {
+        for (const [value, expected] of [[undefined, 1500], [null, 1500], ['', 1500], [false, 1500],
+            [Infinity, 1500], ['bad', 1500], [0, 0], ['0', 0], [-4, 0], [1234.6, 1235], [80000, 60000]]) {
+            const raw = { moodle: { autoAdvanceDelayMs: value } };
+            assert.equal(api.normalizeSettings(raw).moodle.autoAdvanceDelayMs, expected);
+            assert.equal(api.toLegacySettings(raw).autoAdvanceDelayMs, expected);
+            assert.equal(gate.publicOptions(raw, api).autoAdvanceDelayMs, expected);
+        }
+    }
+});
+
 test('SyncShare merges canonical rows, accepts missing correctness and rejects malformed or contradictory data', () => {
     const { w } = legacy('');
     const row = (data, count, correctness) => ({ data, count, correctness });
@@ -226,6 +242,8 @@ test('radio fuzzy fallback accepts a unique typography or spelling match and ref
         [['Движение планеты', 'Движение планети'], 'Движение планету', -1],
         [['Движение планеты', 'Вращение спутника'], 'Движение не планеты', -1],
         [['Скорость 100', 'Направление движения'], 'Скорость 101', -1],
+        [['асинхронный', 'параллельный'], 'синхронный', -1],
+        [['симметричный', 'равномерный'], 'асимметричный', -1],
         [['Синий', 'Зелёный'], 'Синий и красный', -1],
     ]) {
         const m = legacy(labels.map(() => '<input type="radio" name="answer">').join(''));
@@ -355,9 +373,53 @@ test('legacy waits for SyncShare before showing notes and accepts a response aft
     await m.handle(acceptedText);
     assert.equal(m.input.value, 'auto');
     assert.equal(m.note(), undefined);
-    m.timer.tick(3500);
+    m.timer.tick(1499);
+    assert.equal(m.clicks(), 0);
+    m.timer.tick(1);
     assert.equal(m.clicks(), 1);
     assert.deepEqual(m.actions, ['get']);
+});
+
+test('legacy starts the delay only after the last question and supports explicit restart after timeout', async t => {
+    for (const delay of [0, 2300]) {
+        const m = legacyAutoSolve(t);
+        m.raw.moodle.autoAdvanceDelayMs = delay;
+        const second = m.d.createElement('div');
+        second.className = 'que';
+        second.innerHTML = '<input type="text">';
+        m.d.body.append(second);
+        await m.boot();
+        await m.handle(acceptedText);
+        m.timer.tick(3000);
+        assert.equal(m.clicks(), 0);
+        await m.w.MoodushLegacyAuto.handleSolution({ container: second, autofillSupported: true }, acceptedText);
+        assert.equal(second.querySelector('input').value, 'auto');
+        m.timer.tick(Math.max(150, delay) - 1);
+        assert.equal(m.clicks(), 0);
+        m.timer.tick(1);
+        assert.equal(m.clicks(), 1);
+    }
+    const m = legacyAutoSolve(t);
+    await m.boot();
+    m.timer.tick(12000);
+    await m.handle(acceptedText);
+    m.message('STOP_AUTO_SOLVE');
+    m.message('START_AUTO_SOLVE');
+    m.timer.tick(1500);
+    assert.equal(m.clicks(), 1);
+});
+
+test('missing SyncShare anchor settles immediately without filling or navigating', async t => {
+    const m = legacyAutoSolve(t);
+    await m.boot();
+    const method = read('js/quiz_attempt.js').match(/handleSolution\(e,t\).*?(?=handleOrphans\(e,t\))/s)[0];
+    const { handleSolution } = vm.runInNewContext('({' + method + '})', { MoodushLegacyAuto: m.w.MoodushLegacyAuto });
+    handleSolution.call({ ...m.question, createWidgetAnchor: () => null }, acceptedText);
+    await wait(0);
+    assert.match(m.note(), /выберите вручную/);
+    assert.equal(m.input.value, '');
+    assert.equal(m.timer.pending, 0);
+    assert.equal(m.clicks(), 0);
 });
 
 test('the legacy SyncShare request path marks an empty response as settled', async t => {
@@ -417,7 +479,7 @@ test('legacy waits for outstanding questions, then pauses immediately and resume
     await next.boot();
     await next.handle(acceptedText);
     assert.equal(next.input.value, 'auto');
-    next.timer.tick(3500);
+    next.timer.tick(1500);
     assert.equal(next.clicks(), 1);
 });
 
@@ -445,12 +507,31 @@ test('legacy timeout keeps late answers usable and leaves a paused page under ma
     }
 });
 
+test('legacy manual edit cancels even the zero-delay timer until explicit restart', async t => {
+    const m = legacyAutoSolve(t);
+    m.raw.moodle.autoAdvanceDelayMs = 0;
+    await m.boot();
+    await m.handle(acceptedText);
+    m.timer.tick(149);
+    m.edit('manual');
+    assert.equal(m.timer.pending, 0);
+    m.timer.tick(1000);
+    assert.equal(m.clicks(), 0);
+    m.message('STOP_AUTO_SOLVE');
+    m.message('START_AUTO_SOLVE');
+    m.timer.tick(150);
+    assert.equal(m.input.value, 'manual');
+    assert.equal(m.clicks(), 1);
+});
+
 test('legacy Stop and mode changes cancel Next and do not drain newly arrived answers', async t => {
     for (const stop of ['STOP_AUTO_SOLVE', 'mode change']) {
         const m = legacyAutoSolve(t);
+        m.raw.moodle.autoAdvanceDelayMs = 0;
         await m.boot();
         await m.handle(acceptedText);
         assert.equal(m.input.value, 'auto');
+        m.timer.tick(149);
         assert.equal(m.timer.pending, 2);
         if (stop === 'STOP_AUTO_SOLVE') m.message(stop);
         else m.w.chrome.storage.onChanged.emit({ [key]: { newValue: { moodle: { mode: 'wand' } } } }, 'local');
@@ -495,6 +576,17 @@ test('legacy boot restores the worker session despite updates during settings an
         await m.handle(acceptedText);
         assert.equal(m.input.value, 'auto');
     }
+});
+
+test('worker ignores invalid URLs and continues the tab queue after rejection', async () => {
+    const sw = worker(storage());
+    await sw.send({ action: 'start', attemptId });
+    sw.updated(9, 'malformed');
+    const failed = sw.enqueue(9, () => { throw new Error('test rejection'); });
+    const recovery = sw.enqueue(9, () => 'ok');
+    await assert.rejects(failed, /test rejection/);
+    assert.equal(await recovery, 'ok');
+    assert.equal((await sw.send({ action: 'get', attemptId })).active, true);
 });
 
 test('worker persists tab sessions across restarts and clears them on Stop, navigation and tab close', async () => {
@@ -733,9 +825,30 @@ test('V2 continues on the next page after a manual answer on a paused page', asy
 
     const next = await mount(t, 'autoSolve', { verified: 2, worker: worker(session), page: 2, useClock: true });
     assert.equal(next.d.querySelector('input').checked, true);
-    next.timer.tick(4000);
+    next.timer.tick(1499);
+    await wait(20);
+    assert.equal(next.clicks(), 0);
+    next.timer.tick(1);
     for (let i = 0; i < 50 && !next.clicks(); i++) await wait(10);
     assert.equal(next.clicks(), 1);
+});
+
+test('V2 waits for both questions and uses a 150ms buffer for zero delay', async t => {
+    const body = markup(0) + markup(0).replace('123-1', '123-2').replaceAll('name="r0"', 'name="r1"')
+        .replace('Question 1', 'Question 2');
+    const sw = worker(storage());
+    await sw.send({ action: 'start', attemptId: attemptId.replace('#11', '#55') });
+    const m = await mount(t, 'autoSolve', { worker: sw, body, useClock: true, settings: { autoAdvanceDelayMs: 0 },
+        query: async q => ({ ref: q.ref, status: 'hit', matchSource: 'exact', matchedQuestionKey: q.questionKey,
+            autoAllowed: true, answers: [{ response: 'Blue', answerKey: await parser.answerKey({ question: q }, 'Blue'),
+                verified: 2, incorrect: 0, conflicts: 0 }] }) });
+    assert.equal(m.d.querySelectorAll('.answer input:checked').length, 2);
+    m.timer.tick(149);
+    await wait(20);
+    assert.equal(m.clicks(), 0);
+    m.timer.tick(1);
+    for (let i = 0; i < 50 && !m.clicks(); i++) await wait(10);
+    assert.equal(m.clicks(), 1);
 });
 
 test('V2 shows timeout feedback only when due and still applies an answer that arrives after pausing', async t => {
@@ -764,14 +877,21 @@ test('V2 shows timeout feedback only when due and still applies an answer that a
     done.timer.tick(8000);
     assert.equal(done.clicks(), 0);
     assert.ok(!done.actions.includes('stop'));
+    done.onMessage.emit({ type: 'STOP_AUTO_SOLVE' }, {}, () => {});
+    done.onMessage.emit({ type: 'START_AUTO_SOLVE' }, {}, () => {});
+    await wait(50);
+    done.timer.tick(1500);
+    for (let i = 0; i < 50 && !done.clicks(); i++) await wait(10);
+    assert.equal(done.clicks(), 1);
 });
 test('V2 Stop and mode changes cancel an armed Next timer and clear the session', async t => {
     const id = attemptId.replace('#11', '#55');
     for (const stop of ['STOP_AUTO_SOLVE', 'mode change']) {
         const sw = worker(storage());
         await sw.send({ action: 'start', attemptId: id });
-        const m = await mount(t, 'autoSolve', { worker: sw, verified: 2, useClock: true });
+        const m = await mount(t, 'autoSolve', { worker: sw, verified: 2, useClock: true, settings: { autoAdvanceDelayMs: 0 } });
         assert.equal(m.d.querySelector('input').checked, true);
+        m.timer.tick(149);
         assert.ok(m.timer.pending);
         if (stop === 'STOP_AUTO_SOLVE') m.onMessage.emit({ type: stop }, {}, () => {});
         else {
