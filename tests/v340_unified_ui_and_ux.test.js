@@ -160,7 +160,7 @@ async function mountPopupHarness(initialSettingsPatch = {}, options = {}) {
 // =============================================================================
 // 1. DESIGN.md, manifest guardrails, strict Buffer.equals parity
 // =============================================================================
-test('v3.4.0 #1: DESIGN.md exists, manifest is v3.5.3 without extra permissions, and Shadow CSS/JS/preview keep strict Buffer.equals parity', () => {
+test('v3.4.0 #1: DESIGN.md exists, manifest is v3.5.4 without extra permissions, and Shadow CSS/JS/preview keep strict Buffer.equals parity', () => {
     const designMd = fs.readFileSync(path.join(REPO, 'DESIGN.md'), 'utf8');
     assert.match(designMd, /Всплывающее/i);
     assert.match(designMd, /Боковая панель/i);
@@ -170,7 +170,7 @@ test('v3.4.0 #1: DESIGN.md exists, manifest is v3.5.3 without extra permissions,
     assert.match(designMd, /moodush\.capture\.v1/i);
 
     const manifest = JSON.parse(fs.readFileSync(path.join(REPO, 'manifest.json'), 'utf8'));
-    assert.equal(manifest.version, '3.5.3', 'version matches v3.5.3 release');
+    assert.equal(manifest.version, '3.5.4', 'version matches v3.5.4 release');
     assert.deepEqual(manifest.permissions, ['storage', 'contextMenus', 'alarms'], 'zero new scary permissions');
     assert.deepEqual(manifest.host_permissions, ['<all_urls>'], 'MV3 captureVisibleTab requires <all_urls>');
     const openeduScriptEntry = manifest.content_scripts.find(
@@ -528,7 +528,7 @@ test('v3.4.0 #5: Sidebar -> Question scroll in tall apps.openedu.ru iframe scrol
     });
     tw.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
     tw.chrome = {
-        runtime: { id: 'ext', lastError: null, getManifest: () => ({ version: '3.5.3' }), onMessage: { addListener() {} }, sendMessage(_m, cb) { cb?.({ ok: true, status: 200, json: {} }); } },
+        runtime: { id: 'ext', lastError: null, getManifest: () => ({ version: '3.5.4' }), onMessage: { addListener() {} }, sendMessage(_m, cb) { cb?.({ ok: true, status: 200, json: {} }); } },
         storage: { local: storage.local, onChanged: storage.onChanged }
     };
 
@@ -704,7 +704,7 @@ test('v3.4.0 #6: Compound inline blanks [BLANK 1..4] collapse into 1 card + 1 he
         runtime: {
             id: 'ext',
             lastError: null,
-            getManifest: () => ({ version: '3.5.3' }),
+            getManifest: () => ({ version: '3.5.4' }),
             onMessage: { addListener() {} },
             sendMessage(msg, cb) {
                 if (msg && msg.type === 'PARAMEXT_HTTP' && msg.request?.url?.includes('/v2/openedu/solutions/query')) {

@@ -29,7 +29,7 @@
 {% set platforms = ov.platforms %}
 {% set series = ov.daily_series %}
 {% set ann = announcements_summary if announcements_summary is defined else {'counts': {'total': 0, 'active': 0, 'scheduled': 0, 'expired': 0, 'disabled': 0}, 'featured': none} %}
-{% set _latest_ver = latest_extension_version if latest_extension_version is defined else '3.5.3' %}
+{% set _latest_ver = latest_extension_version if latest_extension_version is defined else '3.5.4' %}
 {% set _top_courses_fb = top_courses_fallback if top_courses_fallback is defined else (data.get('top_v2_courses', []) if data is defined and data else []) %}
 
 <section class="kpi-grid" aria-label="Ключевые показатели">
