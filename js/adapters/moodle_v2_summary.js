@@ -24,8 +24,22 @@
         const path = u.pathname.match(/^(.*?)\/mod\/quiz\/(attempt|summary|review|view)\.php$/);
         if (!path) return;
         const ctx = { origin: u.origin, prefix: path[1] };
-        const uid = parser.extractOwnUserId(doc, ctx);
-        const user = uid && await parser.digest([ctx.origin, ctx.prefix, uid, revision]);
+        const { uid, name, ambiguous } = parser.account(doc, ctx);
+        let user = uid && await parser.digest([ctx.origin, ctx.prefix, uid, revision]);
+        // A tab-local random nonce is never sent with the attempt. Do not create
+        // a binding from a standalone summary, view or review.
+        if (!user && !ambiguous && enabled(opts)) {
+            try {
+                const session = doc.defaultView.sessionStorage;
+                const key = 'moodush.pending.session.' + ctx.prefix;
+                let nonce = session.getItem(key);
+                if (!nonce && path[2] === 'attempt') {
+                    nonce = parser.uuid();
+                    session.setItem(key, nonce);
+                }
+                if (nonce) user = 'tab:' + await parser.digest([ctx, revision, nonce, name]);
+            } catch { /* No session storage means no safe fallback. */ }
+        }
         const values = await storage.get(null);
         const keys = Object.keys(values).filter(k => k.startsWith(prefix));
         const matches = [];
@@ -33,7 +47,7 @@
             const d = values[key];
             const local = d?.origin === ctx.origin && d?.prefix === ctx.prefix;
             if (!enabled(opts) || !(d?.time > Date.now() - 86400000) ||
-                d.revision !== revision || (local && user && d.user !== user)) {
+                d.revision !== revision || (local && uid && !d.user?.startsWith('tab:') && d.user !== user)) {
                 await storage.remove(key);
             } else if (local && user && d.user === user) matches.push({ key, d });
         }
@@ -90,7 +104,7 @@
         const saved = await pending(doc, storage, revision, opts);
         if (!saved || signal.aborted) return;
         const url = new URL(doc.URL);
-        if (doc.querySelector('body.preview,.otherattempts,.quizpreview,[data-own-attempt=false]') ||
+        if (parser.foreignReason(doc, saved.ctx) ||
             ['userid','user','studentid','report','preview'].some(k => url.searchParams.has(k))) return;
         for (const { key, d } of saved.matches) {
             const course = [...doc.body.classList].filter(c => /^course-\d+$/.test(c)).map(c => c.slice(7));
@@ -154,6 +168,7 @@
         const opts = gate.publicOptions(raw, undefined, data.moodushConsentV1);
         if (signal.aborted) return;
         gate.createGate()(stage, doc, opts, signal);
+        if (enabled(opts)) await root.MoodushLmsRuntime?.configure(doc, 'moodle', signal);
         const client = root.MoodushLmsV3Client.createClient({ storage });
         try {
             await processPage(doc, storage, raw.meta?.connectionRevision || 0, opts, stage, client, signal);

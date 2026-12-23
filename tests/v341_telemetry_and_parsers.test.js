@@ -1490,3 +1490,28 @@ test('P1-R3 regression: accessible math preserves descriptive aria-label and str
     assert.equal(parsed[5].unknown.reason, 'parse_bad_math');
     assert.equal(parsed[5].question, undefined);
 });
+
+test('review_collect_empty transport omits the page URL and browser identifiers', async () => {
+    const { dom, w, httpCalls } = createTelemetryHarness({
+        url: 'https://edu.kpfu.ru/mod/quiz/review.php?attempt=98765&userid=127',
+        settings: {
+            platforms: { moodle: { enabled: true } }, moodle: { enabled: true },
+            onboarding: { privacyAccepted: true, allowTechnicalDataCollection: true, completed: true },
+            backend: { openedu: { apiBaseUrl: 'https://paramext.example.test/api', apiToken: 'test-token' } },
+        },
+    });
+    try {
+        w.localStorage.setItem('paramExtClientId', 'private-client');
+        w.ParamExtTelemetry.push('review_collect_empty', { host: w.location.host }, 'moodle-content');
+        await flushMicrotasks();
+        assert.equal(httpCalls.length, 1);
+        const { client, ...packet } = httpCalls[0].packet;
+        assert.equal(client.platform, 'moodle');
+        assert.equal(client.clientId, 'anonymous');
+        assert.equal(client.sessionId, '');
+        assert.deepEqual(packet, {
+            kind: 'review_collect_empty', severity: 'info',
+            payload: { host: 'edu.kpfu.ru' }, system: { scope: 'moodle-content' },
+        });
+    } finally { dom.window.close(); }
+});

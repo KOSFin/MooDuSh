@@ -95,6 +95,39 @@
                 .join('\n');
         return value;
     }
+    // Only known grade labels and punctuation may leave the page. A masked arbitrary
+    // DOM string can still contain a student's name, email or the question itself.
+    const SAFE_GRADE = /^(?:(?:балл(?:ов|ы)?|оценка|макс(?:имальный|\.?) балл|mark(?:ed|s)?)\s*:?\s*)?(?:(?:из|out of) )?[-+−]?\d+(?:[.,]\d+)?(?:\s*(?:из|out of|\/|of|з|ішінен|ден|дан|von|sur|de)\s*\d+(?:[.,]\d+)?)?$/iu;
+    const loggedReviews = new WeakMap();
+    async function logEmptyReview(doc, telemetry, reason, matchedQuestions = 0, drafts = []) {
+        if (!telemetry?.push) return;
+        const u = new URL(doc.URL);
+        const path = u.pathname.match(/^(.*?)\/mod\/quiz\/review\.php$/);
+        if (!path) return;
+        const ctx = parser.context(u) || { origin: u.origin, prefix: path[1], stage: 'review' };
+        const key = 'moodush.empty.' + await parser.digest([u.pathname, u.searchParams.get('attempt') || u.search]);
+        if (loggedReviews.get(doc) === key || doc.URL !== u.href) return;
+        const win = doc.defaultView;
+        try { if (win.sessionStorage.getItem(key)) return; } catch {}
+        const own = parser.account(doc, ctx);
+        const foreignReason = ['preview','userid','user','studentid','report','showallusers'].some(k =>
+            u.searchParams.getAll(k).some(v => v !== '0')) ? 'url' : parser.foreignReason(doc, ctx, own);
+        const { courseKeys, testKeys } = parser.scopeKeys(u, doc, ctx, drafts);
+        const grade = doc.querySelector('.que .info .grade')?.textContent?.trim().replace(/\s+/gu, ' ') || '';
+        const has = selector => !!doc.querySelector(selector);
+        const sent = telemetry.push('review_collect_empty', {
+            host: u.host, reason: foreignReason ? 'foreign_review' : reason,
+            qCount: doc.querySelectorAll('.que').length, matchedQuestions, evidenceCount: 0,
+            ownUidFound: !!own.uid, ownNameFound: !!own.name, foreignReason,
+            hasCorrectClass: has('.que.correct'), hasIncorrectClass: has('.que.incorrect'),
+            hasRightAnswer: has('.que .rightanswer'), hasGradeText: !!grade,
+            gradePattern: SAFE_GRADE.test(grade) ? grade.slice(0, 48).replace(/\d/g, 'N') : '',
+            courseKeysCount: courseKeys.size, testKeysCount: testKeys.size,
+        }, 'moodle-content');
+        if (sent === false) return;
+        loggedReviews.set(doc, key);
+        try { win.sessionStorage.setItem(key, '1'); } catch {}
+    }
     async function start(deps = {}) {
         const doc = deps.document || root.document,
             win = doc.defaultView;
@@ -205,15 +238,17 @@
                 void worker('stop');
             }
             if (!enabled) return;
-            const url = doc.URL,
-                stage = parser.matchPage(url, doc);
-            if (!stage) return;
-            const ctx = parser.context(url);
+            const url = doc.URL;
             const sync = opts.providerMode === 'syncshare';
             const collect = opts.collectEnabled;
             const shouldParse = opts.connected;
             if (shouldParse && !sync) await runtime?.configure(doc, 'moodle', signal);
             if (signal.aborted || doc.URL !== url) return;
+            const ctx = parser.context(url);
+            const stage = parser.matchPage(url, doc);
+            const empty = (...args) => collect && shouldParse && !signal.aborted && doc.URL === url &&
+                logEmptyReview(doc, telemetry, ...args).catch(() => {});
+            if (!stage) return empty(ctx && !parser.nodes(doc).length ? 'no_questions' : 'match_page');
             const initial = shouldParse ? await parser.parseQuestions(doc) : [];
             if (signal.aborted || doc.URL !== url) return;
             const owner = await claim(stage, doc, opts, signal);
@@ -223,7 +258,8 @@
             const readDrafts = async () => recent((await storage.get(DRAFTS))[DRAFTS]);
             let drafts = collect ? await readDrafts() : [];
             const scope = parser.extractScope(url, doc, drafts);
-            if (!scope || signal.aborted) return;
+            if (signal.aborted) return;
+            if (!scope) return empty('no_scope', initial.filter(q => q.question).length, drafts);
             const draft = drafts.find((d) => sameAttempt(d, ctx));
             // Even a direct review without a preceding attempt needs a stable pseudonym
             // across reloads. Bind local dedup to the current connection generation.
@@ -249,6 +285,7 @@
                 captureClient = null,
                 running = false,
                 dirty = false;
+            let reviewCollected = false;
             const questions = new Map(),
                 hits = new Map(),
                 queried = new Map(),
@@ -828,6 +865,10 @@
                         win.clearTimeout(nextTimer);
                         waitForAnswers();
                     }
+                }
+                if (stage === 'review') {
+                    if (attempts.length) reviewCollected = true;
+                    if (!reviewCollected) await empty(questions.size ? 'no_evidence' : 'no_questions', questions.size, drafts);
                 }
                 const queryPromise = send('query', queries);
                 send('attempts', attempts).catch(() => {});

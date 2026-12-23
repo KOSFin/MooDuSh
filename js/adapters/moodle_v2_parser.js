@@ -154,108 +154,103 @@
     }
     const SUMMARY_OWNER_ROW_RE =
         /^(?:started\s+by|attempted\s+by|completed\s+by|user|student|participant|пользователь|студент|ученик|участник|слушатель|обучающийся|тестируемый|выполнил|автор)(?:$|[\s:–—-])/iu;
-    function extractOwnUserId(doc, ctx) {
-        const ids = new Set();
-        const add = (val) => {
-            const s = String(val || '').trim();
-            if (!s) return true;
-            if (!/^\d{1,20}$/.test(s)) return false;
-            ids.add(s);
-            return true;
-        };
-        if (doc.body?.dataset?.userid !== undefined && !add(doc.body.dataset.userid)) return null;
-        // Strictly trust logged-in account containers only — never arbitrary #page-header or nav nodes
-        // which may belong to the reviewed student on teacher grading pages.
-        for (const el of all(
-            doc,
-            '.usermenu[data-userid], .usermenu [data-userid], #user-menu-toggle[data-userid], .logininfo[data-userid], .logininfo [data-userid]',
-        )) {
-            if (el.closest('.quizreviewsummary,.quizattemptsummary,.que')) continue;
-            if (!add(el.dataset.userid)) return null;
-        }
-        for (const a of all(doc, '.usermenu a[href], .logininfo a[href]')) {
-            if (a.closest('.quizreviewsummary,.quizattemptsummary,.que')) continue;
-            let link;
-            try {
-                link = new URL(a.getAttribute('href'), doc.URL);
-            } catch {
-                continue;
-            }
-            if (link.origin !== ctx.origin) continue;
-            if (link.pathname !== ctx.prefix + '/user/profile.php' && link.pathname !== ctx.prefix + '/user/view.php')
-                continue;
-            const rawIds = link.searchParams.getAll('id');
-            if (!rawIds.length) continue;
-            if (rawIds.length !== 1 || !add(rawIds[0])) return null;
-        }
-        if (!ids.size) for (const el of extras(doc, 'UserId')) {
-            if (!el.closest('.quizreviewsummary,.quizattemptsummary,.que') && !add(el.dataset.userid)) return null;
-        }
-        return ids.size === 1 ? [...ids][0] : null;
+    const ACCOUNT = '.usermenu,#user-menu-toggle,.logininfo,[data-region="usermenu"],.usertext[data-userid],nav img.userpicture';
+    const OUTSIDE_ACCOUNT = '.quizreviewsummary,.quizattemptsummary,.que,.otherattempts';
+    const normalizedName = value => clean(value || '').toLowerCase();
+    function avatar(img, ctx) {
+        let url;
+        try { url = new URL(img.getAttribute('src'), img.ownerDocument.URL); } catch { return {}; }
+        if (url.origin !== ctx.origin || !url.pathname.startsWith(ctx.prefix + '/')) return {};
+        const path = url.pathname.slice(ctx.prefix.length);
+        if (!/^\/(?:pluginfile|theme\/image)\.php(?:\/|$)/.test(path)) return {};
+        // pluginfile path numbers are context IDs. Theme revisions are shared by all users.
+        const file = path === '/pluginfile.php' ? url.searchParams.get('file') :
+            path.startsWith('/pluginfile.php/') ? path.slice('/pluginfile.php'.length) : '';
+        const icon = file?.match(/^\/(\d+)\/user\/icon\//)?.[1];
+        return { icon, ids: url.searchParams.getAll('userid') };
     }
-    function isForeignReviewSummary(doc, ctx) {
-        const summaries = all(doc, '.quizreviewsummary, .quizattemptsummary');
-        if (!summaries.length) return false;
-        const ownUid = extractOwnUserId(doc, ctx);
-        for (const summary of summaries) {
-            if (summary.matches('.otherattempts') || summary.querySelector('.otherattempts, a[href*="report.php"]'))
-                return true;
-            const userLinks = all(summary, 'a[href*="/user/"]');
-            const userPics = all(summary, '.userpicture');
-            const userIdEls = [
-                ...(summary.hasAttribute('data-userid') ? [summary] : []),
-                ...all(summary, '[data-userid]'),
-            ];
-            const userNameEls = all(summary, '.fullname, .username, .usertext, .userinitials');
-            const hasOwnerRow = all(summary, 'tr').some((tr) => {
-                const header = tr.querySelector('th, td.c0');
-                return header && SUMMARY_OWNER_ROW_RE.test(clean(header.textContent || ''));
-            });
-            const hasAnyOwnerMarker =
-                userLinks.length > 0 ||
-                userPics.length > 0 ||
-                userIdEls.length > 0 ||
-                userNameEls.length > 0 ||
-                hasOwnerRow;
-            if (!hasAnyOwnerMarker) continue;
-            // Any user/owner indicator in quizreviewsummary requires strict proof against ownUid.
-            if (!ownUid || (!userLinks.length && !userIdEls.length)) return true;
-            for (const el of userIdEls) {
-                const uid = String(el.dataset.userid || '').trim();
-                if (!/^\d{1,20}$/.test(uid) || uid !== ownUid) return true;
-            }
-            for (const a of userLinks) {
+    function account(doc, ctx) {
+        const ids = new Set(), icons = new Set(), names = new Set();
+        const menus = [...all(doc, ACCOUNT), ...extras(doc, 'UserId')];
+        if (doc.body?.dataset.userid) ids.add(doc.body.dataset.userid);
+        for (const menu of menus) {
+            if (menu.closest(OUTSIDE_ACCOUNT) || (menu.matches('nav img.userpicture') &&
+                menu.parentElement.closest('.usermenu,#user-menu-toggle,[data-region="usermenu"]'))) continue;
+            for (const el of [menu, ...all(menu, '[data-userid],a[href],img[src]')]) {
+                if (el.closest(OUTSIDE_ACCOUNT)) continue;
+                if (el.dataset.userid) ids.add(el.dataset.userid.trim());
+                if (el.matches('img[src]')) {
+                    const { icon, ids: values } = avatar(el, ctx);
+                    if (icon) icons.add(icon);
+                    for (const id of values || []) ids.add(id);
+                }
+                if (!el.matches('a[href]')) continue;
                 let link;
-                try {
-                    link = new URL(a.getAttribute('href'), doc.URL);
-                } catch {
-                    return true;
-                }
-                if (link.origin !== ctx.origin) return true;
-                if (
-                    link.pathname !== ctx.prefix + '/user/profile.php' &&
-                    link.pathname !== ctx.prefix + '/user/view.php'
-                ) {
-                    return true;
-                }
-                const allIds = link.searchParams.getAll('id');
-                if (allIds.length !== 1 || !/^\d{1,20}$/.test(allIds[0]) || allIds[0] !== ownUid) return true;
+                try { link = new URL(el.getAttribute('href'), doc.URL); } catch { continue; }
+                if (link.origin !== ctx.origin || !['/user/profile.php', '/user/view.php']
+                    .some(path => link.pathname === ctx.prefix + path)) continue;
+                for (const id of link.searchParams.getAll('id')) ids.add(id);
             }
+            const label = menu.querySelector('.usertext,.fullname') ||
+                (menu.matches('.usertext,.fullname') ? menu : null);
+            const name = normalizedName(label?.textContent || menu.alt || menu.querySelector('img.userpicture[alt]')?.alt ||
+                (!menu.matches('.logininfo') && !menu.querySelector('a,button,.dropdown-menu,.userinitials') ?
+                    menu.textContent : ''));
+            if (name) names.add(name);
         }
-        return false;
+        if (!names.size) for (const el of all(doc, '.usertext,img.userpicture[alt]')) {
+            if (!el.closest(OUTSIDE_ACCOUNT) && normalizedName(el.alt || el.textContent))
+                names.add(normalizedName(el.alt || el.textContent));
+        }
+        const uid = ids.size === 1 && /^\d{1,20}$/.test([...ids][0]) ? [...ids][0] : null;
+        return { uid, name: names.size === 1 ? [...names][0] : null, icon: icons.size === 1 ? [...icons][0] : null,
+            ambiguous: ids.size > 0 && !uid };
+    }
+    const extractOwnUserId = (doc, ctx) => account(doc, ctx).uid;
+    function foreignReason(doc, ctx, own = account(doc, ctx)) {
+        if (doc.querySelector('.otherattempts,a[href*="report.php"]')) return 'report';
+        if (doc.querySelector('body.preview,.quiz-preview,.mod_quiz-preview,body.path-mod-quiz-report,.quizpreview,.quizattemptpreview,.mod-quiz-preview,[data-preview="1"],[data-own-attempt="false"],.otherattempt,.otheruser,form[action*="startattempt.php"] [name="forcenew"]'))
+            return 'preview_or_other';
+        for (const summary of all(doc, '.quizreviewsummary,.quizattemptsummary')) {
+            const ids = new Set(), names = new Set(), icons = new Set();
+            const addName = value => { if (normalizedName(value)) names.add(normalizedName(value)); };
+            for (const el of [summary, ...all(summary, '[data-userid]')])
+                if (el.hasAttribute('data-userid')) ids.add(el.dataset.userid.trim());
+            for (const a of all(summary, 'a[href*="/user/"]')) {
+                let link;
+                try { link = new URL(a.getAttribute('href'), doc.URL); } catch { return 'invalid_link'; }
+                const values = link.searchParams.getAll('id');
+                if (link.origin !== ctx.origin || !['/user/profile.php','/user/view.php']
+                    .some(path => link.pathname === ctx.prefix + path) || values.length > 1) return 'invalid_link';
+                if (values.length) ids.add(values[0]);
+                else if (!normalizedName(a.textContent)) return 'invalid_link';
+                addName(a.textContent);
+            }
+            for (const img of all(summary, 'img.userpicture,img[src*="/user/icon/"]')) {
+                const picture = avatar(img, ctx);
+                if (picture.icon) icons.add(picture.icon);
+                for (const id of picture.ids || []) ids.add(id);
+                if (!img.closest('a')?.textContent.trim()) addName(img.alt);
+            }
+            for (const el of all(summary, '.fullname,.username,.usertext')) addName(el.textContent);
+            for (const row of all(summary, 'tr')) {
+                const header = row.querySelector('th,td.c0') || row.cells[0];
+                if (header && SUMMARY_OWNER_ROW_RE.test(clean(header.textContent)))
+                    addName(header.nextElementSibling?.textContent);
+            }
+            if (ids.size > 1 || [...ids].some(id => !/^\d{1,20}$/.test(id) || (own.uid && id !== own.uid)))
+                return 'user_id';
+            if (icons.size > 1) return 'avatar';
+            if (own.name && [...names].some(name => name !== own.name)) return 'owner_name';
+            if (own.icon && [...icons].some(icon => icon !== own.icon)) return 'avatar';
+            if ((ids.size || names.size || icons.size || summary.querySelector('.userinitials')) && (own.ambiguous ||
+                !(ids.has(own.uid) || names.has(own.name) || icons.has(own.icon)))) return 'unverified_owner';
+        }
+        return '';
     }
     function matchPage(url, doc) {
         const ctx = context(url);
-        if (
-            !ctx ||
-            doc.querySelector(
-                'body.preview,body.quizpreview,body.quiz-preview,.quiz-preview,.quizreviewsummary .otherattempts,.quizreviewsummary a[href*="report.php"],.mod_quiz-preview,body.path-mod-quiz-report,.quizpreview,.quizattemptpreview,.mod-quiz-preview,[data-preview="1"],[data-own-attempt="false"],.otherattempt,.otheruser,form[action*="startattempt.php"] [name="forcenew"]',
-            ) ||
-            isForeignReviewSummary(doc, ctx) ||
-            !nodes(doc).length
-        )
-            return null;
-        return ctx.stage;
+        return ctx && !foreignReason(doc, ctx) && nodes(doc).length ? ctx.stage : null;
     }
     function extractScope(url, doc, hints = []) {
         const u = new URL(url),
@@ -272,6 +267,21 @@
                     .some((s) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(s)))
         )
             return null;
+        const { courseKeys, testKeys } = scopeKeys(u, doc, ctx, hints);
+        const [courseKey] = courseKeys,
+            [testKey] = testKeys;
+        if (
+            courseKeys.size !== 1 ||
+            testKeys.size !== 1 ||
+            !/^[a-zA-Z0-9._:/+-]*\|course:\d+$/.test(courseKey) ||
+            !/^cm:\d+$/.test(testKey) ||
+            courseKey.length > 160 ||
+            testKey.length > 160
+        )
+            return null;
+        return { platform: 'moodle', siteHost, courseKey, testKey };
+    }
+    function scopeKeys(u, doc, ctx, hints) {
         const courses = new Set(),
             tests = new Set(u.searchParams.getAll('cmid'));
         for (const cls of doc.body.classList) {
@@ -314,7 +324,7 @@
                 const cid = String(el.dataset.courseid || '').trim();
                 if (/^\d+$/.test(cid)) extraCourses.add(cid);
             }
-            if (extraCourses.size === 1) courses.add([...extraCourses][0]);
+            for (const id of extraCourses) courses.add(id);
         }
         if (!tests.size) {
             const extraTests = new Set();
@@ -333,37 +343,25 @@
                     if (/^\d+$/.test(id)) extraTests.add(id);
                 }
             }
-            if (extraTests.size === 1) tests.add([...extraTests][0]);
+            for (const id of extraTests) tests.add(id);
         }
-        if ([...courses, ...tests].some((s) => !/^\d+$/.test(s))) return null;
-        const courseKeys = new Set([...courses].map((id) => ctx.prefix + '|course:' + id));
-        const testKeys = new Set([...tests].map((id) => 'cm:' + id));
+        const courseKeys = new Set([...courses].map(id => ctx.prefix + '|course:' + id));
+        const testKeys = new Set([...tests].map(id => 'cm:' + id));
         if (ctx.stage === 'review') {
-            const matches = hints.filter(
-                (x) =>
-                    x.origin === ctx.origin &&
-                    x.prefix === ctx.prefix &&
-                    x.id === ctx.id &&
-                    x.time > Date.now() - 86400000,
-            );
-            for (const x of matches) {
-                if (!x.courseKey?.startsWith(ctx.prefix + '|course:')) return null;
-                courseKeys.add(x.courseKey);
+            const local = hints.filter(x => x?.origin === ctx.origin && x.prefix === ctx.prefix &&
+                x.time > Date.now() - 86400000 && (!x.siteHost || x.siteHost === u.host));
+            for (const x of local.filter(x => x.id === ctx.id)) {
+                courseKeys.add(x.courseKey?.startsWith(ctx.prefix + '|course:') ? x.courseKey : '');
                 testKeys.add(x.testKey);
             }
+            if (!courses.size && testKeys.size === 1) {
+                for (const x of local) {
+                    if (x.stage === 'attempt' && testKeys.has(x.testKey))
+                        courseKeys.add(x.courseKey?.startsWith(ctx.prefix + '|course:') ? x.courseKey : '');
+                }
+            }
         }
-        const [courseKey] = courseKeys,
-            [testKey] = testKeys;
-        if (
-            courseKeys.size !== 1 ||
-            testKeys.size !== 1 ||
-            !/^[a-zA-Z0-9._:/+-]*\|course:\d+$/.test(courseKey) ||
-            !/^cm:\d+$/.test(testKey) ||
-            courseKey.length > 160 ||
-            testKey.length > 160
-        )
-            return null;
-        return { platform: 'moodle', siteHost, courseKey, testKey };
+        return { courseKeys, testKeys };
     }
     const MAX_SEGMENT_LEN = 4096;
     const MAX_STEM_TOTAL_LEN = 24576;
@@ -1993,16 +1991,21 @@
         }
         return /[*\n]/.test(text) ? null : text;
     }
-    const GRADE_RATIO_SEP_RE = /(?:из|out of|\/|of|\bз\b|ішінен|ден|дан|von|sur|\bde\b)/iu;
+    const GRADE_RATIO_SEP_RE = /\d\s*(?:из|out of|\/|of|з|ішінен|ден|дан|von|sur|de)\s*[-+−]?\d/iu;
     const GRADE_HIDDEN_MARKS_RE =
-        /^(?:marked\s+out\s+of|отмечено\s+из|макс\.?\s*балл|балл(?:ов|ы)?\s+из|из\s+макс)/iu;
+        /^(?:(?:marked\s+)?out\s+of|отмечено\s+из|макс(?:имальный|\.?)\s*балл|балл(?:ов|ы)?\s+из|балл|оценка\s+из|из\s+макс\.?)\s*:?\s*\d+(?:[.,]\d+)?$/iu;
     const STATE_NEGATIVE_RE = /(?:неверно|неправильно|incorrect|wrong|частично|partially|не заверш|not yet|not answered|ответ сохранен|answer saved|требует оценки|requires grading)/iu;
     const LOCAL_NON_CORRECT_SELECTOR =
-        '.incorrect,.partiallycorrect,.notanswered,.notyetanswered,.invalid,.text-danger,.text-warning,img[src*="grade_incorrect" i],img[src*="grade_partiallycorrect" i],img[src*="/i/invalid" i],img[src*="/i/caution" i],.questioncorrectnessicon[src*="incorrect" i],.questioncorrectnessicon[src*="partiallycorrect" i]';
+        '.incorrect,.partiallycorrect,.notanswered,.notyetanswered,.invalid,img[src*="grade_incorrect" i],img[src*="grade_partiallycorrect" i],img[src*="/i/invalid" i],img[src*="/i/caution" i],.questioncorrectnessicon[src*="incorrect" i],.questioncorrectnessicon[src*="partiallycorrect" i]';
     const ICON_NEGATIVE_ALT_RE =
         /^(?:неверно|неправильно|частично\s+верно|частично\s+правильно|incorrect|partially\s+correct|wrong|not\s+answered)$/iu;
     function hasNonCorrectIndicator(container) {
         if (!container) return false;
+        for (const el of [container, ...all(container, '.text-danger,.text-warning')]) {
+            if (el.matches('.text-danger,.text-warning') &&
+                el.closest('.outcome,.feedback,.specificfeedback,.generalfeedback,.rightanswer,.answer .icon,.validationerror'))
+                return true;
+        }
         if (container.matches?.(LOCAL_NON_CORRECT_SELECTOR)) return true;
         if (container.querySelector(LOCAL_NON_CORRECT_SELECTOR)) return true;
         for (const el of all(
@@ -2027,7 +2030,7 @@
         );
         if (refs.length > 1) return [];
         const isNotAnsweredWithRef =
-            node.matches('.notanswered') && !node.matches('.notyetanswered,.answersaved') && refs.length === 1;
+            node.matches('.notanswered') && !node.matches('.notyetanswered,.answersaved,.ungraded,.needsgrading,.invalid,.incomplete,.todo') && refs.length === 1;
         if (
             !isNotAnsweredWithRef &&
             node.matches(
@@ -2035,12 +2038,15 @@
             )
         )
             return [];
-        const marks = ['correct', 'incorrect', 'partiallycorrect'].filter((c) => node.classList.contains(c));
+        const marks = ['correct', 'incorrect', 'partiallycorrect'].filter((c) =>
+            node.classList.contains(c) || node.querySelector('.info .state.' + c));
         const correct = rulesFor(node)?.extra('Correct');
         if (!marks.length && correct && (node.matches(correct) || extras(node, 'Correct').some(el =>
             el.closest('.info,.outcome') && !el.closest('[hidden],.d-none,[aria-hidden=true]')))) marks.push('correct');
         if (marks.length > 1) return [];
-        const gradeEl = node.querySelector('.info .grade');
+        const gradeEls = all(node, '.info .grade');
+        if (gradeEls.length > 1) return [];
+        const [gradeEl] = gradeEls;
         const gradeText = clean(gradeEl?.textContent || '');
         const nums = gradeText
             ? gradeText
@@ -2050,16 +2056,27 @@
         if (nums?.length === 2 && !GRADE_RATIO_SEP_RE.test(gradeText)) return [];
         if (nums?.length > 2 || (nums?.length === 2 && (nums[1] <= 0 || nums[0] < 0 || nums[0] > nums[1])))
             return [];
-        const grade = nums?.length === 2 ? nums[0] / nums[1] : null;
+        if (nums?.some(n => !Number.isFinite(n))) return [];
+        const ratio = nums?.length === 2 ? nums[0] / nums[1] : null;
+        // The service validates verdicts against exact grade endpoints.
+        const grade = ratio === null ? null : ratio >= 0.999 ? 1 : ratio <= 0.001 ? 0 : ratio;
         const [state] = marks;
         const expected = grade === 1 ? 'correct' : grade === 0 ? 'incorrect' : 'partiallycorrect';
         if (grade !== null && state && state !== expected) return [];
-        const hasLocalNonCorrectSignal = all(node, '.formulation, .outcome').some(hasNonCorrectIndicator);
-        if (state === 'correct' && hasLocalNonCorrectSignal) return [];
+        const stateText = all(node, '.info .state').map(el => clean(el.textContent)).join(' ');
+        const unanswered = /нет ответа|без оценки|не отвечен|not (?:yet )?answered|ungraded|not graded|requires grading|требует оценки|answer saved|ответ сохранен/iu.test(stateText + ' ' + gradeText);
+        if (unanswered && !refs.length) return [];
+        const inferred = !state && grade !== null && !isNotAnsweredWithRef && !unanswered &&
+            context(node.ownerDocument.URL)?.stage === 'review' && selected != null &&
+            canonical(selectedOf(q)) === canonical(selected);
+        const hasLocalNonCorrectSignal = all(node, '.formulation,.outcome,.feedback,.specificfeedback,.generalfeedback,.rightanswer,.validationerror').some(hasNonCorrectIndicator);
+        if ((state === 'correct' || (inferred && grade === 1)) && hasLocalNonCorrectSignal) return [];
         const marksGenuinelyHidden =
             !gradeText || (nums?.length === 1 && GRADE_HIDDEN_MARKS_RE.test(gradeText));
-        const stateText = all(node, '.info .state').map(el => clean(el.textContent)).join(' ');
         if (grade === 1 && STATE_NEGATIVE_RE.test(stateText)) return [];
+        if (inferred && grade === 0 && node.querySelector('.outcome.correct,.outcome.partiallycorrect,.feedback.correct,.feedback.partiallycorrect')) return [];
+        if (inferred && grade !== 1 && /^(?:верно|правильно|correct|right)[.!]?$/iu.test(stateText)) return [];
+        if (inferred && grade === 0 && /частично|partially/iu.test(stateText)) return [];
         const hasAuthoritativeCorrectState =
             state === 'correct' &&
             grade === null &&
@@ -2110,7 +2127,12 @@
                 }
             }
         }
-        if (selected !== null && state === 'correct' && grade === 1)
+        if (unanswered || isNotAnsweredWithRef) return evidence;
+        // Keep opaque or unbound reference prose from certifying a classless selection.
+        if (inferred && refs.length && !evidence.length) return [];
+        if (inferred)
+            evidence.push({ scope, kind: 'grade', verdict: grade === 1 ? 'correct' : grade === 0 ? 'incorrect' : 'partial', grade });
+        else if (selected !== null && state === 'correct' && grade === 1)
             evidence.push({ scope, kind: 'grade', verdict: 'correct', grade });
         else if (selected !== null && hasAuthoritativeCorrectState)
             evidence.push({ scope, kind: 'state', verdict: 'correct' });
@@ -2588,6 +2610,9 @@
         context,
         extractScope,
         extractOwnUserId,
+        account,
+        foreignReason,
+        scopeKeys,
         selectedOf,
         validSelection,
         parseQuestions,

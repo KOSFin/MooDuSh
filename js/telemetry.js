@@ -508,8 +508,11 @@
         const packet = {
             kind,
             payload,
-            system: buildSystemInfo(effectiveScope),
-            client: getClientMeta(effectiveScope),
+            // Empty-review diagnostics must never include location.href or persistent client IDs.
+            system: kind === 'review_collect_empty' ? { scope: effectiveScope } : buildSystemInfo(effectiveScope),
+            client: kind === 'review_collect_empty'
+                ? { ...getClientMeta(effectiveScope), clientId: 'anonymous', sessionId: '' }
+                : getClientMeta(effectiveScope),
             severity: kindText.includes('warning')
                 ? 'warning'
                 : ((kindText.includes('error') || kindText.includes('rejection') || kindText.includes('exception'))
