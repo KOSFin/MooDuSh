@@ -1,7 +1,9 @@
 """LMS v3 identity, observation replacement, and bounded solution lookup."""
+import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import re
 from dataclasses import dataclass
 
@@ -9,6 +11,7 @@ import asyncpg
 
 from . import lms_v3_db as sql
 from .config import settings
+from .lms_privacy import PRIVATE_IDENTIFIER, redact
 from .lms_v3_schemas import Attempt, Batch, FieldSchema, Question, QueryItem
 
 CALCULATED = {'calculated', 'calculatedsimple', 'calculatedmulti'}
@@ -435,15 +438,57 @@ async def write_observation(conn, obs):
             raise Reject('quarantined', 'stale_revision')
 
 
+async def _record_activity(conn, user_id):
+    # Called outside observation/apply transactions, once per authenticated batch.
+    if user_id is None:
+        return
+    try:
+        await conn.execute("""
+            INSERT INTO user_daily_activity(activity_date, user_id)
+            VALUES ((now() AT TIME ZONE 'UTC')::date, $1)
+            ON CONFLICT DO NOTHING
+        """, user_id, timeout=0.5)
+    except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError):
+        logging.getLogger(__name__).warning('LMS daily activity unavailable')
+
+
+def _rejection(scope, item, actor, reason):
+    # Diagnostic only. Do not retain prompts, answers, raw references or recovery data.
+    platform, host, course, test = scope
+    if PRIVATE_IDENTIFIER.search(host) or redact(host) != host:
+        host = 'redacted'
+    qtype = item.question.qtype if item.question.qtype in SUPPORTED | MANUAL else 'unknown'
+    attempt = digest([actor, item.attemptRef])
+    fp = digest(['prepare', actor, scope, attempt, item.slot, item.question.questionKey, reason])
+    return fp, platform, host, digest(course), digest(test), qtype, reason, actor, attempt
+
+
+async def _record_rejections(conn, rejected):
+    if not rejected:
+        return
+    try:
+        async with asyncio.timeout(1):
+            await conn.executemany("""
+                INSERT INTO lms_quarantine AS q(fingerprint,platform,site_host,course_key,test_key,
+                    qtype,reason,actor_hash,attempt_ref,payload)
+                VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'{"redacted":true,"source":"prepare"}')
+                ON CONFLICT(fingerprint) DO UPDATE SET occurrences=q.occurrences+1, updated_at=now()
+            """, sorted(rejected))
+    except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError):
+        logging.getLogger(__name__).warning('LMS quarantine unavailable')
+
+
 async def ingest_lms_v3_attempts(db, batch: Batch[Attempt], user_id):
     actor = actor_hash(user_id)
     results = [None] * len(batch.items)
     pending = {}
     repeats = {}
+    rejected = []
     for i, item in enumerate(batch.items):
         try:
             obs = prepare(item, batch.scope.params(), batch.client.profileVersion, actor)
         except ValueError as exc:
+            rejected.append(_rejection(batch.scope.params(), item, actor, str(exc)))
             results[i] = dict(ref=item.ref, status='quarantined', reason=str(exc))
             continue
         if obs.fingerprint in pending:
@@ -453,6 +498,13 @@ async def ingest_lms_v3_attempts(db, batch: Batch[Attempt], user_id):
     ordered = sorted(pending.values(), key=lambda p: (
         p[1].scope, p[1].item.question.questionKey, p[1].item.revision, sorted(p[1].votes)))
     if not ordered:
+        # A diagnostic outage must not change the response for an entirely rejected batch.
+        try:
+            async with db.pool.acquire(timeout=1) as conn:
+                await _record_activity(conn, user_id)
+                await _record_rejections(conn, rejected)
+        except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError):
+            logging.getLogger(__name__).warning('LMS diagnostics unavailable')
         return results
     async with db.pool.acquire(timeout=2) as conn:
         for i, obs in ordered:
@@ -466,6 +518,8 @@ async def ingest_lms_v3_attempts(db, batch: Batch[Attempt], user_id):
                 status, reason = 'busy', 'retry'
             results[i] = dict(ref=obs.item.ref, status=status, reason=reason)
         await db._touch_user_client_meta(conn, user_id, batch.client.model_dump())
+        await _record_activity(conn, user_id)
+        await _record_rejections(conn, rejected)
     for i, original in repeats.items():
         result = results[original]
         if result['status'] == 'accepted':
@@ -702,6 +756,7 @@ async def query_lms_v3_solutions(db, batch: Batch[QueryItem], user_id):
         await _attach_batched_moodle_stats(conn, results, stats_targets)
         await conn.executemany(sql.EXPOSURE, sorted(exposures, key=lambda row: row[4]))
         await db._touch_user_client_meta(conn, user_id, batch.client.model_dump())
+        await _record_activity(conn, user_id)
     return results
 
 
@@ -769,13 +824,15 @@ async def record_apply(db, batch, user_id):
     ordered = sorted(enumerate(batch.items), key=lambda pair: pair[1].eventId)
     rows = [(i, item, canonical(dict(reason=item.reason, durationMs=item.durationMs))) for i, item in ordered]
     # A missing scoped question rejects the whole batch. Never persist a prefix on 422.
-    async with db.pool.acquire(timeout=2) as conn, conn.transaction():
-        await conn.execute("SET LOCAL lock_timeout='300ms'; SET LOCAL statement_timeout='2s'")
-        for i, item, meta in rows:
-            saved = await conn.fetchval(sql.APPLY, *batch.scope.params(), item.questionKey, item.eventId,
-                                        actor, item.matchSource, item.mode, item.result, item.applied,
-                                        item.total, meta)
-            if saved is None:
-                raise ValueError('Unknown question in this scope')
-            results[i] = dict(ref=item.ref, status='accepted' if saved else 'duplicate')
+    async with db.pool.acquire(timeout=2) as conn:
+        async with conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout='300ms'; SET LOCAL statement_timeout='2s'")
+            for i, item, meta in rows:
+                saved = await conn.fetchval(sql.APPLY, *batch.scope.params(), item.questionKey, item.eventId,
+                                            actor, item.matchSource, item.mode, item.result, item.applied,
+                                            item.total, meta)
+                if saved is None:
+                    raise ValueError('Unknown question in this scope')
+                results[i] = dict(ref=item.ref, status='accepted' if saved else 'duplicate')
+        await _record_activity(conn, user_id)
     return results

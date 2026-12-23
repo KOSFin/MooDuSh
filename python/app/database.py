@@ -16,7 +16,8 @@ import asyncpg
 
 from .config import settings
 from . import devices, lms_runtime
-from .lms_v3_db import LMS_SCHEMA, cleanup_lms_events, upgrade_rules_profile
+from .admin_lms_users import add_lms_activity
+from .lms_v3_db import LMS_SCHEMA, cleanup_lms_events, ensure_actor_indexes, upgrade_rules_profile
 from .runtime_rules import (
     DEFAULT_GENERIC_INSTRUCTION_PATTERNS,
     DEFAULT_UI_NOISE_PHRASES,
@@ -1377,6 +1378,7 @@ class Database:
                 ]:
                     await self._execute_schema_step(conn, stmt)
 
+                await ensure_actor_indexes(conn)
                 await conn.execute('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_openedu_v2_answers_contradictions ON openedu_v2_answers (test_key, question_key) WHERE verified_count > 0 AND incorrect_count > 0;')
                 await conn.execute("CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_openedu_v2_questions_vertical_unmapped ON openedu_v2_questions (vertical_id) WHERE vertical_id != '' AND (course_id = '' OR chapter_id = '' OR sequential_id = '');")
             finally:
@@ -7115,7 +7117,9 @@ class Database:
         async with self.pool.acquire() as conn:
             total = await conn.fetchval(total_query, *args)
             rows = await conn.fetch(users_query, limit, offset, *args)
-        return {'total': int(total or 0), 'users': [dict(r) for r in rows], 'search': search_clean}
+            users = [dict(r) for r in rows]
+            await add_lms_activity(conn, {u['id']: u for u in users})
+        return {'total': int(total or 0), 'users': users, 'search': search_clean}
 
     async def get_admin_user_detail(self, user_id: int) -> dict[str, Any]:
         assert self.pool is not None
@@ -7175,9 +7179,12 @@ class Database:
                 user_id,
             )
 
+            counters = dict(counters or {})
+            lms_tests = await add_lms_activity(conn, {user_id: counters}, detail=True)
+
         return {
             'user': dict(user), 'observations': observations,
-            'counters': dict(counters or {}),
+            'counters': counters, 'lms_tests': lms_tests,
             'tests': [dict(r) for r in tests],
             'attempts': [dict(r) for r in attempts],
         }

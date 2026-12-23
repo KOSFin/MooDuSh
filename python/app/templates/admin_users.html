@@ -1,5 +1,5 @@
 {% extends "admin_base.html" %}
-{% from "admin_macros.jinja" import devices_cell %}
+{% from "admin_macros.jinja" import devices_cell, number %}
 {% block title %}Пользователи{% endblock %}
 {% block page_title %}Пользователи{% endblock %}
 {% block content %}
@@ -47,7 +47,11 @@
                 </td>
                 {{ devices_cell(u.get('concurrent_devices_7d', u.devices), u.get('total_installs_7d', u.devices), u.get('subnets_7d', u.networks), install_threshold) }}
                 <td>{{ u.tests_count }}</td>
-                <td>{{ u.questions_count }}</td>
+                <td>{{ u.questions_count }}
+                    {% if u.lms_exposures_30d|default(0) %}
+                    <div class="text-muted" title="Порталов за 30 дней: {{ u.lms_portals_30d }}">Показов LMS за 30д: {{ number(u.lms_exposures_30d) }}</div>
+                    {% endif %}
+                </td>
                 <td>{{ u.completions_count }}</td>
                 <td>{{ u.attempts_count or 0 }}</td>
                 <td class="text-muted">{{ u.last_active_at.strftime('%d.%m.%Y %H:%M') if u.last_active_at else '-' }}</td>

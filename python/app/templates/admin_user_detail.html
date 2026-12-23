@@ -1,4 +1,5 @@
 {% extends "admin_base.html" %}
+{% from "admin_macros.jinja" import number %}
 {% block title %}Пользователь{% endblock %}
 {% block page_title %}Пользователь #{{ data.user.id }}{% endblock %}
 {% block content %}
@@ -13,6 +14,9 @@
     <article class="card"><p>Правильных</p><h3>{{ data.counters.completions_count }}</h3></article>
     <article class="card"><p>Попыток</p><h3>{{ data.counters.attempts_count }}</h3></article>
     <article class="card"><p>Попыток за 24ч</p><h3>{{ data.counters.attempts_24h }}</h3></article>
+    {% if data.counters.lms_exposures_30d|default(0) %}
+    <article class="card"><p>Показов LMS за 30д</p><h3>{{ number(data.counters.lms_exposures_30d) }}</h3></article>
+    {% endif %}
 </section>
 
 <section class="panel">
@@ -45,9 +49,32 @@
     {% else %}<tr><td colspan="5" class="empty">Нет данных об установках</td></tr>{% endfor %}</tbody></table>
 </section>
 {% endif %}
+{% if data.lms_tests|default([]) %}
+<section class="panel">
+    <div class="panel-head"><h2>Moodle и Stepik</h2>
+        <small>Последние 30 тестов · Порталов с показами за 30д: {{ data.counters.lms_portals_30d }}</small>
+    </div>
+    <table>
+        <thead><tr><th>Портал</th><th>Тест</th><th>Показов за 30д</th><th>Вопросов</th><th>Правильных</th><th>Попыток</th><th>Активность</th></tr></thead>
+        <tbody>
+        {% for t in data.lms_tests %}
+            <tr>
+                <td class="cell-wrap">{{ t.platform|capitalize }}<div class="text-muted">{{ t.site_host }}</div></td>
+                <td class="cell-wrap">{{ t.test_key }}<div class="text-muted">{{ t.course_key }}</div></td>
+                <td>{{ number(t.lms_exposures_30d) }}</td>
+                <td>{{ number(t.questions_count) }}</td>
+                <td>{{ number(t.completions_count) }}</td>
+                <td>{{ number(t.attempts_count) }}</td>
+                <td class="text-muted">{{ t.last_activity.strftime('%d.%m.%Y %H:%M') }}</td>
+            </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+</section>
+{% endif %}
 <div class="grid-2">
     <section class="panel">
-        <div class="panel-head"><h2>Тесты пользователя</h2></div>
+        <div class="panel-head"><h2>Тесты пользователя · OpenEdu</h2></div>
         <table>
             <thead><tr><th>Тест</th><th>Вопросов</th><th>Правильных</th><th>Активность</th></tr></thead>
             <tbody>
@@ -66,7 +93,7 @@
     </section>
 
     <section class="panel">
-        <div class="panel-head"><h2>Последние попытки</h2></div>
+        <div class="panel-head"><h2>Последние попытки · OpenEdu</h2></div>
         <table>
             <thead><tr><th>Время</th><th>Тест</th><th>Статус</th></tr></thead>
             <tbody>

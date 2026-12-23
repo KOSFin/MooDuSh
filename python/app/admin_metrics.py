@@ -10,6 +10,7 @@ from fastapi import HTTPException
 
 from . import devices, lms_quarantine
 from .database import database, limited_admin_query
+from .lms_v3_service import actor_hash
 
 # Unified UTC calendar boundaries so KPI cards, platform matrix and 7-day chart match exactly.
 UTC_TODAY = "(NOW() AT TIME ZONE 'UTC')::date"
@@ -650,12 +651,21 @@ async def fetch_daily_series(conn: asyncpg.Connection, days: int = 7) -> list[di
             SELECT ({UTC_TODAY} - i)::date AS day
             FROM generate_series($1::int - 1, 0, -1) AS i
         ),
-        u_daily AS (
-            SELECT activity_date AS day, COUNT(DISTINCT user_id)::bigint AS active_users
-            FROM user_daily_activity
+        active AS (
+            SELECT activity_date AS day, user_id FROM user_daily_activity
             WHERE activity_date >= {UTC_TODAY} - ($1::int - 1)
-              AND activity_date <= {UTC_TODAY}
-            GROUP BY activity_date
+            UNION
+            SELECT metric_date, user_id FROM user_subnet_daily
+            WHERE metric_date >= {UTC_TODAY} - ($1::int - 1)
+            UNION
+            SELECT (last_seen_at AT TIME ZONE 'UTC')::date, user_id FROM user_install_devices
+            WHERE last_seen_at >= (({UTC_TODAY} - ($1::int - 1))::timestamp AT TIME ZONE 'UTC')
+            UNION
+            SELECT (last_active_at AT TIME ZONE 'UTC')::date, id FROM users
+            WHERE last_active_at >= (({UTC_TODAY} - ($1::int - 1))::timestamp AT TIME ZONE 'UTC')
+        ),
+        u_daily AS (
+            SELECT day, array_agg(user_id) AS user_ids FROM active GROUP BY day
         ),
         oe_daily AS (
             SELECT metric_date AS day,
@@ -666,18 +676,25 @@ async def fetch_daily_series(conn: asyncpg.Connection, days: int = 7) -> list[di
               AND metric_date <= {UTC_TODAY}
             GROUP BY metric_date
         ),
-        lms_daily AS (
-            SELECT (created_at AT TIME ZONE 'UTC')::date AS day,
+        lms_by_actor AS (
+            SELECT (created_at AT TIME ZONE 'UTC')::date AS day, actor_hash,
                    COUNT(*) FILTER (WHERE platform = 'moodle')::bigint AS moodle_queries,
                    COUNT(*) FILTER (WHERE platform = 'moodle' AND eligible AND verified_hit)::bigint AS moodle_hits,
                    COUNT(*) FILTER (WHERE platform = 'stepik')::bigint AS stepik_queries,
                    COUNT(*) FILTER (WHERE platform = 'stepik' AND eligible AND verified_hit)::bigint AS stepik_hits
             FROM lms_query_exposures
             WHERE created_at >= ((date_trunc('day', NOW() AT TIME ZONE 'UTC') - (($1::int - 1) * INTERVAL '1 day')) AT TIME ZONE 'UTC')
+            GROUP BY 1, 2
+        ),
+        lms_daily AS (
+            SELECT day, array_agg(actor_hash) FILTER (WHERE actor_hash ~ '^[0-9a-f]{{64}}$') AS actors,
+                   sum(moodle_queries) AS moodle_queries, sum(moodle_hits) AS moodle_hits,
+                   sum(stepik_queries) AS stepik_queries, sum(stepik_hits) AS stepik_hits
+            FROM lms_by_actor
             GROUP BY 1
         )
         SELECT d.day,
-               COALESCE(u.active_users, 0)::bigint AS active_users,
+               u.user_ids, l.actors,
                COALESCE(oe.queries, 0)::bigint AS openedu_queries,
                COALESCE(oe.hits, 0)::bigint AS openedu_hits,
                COALESCE(l.moodle_queries, 0)::bigint AS moodle_queries,
@@ -694,14 +711,19 @@ async def fetch_daily_series(conn: asyncpg.Connection, days: int = 7) -> list[di
         timeout=4,
     )
     series: list[dict[str, Any]] = []
+    # Same identity across platforms, without sending the signing secret to SQL.
+    anonymous = actor_hash(None)
     for r in rows:
+        actors = set(r['actors'] or ())
+        actors.discard(anonymous)
+        actors.update(actor_hash(uid) for uid in r['user_ids'] or ())
         oe_q = int(r['openedu_queries'] or 0)
         mo_q = int(r['moodle_queries'] or 0)
         st_q = int(r['stepik_queries'] or 0)
         series.append({
             'day': r['day'],
             'label': r['day'].strftime('%d.%m'),
-            'active_users': int(r['active_users'] or 0),
+            'active_users': len(actors),
             'openedu_queries': oe_q,
             'openedu_hits': int(r['openedu_hits'] or 0),
             'moodle_queries': mo_q,
@@ -721,6 +743,7 @@ async def get_overview_dashboard(pool: asyncpg.Pool | None = None) -> dict[str, 
         moodle = await fetch_lms_platform_metrics(conn, 'moodle', include_breakdowns=False)
         stepik = await fetch_lms_platform_metrics(conn, 'stepik', include_breakdowns=False)
         daily_series = await fetch_daily_series(conn, days=7)
+        users_summary['active_24h'] = daily_series[-1]['active_users']
         versions = await conn.fetch(
             f"""
             SELECT COALESCE(NULLIF(latest_extension_version, ''), 'Без версии') AS version,

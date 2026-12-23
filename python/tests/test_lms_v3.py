@@ -284,6 +284,8 @@ async def pg_database():
             async with pool.acquire() as conn:
                 await db._execute_schema_step(conn, sql.LMS_SCHEMA)
                 await db._execute_schema_step(conn, sql.LMS_SCHEMA)
+                await conn.execute("""CREATE TABLE user_daily_activity (
+                    activity_date date, user_id bigint, PRIMARY KEY (activity_date, user_id))""")
                 await conn.execute("""CREATE TABLE users (
                     id bigint, latest_extension_version text, latest_build_id text,
                     latest_parser_version text, latest_client_platform text,

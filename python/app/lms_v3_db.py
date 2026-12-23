@@ -138,6 +138,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_lms_rules_current ON lms_rules (platform, 
 """
 
 
+async def ensure_actor_indexes(conn):
+    # CONCURRENTLY requires a separate autocommit statement per index.
+    for table, stamp in (
+        ('lms_participant_state', 'updated_at'),
+        ('lms_participant_selections', 'updated_at'),
+        ('lms_attempts', 'created_at'),
+        ('lms_query_exposures', 'created_at'),
+        ('lms_apply_events', 'created_at'),
+    ):
+        await conn.execute(
+            f'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_{table}_actor_time '
+            f'ON {table} (actor_hash, {stamp} DESC)'
+        )
+
+
 async def upgrade_rules_profile(conn):
     """Upgrade preview databases atomically. Fresh/current installs take no table lock."""
     legacy = await conn.fetchrow("""

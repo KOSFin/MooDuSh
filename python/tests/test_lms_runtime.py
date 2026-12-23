@@ -377,3 +377,113 @@ async def test_admin_auth_and_missing_rules_row(live):
     api.cookies.clear()
     assert (await api.post(RECOVER, json={})).status_code == 401
     assert (await api.post(RECOVER[4:], data={})).status_code == 303
+
+
+@pg
+@pytest.mark.asyncio
+async def test_admin_moodle_exposures_without_collected_questions(live):
+    api, pool, _ = live
+    uid = await pool.fetchval("""
+        INSERT INTO users(telegram_id,api_token,telegram_username)
+        VALUES(11,'view-token','viewer') RETURNING id
+    """)
+    await pool.execute("""
+        INSERT INTO lms_query_exposures(event_id, platform, site_host, course_key, test_key,
+                                        qtype, question_key, actor_hash, created_at)
+        SELECT gen_random_uuid(), 'moodle', 'md.vtgt.ru', 'course', 'quiz', 'multichoice', 'q',
+               $1, CASE WHEN n=0 THEN now()-interval '31 days' ELSE now() END
+        FROM generate_series(0,1473) n
+    """, svc.actor_hash(uid))
+    await pool.execute("""
+        INSERT INTO user_subnet_daily(user_id,metric_date,subnet_hash)
+        SELECT $1, (now() AT TIME ZONE 'UTC')::date, n::text FROM generate_series(1,5) n
+    """, uid)
+    for path in ('/admin/users?q=viewer', '/admin/users?suspicious=1&q=viewer', f'/admin/users/{uid}'):
+        response = await api.get(path)
+        assert response.status_code == 200
+        assert 'Показов LMS за 30д' in response.text and '1 473' in response.text
+    assert 'Moodle и Stepik' in response.text and 'md.vtgt.ru' in response.text
+    assert 'quiz' in response.text
+    assert not (await database.get_admin_users_page(offset=1, suspicious=True))['users']
+    row = (await database.get_admin_users_page())['users'][0]
+    assert row['lms_portals_30d'] == 1
+    assert row['questions_count'] == row['tests_count'] == row['attempts_count'] == 0
+
+
+@pg
+@pytest.mark.asyncio
+async def test_combined_admin_counts_and_lms_daily_writes(live):
+    from test_lms_v3 import apply, attempt, query
+
+    api, pool, _ = live
+    uid = await pool.fetchval("INSERT INTO users(telegram_id,api_token) VALUES(12,'mixed') RETURNING id")
+    await pool.execute("""
+        INSERT INTO openedu_v2_participant_question_state(test_key,participant_key,question_key,user_id,is_correct)
+        VALUES('t','p','q',$1,true)
+    """, uid)
+    await pool.execute("INSERT INTO openedu_v2_attempts(test_key,user_id) VALUES('t',$1)", uid)
+    stepik = payload(attempt(verdict='incorrect'))
+    stepik['scope']['platform'] = 'stepik'
+    for route, data in [('query', payload(query())), ('attempts', payload(attempt())),
+                        ('apply-events', payload(apply())), ('attempts', stepik)]:
+        await pool.execute('DELETE FROM user_daily_activity')
+        response = await api.post('/api/v3/lms/' + route, json=data, headers={'authorization': 'Bearer mixed'})
+        assert response.status_code == 200, response.text
+        assert await pool.fetchval("""
+            SELECT count(*) FROM user_daily_activity
+            WHERE user_id=$1 AND activity_date=(now() AT TIME ZONE 'UTC')::date
+        """, uid) == 1
+    detail = await database.get_admin_user_detail(uid)
+    assert detail['counters']['attempts_24h'] == 3
+    assert {t['platform'] for t in detail['lms_tests']} == {'moodle', 'stepik'}
+    for row in (detail['counters'], (await database.get_admin_users_page())['users'][0]):
+        assert row['tests_count'] == row['questions_count'] == row['attempts_count'] == 3
+        assert row['completions_count'] == 2
+        assert row['lms_exposures_30d'] == 1
+
+
+@pg
+@pytest.mark.asyncio
+async def test_admin_chart_backfills_lms_and_deduplicates_utc_days(live):
+    from app.admin_metrics import fetch_daily_series
+
+    api, pool, _ = live
+    uid = await pool.fetchval("INSERT INTO users(telegram_id,api_token) VALUES(13,'chart') RETURNING id")
+    await pool.execute("INSERT INTO user_install_devices(user_id,install_id) VALUES($1,'device')", uid)
+    await pool.execute("""
+        INSERT INTO user_daily_activity(activity_date,user_id)
+        VALUES((now() AT TIME ZONE 'UTC')::date,$1)
+    """, uid)
+    await pool.execute("""
+        INSERT INTO lms_query_exposures(event_id,platform,site_host,course_key,test_key,qtype,question_key,
+                                        actor_hash,created_at)
+        SELECT gen_random_uuid(),'moodle','a.edu','c','t','multichoice','q',actor,
+               ((now() AT TIME ZONE 'UTC')::date - days)::timestamp AT TIME ZONE 'UTC'
+        FROM unnest($1::varchar[]) actor CROSS JOIN unnest(ARRAY[0,6,7]) days
+    """, [svc.actor_hash(uid), svc.actor_hash(uid), svc.actor_hash(None)])
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL TIME ZONE 'America/New_York'")
+        series = await fetch_daily_series(conn)
+    assert [r['active_users'] for r in series] == [1, 0, 0, 0, 0, 0, 1]
+    assert f"{series[0]['label']}: 1 активных пользователей" in (await api.get('/admin')).text
+
+
+@pg
+@pytest.mark.asyncio
+async def test_prepare_quarantine_private_dedup_and_failure_isolation(live):
+    from test_lms_v3 import attempt
+
+    api, pool, _ = live
+    bad = attempt()
+    bad['attemptRef'] = 'private-reference'
+    bad['question']['segments'] = ['private@example.org']
+    for _ in range(2):
+        response = await api.post('/api/v3/lms/attempts', json=payload(bad))
+        assert response.json()['results'][0]['status'] == 'quarantined'
+    row, = await pool.fetch('SELECT * FROM lms_quarantine')
+    assert row['reason'] == 'identity_mismatch' and row['occurrences'] == 2
+    assert 'private' not in str(row) and json.loads(row['payload'])['redacted']
+    assert not await pool.fetchval('SELECT count(*) FROM lms_attempts')
+    await pool.execute('DROP TABLE lms_quarantine')
+    response = await api.post('/api/v3/lms/attempts', json=payload(bad, attempt(2)))
+    assert [r['status'] for r in response.json()['results']] == ['quarantined', 'accepted']

@@ -194,10 +194,14 @@ async def test_schema_autocommit_concurrent_indexes_and_timeout_reset():
     assert sql[0] == "SET statement_timeout = '60000ms'"
     assert sql[-1] == 'RESET statement_timeout'
     indexes=[s for s in sql if 'CONCURRENTLY' in s]
-    assert len(indexes) == 2
+    assert len(indexes) == 7
+    assert {s.split(' ON ')[1].split()[0] for s in indexes} == {
+        'lms_participant_state', 'lms_participant_selections', 'lms_attempts',
+        'lms_query_exposures', 'lms_apply_events', 'openedu_v2_answers', 'openedu_v2_questions',
+    }
     assert all(s.startswith('CREATE INDEX CONCURRENTLY IF NOT EXISTS') for s in indexes)
     assert not any('ALTER TABLE' in s and 'ADD COLUMN' in s for s in sql)  # Existing columns skipped.
-    assert sql[-3:-1] == indexes
+    assert sql[-8:-1] == indexes
 
 
 @pytest.mark.asyncio
