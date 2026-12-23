@@ -154,9 +154,13 @@
     }
     const SUMMARY_OWNER_ROW_RE =
         /^(?:started\s+by|attempted\s+by|completed\s+by|user|student|participant|пользователь|студент|ученик|участник|слушатель|обучающийся|тестируемый|выполнил|автор)(?:$|[\s:–—-])/iu;
-    const ACCOUNT = '.usermenu,#user-menu-toggle,.logininfo,[data-region="usermenu"],.usertext[data-userid],nav img.userpicture';
+    const ACCOUNT = '.usermenu,#user-menu-toggle,.logininfo,[data-region="usermenu"]';
+    const NAV_ACCOUNT = 'nav.navbar img.userpicture,nav.navbar .usertext,nav.navbar .userfullname,nav.navbar .userfirstname';
     const OUTSIDE_ACCOUNT = '.quizreviewsummary,.quizattemptsummary,.que,.otherattempts';
-    const normalizedName = value => clean(value || '').toLowerCase();
+    const normalizedName = (value, picture = false) => {
+        const name = clean(value || '').toLowerCase();
+        return picture ? name.replace(/^(?:picture of|изображение|фото) /u, '') : name;
+    };
     function avatar(img, ctx) {
         let url;
         try { url = new URL(img.getAttribute('src'), img.ownerDocument.URL); } catch { return {}; }
@@ -171,11 +175,11 @@
     }
     function account(doc, ctx) {
         const ids = new Set(), icons = new Set(), names = new Set();
-        const menus = [...all(doc, ACCOUNT), ...extras(doc, 'UserId')];
-        if (doc.body?.dataset.userid) ids.add(doc.body.dataset.userid);
+        const menus = new Set([...all(doc, ACCOUNT + ',' + NAV_ACCOUNT), ...extras(doc, 'UserId')]);
+        if (doc.body?.dataset.userid) ids.add(doc.body.dataset.userid.trim());
         for (const menu of menus) {
-            if (menu.closest(OUTSIDE_ACCOUNT) || (menu.matches('nav img.userpicture') &&
-                menu.parentElement.closest('.usermenu,#user-menu-toggle,[data-region="usermenu"]'))) continue;
+            if (menu.closest(OUTSIDE_ACCOUNT) || (menu.matches(NAV_ACCOUNT) &&
+                menu.parentElement.closest(ACCOUNT))) continue;
             for (const el of [menu, ...all(menu, '[data-userid],a[href],img[src]')]) {
                 if (el.closest(OUTSIDE_ACCOUNT)) continue;
                 if (el.dataset.userid) ids.add(el.dataset.userid.trim());
@@ -191,16 +195,17 @@
                     .some(path => link.pathname === ctx.prefix + path)) continue;
                 for (const id of link.searchParams.getAll('id')) ids.add(id);
             }
-            const label = menu.querySelector('.usertext,.fullname') ||
-                (menu.matches('.usertext,.fullname') ? menu : null);
-            const name = normalizedName(label?.textContent || menu.alt || menu.querySelector('img.userpicture[alt]')?.alt ||
+            // Runtime selectors may identify an account ID, never a display name outside the menu.
+            if (!menu.matches(ACCOUNT) && !menu.matches(NAV_ACCOUNT)) continue;
+            const label = '.userfullname,.fullname,.usertext';
+            const full = menu.matches(label) ? menu : menu.querySelector(label);
+            const picture = menu.matches('img.userpicture') ? menu : menu.querySelector('img.userpicture[alt]');
+            const first = menu.matches('.userfirstname') ? menu : menu.querySelector('.userfirstname');
+            const name = normalizedName(full?.textContent) || normalizedName(picture?.alt, true) ||
+                normalizedName(first?.textContent) ||
                 (!menu.matches('.logininfo') && !menu.querySelector('a,button,.dropdown-menu,.userinitials') ?
-                    menu.textContent : ''));
+                    normalizedName(menu.textContent) : '');
             if (name) names.add(name);
-        }
-        if (!names.size) for (const el of all(doc, '.usertext,img.userpicture[alt]')) {
-            if (!el.closest(OUTSIDE_ACCOUNT) && normalizedName(el.alt || el.textContent))
-                names.add(normalizedName(el.alt || el.textContent));
         }
         const uid = ids.size === 1 && /^\d{1,20}$/.test([...ids][0]) ? [...ids][0] : null;
         return { uid, name: names.size === 1 ? [...names][0] : null, icon: icons.size === 1 ? [...icons][0] : null,
@@ -208,7 +213,8 @@
     }
     const extractOwnUserId = (doc, ctx) => account(doc, ctx).uid;
     function foreignReason(doc, ctx, own = account(doc, ctx)) {
-        if (doc.querySelector('.otherattempts,a[href*="report.php"]')) return 'report';
+        if (doc.querySelector('.otherattempts,.quizreviewsummary a[href*="report.php"],.quizattemptsummary a[href*="report.php"]') ||
+            all(doc, 'a[href*="/mod/quiz/report.php"]').some(a => !a.closest('.que'))) return 'report';
         if (doc.querySelector('body.preview,.quiz-preview,.mod_quiz-preview,body.path-mod-quiz-report,.quizpreview,.quizattemptpreview,.mod-quiz-preview,[data-preview="1"],[data-own-attempt="false"],.otherattempt,.otheruser,form[action*="startattempt.php"] [name="forcenew"]'))
             return 'preview_or_other';
         for (const summary of all(doc, '.quizreviewsummary,.quizattemptsummary')) {
@@ -230,7 +236,7 @@
                 const picture = avatar(img, ctx);
                 if (picture.icon) icons.add(picture.icon);
                 for (const id of picture.ids || []) ids.add(id);
-                if (!img.closest('a')?.textContent.trim()) addName(img.alt);
+                if (!img.closest('a')?.textContent.trim()) addName(normalizedName(img.alt, true));
             }
             for (const el of all(summary, '.fullname,.username,.usertext')) addName(el.textContent);
             for (const row of all(summary, 'tr')) {
@@ -1994,7 +2000,7 @@
     const GRADE_RATIO_SEP_RE = /\d\s*(?:из|out of|\/|of|з|ішінен|ден|дан|von|sur|de)\s*[-+−]?\d/iu;
     const GRADE_HIDDEN_MARKS_RE =
         /^(?:(?:marked\s+)?out\s+of|отмечено\s+из|макс(?:имальный|\.?)\s*балл|балл(?:ов|ы)?\s+из|балл|оценка\s+из|из\s+макс\.?)\s*:?\s*\d+(?:[.,]\d+)?$/iu;
-    const STATE_NEGATIVE_RE = /(?:неверно|неправильно|incorrect|wrong|частично|partially|не заверш|not yet|not answered|ответ сохранен|answer saved|требует оценки|requires grading)/iu;
+    const STATE_NEGATIVE_RE = /(?:неверно|неправильно|incorrect|wrong|частично|partially|не заверш|not yet|not answered|ответ сохран[её]н|answer saved|требует оценки|requires grading)/iu;
     const LOCAL_NON_CORRECT_SELECTOR =
         '.incorrect,.partiallycorrect,.notanswered,.notyetanswered,.invalid,img[src*="grade_incorrect" i],img[src*="grade_partiallycorrect" i],img[src*="/i/invalid" i],img[src*="/i/caution" i],.questioncorrectnessicon[src*="incorrect" i],.questioncorrectnessicon[src*="partiallycorrect" i]';
     const ICON_NEGATIVE_ALT_RE =
@@ -2003,7 +2009,7 @@
         if (!container) return false;
         for (const el of [container, ...all(container, '.text-danger,.text-warning')]) {
             if (el.matches('.text-danger,.text-warning') &&
-                el.closest('.outcome,.feedback,.specificfeedback,.generalfeedback,.rightanswer,.answer .icon,.validationerror'))
+                el.closest('.outcome,.feedback,.specificfeedback,.generalfeedback,.rightanswer,.feedbackspan,.subquestion .icon,.ablock .icon,.answer .icon,.validationerror'))
                 return true;
         }
         if (container.matches?.(LOCAL_NON_CORRECT_SELECTOR)) return true;
@@ -2064,7 +2070,7 @@
         const expected = grade === 1 ? 'correct' : grade === 0 ? 'incorrect' : 'partiallycorrect';
         if (grade !== null && state && state !== expected) return [];
         const stateText = all(node, '.info .state').map(el => clean(el.textContent)).join(' ');
-        const unanswered = /нет ответа|без оценки|не отвечен|not (?:yet )?answered|ungraded|not graded|requires grading|требует оценки|answer saved|ответ сохранен/iu.test(stateText + ' ' + gradeText);
+        const unanswered = /нет ответа|без оценки|не отвечен|not (?:yet )?answered|ungraded|not graded|requires grading|требует оценки|answer saved|ответ сохран[её]н/iu.test(stateText + ' ' + gradeText);
         if (unanswered && !refs.length) return [];
         const inferred = !state && grade !== null && !isNotAnsweredWithRef && !unanswered &&
             context(node.ownerDocument.URL)?.stage === 'review' && selected != null &&

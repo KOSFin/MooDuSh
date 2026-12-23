@@ -29,7 +29,7 @@ test('Boost owner matching accepts self and rejects foreign or unverified identi
     for (const html of [menu + owner('Other Student'),
         '<div class="usermenu"><img src="/pluginfile.php/234/user/icon/boost/f1"></div>' +
             owner('<img class="userpicture" src="/pluginfile.php/345/user/icon/boost/f1">'), menu + owner('<span data-userid="55"></span>'),
-        menu + '<div class="otherattempts"></div>', '<a href="report.php">Report</a>', '<div class="quizpreview"></div>',
+        menu + '<div class="otherattempts"></div>', '<a href="/mod/quiz/report.php">Report</a>', '<div class="quizpreview"></div>',
         '<div class="usermenu" data-userid="31">Alex Test</div>' + owner('<a href="/user/view.php?id=97">Alex Test</a>'),
         '<div class="usermenu" data-userid="31">Alex Test</div>' + owner('<a href="/user/view.php?id=31">Other</a>'),
     ]) assert.equal(match(html), null, html);
@@ -191,4 +191,79 @@ test('independent submission without a UID is bound to the same tab, account, cm
     assert.equal(sent[0].items[0].selectionOrigin, 'independent_submitted');
     assert.doesNotMatch(JSON.stringify(sent), /Alex Test|tab:|"98765"/);
     assert.deepEqual(local.data, {});
+});
+
+test('Fixture 3: Boost initials cannot borrow the reviewed student identity from #page-header', async () => {
+    const avatar = '<img class="userpicture" alt="Ivan Petrov">';
+    for (const header of [avatar, '<nav>' + avatar + '</nav>', '<span class="usertext" data-userid="97">Ivan Petrov</span>']) {
+        const d = page(`<div class="usermenu"><span class="userinitials">AB</span></div>
+            <div id="page-header">${header}</div>
+            <table class="quizreviewsummary"><tr><th>Student</th><td><a href="/user/view.php?id=97">Ivan Petrov</a></td></tr></table>
+            ${question('1 / 1', 'correct', '', 'StudentReply')}`);
+        assert.equal(parser.matchPage(url, d), null);
+        assert.equal(parser.account(d, parser.context(url)).name, null);
+        const { logs, sent } = await collect(d);
+        assert.deepEqual(sent, []);
+        assert.equal(logs[0][1].reason, 'foreign_review');
+        assert.doesNotMatch(JSON.stringify(logs), /Ivan|Petrov|StudentReply/);
+    }
+});
+
+test('only quiz reports outside questions and report links in summaries block collection', () => {
+    for (const stage of ['attempt', 'review']) {
+        const address = url.replace('review', stage);
+        const d = page('<footer><a href="/local/support/report.php">Help</a></footer>' + question(), address);
+        d.querySelector('.qtext').innerHTML = '<a href="/mod/quiz/report.php">Example</a>';
+        assert.equal(parser.matchPage(address, d), stage);
+        for (const cls of ['quizreviewsummary', 'quizattemptsummary']) {
+            const summary = page(question() + `<div class="${cls}"><a href="report.php">Report</a></div>`, address);
+            assert.equal(parser.matchPage(address, summary), null);
+        }
+    }
+});
+
+test('manifest loads runtime rules before Moodle parser and submission tracker on all four pages', () => {
+    const { content_scripts } = require('../manifest.json');
+    for (const stage of ['attempt', 'review', 'summary', 'view']) {
+        const { js } = content_scripts.find(entry => entry.include_globs?.includes('*mod/quiz/' + stage + '.php*'));
+        const runtimeIndex = js.indexOf('js/core/lms_runtime.js');
+        assert.ok(runtimeIndex >= 0);
+        assert.ok(runtimeIndex < js.indexOf('js/adapters/moodle_v2_parser.js'));
+        assert.ok(runtimeIndex < js.indexOf('js/adapters/moodle_v2_summary.js'));
+    }
+});
+
+test('trusted account labels, trimmed user IDs and localized avatar prefixes match the owner', () => {
+    for (const cls of ['userfirstname', 'userfullname']) {
+        const d = page(`<div class="usermenu"><button><span class="${cls}">Alex Test</span></button></div>` +
+            owner('Alex Test') + question());
+        assert.equal(parser.matchPage(url, d), 'review');
+    }
+    for (const prefix of ['Picture of ', 'Изображение ', 'Фото ']) {
+        const img = `<img class="userpicture" alt="${prefix}Alex Test">`;
+        const d = page(`<nav class="navbar">${img}</nav>` +
+            owner(`<a href="/user/view.php?id=97">${img}</a> <a href="/user/view.php?id=97">Alex Test</a>`) + question());
+        d.body.dataset.userid = ' 97 ';
+        const own = parser.account(d, parser.context(url));
+        assert.equal(own.uid, '97');
+        assert.equal(own.name, 'alex test');
+        assert.equal(parser.matchPage(url, d), 'review');
+    }
+});
+
+test('saved answers and inline negative feedback cannot certify a selection', async () => {
+    for (const text of ['Ответ сохранен', 'Ответ сохранён']) {
+        assert.deepEqual(await evidence('1 / 1', '', text), []);
+        assert.deepEqual(await evidence('Балл 1,00', 'correct', text), []);
+    }
+    const [q] = await parser.parseQuestions(page(question('1 / 1', 'correct')));
+    const form = q.node.querySelector('.formulation');
+    assert.equal(parser.extractReviewEvidence(q)[0].verdict, 'correct');
+    for (const cls of ['feedbackspan', 'subquestion', 'ablock']) {
+        for (const color of ['text-danger', 'text-warning']) {
+            form.insertAdjacentHTML('beforeend', `<span class="${cls}"><i class="icon ${color}"></i></span>`);
+            assert.deepEqual(parser.extractReviewEvidence(q), [], cls);
+            form.lastElementChild.remove();
+        }
+    }
 });
