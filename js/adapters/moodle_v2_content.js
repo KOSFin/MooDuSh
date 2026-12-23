@@ -113,6 +113,16 @@
             enabled = false,
             legacyActive = false,
             activeUI;
+        let solvePagePaused = false, autoSolveMode = false, solveCommand = 0;
+        const manualEdits = new WeakSet();
+        const worker = async action => {
+            const ctx = parser.context(doc.URL);
+            if (ctx?.stage !== 'attempt') return null;
+            try {
+                return await chrome.runtime.sendMessage?.({ type: 'MOODUSH_MOODLE_AUTOSOLVE_STATE',
+                    action, attemptId: ctx.origin + ctx.prefix + '/mod/quiz/attempt.php#' + ctx.id });
+            } catch { return null; }
+        };
         function openSidebar(ui) {
             if (typeof ui.setOpen === 'function') ui.setOpen(true);
             else ui.openPanel();
@@ -133,8 +143,12 @@
                 });
             } else if (['START_AUTO_SOLVE', 'STOP_AUTO_SOLVE'].includes(message?.type)) {
                 const start = message.type === 'START_AUTO_SOLVE';
+                if (!start && !activeUI) {
+                    solveCommand++;
+                    void worker('stop');
+                }
                 const active = activeUI?.toggleSolve(start) || false;
-                reply({ ok: !!activeUI && (!start || activeUI.canSolve), autoSolving: active });
+                reply({ ok: !start || !!activeUI?.canSolve, autoSolving: active });
             } else if (message?.type === 'MOODUSH_SHOW_STICK') {
                 if (canShow) {
                     activeUI.ui.setHidden(false);
@@ -159,10 +173,17 @@
             runtime?.documents.delete(doc);
         }
         function changed(changes, area) {
-            if (area === 'local' && (changes[key] || changes.moodushConsentV1))
-                return reload().catch(() => {
-                    // A failed storage read must leave the settings subscription alive.
-                });
+            if (area !== 'local' || !(changes[key] || changes.moodushConsentV1)) return;
+            const previousMode = changes[key]?.oldValue?.moodle?.mode;
+            const nextMode = changes[key]?.newValue?.moodle?.mode;
+            if (!legacyActive && previousMode === 'autoSolve' && nextMode && nextMode !== 'autoSolve') {
+                autoSolveMode = false;
+                solveCommand++;
+                void worker('stop');
+            }
+            return reload().catch(() => {
+                // A failed storage read must leave the settings subscription alive.
+            });
         }
         async function reload() {
             session?.abort();
@@ -177,6 +198,12 @@
             const revision = raw?.meta?.connectionRevision || 0;
             if (deniedRevision === revision) opts.connected = false;
             enabled = opts.enabled;
+            const wasAutoSolve = autoSolveMode;
+            autoSolveMode = enabled && opts.mode === 'autoSolve';
+            if (wasAutoSolve && !autoSolveMode && !legacyActive) {
+                solveCommand++;
+                void worker('stop');
+            }
             if (!enabled) return;
             const url = doc.URL,
                 stage = parser.matchPage(url, doc);
@@ -239,7 +266,7 @@
                     : Promise.resolve([]);
             };
             const skipped = new Map(), attempted = new Set(), resolved = new Map();
-            const manualEdits = new WeakSet(), writing = new WeakSet();
+            const writing = new WeakSet();
             // Native click() can generate trusted input/change events even from a script.
             function ownWrite(node, fn) {
                 writing.add(node);
@@ -247,41 +274,57 @@
                 finally { writing.delete(node); }
             }
             const uncovered = new Map();
-            let solving = false, nextTimer, applying = false, record, showUncovered = false;
+            const timeoutReason = 'Истекло время ожидания ответа — выберите вручную';
+            let solving = false, nextTimer, waitTimer, applying = false, record, showUncovered = false;
+            let queryPending = uiOwner;
             const persist = () => {
                 if (doc.URL === url && !signal.aborted) record?.(questions.values());
             };
-            const worker = async action => {
-                try {
-                    return await chrome.runtime.sendMessage?.({ type: 'MOODUSH_MOODLE_AUTOSOLVE_STATE',
-                        action, attemptId: ctx.origin + new URL(url).pathname + '#' + ctx.id });
-                } catch { return null; }
-            };
+            function pausePage() {
+                solvePagePaused = true;
+                win.clearTimeout(nextTimer);
+            }
             function stop() {
+                solveCommand++;
                 solving = false;
-                clearTimeout(nextTimer);
+                win.clearTimeout(nextTimer);
+                win.clearTimeout(waitTimer);
                 void worker('stop');
+            }
+            function waitForAnswers() {
+                win.clearTimeout(waitTimer);
+                waitTimer = win.setTimeout(() => {
+                    if (!solving || !queryPending || signal.aborted) return;
+                    pausePage();
+                    showUncovered = true;
+                    for (const q of questions.values())
+                        if (parser.selectedOf(q) == null) skipped.set(q.ref, timeoutReason);
+                    render();
+                }, 12000);
             }
             async function advance() {
                 check();
+                const command = solveCommand;
                 const parsed = await parser.parseQuestions(doc);
                 check();
-                if (!solving) return;
+                if (!solving || solvePagePaused || command !== solveCommand) return;
                 if (!parsed.length || parsed.length !== questions.size || parsed.some(q =>
                     !q.question || q.question.questionKey !== questions.get(q.ref)?.question.questionKey ||
-                    q.selected == null || parser.canonical(q.selected) !== resolved.get(q.ref))) return stop();
+                    q.selected == null || parser.canonical(q.selected) !== resolved.get(q.ref))) return pausePage();
                 if (!parser.matchPage(doc.URL, doc) ||
-                    parser.canonical(parser.extractScope(doc.URL, doc)) !== parser.canonical(scope)) return stop();
+                    parser.canonical(parser.extractScope(doc.URL, doc)) !== parser.canonical(scope)) return pausePage();
                 const next = [...doc.querySelectorAll('input[name=next],button[name=next]')].filter(el =>
                     !el.disabled && !el.closest('[hidden]') && !el.form?.querySelector('[name=finishattempt][value="1"]') &&
                     [opts.nextButtonText, 'Next page', 'Следующая страница'].includes((el.value || el.textContent).trim()) &&
                     !/finish|submit all|заверш|законч|отправить/i.test(el.value || el.textContent));
-                if (next.length !== 1) return stop();
+                if (next.length !== 1) return pausePage();
                 persist();
                 next[0].click();
             }
-            async function applyAll({ questions: targets, automatic = false } = {}) {
-                if (applying || signal.aborted) return false;
+            async function applyAll({ questions: targets, automatic = false, sessionSolve = false } = {}) {
+                if (applying || queryPending || signal.aborted) return false;
+                const command = solveCommand;
+                const canWrite = () => !sessionSolve || solving && command === solveCommand;
                 applying = true;
                 showUncovered = true;
                 const undo = [], results = [];
@@ -289,30 +332,37 @@
                 try {
                     for (const q of list) {
                         check();
+                        if (!canWrite()) break;
                         const hit = hits.get(q.ref);
                         const choice = decide(hit, opts.autoPolicy);
                         const answer = choice.action === 'apply' ? choice.candidate :
                             !automatic && manualVerifiedCandidate(hit, choice);
                         const result = answer && !manualEdits.has(q.node) &&
-                            await apply({ questionId: q.ref, answer, bulk: true });
+                            await apply({ questionId: q.ref, answer, bulk: true, automatic, canWrite });
                         if (result?.ok) {
                             undo.push(undos.get(result.undoToken));
                             undos.delete(result.undoToken);
                             results.push({ questionId: q.ref, ok: true, appliedCount: 1, totalCount: 1,
                                 appliedAnswerIds: [(choice.tier === 'popularity' ? 'selection-' : '') + answer.answerKey] });
-                        } else if (!resolved.has(q.ref)) skipped.set(q.ref, policy.explain(choice, opts.autoPolicy));
+                        } else if (!resolved.has(q.ref) && parser.selectedOf(q) == null) {
+                            skipped.set(q.ref, choice.action === 'apply'
+                                ? 'Не удалось однозначно подставить ответ — выберите вручную'
+                                : policy.explain(choice, opts.autoPolicy));
+                        }
                     }
                     check();
                     if (solving) {
-                        clearTimeout(nextTimer);
+                        win.clearTimeout(nextTimer);
                         if (!questions.size || parser.nodes(doc).filter(node => parser.typeOf(node) !== 'description').length !== questions.size ||
-                            [...questions.keys()].some(id => !resolved.has(id))) stop();
-                        else nextTimer = setTimeout(() => advance().catch(stop), 4000);
+                            [...questions.keys()].some(id => !resolved.has(id))) pausePage();
+                        else if (!solvePagePaused) nextTimer = win.setTimeout(() => advance().catch(() => {
+                            if (!signal.aborted && solving && command === solveCommand) pausePage();
+                        }), 4000);
                     }
                     const undoToken = undo.length ? parser.uuid() : '';
                     if (undoToken) {
                         undos.set(undoToken, () => {
-                            if (solving) stop();
+                            if (solving) pausePage();
                             return undo.reverse().map(fn => fn()).every(Boolean);
                         });
                         if (automatic) ui?.registerBatchUndo?.(undoToken, results.map(r => r.questionId));
@@ -328,15 +378,19 @@
                     }
                 }
             }
-            function runAuto() {
-                void applyAll({ automatic: true }).catch(() => { if (solving) stop(); });
+            function runAuto(sessionSolve = false) {
+                void applyAll({ automatic: true, sessionSolve }).catch(() => {
+                    if (!signal.aborted && solving) pausePage();
+                });
             }
             function toggleSolve(start) {
                 if (!start) stop();
-                else if (opts.mode === 'autoSolve' && !applying) {
+                else if (opts.mode === 'autoSolve' && !solving && !applying) {
+                    solveCommand++;
                     solving = true;
                     void worker('start');
-                    runAuto();
+                    if (queryPending) waitForAnswers();
+                    else runAuto(true);
                 }
                 return solving;
             }
@@ -369,7 +423,7 @@
                     if (!nextHidden && opts.displayMode === 'sidebar') openSidebar(ui);
                 }
             }
-            async function apply({ questionId, answer, bulk = false }) {
+            async function apply({ questionId, answer, bulk = false, automatic = false, canWrite = () => true }) {
                 check();
                 const q = questions.get(questionId),
                     hit = hits.get(questionId);
@@ -385,11 +439,12 @@
                         a.answerKey === answer.answerKey && a.votes && !a.incorrect && !a.conflicts &&
                         !hit.conflictStats.some(n => n.answerKey === a.answerKey) && !hit.incorrectStats.some(n => n.answerKey === a.answerKey));
                 if (!candidate) return false;
+                if (!automatic && solving) pausePage();
                 const fresh = await parser.parseQuestion(q.node);
                 check();
                 if (fresh?.question?.questionKey !== q.question.questionKey) return false;
                 const start = Date.now();
-                if (bulk && manualEdits.has(q.node)) return false;
+                if (!canWrite() || (bulk && manualEdits.has(q.node))) return false;
                 if (parser.canonical(fresh.initial) !== parser.canonical(q.initial)) return false;
                 const result = await ownWrite(q.node, () => parser.applyMoodleAnswer(fresh, candidate.response, {
                     signal, beforeWrite: () => submissions.mark(q.node),
@@ -690,7 +745,7 @@
                 );
                 for (const [node, id] of uncovered)
                     ui.mountInlineTrigger(node.querySelector('.qtext') || node, id);
-                ui.setState(hits.size ? 'ready' : 'empty');
+                ui.setState(queryPending && !showUncovered ? 'loading' : hits.size ? 'ready' : 'empty');
                 for (const q of questions.values()) {
                     const anchor =
                         q.node.querySelector('.qtext') ||
@@ -766,11 +821,19 @@
                     await storage.set({ [DRAFTS]: drafts });
                 }
                 // Queue in exposure order, but let UI render without waiting for ingestion retries.
+                if (uiOwner && queries.length && !queryPending) {
+                    queryPending = true;
+                    if (solving) {
+                        win.clearTimeout(nextTimer);
+                        waitForAnswers();
+                    }
+                }
                 const queryPromise = send('query', queries);
                 send('attempts', attempts).catch(() => {});
                 send('unknown_tasks', unknown).catch(() => {});
                 if (quarantine.length && parser.matchPage(url, doc) === 'review')
                     send('quarantine', quarantine).catch(() => {});
+                if (uiOwner && opts.mode === 'autoSolve' && queryPending) render();
                 const [query] = await Promise.allSettled([queryPromise]);
                 check();
                 if (query.status === 'fulfilled') {
@@ -785,6 +848,8 @@
                     }
                 }
                 check();
+                queryPending = false;
+                win.clearTimeout(waitTimer);
                 if (stage === 'attempt' && submissions.enabled(opts) && client.supportsSelectionStats === true) {
                     record ||= await submissions.recorder(doc, storage, revision, opts, scope, ref, signal);
                     record?.(parsed);
@@ -794,7 +859,7 @@
                     const fresh = [...questions.values()].filter(q => !attempted.has(q.ref + q.question.questionKey));
                     for (const q of fresh) attempted.add(q.ref + q.question.questionKey);
                     if (fresh.length || (solving && !questions.size))
-                        await applyAll({ automatic: true, questions: fresh.map(q => ({ id: q.ref })) });
+                        await applyAll({ automatic: true, sessionSolve: solving, questions: fresh.map(q => ({ id: q.ref })) });
                 }
             }
             async function scan(initial) {
@@ -831,7 +896,7 @@
                             skipped.delete(q.ref);
                             resolved.set(q.ref, parser.canonical(value));
                         } else resolved.delete(q.ref);
-                        if (solving) stop();
+                        if (solving) pausePage();
                     }
                 }
                 if (e.target.closest?.('.que .formulation') && !isInsideStick(e.target)) schedule();
@@ -872,7 +937,8 @@
                     clearTimeout(timer);
                     clearTimeout(urlChangeAbortTimer);
                     urlChangeAbortTimer = null;
-                    clearTimeout(nextTimer);
+                    win.clearTimeout(nextTimer);
+                    win.clearTimeout(waitTimer);
                     for (const event of ['submit', 'moodush-assisted']) doc.removeEventListener(event, persist, true);
                     win.removeEventListener('pagehide', persist, true);
                     observer.disconnect();
@@ -888,7 +954,13 @@
                 },
                 { once: true },
             );
-            if (uiOwner && opts.mode === 'autoSolve') solving = (await worker('get'))?.active === true;
+            if (uiOwner && opts.mode === 'autoSolve') {
+                const command = solveCommand;
+                const state = await worker('get');
+                if (signal.aborted) return;
+                solving = command === solveCommand && state?.active === true;
+                if (solving) waitForAnswers();
+            }
             if (stage === 'review' && submissions.enabled(opts))
                 await submissions.processPage(doc, storage, revision, opts, stage, client, signal, scope).catch(() => {});
             await scan(initial);

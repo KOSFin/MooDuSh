@@ -527,42 +527,72 @@ async function handleTrustedCaptureRequest(initiatorEntry, msg) {
     }
 }
 const moodleAutoSolveByTab = new Map();
+const moodleAutoSolveOperations = new Map();
 
-if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.onRemoved && typeof chrome.tabs.onRemoved.addListener === 'function') {
-    chrome.tabs.onRemoved.addListener((tabId) => {
-        moodleAutoSolveByTab.delete(tabId);
+function withMoodleAutoSolveTab(tabId, operation) {
+    const pending = (moodleAutoSolveOperations.get(tabId) || Promise.resolve()).then(operation);
+    moodleAutoSolveOperations.set(tabId, pending);
+    return pending.finally(() => {
+        if (moodleAutoSolveOperations.get(tabId) === pending) moodleAutoSolveOperations.delete(tabId);
     });
 }
 
+const moodleAutoSolveKey = tabId => 'moodush.moodleAutoSolve.' + tabId;
+
+async function saveMoodleAutoSolve(tabId, entry) {
+    const session = chrome.storage?.session;
+    const key = moodleAutoSolveKey(tabId);
+    if (entry) moodleAutoSolveByTab.set(tabId, entry);
+    else moodleAutoSolveByTab.delete(tabId);
+    try {
+        if (entry) await session?.set({ [key]: entry });
+        else await session?.remove(key);
+    } catch {
+        // A failed removal must still hide a previously persisted entry.
+        if (!entry) moodleAutoSolveByTab.set(tabId, null);
+    }
+}
+
+function clearMoodleAutoSolveTab(tabId) {
+    return withMoodleAutoSolveTab(tabId, () => saveMoodleAutoSolve(tabId, null));
+}
+
+chrome.tabs?.onRemoved?.addListener(tabId => { void clearMoodleAutoSolveTab(tabId); });
+chrome.tabs?.onUpdated?.addListener((tabId, change) => {
+    if (change.url && /\/mod\/quiz\/(review|summary)\.php$/.test(new URL(change.url).pathname))
+        void clearMoodleAutoSolveTab(tabId);
+});
+
 function handleMoodleAutoSolveMessage(message, sender) {
-    const tabId = (typeof message.tabId === 'number')
-        ? message.tabId
-        : (typeof sender?.tab?.id === 'number' ? sender.tab.id : null);
-    if (tabId === null) {
+    const tabId = sender?.tab?.id ?? message.tabId;
+    if (!Number.isInteger(tabId) || tabId < 0) {
         return { ok: false, active: false, error: 'missing_tab_id' };
     }
     const attemptId = String(message.attemptId || '').trim();
     const action = String(message.action || 'get');
-    if (action === 'start') {
-        if (!attemptId) {
-            return { ok: false, active: false, error: 'missing_attempt_id' };
+    return withMoodleAutoSolveTab(tabId, async () => {
+        if (action === 'start') {
+            if (!attemptId) return { ok: false, active: false, error: 'missing_attempt_id' };
+            await saveMoodleAutoSolve(tabId, { attemptId, active: true });
+            return { ok: true, active: true, tabId, attemptId };
         }
-        moodleAutoSolveByTab.set(tabId, { attemptId, active: true });
-        return { ok: true, active: true, tabId, attemptId };
-    }
-    if (action === 'stop') {
-        moodleAutoSolveByTab.delete(tabId);
-        return { ok: true, active: false, tabId };
-    }
-    const entry = moodleAutoSolveByTab.get(tabId);
-    if (!entry || !entry.active) {
-        return { ok: true, active: false, tabId };
-    }
-    if (attemptId && entry.attemptId !== attemptId) {
-        moodleAutoSolveByTab.delete(tabId);
-        return { ok: true, active: false, tabId };
-    }
-    return { ok: true, active: true, tabId, attemptId: entry.attemptId };
+        if (action === 'stop') {
+            await saveMoodleAutoSolve(tabId, null);
+            return { ok: true, active: false, tabId };
+        }
+        let entry = moodleAutoSolveByTab.get(tabId);
+        if (entry === undefined) {
+            const key = moodleAutoSolveKey(tabId);
+            try { entry = (await chrome.storage?.session?.get(key))?.[key]; }
+            catch { /* The in-memory entry is the fallback when session storage is unavailable. */ }
+        }
+        if (entry?.active !== true) return { ok: true, active: false, tabId };
+        if (attemptId && entry.attemptId !== attemptId) {
+            await saveMoodleAutoSolve(tabId, null);
+            return { ok: true, active: false, tabId };
+        }
+        return { ok: true, active: true, tabId, attemptId: entry.attemptId };
+    });
 }
 
 async function handleWorkerSettingsMutate(message) {
@@ -796,8 +826,9 @@ function getLocalStorage(keys) {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message && message.type === 'MOODUSH_MOODLE_AUTOSOLVE_STATE') {
-        sendResponse(handleMoodleAutoSolveMessage(message, sender));
-        return;
+        Promise.resolve(handleMoodleAutoSolveMessage(message, sender)).then(sendResponse,
+            () => sendResponse({ ok: false, active: false, error: 'storage_error' }));
+        return true;
     }
 
     if (message && message.type === 'MOODUSH_SETTINGS_MUTATE') {

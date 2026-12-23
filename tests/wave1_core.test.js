@@ -59,7 +59,7 @@ async function moodleHarness() {
  const host=w.document.querySelector('#host'),root=host.attachShadow({mode:'closed'});
  root.innerHTML='<button class="icon magic"></button>';w.ParamExtMoodleShadowRoots=new Set([root]);
  let code=fs.readFileSync(require.resolve('../js/content_logic'),'utf8');
- code=code.replace('    await loadSettings();','    window.testApi = { getMagicButtons, toggleWands, hasAnsweredDataOnPage };\n    await loadSettings();');
+ code=code.replace('    const bootGen = moodleRuntimeGeneration;','    window.testApi = { getMagicButtons, toggleWands, hasAnsweredDataOnPage };\n    const bootGen = moodleRuntimeGeneration;');
  w.eval(code);await new Promise(setImmediate);
  return {w,root,listener,timer,get cancelled(){return cancelled},get matches(){return matches}};
 }

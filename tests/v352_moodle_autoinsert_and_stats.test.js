@@ -3,6 +3,7 @@ const { hostSelector, stickShadow } = require('./stick_ui_dom_helpers.js');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const vm = require('node:vm');
 const { JSDOM } = require('jsdom');
 const { markup } = require('./fixtures/moodle_qtypes');
 const policy = require('../js/core/moodle_auto_policy');
@@ -29,6 +30,59 @@ function event() {
     const handlers = new Set();
     return { addListener: fn => handlers.add(fn), removeListener: fn => handlers.delete(fn),
         emit: (...args) => [...handlers].forEach(fn => fn(...args)) };
+}
+function clock(window) {
+    let now = 0, id = 0;
+    const jobs = new Map();
+    window.setTimeout = (fn, delay = 0) => {
+        jobs.set(++id, { fn, at: now + delay });
+        return id;
+    };
+    window.clearTimeout = id => jobs.delete(id);
+    return {
+        tick(ms) {
+            const end = now + ms;
+            while (true) {
+                const next = [...jobs].sort((a, b) => a[1].at - b[1].at)[0];
+                if (!next || next[1].at > end) break;
+                const [id, { at, fn }] = next;
+                jobs.delete(id);
+                now = at;
+                fn();
+            }
+            now = end;
+        },
+        get pending() { return jobs.size; },
+    };
+}
+function worker(session) {
+    let listener, removed, updated;
+    const ctx = vm.createContext({
+        URL, console, setTimeout, clearTimeout, AbortController, addEventListener() {}, importScripts() {},
+        chrome: {
+            storage: { local: storage(), session },
+            runtime: {
+                onMessage: { addListener(fn) { listener = fn; } },
+                onInstalled: event(), onStartup: event(), onConnect: event(),
+            },
+            tabs: {
+                onRemoved: { addListener(fn) { removed = fn; } },
+                onUpdated: { addListener(fn) { updated = fn; } },
+            },
+        },
+    });
+    ctx.self = ctx;
+    vm.runInContext(read('js/background_worker.js'), ctx);
+    return {
+        send(message, tabId = 9) {
+            return new Promise(resolve => {
+                assert.equal(listener({ type: 'MOODUSH_MOODLE_AUTOSOLVE_STATE', ...message },
+                    { tab: { id: tabId } }, resolve), true);
+            });
+        },
+        removed: tabId => removed(tabId),
+        updated: (tabId, url) => updated(tabId, { url }),
+    };
 }
 const candidate = (answerKey, votes, status = 'unknown', verified = 0) =>
     ({ answerKey, data: answerKey, votes, status, verified, incorrect: 0, conflicts: 0 });
@@ -104,7 +158,7 @@ test('all four page registrations isolate legacy boot before any webpack entry p
     }
 });
 function legacy(body, mode = 'autoInsert') {
-    const d = doc('<div class="que" id="question-800-4">' + body + '</div>');
+    const d = doc('<div class="que" id="question-800-4"><div class="info"></div>' + body + '</div>');
     const w = d.defaultView;
     const raw = { platforms: { moodle: { enabled: true } }, moodle: { mode } };
     const runtime = { onMessage: event(), sendMessage(msg, done) { done({ ok: true, active: false }); } };
@@ -115,8 +169,75 @@ function legacy(body, mode = 'autoInsert') {
     w.MoodushMoodleSubmissions = submissions;
     w.eval(read('js/adapters/moodle_legacy_auto.js'));
     const question = { container: d.querySelector('.que'), autofillSupported: true };
-    return { d, w, question, handle: solution => w.MoodushLegacyAuto.handleSolution(question, solution) };
+    return { d, w, raw, question, handle: solution => w.MoodushLegacyAuto.handleSolution(question, solution) };
 }
+test('SyncShare merges canonical rows, accepts missing correctness and rejects malformed or contradictory data', () => {
+    const { w } = legacy('');
+    const row = (data, count, correctness) => ({ data, count, correctness });
+    const choose = (submissions, extra) => w.MoodushLegacyAuto.decide({ submissions, ...extra });
+    const split = [row('Blue', 5), row(' Blue ', 2, null), row('Red', 3, 0)];
+    for (const extra of [{}, { totalVotes: 10 }]) {
+        const result = choose(split, extra);
+        assert.equal(result.tier, 'popularity');
+        assert.equal(result.metrics.top1Votes, 7);
+        assert.equal(result.metrics.top2Votes, 3);
+        assert.equal(result.metrics.totalVotes, 10);
+    }
+    for (const correctness of [undefined, null, -1, 1]) {
+        const result = choose([row('Blue', 5, correctness), row('Blue', 2, 2)]);
+        assert.equal(result.tier, 'verified');
+        assert.equal(result.candidate.votes, 7);
+    }
+    for (const rows of [[row('Blue', 5, 0), row('Blue', 2, 2)],
+        [row('Blue', 2, 2), row('Blue', 0, 0), row('Red', 30)]])
+        assert.equal(choose(rows).reason, 'conflict');
+    assert.equal(choose([row('Blue', 5, 0), row('Blue', 2, 1)]).reason, 'incorrect_only');
+    for (const rejected of [row(null, 5), row(undefined, 5), row('Blue', 5, '2'),
+        ...[null, undefined, -1, 2.5, '2', Infinity, Number.MAX_SAFE_INTEGER + 1].map(n => row('Blue', n))])
+        assert.equal(choose([row('Blue', 2, 2), rejected]).reason, 'no_data');
+    assert.equal(choose([row('Blue', Number.MAX_SAFE_INTEGER), row('Blue', 1)]).reason, 'no_data');
+    const suggestions = [{ data: 'Blue', correctness: null }, { data: 'Red' }];
+    assert.equal(choose(split, { suggestions }).tier, 'popularity');
+    assert.equal(choose(split, { suggestions: [{ data: 'Blue', correctness: 0 }, { data: 'Blue', correctness: 2 }] }).reason, 'conflict');
+    w.close();
+});
+
+test('auto policy explains every SyncShare rejection with its own reason', () => {
+    const a = candidate('a', 8);
+    for (const [result, message, settings] of [
+        [choose([candidate('a', 4)]), 'Мало голосов: 4 из 5'],
+        [choose([a, candidate('b', 6)]), 'Близкий разброс: 8 vs 6 — выберите вручную'],
+        [choose([candidate('a', 2, 'correct'), candidate('a', 0, 'incorrect')]), 'Ответы расходятся — выберите вручную'],
+        [choose([a, candidate('b', 2)], {}, { minPercent: 90 }), 'Доля ответа 80% (нужно от 90%) — выберите вручную', { minPercent: 90 }],
+        [choose([]), 'Нет ответа в базе — выберите вручную'],
+        [choose([candidate('a', 8, 'incorrect')]), 'Только неверные ответы — выберите вручную'],
+        [choose([a], { distributionComplete: false }), 'Неполная статистика — выберите вручную'],
+        [choose([a], { locked: true }), 'Ответ скрыт SyncShare — выберите вручную'],
+    ]) assert.equal(policy.explain(result, settings), message);
+});
+
+test('radio fuzzy fallback accepts a unique typography or spelling match and refuses ambiguous matches', async () => {
+    for (const [labels, anchor, expected] of [
+        [['Движение планеты', 'Вращение спутника'], 'Движение «планеты».', 0],
+        [['Движение планеты', 'Вращение спутника'], 'Движение планети', 0],
+        [['Движение планеты', 'Движение планети'], 'Движение планети', 1],
+        [['Движение планеты', 'Движение планеты'], 'Движение планеты', -1],
+        [['Движение планеты', 'Движение «планеты»'], 'Движение планеты!', -1],
+        [['Движение планеты', 'Движение планети'], 'Движение планету', -1],
+        [['Движение планеты', 'Вращение спутника'], 'Движение не планеты', -1],
+        [['Скорость 100', 'Направление движения'], 'Скорость 101', -1],
+        [['Синий', 'Зелёный'], 'Синий и красный', -1],
+    ]) {
+        const m = legacy(labels.map(() => '<input type="radio" name="answer">').join(''));
+        const controls = [...m.d.querySelectorAll('input')];
+        m.question.wrapper = { answerOptions: labels.map((label, i) => ({
+            getAnchor: () => [label], getControl: () => controls[i],
+        })) };
+        await m.handle({ suggestions: [{ data: { anchor: [anchor] }, correctness: 2 }] });
+        assert.equal(controls.findIndex(control => control.checked), expected, JSON.stringify({ labels, anchor }));
+        m.w.close();
+    }
+});
 test('real SyncShare distribution and Moodle clear controls and placeholders', async () => {
     const { w } = legacy('');
     const choose = (a, b, correctness = -1, extra = {}) => w.MoodushLegacyAuto.decide({
@@ -130,7 +251,7 @@ test('real SyncShare distribution and Moodle clear controls and placeholders', a
     assert.equal(choose(6, 5).reason, 'close_spread');
     assert.equal(choose(20, 6, 0).action, 'manual');
     for (const extra of [{ complete: false }, { distributionComplete: false }, { totalVotes: 99 },
-        { suggestionsLock: true }, { submissions: ['Blue', ' Blue '].map(data => ({ data, count: 8, correctness: -1 })) }])
+        { suggestionsLock: true }])
         assert.equal(choose(45, 2, -1, extra).action, 'manual');
     for (const count of [1.5, null, -1]) assert.equal(choose(45, count).action, 'manual');
     w.close();
@@ -189,6 +310,230 @@ test('legacy low votes and close spread block Next even with a prechecked checkb
         w.close();
     }
 });
+const acceptedText = { suggestions: [{ data: 'auto', correctness: 2 }] };
+const lowVotes = { submissions: [{ data: 'auto', count: 4, correctness: null }] };
+const attemptId = 'https://campus.test/mod/quiz/attempt.php#11';
+
+function legacyAutoSolve(t, session) {
+    const m = legacy('<input type="text"><button>Следующая страница</button>', 'autoSolve');
+    const { d, w } = m;
+    const timer = clock(w);
+    const actions = [];
+    let active = true, clicks = 0;
+    w.chrome.runtime.sendMessage = (message, done) => {
+        actions.push(message.action);
+        if (session) return session.send(message).then(done);
+        if (message.action === 'stop') active = false;
+        if (message.action === 'start') active = true;
+        done({ ok: true, active });
+    };
+    d.querySelector('button').onclick = () => clicks++;
+    t.after(() => w.close());
+    const input = d.querySelector('input');
+    return { ...m, actions, timer, input, clicks: () => clicks,
+        boot: () => w.eval(read('js/content_logic.js')),
+        note: (node = m.question.container) => node.querySelector('.info small')?.textContent,
+        edit(value) {
+            input.value = value;
+            input.dispatchEvent(new w.Event('input', { bubbles: true }));
+        },
+        message(type) {
+            let state;
+            w.chrome.runtime.onMessage.emit({ type }, {}, response => { state = response; });
+            return state;
+        },
+    };
+}
+test('legacy waits for SyncShare before showing notes and accepts a response after 4 seconds', async t => {
+    const m = legacyAutoSolve(t);
+    await m.boot();
+    assert.equal(m.note(), undefined);
+    m.timer.tick(5000);
+    assert.equal(m.input.value, '');
+    assert.equal(m.note(), undefined);
+    assert.equal(m.clicks(), 0);
+    await m.handle(acceptedText);
+    assert.equal(m.input.value, 'auto');
+    assert.equal(m.note(), undefined);
+    m.timer.tick(3500);
+    assert.equal(m.clicks(), 1);
+    assert.deepEqual(m.actions, ['get']);
+});
+
+test('the legacy SyncShare request path marks an empty response as settled', async t => {
+    const m = legacyAutoSolve(t);
+    await m.boot();
+    const method = read('js/quiz_attempt.js').match(/async processAttempt\(\).*?(?=async processReview)/)[0];
+    const context = vm.createContext({
+        MoodushLegacyAuto: m.w.MoodushLegacyAuto, window: m.w,
+        c: { default: { SolutionRequest: 'solution-request' } }, j: { info() {} },
+        z: { extras: x => x }, S: { isArray: Array.isArray }, O: {},
+        F: { isSolution: value => Boolean(value && 'anchor' in value) },
+        v: { default: { i18n: { getMessage: () => '' } } }, k: {},
+    });
+    const { processAttempt } = vm.runInContext('({' + method + '})', context);
+    let response;
+    await processAttempt.call({
+        questions: [{ ...m.question, handleOrphans() {} }],
+        incorrectQuestions: [],
+        bus: { publishToBackground: () => new Promise(resolve => { response = resolve; }) },
+    });
+    assert.equal(m.note(), undefined);
+    response([]);
+    await wait(0);
+    assert.equal(m.note(), 'Нет ответа в базе — выберите вручную');
+    assert.equal(m.timer.pending, 0);
+    assert.deepEqual(m.actions, ['get']);
+});
+
+test('legacy waits for outstanding questions, then pauses immediately and resumes in the next document', async t => {
+    const persisted = storage();
+    const firstWorker = worker(persisted);
+    await firstWorker.send({ action: 'start', attemptId });
+    const m = legacyAutoSolve(t, firstWorker);
+    const second = m.d.createElement('div');
+    second.className = 'que';
+    second.innerHTML = '<div class="info"></div><input type="text">';
+    m.d.body.append(second);
+    await m.boot();
+    await m.handle(lowVotes);
+    assert.equal(m.note(), 'Мало голосов: 4 из 5');
+    assert.equal(m.note(second), undefined);
+    assert.equal(m.timer.pending, 1, 'there is still an outstanding SyncShare result');
+    await m.w.MoodushLegacyAuto.handleSolution({ container: second, autofillSupported: true }, {});
+    assert.equal(m.note(second), 'Нет ответа в базе — выберите вручную');
+    assert.equal(m.timer.pending, 0, 'all results arrived and the page paused immediately');
+    assert.equal(m.message('MOODUSH_PING_TAB').autoSolving, true);
+    m.edit('manual');
+    const secondInput = second.querySelector('input');
+    secondInput.value = 'also manual';
+    secondInput.dispatchEvent(new m.w.Event('change', { bubbles: true }));
+    m.timer.tick(12000);
+    assert.equal(m.clicks(), 0);
+    assert.deepEqual(m.actions, ['get']);
+
+    const next = legacyAutoSolve(t, worker(persisted));
+    next.w.history.replaceState({}, '', '?attempt=11&page=2');
+    await next.boot();
+    await next.handle(acceptedText);
+    assert.equal(next.input.value, 'auto');
+    next.timer.tick(3500);
+    assert.equal(next.clicks(), 1);
+});
+
+test('legacy timeout keeps late answers usable and leaves a paused page under manual navigation', async t => {
+    for (const [solution, edit, expected, note] of [
+        [acceptedText, undefined, 'auto', undefined],
+        [acceptedText, 'manual', 'manual', undefined],
+        [acceptedText, '', '', undefined],
+        [lowVotes, undefined, '', 'Мало голосов: 4 из 5'],
+    ]) {
+        const m = legacyAutoSolve(t);
+        await m.boot();
+        m.timer.tick(11999);
+        assert.equal(m.note(), undefined);
+        m.timer.tick(1);
+        assert.match(m.note(), /Истекло время ожидания/);
+        assert.equal(m.timer.pending, 0);
+        if (edit !== undefined) m.edit(edit);
+        await m.handle(solution);
+        assert.equal(m.input.value, expected);
+        assert.equal(m.note(), note);
+        m.timer.tick(5000);
+        assert.equal(m.clicks(), 0);
+        assert.ok(!m.actions.includes('stop'));
+    }
+});
+
+test('legacy Stop and mode changes cancel Next and do not drain newly arrived answers', async t => {
+    for (const stop of ['STOP_AUTO_SOLVE', 'mode change']) {
+        const m = legacyAutoSolve(t);
+        await m.boot();
+        await m.handle(acceptedText);
+        assert.equal(m.input.value, 'auto');
+        assert.equal(m.timer.pending, 2);
+        if (stop === 'STOP_AUTO_SOLVE') m.message(stop);
+        else m.w.chrome.storage.onChanged.emit({ [key]: { newValue: { moodle: { mode: 'wand' } } } }, 'local');
+        assert.equal(m.timer.pending, 0);
+        const next = m.d.createElement('div');
+        next.className = 'que';
+        next.innerHTML = '<input type="text">';
+        m.d.body.append(next);
+        await m.w.MoodushLegacyAuto.handleSolution({ container: next, autofillSupported: true }, acceptedText);
+        assert.equal(next.querySelector('input').value, '');
+        m.timer.tick(12000);
+        assert.equal(m.clicks(), 0);
+        assert.ok(m.actions.includes('stop'));
+    }
+});
+
+test('legacy boot restores the worker session despite updates during settings and worker reads', async t => {
+    for (const when of ['settings', 'worker']) {
+        const m = legacyAutoSolve(t);
+        let release, blocked = new Promise(resolve => { release = resolve; });
+        const changed = () => m.w.chrome.storage.onChanged.emit({ [key]: {
+            newValue: { ...m.raw, appearance: { theme: 'dark' } },
+        } }, 'local');
+        if (when === 'settings') {
+            let calls = 0;
+            m.w.ParamExtSettings.getSettings = async () => {
+                if (++calls === 1) { changed(); await blocked; }
+                return m.raw;
+            };
+        } else {
+            let calls = 0;
+            const send = m.w.chrome.runtime.sendMessage;
+            m.w.chrome.runtime.sendMessage = async (msg, reply) => {
+                if (++calls === 1) { changed(); await blocked; }
+                send(msg, reply);
+            };
+        }
+        const boot = m.boot();
+        release();
+        await boot;
+        assert.equal(m.message('MOODUSH_PING_TAB').autoSolving, true);
+        await m.handle(acceptedText);
+        assert.equal(m.input.value, 'auto');
+    }
+});
+
+test('worker persists tab sessions across restarts and clears them on Stop, navigation and tab close', async () => {
+    const session = storage();
+    let sw = worker(session);
+    const start = () => sw.send({ action: 'start', attemptId });
+    const get = (tabId = 9, attempt = attemptId) => sw.send({ action: 'get', attemptId: attempt }, tabId);
+    await start();
+    sw = worker(session);
+    assert.equal((await get()).active, true);
+    assert.equal((await get(10)).active, false);
+    assert.equal((await sw.send({ action: 'get', attemptId, tabId: 9 }, 10)).active, false);
+    assert.equal((await get(9, attemptId + '2')).active, false);
+    assert.equal((await get()).active, false);
+    await start();
+    sw.updated(9, 'https://campus.test/mod/quiz/attempt.php?attempt=11&page=2');
+    assert.equal((await get()).active, true);
+    for (const stage of ['review', 'summary']) {
+        sw.updated(9, 'https://campus.test/mod/quiz/' + stage + '.php?attempt=11');
+        assert.equal((await get()).active, false);
+        sw = worker(session);
+        assert.equal((await get()).active, false);
+        await start();
+    }
+    sw.removed(9);
+    assert.equal((await get()).active, false);
+    sw = worker(session);
+    assert.equal((await get()).active, false);
+    const [started, stopped, readAfterStop] = await Promise.all([start(), sw.send({ action: 'stop' }), get()]);
+    assert.equal(started.active, true);
+    assert.equal(stopped.active, false);
+    assert.equal(readAfterStop.active, false);
+    assert.equal((await worker(session).send({ action: 'get', attemptId })).active, false);
+    sw = worker();
+    await start();
+    assert.equal((await get()).active, true);
+    await sw.send({ action: 'stop' });
+    assert.equal((await get()).active, false);
+});
 test('review never fuses feedback lines or treats negative signals as full credit', async () => {
     const evidence = async html => parser.extractReviewEvidence((await parser.parseQuestions(doc(html, 'review')))[0]);
     const short = markup(2, true).replace('correct"', 'incorrect"').replace('1 / 1', '0 / 1')
@@ -220,11 +565,14 @@ test('ddwtos binds visible places across reversed hidden inputs', async () => {
 });
 async function mount(t, mode, opts = {}) {
     const d = doc((opts.body || markup(0)) + '<div class="que description" id="question-800-8"></div><button name="next">Next page</button>', 'attempt', '55');
+    if (opts.page) d.defaultView.history.replaceState({}, '', '?attempt=55&page=' + opts.page);
+    const timer = opts.useClock ? clock(d.defaultView) : null;
     const onMessage = event(), actions = [];
     const local = storage({ moodushConsentV1: { accepted: true }, [key]: { platforms: { moodle: { enabled: true } }, moodle: { mode, providerMode: 'moodush', displayMode: 'sidebar',
         collectEnabled: true, ...opts.settings }, backend: { openedu: { hasToken: true } } } });
-    const chrome = { storage: { local, onChanged: event() }, runtime: { onMessage,
-        sendMessage: m => { actions.push(m.action); return { active: false }; } } };
+    const onChanged = event();
+    const chrome = { storage: { local, onChanged }, runtime: { onMessage,
+        sendMessage: m => { actions.push(m.action); return opts.worker?.send(m) ?? { active: false }; } } };
     let ui, callbacks, clicks = 0;
     d.querySelector('button').onclick = () => clicks++;
     const instance = await content.start({ document: d, chrome,
@@ -246,10 +594,15 @@ async function mount(t, mode, opts = {}) {
                     complete: opts.complete !== false, items: [blue] },
                 incorrectStatsQuestionKey: q.questionKey, incorrectStats: [{ answerKey: red.answerKey, response: red.response, incorrect: 2 }] }];
         } }),
-        createUI: options => { callbacks = options; ui = createMoodushStickUI(options); return ui; },
+        createUI: options => {
+            callbacks = options;
+            ui = createMoodushStickUI(options);
+            opts.onMounted?.({ d, ui, timer, onMessage });
+            return ui;
+        },
     });
     t.after(() => { instance.dispose(); d.defaultView.close(); });
-    return { d, ui, callbacks, actions, local, onMessage, clicks: () => clicks };
+    return { d, ui, callbacks, actions, local, timer, onMessage, onChanged, clicks: () => clicks };
 }
 test('negative-only misses require independent exact question keys and block conflicting popularity', async () => {
     const [q] = await parser.parseQuestions(doc(markup(0)));
@@ -327,7 +680,7 @@ test('one verification enables manual header bulk apply and Undo, never automati
         if (mode === 'autoSolve') {
             m.onMessage.emit({ type: 'START_AUTO_SOLVE' }, {}, () => {});
             await wait(30);
-            assert.ok(m.actions.includes('stop'));
+            assert.ok(!m.actions.includes('stop'));
         }
         assert.equal(checked(m), 0);
         m.d.body.dispatchEvent(new m.d.defaultView.KeyboardEvent('keydown', { bubbles: true, altKey: true, code: 'KeyA' }));
@@ -358,13 +711,80 @@ test('one verification enables manual header bulk apply and Undo, never automati
         assert.equal(checked(m), 0);
     }
 });
-test('V2 autoSolve stops at unresolved questions and keeps calm feedback', async t => {
+test('V2 autoSolve pauses at unresolved questions and keeps the tab session active', async t => {
     const m = await mount(t, 'autoSolve', { votes: 4 });
     m.onMessage.emit({ type: 'START_AUTO_SOLVE' }, {}, () => {});
     await wait(30);
-    assert.ok(m.actions.includes('stop'));
+    assert.ok(!m.actions.includes('stop'));
+    m.onMessage.emit({ type: 'MOODUSH_PING_TAB' }, {}, state => assert.equal(state.autoSolving, true));
     assert.equal(m.clicks(), 0);
     assert.match(stickShadow(m.d.querySelector(hostSelector(m.d, 'inline'))).textContent, /Мало голосов: 4 из 5/);
+});
+test('V2 continues on the next page after a manual answer on a paused page', async t => {
+    const session = storage();
+    const m = await mount(t, 'autoSolve', { votes: 4, worker: worker(session), useClock: true });
+    m.onMessage.emit({ type: 'START_AUTO_SOLVE' }, {}, () => {});
+    await wait(30);
+    assert.match(m.ui.getShadowRoot().textContent, /Мало голосов: 4 из 5/);
+    m.d.querySelectorAll('input')[1].click();
+    m.timer.tick(12000);
+    assert.equal(m.clicks(), 0);
+    assert.ok(!m.actions.includes('stop'));
+
+    const next = await mount(t, 'autoSolve', { verified: 2, worker: worker(session), page: 2, useClock: true });
+    assert.equal(next.d.querySelector('input').checked, true);
+    next.timer.tick(4000);
+    for (let i = 0; i < 50 && !next.clicks(); i++) await wait(10);
+    assert.equal(next.clicks(), 1);
+});
+
+test('V2 shows timeout feedback only when due and still applies an answer that arrives after pausing', async t => {
+    let provide, onMounted;
+    const mounted = new Promise(resolve => { onMounted = resolve; });
+    const delayed = new Promise(resolve => { provide = resolve; });
+    const sw = worker(storage());
+    await sw.send({ action: 'start', attemptId: attemptId.replace('#11', '#55') });
+    const loading = mount(t, 'autoSolve', { worker: sw, useClock: true, onMounted, query: async q => {
+        await delayed;
+        return { ref: q.ref, status: 'hit', matchSource: 'exact', matchedQuestionKey: q.questionKey, autoAllowed: true,
+            answers: [{ response: 'Blue', answerKey: await parser.answerKey({ question: q }, 'Blue'),
+                verified: 2, incorrect: 0, conflicts: 0 }] };
+    } });
+    const m = await mounted;
+    try {
+        assert.doesNotMatch(m.ui.getShadowRoot().textContent, /выберите вручную|Нет ответа в базе/i);
+        m.timer.tick(11999);
+        assert.doesNotMatch(m.ui.getShadowRoot().textContent, /Истекло время ожидания/);
+        m.timer.tick(1);
+        assert.match(m.ui.getShadowRoot().textContent, /Истекло время ожидания/);
+    } finally { provide(); }
+    const done = await loading;
+    assert.equal(done.d.querySelector('input').checked, true);
+    assert.doesNotMatch(done.ui.getShadowRoot().textContent, /Истекло время ожидания/);
+    done.timer.tick(8000);
+    assert.equal(done.clicks(), 0);
+    assert.ok(!done.actions.includes('stop'));
+});
+test('V2 Stop and mode changes cancel an armed Next timer and clear the session', async t => {
+    const id = attemptId.replace('#11', '#55');
+    for (const stop of ['STOP_AUTO_SOLVE', 'mode change']) {
+        const sw = worker(storage());
+        await sw.send({ action: 'start', attemptId: id });
+        const m = await mount(t, 'autoSolve', { worker: sw, verified: 2, useClock: true });
+        assert.equal(m.d.querySelector('input').checked, true);
+        assert.ok(m.timer.pending);
+        if (stop === 'STOP_AUTO_SOLVE') m.onMessage.emit({ type: stop }, {}, () => {});
+        else {
+            const oldValue = m.local.data[key];
+            const newValue = { ...oldValue, moodle: { ...oldValue.moodle, mode: 'wand' } };
+            await m.local.set({ [key]: newValue });
+            m.onChanged.emit({ [key]: { oldValue, newValue } }, 'local');
+        }
+        m.timer.tick(4000);
+        assert.equal((await sw.send({ action: 'get', attemptId: id })).active, false);
+        assert.ok(m.actions.includes('stop'));
+        assert.equal(m.clicks(), 0);
+    }
 });
 test('capability is opt-in per client and cannot send unknown evidence to old servers', async () => {
     const sent = [];

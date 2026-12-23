@@ -7,11 +7,14 @@
     let autoSolveQueueTimer = null;
     let disabledHideObserver = null;
     let tabAutoSolving = false;
+    let autoSolvePagePaused = false;
+    let autoSolvePageEdited = false;
     let moodleRuntimeGeneration = 0;
     let storageSyncSeq = 0;
     const appliedQueueItems = new WeakSet();
     let appliedFallbackWithoutItems = false;
-    const MAX_AUTO_SOLVE_WAIT_ATTEMPTS = 20;
+    const MAX_AUTO_SOLVE_WAIT_ATTEMPTS = 60;
+    const isMoodleTerminalPage = /\/mod\/quiz\/(review|summary)\.php$/.test(location.pathname);
     const lastKnownControlValue = new WeakMap();
     const autoFilledControls = new WeakSet();
     const protectedControls = new Map();
@@ -380,7 +383,7 @@
 
     function isQuestionAnswered(q) {
         if (!q || typeof q.querySelectorAll !== 'function') return false;
-        if (window.MoodushLegacyAuto?.unresolved(q, tabAutoSolving)) return false;
+        if (window.MoodushLegacyAuto?.unresolved(q, false)) return false;
         const fields = Array.from(q.querySelectorAll('textarea, input[type="text"], input[type="number"], select')).filter(e => !e.disabled && !e.closest('[hidden]'));
         if (fields.some(e => !String(e.value || '').trim() || (e.tagName === 'SELECT' && e.selectedIndex <= 0))) return false;
         const choices = Array.from(q.querySelectorAll('input[type="radio"], input[type="checkbox"]')).filter(e => !e.disabled && !e.closest('.qtype_multichoice_clearchoice,[hidden]'));
@@ -590,6 +593,11 @@
             protectedControls.delete(el);
         }
 
+        if (window.MoodushLegacyAuto) {
+            window.MoodushLegacyAuto.edited(q);
+            markAutoSolvePageEdited();
+            return;
+        }
         // If the page is currently in the resumed wait loop after a clear and the user just
         // restored full page completion, arm the single transition immediately.
         if (tabAutoSolving && settings.enabled && settings.mode === 'autoSolve' && autoSolveTimer === null && autoSolveQueueTimer !== null && hasAnsweredDataOnPage()) {
@@ -818,9 +826,32 @@
 
     function hasAnsweredDataOnPage() {
         if (typeof document === 'undefined' || !document) return false;
-        const questions = Array.from(document.querySelectorAll('.que:not(.description)')).filter(q =>
-            window.MoodushLegacyAuto || q.querySelector('input:not([type="hidden"]), textarea, select'));
+        const questions = autoSolveQuestions();
         return questions.length > 0 && questions.map(isQuestionAnswered).every(Boolean);
+    }
+
+    function autoSolveQuestions() {
+        return [...document.querySelectorAll('.que:not(.description)')].filter(q =>
+            window.MoodushLegacyAuto || q.querySelector('input:not([type="hidden"]), textarea, select'));
+    }
+
+    function canAutoSolve(generation) {
+        return generation === moodleRuntimeGeneration && settings.enabled && tabAutoSolving &&
+            settings.mode === 'autoSolve' && !isMoodleTerminalPage;
+    }
+
+    function pauseAutoSolvePage() {
+        autoSolvePagePaused = true;
+        clearAutoSolveTimers();
+    }
+
+    function markAutoSolvePageEdited() {
+        if (!canAutoSolve(moodleRuntimeGeneration) || autoSolvePagePaused) return;
+        autoSolvePageEdited = true;
+        if (autoSolveTimer !== null) {
+            clearAutoSolveTimers();
+            runTabAutoSolveStep();
+        }
     }
 
     function deactivateMoodleRuntime(options) {
@@ -846,16 +877,16 @@
             clearTimeout(autoSolveQueueTimer);
             autoSolveQueueTimer = null;
         }
-        if (expectedGen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve' || autoSolveTimer === null) {
+        if (!canAutoSolve(expectedGen) || autoSolvePagePaused || autoSolveTimer === null) {
             return;
         }
         autoSolveQueueTimer = setTimeout(() => {
             autoSolveQueueTimer = null;
-            if (expectedGen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve' || autoSolveTimer === null) {
+            if (!canAutoSolve(expectedGen) || autoSolvePagePaused || autoSolveTimer === null) {
                 return;
             }
             applyPendingQueuedAnswersForAutoSolve();
-            if (expectedGen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
+            if (!canAutoSolve(expectedGen) || autoSolvePagePaused) {
                 return;
             }
             if (!hasAnsweredDataOnPage()) {
@@ -863,10 +894,6 @@
                     clearTimeout(autoSolveTimer);
                     autoSolveTimer = null;
                 }
-                // P1-5: Page became incomplete during the armed transition window (e.g. user cleared
-                // a field to edit it). Resume the bounded wait loop instead of leaving tabAutoSolving
-                // stuck with no active loop: if user finishes editing within budget, schedule 1 transition;
-                // if budget expires while still incomplete, pause cleanly in both content and worker (STOP).
                 runTabAutoSolveStep(0, expectedGen);
                 return;
             }
@@ -880,7 +907,7 @@
             autoSolveTimer = null;
         }
         const gen = typeof expectedGen === 'number' ? expectedGen : moodleRuntimeGeneration;
-        if (gen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
+        if (!canAutoSolve(gen) || autoSolvePagePaused) {
             return;
         }
         autoSolveTimer = setTimeout(() => {
@@ -889,11 +916,11 @@
                 clearTimeout(autoSolveQueueTimer);
                 autoSolveQueueTimer = null;
             }
-            if (gen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
+            if (!canAutoSolve(gen) || autoSolvePagePaused) {
                 return;
             }
             applyPendingQueuedAnswersForAutoSolve();
-            if (gen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
+            if (!canAutoSolve(gen) || autoSolvePagePaused || autoSolvePageEdited) {
                 return;
             }
             if (hasAnsweredDataOnPage()) {
@@ -905,37 +932,40 @@
         scheduleQueueDrainWhileArmed(gen);
     }
 
-    /**
-     * P1-5: On every page of an active tab's auto-solve attempt (including page 2+),
-     * drain newly-arriving ParamExtMoodleAutoInsert queue items (each item exactly once,
-     * protecting manual inputs per control), keep draining late items during the next-page
-     * window, and pause cleanly (STOP in worker) if the wait budget expires.
-     */
-    function runTabAutoSolveStep(attemptCount = 0, expectedGen = moodleRuntimeGeneration) {
-        if (expectedGen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
-            return;
-        }
-        syncExternalControlChanges();
+    function checkAutoSolvePage(expectedGen, timedOut = false) {
+        if (!canAutoSolve(expectedGen)) return true;
         applyPendingQueuedAnswersForAutoSolve();
-        if (expectedGen !== moodleRuntimeGeneration || !settings.enabled || !tabAutoSolving || settings.mode !== 'autoSolve') {
-            return;
+        if (!canAutoSolve(expectedGen)) return true;
+        const questions = autoSolveQuestions();
+        const unanswered = questions.filter(q => !isQuestionAnswered(q));
+        const legacy = window.MoodushLegacyAuto;
+        unanswered.forEach(q => legacy?.unresolved(q, true, timedOut));
+        if (autoSolvePagePaused) return true;
+        if (questions.length && !unanswered.length) {
+            clearAutoSolveTimers();
+            if (autoSolvePageEdited) pauseAutoSolvePage();
+            else scheduleAutoSolveNextPage(expectedGen);
+            return true;
         }
-        if (hasAnsweredDataOnPage()) {
-            scheduleAutoSolveNextPage(expectedGen);
-            return;
+        if (timedOut || (legacy && unanswered.length && unanswered.every(legacy.hasResult))) {
+            pauseAutoSolvePage();
+            return true;
         }
-        if (attemptCount < MAX_AUTO_SOLVE_WAIT_ATTEMPTS) {
-            autoSolveQueueTimer = setTimeout(() => {
-                autoSolveQueueTimer = null;
-                runTabAutoSolveStep(attemptCount + 1, expectedGen);
-            }, 200);
-            return;
-        }
-        // Wait timeout exhausted while page still has unanswered questions: pause cleanly.
-        tabAutoSolving = false;
-        clearAutoSolveTimers();
-        void queryWorkerAutoSolve('stop');
+        return false;
     }
+
+    function runTabAutoSolveStep(attemptCount = 0, expectedGen = moodleRuntimeGeneration) {
+        if (checkAutoSolvePage(expectedGen, attemptCount >= MAX_AUTO_SOLVE_WAIT_ATTEMPTS)) return;
+        autoSolveQueueTimer = setTimeout(() => {
+            autoSolveQueueTimer = null;
+            runTabAutoSolveStep(attemptCount + 1, expectedGen);
+        }, 200);
+    }
+
+    document.addEventListener('moodush-legacy-solution', () => {
+        if (autoSolveTimer === null) checkAutoSolvePage(moodleRuntimeGeneration);
+    });
+    document.addEventListener('moodush-legacy-manual', markAutoSolvePageEdited);
 
     function applySettings() {
         clearAutoSolveTimers();
@@ -1032,7 +1062,7 @@
         }
 
         if (message.type === 'START_AUTO_SOLVE') {
-            if (!settings.enabled || settings.mode !== 'autoSolve') {
+            if (!settings.enabled || settings.mode !== 'autoSolve' || isMoodleTerminalPage) {
                 if (typeof sendResponse === 'function') sendResponse({ ok: false });
                 return;
             }
@@ -1082,7 +1112,7 @@
                 // P1-4 / P1-5: Synchronously invalidate generation, cancel both timers, hide buttons,
                 // and STOP worker BEFORE any async loadSettings() await!
                 deactivateMoodleRuntime({ stopWorker: true });
-            } else if (syncMode && syncMode !== 'autoSolve' && tabAutoSolving) {
+            } else if (syncMode && syncMode !== 'autoSolve') {
                 moodleRuntimeGeneration += 1;
                 tabAutoSolving = false;
                 clearAutoSolveTimers();
@@ -1146,19 +1176,20 @@
     });
 
     syncExternalControlChanges();
-    const bootSeq = storageSyncSeq;
     const bootGen = moodleRuntimeGeneration;
-    await loadSettings();
-    if (bootSeq !== storageSyncSeq || bootGen !== moodleRuntimeGeneration) {
-        return;
+    while (bootGen === moodleRuntimeGeneration) {
+        const bootSeq = storageSyncSeq;
+        if (!await loadSettings(bootSeq)) continue;
+        if (bootGen !== moodleRuntimeGeneration) return;
+        const workerState = settings.enabled && settings.mode === 'autoSolve' && !isMoodleTerminalPage
+            ? await queryWorkerAutoSolve('get')
+            : null;
+        if (bootGen !== moodleRuntimeGeneration) return;
+        if (bootSeq !== storageSyncSeq) continue;
+        tabAutoSolving = workerState?.ok === true && workerState.active === true;
+        break;
     }
-    const workerState = settings.enabled && settings.mode === 'autoSolve'
-        ? await queryWorkerAutoSolve('get')
-        : null;
-    if (bootSeq !== storageSyncSeq || bootGen !== moodleRuntimeGeneration) {
-        return;
-    }
-    tabAutoSolving = Boolean(settings.enabled && settings.mode === 'autoSolve' && workerState && workerState.ok === true && workerState.active === true);
+    if (bootGen !== moodleRuntimeGeneration) return;
 
     if (settings.enabled && window.ParamExtTelemetry) {
         window.ParamExtTelemetry.push('system_state', {

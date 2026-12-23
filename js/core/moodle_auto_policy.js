@@ -18,7 +18,7 @@
         const metrics = { top1Votes: 0, top2Votes: 0, totalVotes, sharePercent: 0 };
         const manual = reason => ({ action: 'manual', tier: 'none', candidate: null, reason, metrics });
         const apply = (tier, candidate) => ({ action: 'apply', tier, candidate, reason: tier, metrics });
-        if (input?.locked) return manual('locked');
+        if (input?.locked) return manual(input.source === 'moodush_v2' ? 'conflict' : 'locked');
         if (!Array.isArray(input?.candidates) || !input.candidates.length ||
             !['legacy', 'moodush_v2'].includes(input.source)) return manual('no_data');
         const v2 = input.source === 'moodush_v2';
@@ -40,6 +40,7 @@
             }
             groups.set(c.answerKey, g);
         }
+        if (!v2 && input.candidates.some(c => c.conflicts)) return manual('conflict');
         const all = [...groups.values()];
         const verified = all.filter(g => g.correct);
         if (verified.length) {
@@ -66,6 +67,14 @@
         if (reason === 'low_votes') return 'Мало голосов: ' + metrics.top1Votes + ' из ' + normalizeAutoPolicySettings(settings).minVotes;
         if (reason === 'close_spread') return 'Близкий разброс: ' + metrics.top1Votes + ' vs ' + metrics.top2Votes + ' — выберите вручную';
         if (reason === 'conflict') return 'Ответы расходятся — выберите вручную';
+        if (reason === 'low_share') return 'Доля ответа ' + Number(metrics.sharePercent.toFixed(2)) +
+            '% (нужно от ' + normalizeAutoPolicySettings(settings).minPercent + '%) — выберите вручную';
+        if (reason === 'no_data') return 'Нет ответа в базе — выберите вручную';
+        if (reason === 'incorrect_only') return 'Только неверные ответы — выберите вручную';
+        if (reason === 'incomplete_distribution') return 'Неполная статистика — выберите вручную';
+        if (reason === 'locked') return 'Ответ скрыт SyncShare — выберите вручную';
+        if (reason === 'low_verified') return 'Недостаточно подтверждений ответа — выберите вручную';
+        if (reason === 'popularity_disabled') return 'Автовыбор по статистике отключён — выберите вручную';
         return 'Выберите ответ вручную';
     }
     const api = { decideMoodleAutoAnswer, normalizeAutoPolicySettings, explain };

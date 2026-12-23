@@ -2348,14 +2348,16 @@ test('Round-3 P1-5: Page 2 Moodle drains incrementally arriving 2-question queue
         wB.eval(fs.readFileSync(path.join(REPO, 'js/platform_settings.js'), 'utf8'));
         wB.eval(fs.readFileSync(path.join(REPO, 'js/content_logic.js'), 'utf8'));
 
-        // Wait past the 20 * 200ms = 4000ms wait timeout
-        await new Promise((r) => setTimeout(r, 4350));
+        // Accelerate the 60 wait ticks in this scenario.
+        const timer = wB.setTimeout.bind(wB);
+        wB.setTimeout = (fn, delay) => timer(fn, delay === 200 ? 1 : delay);
+        await new Promise((r) => setTimeout(r, 500));
         assert.equal(wB.document.getElementById('q1').value, 'MANUAL_X', 'already-answered manual field must not be overwritten');
         assert.equal(clicksB, 0, 'incomplete page must never click Next');
-        assert.ok(workerActionsB.includes('stop'), 'timeout must pause and send STOP to worker');
+        assert.ok(!workerActionsB.includes('stop'), 'timeout must keep the session for the next page');
         let pingB = null;
         msgListenerB({ type: 'MOODUSH_PING_TAB' }, {}, (r) => { pingB = r; });
-        assert.equal(pingB.autoSolving, false, 'timeout must pause autoSolving instead of hanging true');
+        assert.equal(pingB.autoSolving, true, 'popup can still stop the active tab session');
     } finally {
         domB.window.close();
     }
@@ -3074,7 +3076,7 @@ test('Round-5 #2 + Round-6 P1-5: silent late manual assignment (input1.value = M
     }
 });
 
-test('Round-5 #3: clearing a field during armed transition resumes bounded wait (re-entering EDIT transitions once; leaving empty pauses both content and worker)', async () => {
+test('Round-5 #3: clearing a field during armed transition resumes bounded wait (re-entering EDIT transitions once; leaving empty pauses the page)', async () => {
     const initial = SettingsFacade.normalizeSettings({
         platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
         moodle: { mode: 'autoSolve', nextButtonText: 'Следующая страница' }
@@ -3172,11 +3174,12 @@ test('Round-5 #3: clearing a field during armed transition resumes bounded wait 
                 t2.value = '';
                 t2.dispatchEvent(new p.w.Event('input', { bubbles: true }));
 
-                // Wait past 150ms detection + 20 * 200ms = 4000ms bounded wait budget
-                await new Promise((r) => setTimeout(r, 4550));
+                const timer = p.w.setTimeout.bind(p.w);
+                p.w.setTimeout = (fn, delay) => timer(fn, delay === 200 ? 1 : delay);
+                await new Promise((r) => setTimeout(r, 500));
                 assert.equal(p.getNextClicks(), 0, 'Branch B: never transitions when field remains empty');
-                assert.equal(p.ping().autoSolving, false, 'Branch B: content PING reports autoSolving=false after budget expires');
-                assert.equal(p.isWorkerActive(), false, 'Branch B: worker received STOP and cleared active attempt');
+                assert.equal(p.ping().autoSolving, true, 'Branch B: content PING reports an active session after the page pauses');
+                assert.equal(p.isWorkerActive(), true, 'Branch B: next page can resume the same attempt');
             } finally {
                 p.dom.window.close();
             }
