@@ -1316,7 +1316,8 @@ test('P2-1 + P2-2 + P2-3 + P2-5: Esc auto-search & <dialog open>, inline-from-co
         p.w.document.getElementById('openeduGearBtn').click();
         const hkInput = p.w.document.getElementById('openeduHotkey');
         hkInput.dispatchEvent(new p.w.KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
-        assert.equal(p.w.document.getElementById('openeduSaveStatus').textContent, 'Esc зарезервирован для сворачивания панели');
+        assert.equal(p.w.document.getElementById(hkInput.getAttribute('aria-describedby')).textContent, 'Esc зарезервирован');
+        assert.equal(p.w.document.getElementById('openeduSaveStatus').textContent, '');
     } finally {
         p.close();
     }

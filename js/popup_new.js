@@ -76,13 +76,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         openeduDisplayModeHint: $('openeduDisplayModeHint'),
         openeduHotkey: $('openeduHotkey'),
         openeduScreenshotToggle: $('openeduScreenshotToggle'),
-        openeduAssistOptions: $('openeduAssistOptions'),
         openeduAutoAccuracy: $('openeduAutoAccuracy'),
         openeduAutoCheckRow: $('openeduAutoCheckRow'),
         openeduAutoCheckAnswers: $('openeduAutoCheckAnswers'),
         openeduAutoSubmitHint: $('openeduAutoSubmitHint'),
         openeduMissingAnswerAction: $('openeduMissingAnswerAction'),
-        openeduAutoOptions: $('openeduAutoOptions'),
         openeduAutoAdvancePolicy: $('openeduAutoAdvancePolicy'),
         openeduAutoAdvanceDelaySec: $('openeduAutoAdvanceDelaySec'),
 
@@ -99,7 +97,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         moodleDisplaySidebar: $('moodleDisplaySidebar'),
         moodleDisplayModeHint: $('moodleDisplayModeHint'),
         moodleScreenshotToggle: $('moodleScreenshotToggle'),
-        moodlePolicy: $('moodlePolicy'),
         moodleThresholds: $('moodleThresholds'),
         allowPopularity: $('allowPopularity'),
         minVotes: $('minVotes'),
@@ -107,14 +104,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         minPercent: $('minPercent'),
         moodleReload: $('moodleReload'),
         moodleMode: $('moodleMode'),
-        moodleAutoAdvanceDelayRow: $('moodleAutoAdvanceDelayRow'),
         moodleAutoAdvanceDelaySec: $('moodleAutoAdvanceDelaySec'),
         autoSolveControls: $('autoSolveControls'),
         btnMoodleAutoToggle: $('btnMoodleAutoToggle'),
         wandKey: $('wandKey'),
         moodleAutoInsertRow: $('moodleAutoInsertRow'),
         moodleAutoInsertOnLoad: $('moodleAutoInsertOnLoad'),
-        moodleInsertKeyRow: $('moodleInsertKeyRow'),
         moodleInsertKey: $('moodleInsertKey'),
         moodleNextBtnRow: $('moodleNextBtnRow'),
         nextBtnSelector: $('nextBtnSelector'),
@@ -192,12 +187,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     };
 
     let [settings, accepted] = await Promise.all([facade.getSettings(), facade.hasConsent()]);
+    applyTheme(settings.ui?.theme || 'auto');
     let currentScreen = 'app'; // 'privacy' | 'setup' | 'app' | 'settings' | 'dev' | 'stats'
     let setupReturnScreen = null;
     let setupIntent = 'connect'; // 'connect' | 'replace'
-    let selectedPlatform = settings.ui?.lastTab === 'moodle'
-        ? 'moodle'
-        : (settings.ui?.lastTab === 'stepik' ? 'stepik' : 'openedu');
+    const originalProvider = settings.moodle.providerMode || 'auto';
+    let pendingWrites = 0;
+    const returnFocus = new Map();
     let detectedTab = { platform: 'none', host: '', tabId: null, confirmed: false, canShow: false, hidden: false, autoSolving: false };
     let activeTabMoodleAutoSolving = false;
     let saveStatusClearTimer = 0;
@@ -288,6 +284,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     function getPublicSettingsForTab(sourceSettings) {
+        sourceSettings = { ...sourceSettings, moodle: { ...sourceSettings.moodle, ...safeMoodleKeys(sourceSettings.moodle) } };
         if (typeof facade.toPublicSettings === 'function') {
             return facade.toPublicSettings(sourceSettings);
         }
@@ -365,7 +362,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         try {
             await window.ParamExtOpeneduRules.start(baseUrl);
             if (force) await window.ParamExtOpeneduRules.forceRefresh(baseUrl);
-            else await window.ParamExtOpeneduRules.refresh(baseUrl);
         } catch (_) {
             // Keep cached or built-in rules offline.
         }
@@ -461,6 +457,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 result.platform = ping.platform;
                 result.host = String(ping.host || '');
                 result.confirmed = true;
+                result.review = /\/mod\/quiz\/(review|summary)\.php(?:[?#]|$)/.test(tab.url || '');
                 result.canShow = ping.canShow !== undefined ? Boolean(ping.canShow) : Boolean(ping.enabled !== false);
                 result.hidden = Boolean(ping.hidden === true);
                 result.autoSolving = Boolean(ping.autoSolving);
@@ -513,6 +510,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             refs.currentSiteTitle.textContent = 'Откройте OpenEdu, Moodle или Stepik';
             showRestore = false;
         }
+        refs.currentSiteTitle.title = refs.currentSiteTitle.textContent;
         refs.hiddenStickStrip?.classList.toggle('hidden', !showRestore);
         refs.showStickBtn.classList.toggle('hidden', !showRestore);
     }
@@ -653,6 +651,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             hideOriginChangeBox(true);
         }
         const returningFromNews = currentScreen === 'news' && screenName === newsOrigin;
+        const previous = currentScreen;
+        const origin = document.activeElement;
         currentScreen = screenName;
         $('newsScreen')?.classList.toggle('hidden', screenName !== 'news');
         $('newsBanner')?.classList.toggle('hidden', screenName === 'news');
@@ -697,6 +697,15 @@ document.addEventListener('DOMContentLoaded', async () => {
             refs.backendApiToken.value = '';
             setSetupError('');
         }
+        if (previous === screenName || returningFromNews || screenName === 'news') return;
+        const target = returnFocus.get(previous);
+        if (target?.screen === screenName && target.element.isConnected && !target.element.closest('.hidden')) {
+            returnFocus.delete(previous);
+            target.element.focus({ preventScroll: true });
+        } else {
+            if (origin && origin !== document.body) returnFocus.set(screenName, { screen: previous, element: origin });
+            document.querySelector('.screen:not(.hidden) .back-btn')?.focus({ preventScroll: true });
+        }
     }
 
     function setSetupError(message) {
@@ -734,22 +743,22 @@ document.addEventListener('DOMContentLoaded', async () => {
         const openeduMode = refs.openeduMode.value || settings.openedu.mode;
         const moodleMode = refs.moodleMode.value || settings.moodle.mode;
 
-        // Hotkey field (#openeduHotkey) stays ALWAYS visible in all 3 OpenEdu modes!
-        refs.openeduAssistOptions.classList.toggle('hidden', openeduMode === 'stick');
-        refs.openeduAutoOptions.classList.toggle('hidden', openeduMode !== 'autoSolve');
+        function reveal(element, visible, selector) {
+            if (!visible && element.contains(document.activeElement)) selector.focus({ preventScroll: true });
+            element.toggleAttribute('inert', !visible);
+            if (!element.classList.contains('mode-section')) element.classList.toggle('hidden', !visible);
+        }
+        reveal($('openeduContext'), openeduMode !== 'stick', refs.openeduMode);
+        reveal($('openeduAdvance'), openeduMode === 'autoSolve', refs.openeduMode);
+        reveal(refs.openeduAutoCheckRow, openeduMode === 'assist', refs.openeduMode);
+        reveal(refs.openeduAutoSubmitHint, openeduMode === 'autoSolve', refs.openeduMode);
 
-        // P2-12 #5: Auto-check applies ONLY in assist mode; autoSolve always submits automatically.
-        refs.openeduAutoCheckRow?.classList.toggle('hidden', openeduMode !== 'assist');
-        refs.openeduAutoSubmitHint?.classList.toggle('hidden', openeduMode !== 'autoSolve');
-
-        // P2-12 #5: Moodle autoInsertOnLoad applies ONLY in autoInsert mode.
-        refs.autoSolveControls.classList.toggle('hidden', moodleMode !== 'autoSolve');
-        refs.moodleAutoAdvanceDelayRow.classList.toggle('hidden', moodleMode !== 'autoSolve');
-        refs.moodleNextBtnRow.classList.toggle('hidden', moodleMode !== 'autoSolve');
-        refs.moodleAutoInsertRow.classList.toggle('hidden', moodleMode !== 'autoInsert');
-        refs.moodlePolicy.classList.toggle('hidden', moodleMode === 'wand');
-        refs.moodleThresholds.classList.toggle('hidden', refs.allowPopularity.getAttribute('aria-checked') !== 'true');
-        refs.moodleInsertKeyRow.classList.toggle('hidden', moodleMode === 'wand');
+        const solvingMode = moodleMode === 'autoSolve';
+        reveal($('moodleContext'), moodleMode !== 'wand', refs.moodleMode);
+        reveal(refs.autoSolveControls, solvingMode, refs.moodleMode);
+        reveal($('moodleDelay'), solvingMode, refs.moodleMode);
+        reveal(refs.moodleNextBtnRow, solvingMode, refs.moodleMode);
+        reveal(refs.moodleAutoInsertRow, moodleMode === 'autoInsert', refs.moodleMode);
 
         const moodleProvider = refs.moodleProviderMode?.value || settings.moodle.providerMode || 'auto';
         const moodleProviderHints = {
@@ -760,7 +769,19 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (refs.moodleProviderHint) {
             refs.moodleProviderHint.textContent = moodleProviderHints[moodleProvider] || moodleProviderHints.auto;
         }
+        const reload = detectedTab.platform === 'moodle' && detectedTab.confirmed && moodleProvider !== originalProvider;
+        refs.moodleReload.classList.toggle('hidden', !reload);
+        refs.moodleProviderHint.classList.toggle('hidden', reload);
         const moodleDisplayDisabled = moodleProvider === 'syncshare';
+        for (const control of [refs.moodleScreenshotToggle, refs.allowPopularity]) {
+            control.disabled = moodleDisplayDisabled;
+            control.closest('.setting-row').classList.toggle('setting-row--disabled', moodleDisplayDisabled);
+        }
+        $('wandHelp').textContent = moodleDisplayDisabled
+            ? 'Esc скрывает кнопки SyncShare' : 'Esc сворачивает окно ответов';
+        const thresholds = !moodleDisplayDisabled && refs.allowPopularity.getAttribute('aria-checked') === 'true';
+        reveal(refs.moodleThresholds, thresholds, refs.moodleMode);
+        reveal($('moodleAdvanced'), thresholds || solvingMode, refs.moodleMode);
         refs.moodleDisplayModeRow?.classList.toggle('setting-row--disabled', moodleDisplayDisabled);
         if (refs.moodleDisplayPopover) refs.moodleDisplayPopover.disabled = moodleDisplayDisabled;
         if (refs.moodleDisplaySidebar) refs.moodleDisplaySidebar.disabled = moodleDisplayDisabled;
@@ -776,15 +797,32 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
 
         const canStartMoodle = detectedTab.platform === 'moodle'
-            && detectedTab.confirmed
+            && detectedTab.confirmed && detectedTab.canShow && !detectedTab.review
             && settings.platforms?.moodle?.enabled !== false;
         const solving = Boolean(activeTabMoodleAutoSolving && canStartMoodle);
         refs.btnMoodleAutoToggle.textContent = solving ? 'Стоп' : 'Старт';
         refs.btnMoodleAutoToggle.className = solving ? 'btn btn-sm btn-danger' : 'btn btn-sm btn-primary';
         refs.btnMoodleAutoToggle.disabled = !canStartMoodle;
+        $('attemptHint').classList.toggle('hidden', canStartMoodle);
+    }
+
+    function hotkeyId(raw) {
+        const { ctrl, alt, shift, meta, key } = facade.parseHotkey(raw);
+        if (!key || /^(esc(ape)?|tab|(shift|control|alt|meta)(left|right)?)$/i.test(key)) return '';
+        return [ctrl, alt, shift, meta, formatHotkeyDisplay(key).toLowerCase()].join('+');
+    }
+
+    function safeMoodleKeys(moodle) {
+        const wandHotkey = hotkeyId(moodle.wandHotkey) ? moodle.wandHotkey : 'Alt+KeyS';
+        const insert = hotkeyId(moodle.insertHotkey);
+        const fallback = hotkeyId(wandHotkey) === hotkeyId('Alt+KeyA') ? 'Alt+KeyI' : 'Alt+KeyA';
+        const insertHotkey = insert && insert !== hotkeyId(wandHotkey) ? moodle.insertHotkey : fallback;
+        return { wandHotkey, insertHotkey };
     }
 
     function applyStateToUi() {
+        if (pendingWrites) return;
+        const keys = safeMoodleKeys(settings.moodle);
         applyTheme(settings.ui?.theme || 'auto');
 
         const conn = getConnectionStatus();
@@ -839,9 +877,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         for (const field of ['minVotes', 'minDiff', 'minPercent']) refs[field].value = policy[field];
         refs.moodleMode.value = settings.moodle.mode || 'wand';
         refs.moodleAutoAdvanceDelaySec.value = String((settings.moodle.autoAdvanceDelayMs ?? 1500) / 1000);
-        setHotkeyInputValue(refs.wandKey, settings.moodle.wandHotkey || 'Alt+KeyS');
+        setHotkeyInputValue(refs.wandKey, keys.wandHotkey);
         refs.moodleAutoInsertOnLoad.checked = settings.moodle.autoInsertOnLoad !== false;
-        setHotkeyInputValue(refs.moodleInsertKey, settings.moodle.insertHotkey || 'Alt+KeyA');
+        setHotkeyInputValue(refs.moodleInsertKey, keys.insertHotkey);
         refs.nextBtnSelector.value = settings.moodle.nextButtonText || 'Следующая страница';
 
         const stepikDisplayMode = settings.stepik?.displayMode === 'sidebar' ? 'sidebar' : 'popover';
@@ -869,6 +907,7 @@ document.addEventListener('DOMContentLoaded', async () => {
      * Broadcasts ONLY public settings (never apiToken) to active tab, and rolls back UI on write failure.
      */
     async function patchSettings(patchOrMutator, reason) {
+        pendingWrites++;
         try {
             let saved;
             if (patchOrMutator && typeof patchOrMutator === 'object' && !Array.isArray(patchOrMutator)) {
@@ -891,14 +930,30 @@ document.addEventListener('DOMContentLoaded', async () => {
                 settings: getPublicSettingsForTab(saved),
                 reason: reason || 'popup'
             });
-            applyStateToUi();
             showSaveStatus('Сохранено', false);
             return { ok: true, settings: saved };
         } catch (_) {
-            applyStateToUi();
             showSaveStatus('Ошибка сохранения', true);
             return { ok: false, settings };
+        } finally {
+            pendingWrites--;
+            applyStateToUi();
         }
+    }
+
+    // Keep cancellation on navigation and cover the response body with the same deadline.
+    function request(url, options) {
+        const controller = new AbortController();
+        const abort = () => controller.abort();
+        if (options.signal?.aborted) abort();
+        else options.signal?.addEventListener('abort', abort, { once: true });
+        const signal = controller.signal;
+        const timer = setTimeout(abort, 8000);
+        signal.addEventListener('abort', () => {
+            clearTimeout(timer);
+            options.signal?.removeEventListener('abort', abort);
+        }, { once: true });
+        return fetch(url, { ...options, signal, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer' });
     }
 
     function telemetryAllowed() {
@@ -925,7 +980,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             authMode: conn.connected ? 'openedu-token' : (conn.moodleOnly ? 'moodle-only' : 'anonymous')
         };
         try {
-            const response = await fetch(baseUrl + '/v2/extension/events', {
+            const response = await request(baseUrl + '/v2/extension/events', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload),
@@ -956,7 +1011,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             return { ok: false, status: 0, code: 'invalid_url', error: validated.error };
         }
         try {
-            const response = await fetch(validated.normalized + '/v2/status', {
+            const response = await request(validated.normalized + '/v2/status', {
                 method: 'GET',
                 cache: 'no-store',
                 redirect: 'error',
@@ -1001,7 +1056,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             return { ok: false, status: 0, code: 'invalid_url', error: validated.error };
         }
         try {
-            const response = await fetch(validated.normalized + '/v2/users/me/stats', {
+            const response = await request(validated.normalized + '/v2/users/me/stats', {
                 method: 'GET',
                 headers: globalThis.MoodushSettingsFacade?.installHeaders
                     ? await globalThis.MoodushSettingsFacade.installHeaders(validated.normalized, { Authorization: 'Bearer ' + cleanToken }) : { Authorization: 'Bearer ' + cleanToken },
@@ -1137,7 +1192,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             return;
         }
         try {
-            const response = await fetch(conn.apiBaseUrl + '/v2/users/me/stats', {
+            const response = await request(conn.apiBaseUrl + '/v2/users/me/stats', {
                 headers: globalThis.MoodushSettingsFacade?.installHeaders
                     ? await globalThis.MoodushSettingsFacade.installHeaders(conn.apiBaseUrl, { Authorization: 'Bearer ' + token }) : { Authorization: 'Bearer ' + token },
                 redirect: 'error',
@@ -1220,23 +1275,75 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     }
 
-    function bindHotkey(input, onSaveCode, options = {}) {
+    function fieldHint(input, text) {
+        const id = input.id + 'Hint';
+        let hint = $(id);
+        if (!hint && !text) return;
+        if (!hint) {
+            hint = document.createElement('div');
+            hint.id = id;
+            hint.className = 'field-hint';
+            hint.setAttribute('role', 'status');
+            const row = input.closest('.setting-row, #moodleThresholds');
+            const stack = row.querySelector('.setting-label-stack');
+            if (stack) stack.append(hint);
+            else row.after(hint);
+            input.setAttribute('aria-describedby', id);
+        }
+        hint.textContent = text;
+        hint.hidden = !text;
+        const help = hint.parentElement.querySelector(':scope > .setting-subhint');
+        if (help) help.hidden = Boolean(text);
+    }
+
+    function bindHotkey(input, onSaveCode, peer) {
         if (!input) return;
         input.addEventListener('keydown', (event) => {
-            if (event.key === 'Tab') return;
+            if (event.key === 'Tab' || event.isComposing || event.keyCode === 229) return;
             event.preventDefault();
-            if ((event.key === 'Backspace' || event.key === 'Delete') && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) {
+            if (event.repeat || ['Shift', 'Control', 'Alt', 'Meta', 'AltGraph'].includes(event.key)) return;
+            fieldHint(input, '');
+            if (event.key === 'Escape' || event.code === 'Escape') {
+                fieldHint(input, 'Esc зарезервирован');
                 return;
             }
+            if (['Backspace', 'Delete'].includes(event.key) && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) return;
             const value = facade.serializeHotkey(event);
-            if (!value) return;
-            // Reserve Escape strictly for collapsing an open panel — never allow binding it as toggle!
-            if (options.disallowEscape && (value.toLowerCase() === 'escape' || event.key === 'Escape' || event.code === 'Escape')) {
-                showSaveStatus('Esc зарезервирован для сворачивания панели', false);
+            const id = hotkeyId(value);
+            if (!id || id === hotkeyId(input.dataset.rawHotkey)) return;
+            if (peer && (id === hotkeyId(peer.dataset.rawHotkey) || facade.hotkeyMatches(event, peer.dataset.rawHotkey))) {
+                fieldHint(input, 'Эта комбинация уже занята');
                 return;
             }
             setHotkeyInputValue(input, value);
             void onSaveCode(value);
+        });
+    }
+
+    function bindField(input, savedValue, save) {
+        let pending;
+        function commit() {
+            const numeric = input.type === 'number';
+            const value = numeric ? input.valueAsNumber : input.value.trim();
+            if (!input.validity.valid || (numeric ? !Number.isFinite(value) : !value)) {
+                input.value = savedValue();
+                fieldHint(input, numeric ? 'Введите число от ' + input.min + ' до ' + input.max : 'Введите текст кнопки');
+                return;
+            }
+            input.value = String(value);
+            if (pending === value || String(savedValue()) === input.value) return;
+            fieldHint(input, '');
+            pending = value;
+            void save(value).finally(() => { if (pending === value) pending = undefined; });
+        }
+        input.addEventListener('input', () => fieldHint(input, ''));
+        input.addEventListener('change', commit);
+        input.addEventListener('blur', commit);
+        input.addEventListener('keydown', event => {
+            if (event.key === 'Enter' && !event.isComposing) {
+                event.preventDefault();
+                commit();
+            }
         });
     }
 
@@ -1407,13 +1514,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Platform row navigation -> dedicated subscreens (OpenEdu / Moodle / Stepik)
     const openPlatformScreen = (platform) => {
         if (platform !== 'openedu' && platform !== 'moodle' && platform !== 'stepik') return;
-        selectedPlatform = platform;
         showScreen(
             platform === 'moodle'
                 ? 'platform-moodle'
                 : (platform === 'stepik' ? 'platform-stepik' : 'platform-openedu'),
         );
-        void patchSettings({ ui: { lastTab: platform } }, 'open-platform-screen');
     };
 
     [refs.openOpeneduBtn, refs.openeduGearBtn].filter(Boolean).forEach((btn) => {
@@ -1486,19 +1591,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         void patchSettings({ moodle: { autoPolicy: { allowPopularity } } }, 'moodle-policy');
     });
     for (const field of ['minVotes', 'minDiff', 'minPercent']) {
-        refs[field].addEventListener('change', () => {
-            const input = refs[field];
-            if (!Number.isInteger(input.valueAsNumber)) {
-                input.value = settings.moodle.autoPolicy[field];
-                return;
-            }
-            void patchSettings({ moodle: { autoPolicy: { [field]: input.valueAsNumber } } }, 'moodle-policy');
-        });
+        bindField(refs[field], () => settings.moodle.autoPolicy[field],
+            value => patchSettings({ moodle: { autoPolicy: { [field]: value } } }, 'moodle-policy'));
     }
     refs.moodleProviderMode?.addEventListener('change', () => {
         const val = refs.moodleProviderMode.value;
-        if (detectedTab.platform === 'moodle' && settings.moodle.providerMode !== 'moodush' &&
-            settings.moodle.providerMode !== val) refs.moodleReload.classList.remove('hidden');
         updateModeVisibility();
         void patchSettings({ moodle: { providerMode: val } }, 'moodle-provider-mode');
     });
@@ -1893,12 +1990,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         void patchSettings({ openedu: openeduPatch }, 'openedu-advance-policy');
     });
-    refs.openeduAutoAdvanceDelaySec?.addEventListener('change', () => {
-        const secVal = Number(refs.openeduAutoAdvanceDelaySec.value);
-        if (!Number.isFinite(secVal) || secVal < 0.5) return;
-        const ms = Math.max(500, Math.round(secVal * 1000));
-        void patchSettings({ openedu: { autoAdvanceDelayMs: ms } }, 'openedu-advance-delay');
-    });
+    bindField(refs.openeduAutoAdvanceDelaySec, () => (settings.openedu.autoAdvanceDelayMs ?? 1800) / 1000,
+        seconds => patchSettings({ openedu: { autoAdvanceDelayMs: Math.round(seconds * 1000) } }, 'openedu-advance-delay'));
     refs.openeduShowFallbackStats?.addEventListener('change', () => {
         const checked = refs.openeduShowFallbackStats.checked;
         void patchSettings({ openedu: { showFallbackStats: checked } }, 'openedu-fallback-visibility');
@@ -1922,20 +2015,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         updateModeVisibility();
         void patchSettings({ moodle: { mode: val } }, 'moodle-mode');
     });
-    refs.moodleAutoAdvanceDelaySec.addEventListener('change', () => {
-        const seconds = refs.moodleAutoAdvanceDelaySec.valueAsNumber;
-        const ms = Number.isFinite(seconds) ? Math.round(Math.min(60, Math.max(0, seconds)) * 1000) : 1500;
-        void patchSettings({ moodle: { autoAdvanceDelayMs: ms } }, 'moodle-advance-delay');
-    });
+    bindField(refs.moodleAutoAdvanceDelaySec, () => (settings.moodle.autoAdvanceDelayMs ?? 1500) / 1000,
+        seconds => patchSettings({ moodle: { autoAdvanceDelayMs: Math.round(seconds * 1000) } }, 'moodle-advance-delay'));
     refs.moodleAutoInsertOnLoad?.addEventListener('change', () => {
         const checked = refs.moodleAutoInsertOnLoad.checked;
         void patchSettings({ moodle: { autoInsertOnLoad: checked } }, 'moodle-auto-insert');
     });
-    refs.nextBtnSelector?.addEventListener('change', () => {
-        const val = refs.nextBtnSelector.value.trim();
-        if (!val) return;
-        void patchSettings({ moodle: { nextButtonText: val } }, 'moodle-next-btn');
-    });
+    bindField(refs.nextBtnSelector, () => settings.moodle.nextButtonText,
+        nextButtonText => patchSettings({ moodle: { nextButtonText } }, 'moodle-next-btn'));
     refs.openeduBackendVersion?.addEventListener('change', () => {
         const val = refs.openeduBackendVersion.value === 'v1' ? 'v1' : 'v2';
         void patchSettings({ openedu: { backendVersion: val } }, 'openedu-backend-version');
@@ -1945,23 +2032,24 @@ document.addEventListener('DOMContentLoaded', async () => {
         void patchSettings({ diagnostics: { openeduDebugOverlay: checked } }, 'debug-overlay');
     });
 
-    bindHotkey(refs.openeduHotkey, (code) => patchSettings({ openedu: { stickHotkey: code } }, 'openedu-hotkey'), { disallowEscape: true });
-    bindHotkey(refs.wandKey, (code) => patchSettings({ moodle: { wandHotkey: code } }, 'moodle-wand-hotkey'), { disallowEscape: true });
-    bindHotkey(refs.moodleInsertKey, (code) => patchSettings({ moodle: { insertHotkey: code } }, 'moodle-insert-hotkey'), { disallowEscape: false });
-    bindHotkey(refs.stepikHotkey, (code) => patchSettings({ stepik: { wandHotkey: code } }, 'stepik-hotkey'), { disallowEscape: true });
+    bindHotkey(refs.openeduHotkey, (code) => patchSettings({ openedu: { stickHotkey: code } }, 'openedu-hotkey'));
+    bindHotkey(refs.wandKey, (code) => patchSettings({ moodle: { wandHotkey: code } }, 'moodle-wand-hotkey'), refs.moodleInsertKey);
+    bindHotkey(refs.moodleInsertKey, (code) => patchSettings({ moodle: { insertHotkey: code } }, 'moodle-insert-hotkey'), refs.wandKey);
+    bindHotkey(refs.stepikHotkey, (code) => patchSettings({ stepik: { wandHotkey: code } }, 'stepik-hotkey'));
 
     // Boot
     detectedTab = await detectActiveTab();
     activeTabMoodleAutoSolving = Boolean(detectedTab.platform === 'moodle' && detectedTab.confirmed && detectedTab.autoSolving);
-    if (detectedTab.platform === 'openedu' || detectedTab.platform === 'moodle' || detectedTab.platform === 'stepik') {
-        selectedPlatform = detectedTab.platform;
-    } else if (settings.ui?.lastTab === 'moodle' || settings.ui?.lastTab === 'openedu' || settings.ui?.lastTab === 'stepik') {
-        selectedPlatform = settings.ui.lastTab;
-    }
-
     applyStateToUi();
     routeInitial();
+    if (closeNews?.initialRender) {
+        await Promise.race([closeNews.initialRender, new Promise(resolve => setTimeout(resolve, 150))]);
+    }
+    $('popupShell').hidden = false;
     reportStartupEvents();
+    window.ParamExtOpeneduRules?.onChange?.(() => {
+        refs.rulesVersion.textContent = formatRulesVersion(window.ParamExtOpeneduRules.status()?.rulesVersion);
+    });
     void updateRulesStatus();
     void refreshRulesFromServer();
     void checkUpdate();

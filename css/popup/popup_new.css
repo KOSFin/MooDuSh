@@ -1292,7 +1292,7 @@ html[data-resolved-theme="dark"] .segmented-btn[aria-checked="true"] {
 .news-banner:has(img)::before {
     content: "";
     z-index: -1;
-    background: linear-gradient(100deg, rgba(10,15,22,.78), rgba(10,15,22,.56) 65%, rgba(10,15,22,.42));
+    background: linear-gradient(100deg, rgba(10,15,22,.78), rgba(10,15,22,.56) 65%, rgba(10,15,22,.74));
 }
 .news-open { z-index: 1; }
 .news-open:hover { background: rgba(100,120,130,.08); }
@@ -1311,8 +1311,8 @@ html[data-resolved-theme="dark"] .segmented-btn[aria-checked="true"] {
 .news-banner header span { z-index: 2; cursor: default; font-size: 11px; }
 .news-banner header button {
     z-index: 2;
-    width: 23px;
-    height: 23px;
+    width: 28px;
+    height: 28px;
     font-size: 18px;
     line-height: 1;
     border-radius: 50%;
@@ -1374,9 +1374,9 @@ html[data-resolved-theme="dark"] .segmented-btn[aria-checked="true"] {
 .popup-shell { height: calc-size(auto, round(up, size, 1px)); }
 
 /* Keep the expanded Moodle controls within the action popup's 600px limit. */
-#moodleScreen:has(#moodlePolicy:not(.hidden)) {
+#moodleScreen {
     .block { padding-block: 6px; }
-    .setting-row { min-height: 32px; padding-block: 2px; }
+    .setting-row { min-height: 36px; padding-block: 4px; }
     .setting-row--stack { gap: 3px; }
     #moodleSettings > .setting-row:first-of-type {
         display: grid;
@@ -1399,7 +1399,47 @@ html[data-resolved-theme="dark"] .segmented-btn[aria-checked="true"] {
     font-size: 13px;
     line-height: 16px;
 }
-.news-banner:not([hidden]) ~ #appScreen:has(.update-notice:not(.hidden)) {
-    .site-banner { padding-block: 8px; }
-    .platform-list { gap: 0; }
+#currentSiteTitle {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+}
+
+#moodleScreen, #openeduScreen {
+    height: 600px;
+    overflow-y: auto;
+    overflow-anchor: none;
+    scrollbar-gutter: stable;
+    scrollbar-width: thin;
+}
+#moodleProviderHint, #moodleReload { height: 32px; line-height: 16px; }
+#moodleAdvanced summary {
+    cursor: pointer;
+    padding-block: 8px;
+    color: var(--accent);
+    font-size: 13px;
+}
+.mode-section {
+    display: grid;
+    grid-template-rows: 1fr;
+    opacity: 1;
+    transition: grid-template-rows 200ms cubic-bezier(0.22, 1, 0.36, 1),
+                opacity 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.mode-section[inert] { grid-template-rows: 0fr; opacity: 0; }
+.mode-section > div {
+    min-height: 0;
+    overflow: clip;
+    overflow-clip-margin: 4px;
+}
+@media (prefers-reduced-motion: reduce) {
+    .mode-section { transition: none; }
+}
+.field-hint {
+    color: var(--danger);
+    font-size: 12px;
+    line-height: 16px;
 }

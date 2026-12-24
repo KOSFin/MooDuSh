@@ -303,7 +303,7 @@
         let controller = null;
         let timer = null;
         try {
-            const init = { cache: 'no-store' };
+            const init = { cache: 'no-store', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer' };
             if (typeof AbortController === 'function') {
                 controller = new AbortController();
                 init.signal = controller.signal;

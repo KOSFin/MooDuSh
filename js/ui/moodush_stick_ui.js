@@ -6285,16 +6285,16 @@ a:focus-visible {
             const anchor = activePopoverAnchor || inlineTriggers.get(openPopoverQuestionId)?.button || null;
             if (!anchor || typeof anchor.getBoundingClientRect !== 'function') return null;
             const anchorRect = anchor.getBoundingClientRect();
-            const popRect = typeof popoverEl.getBoundingClientRect === 'function'
-                ? popoverEl.getBoundingClientRect()
-                : { width: 324, height: 240 };
             const viewport = {
                 width: Number(win?.innerWidth) || 1024,
                 height: Number(win?.innerHeight) || 768
             };
+            const width = Math.min(324, viewport.width - 24);
+            popoverEl.style.width = width + 'px';
+            const height = popoverEl.getBoundingClientRect?.().height || 240;
             const pos = computePopoverPosition(
                 anchorRect,
-                { width: popRect.width > 0 ? popRect.width : 324, height: popRect.height > 0 ? popRect.height : 240 },
+                { width, height },
                 viewport
             );
             popoverEl.style.top = pos.top + 'px';
@@ -6592,6 +6592,12 @@ a:focus-visible {
             });
         }
 
+        function clearExpansions() {
+            expandedPrompts.clear();
+            expandedAnswerLists.clear();
+            expandedAnswerTexts.clear();
+        }
+
         function setQuestions(rawQuestions) {
             if (destroyed) return;
             ensureMounted();
@@ -6602,6 +6608,7 @@ a:focus-visible {
 
             const nextIdsSig = questions.map((q) => q.id).join('|');
             if (nextIdsSig !== lastQuestionIdsSig) {
+                clearExpansions();
                 if (lastQuestionIdsSig !== '') {
                     const keepScreenshotMsg = Boolean(
                         applyAllFeedback
@@ -7070,6 +7077,7 @@ a:focus-visible {
         function destroy() {
             if (destroyed) return;
             destroyed = true;
+            clearExpansions();
             syncNews(false);
             endActiveResizeSession(false);
             clearFocusedCardHighlight();

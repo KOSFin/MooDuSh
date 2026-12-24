@@ -139,7 +139,7 @@ test('Moodle delay is visible only in autoSolve and persists seconds as millisec
     };
     for (const mode of ['wand', 'autoInsert', 'autoSolve']) {
         await change(w.document.querySelector('#moodleMode'), mode);
-        assert.equal(row.classList.contains('hidden'), mode !== 'autoSolve');
+        assert.equal(Boolean(row.closest('[inert]')), mode !== 'autoSolve');
     }
     for (const seconds of ['0', '1.5', '2.7']) {
         await change(input, seconds);

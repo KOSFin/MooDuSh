@@ -29,6 +29,7 @@
         }
         async function preview(url) {
             const controller = imageRequest = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 8000);
             try {
                 const res = await fetcher(url, { credentials: 'omit', redirect: 'error',
                     referrerPolicy: 'no-referrer', signal: controller.signal });
@@ -45,6 +46,7 @@
                     parent.prepend(img);
                 }
             } catch { /* Keep the text and actions available. */ }
+            finally { clearTimeout(timer); }
         }
         function render() {
             clear();
@@ -80,16 +82,19 @@
             }
             if (item.resolvedImageUrl) void preview(item.resolvedImageUrl);
         }
+        let ready;
+        const initialRender = new Promise(resolve => { ready = resolve; });
         const unsubscribe = news.observe(list => {
             const current = items[index];
             const next = current ? list.findIndex(item => news.keyOf(item) === news.keyOf(current)) : -1;
             if (next >= 0) index = next;
             items = list;
             render();
+            ready();
             if (current && next < 0) back();
         }, chrome);
         chrome.runtime.sendMessage({ type: news.REFRESH })?.catch(() => {});
-        return () => { unsubscribe(); clear(); };
+        return Object.assign(() => { unsubscribe(); clear(); }, { initialRender });
     }
     if (typeof module !== 'undefined') module.exports = { mount };
     else root.MoodushAnnouncementBanner = { mount };
