@@ -216,3 +216,43 @@ test('disconnect removes private caches and outbox while retaining unrelated set
     assert.equal(data[key].backend.openedu.apiToken, '');
     assert.equal(data.moodushConsentV1.accepted, true);
 });
+
+test('offline outbox preserves 50 batches, deduplicates at capacity and releases expired slots', async t => {
+    const { chrome, data } = fixture();
+    let calls = 0;
+    t.after(registerLmsV3WorkerPort({ chrome, fetch: async () => { calls++; throw Error('offline'); } }));
+    const { send } = connect(chrome);
+    const start = Date.now();
+    for (let i = 0; i < 50; i++) assert.equal((await send([{ ref: String(i) }])).status, 202);
+    const first = data[outbox][0];
+    assert.ok(first.expiresAt >= start + 86400000 && first.expiresAt <= Date.now() + 86400000);
+    assert.equal((await send([{ ref: '0' }])).status, 202);
+    assert.equal((await send([{ ref: 'new' }])).status, 503);
+    assert.equal(calls, 50);
+    assert.equal(data[outbox].length, 50);
+    assert.deepEqual(data[outbox][0], first);
+    data[outbox][0].expiresAt = Date.now() - 1;
+    assert.equal((await send([{ ref: 'new' }])).status, 202);
+    assert.equal(data[outbox].length, 50);
+    assert.equal(data[outbox][0].payload.items[0].ref, '1');
+    assert.equal(data[outbox].at(-1).payload.items[0].ref, 'new');
+});
+
+test('outbox restart prunes expired batches and safely rejects malformed backend URLs', async () => {
+    const { chrome, data } = fixture();
+    const stop = registerLmsV3WorkerPort({ chrome, fetch: async () => result([], 503) });
+    await connect(chrome).send([{ ref: 'old' }]);
+    stop();
+    const job = data[outbox][0];
+    job.expiresAt = Date.now() - 1;
+    const legacy = { ...job, id: 'legacy', after: 0 };
+    delete legacy.expiresAt;
+    data[outbox].push(legacy);
+    data[key].backend.openedu.apiBaseUrl = 'broken URL';
+    let calls = 0;
+    const restart = registerLmsV3WorkerPort({ chrome, fetch: async () => { calls++; return result([]); } });
+    await tick();
+    restart();
+    assert.equal(calls, 0);
+    assert.equal(data[outbox], undefined);
+});

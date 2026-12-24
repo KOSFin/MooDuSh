@@ -27,12 +27,17 @@ function page(t, url, html) {
     return window;
 }
 function press(w, code) {
-    w.document.body.dispatchEvent(new w.KeyboardEvent('keydown', {
+    return w.document.body.dispatchEvent(new w.KeyboardEvent('keydown', {
         bubbles: true, cancelable: true, code, key: code === 'Escape' ? code : code.slice(-1).toLowerCase(),
         altKey: code !== 'Escape',
     }));
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
+async function waitFor(ready) {
+    const deadline = performance.now() + 2000;
+    while (!ready() && performance.now() < deadline)
+        await new Promise(resolve => setTimeout(resolve, 10));
+}
 async function update({ chrome, data }, patch) {
     const oldValue = data[key], newValue = data[key] = { ...oldValue, ...patch };
     await Promise.all(chrome.storage.onChanged.emit({ [key]: { oldValue, newValue } }, 'local'));
@@ -90,7 +95,7 @@ test('SyncShare preserves auto selections, delivers review, diagnostics and inde
     await client.send('rules', { scope, profileVersion: '1' });
     await assert.rejects(client.send('query', { scope, items: [{ ref: 'blocked', eventId: 'probe' }] }), { status: 400 });
     const attempts = () => calls.filter(c => c.url.endsWith('/attempts')).flatMap(c => c.items);
-    for (let i = 0; i < 100 && (pending().length || attempts().length < 2); i++) await tick();
+    await waitFor(() => !pending().length && attempts().length >= 2);
     assert.ok(calls.some(c => c.url.endsWith('/rules')));
     assert.ok(calls.some(c => c.url.includes('/rules?')));
     assert.ok(calls.some(c => c.url.endsWith('/unknown-tasks') && c.items.length));
@@ -142,7 +147,7 @@ for (const code of ['KeyS', 'KeyA', 'Escape']) {
         assert.deepEqual(writes, []);
 
         const env = fixture(), { data, chrome } = env;
-        data[key].moodle = { ...keys, providerMode: 'moodush' };
+        data[key].moodle = { ...keys, providerMode: 'moodush', displayMode: 'sidebar' };
         const w = page(t, quiz + 'attempt.php?attempt=54', choice);
         const live = liveUI(w), imports = [], urls = [];
         await startBus(chrome, async url => { urls.push(url); return Response.json({}); });
@@ -164,12 +169,27 @@ for (const code of ['KeyS', 'KeyA', 'Escape']) {
             createClient: opts => createClient({ ...opts, connect: () => port(chrome, w.location.href) }),
         });
         t.after(() => ctrl.dispose());
-        await checkHidden(env, w, live, 'moodle', code);
+        if (code === 'Escape') {
+            const [ui] = live.instances;
+            const dialog = w.document.createElement('dialog');
+            dialog.open = true;
+            w.document.body.append(dialog);
+            assert.equal(press(w, code), true);
+            assert.equal(ui.getState().isOpen, true);
+            dialog.remove();
+            assert.equal(press(w, code), true);
+            await tick();
+            assert.equal(ui.getState().isOpen, false);
+            assert.equal(ui.isHidden(), false);
+            assert.equal(w.sessionStorage.getItem('moodush.moodle.hidden'), null);
+            assert.equal(w.document.querySelector(':checked'), null);
+        }
+        await checkHidden(env, w, live, 'moodle', code === 'Escape' ? 'KeyS' : code);
         assert.equal(w.document.querySelector(':checked'), null);
         // Positive control: the same hit can be applied on a distinct insert key.
         await update(env, { moodle: { ...data[key].moodle, insertHotkey: 'Alt+KeyI' } });
         press(w, 'KeyI');
-        for (let i = 0; i < 100 && !w.document.querySelector(':checked'); i++) await tick();
+        await waitFor(() => w.document.querySelector(':checked'));
         assert.equal(w.document.querySelector(':checked')?.id, 'b');
         assert.deepEqual(imports, []);
         assert.ok(urls.some(url => url.endsWith('/query')));

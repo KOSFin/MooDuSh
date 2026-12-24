@@ -70,6 +70,8 @@
         const statsOrigins = new Set();
 
         const OUTBOX = 'moodush.v3.lms.outbox';
+        const MAX_BATCHES = 50;
+        const OUTBOX_TTL = 24 * 60 * 60 * 1000;
         const STATS = 'moodush.v3.lms.statsOrigins';
         const local = chrome.storage.local;
         const session = chrome.storage.session;
@@ -87,7 +89,7 @@
                 await chrome.alarms?.clear?.(OUTBOX);
                 return;
             }
-            const when = Math.max(Date.now() + 30000, Math.min(...queue.map(job => job.after)));
+            const when = Math.max(Date.now() + 30000, Math.min(...queue.map(job => Math.min(job.after, job.expiresAt))));
             if (alarmAt > Date.now() && alarmAt <= when) return;
             await chrome.alarms?.create(OUTBOX, { when });
             alarmAt = when;
@@ -96,7 +98,11 @@
         // Serialize read-modify-write only. Network waits must never delay another tab's enqueue.
         function updateQueue(change) {
             const task = tail.then(async () => {
-                const queue = (await local.get(OUTBOX))[OUTBOX] || [];
+                const now = Date.now();
+                const stored = (await local.get(OUTBOX))[OUTBOX] || [];
+                // Older workers persisted only the next retry time. Migrate once.
+                for (const job of stored) job.expiresAt ??= now + OUTBOX_TTL;
+                const queue = stored.filter(job => job.expiresAt > now).slice(0, MAX_BATCHES);
                 const result = change(queue);
                 if (queue.length) await local.set({ [OUTBOX]: queue });
                 else await local.remove(OUTBOX);
@@ -126,16 +132,21 @@
             const job = {
                 id: crypto.randomUUID(), payload, origin: base.origin,
                 revision: settings.meta?.connectionRevision || 0, after: Date.now(), failures: 0,
+                expiresAt: Date.now() + OUTBOX_TTL,
             };
             const serialized = JSON.stringify(payload);
             const existing = await updateQueue(queue => {
                 const duplicate = queue.find(row => row.origin === job.origin && row.revision === job.revision &&
                     JSON.stringify(row.payload) === serialized);
                 if (duplicate) return duplicate;
+                // Never evict an acknowledged batch to make room for a new one.
+                if (queue.length >= MAX_BATCHES) return null;
                 queue.push(job);
+                return job;
             });
-            if (existing?.after > Date.now()) return queued(payload.items);
-            return deliver(existing || job);
+            if (!existing) return { ok: false, status: 503 };
+            if (existing.after > Date.now()) return queued(payload.items);
+            return deliver(existing);
         }
 
         async function deliver(job) {
@@ -160,10 +171,13 @@
             async function send(items) {
                 const data = await local.get([key, 'moodushConsentV1', OUTBOX]);
                 const settings = data[key], backend = settings?.backend?.openedu;
-                if (!data[OUTBOX]?.some(row => row.id === job.id) ||
+                let backendOrigin;
+                try { backendOrigin = new URL(backend?.apiBaseUrl).origin; }
+                catch { return { ok: false, status: 400 }; }
+                if (job.expiresAt <= Date.now() || !data[OUTBOX]?.some(row => row.id === job.id) ||
                     data.moodushConsentV1?.accepted !== true || !backend?.apiToken?.trim() ||
                     (settings.meta?.connectionRevision || 0) !== revision ||
-                    new URL(backend.apiBaseUrl).origin !== origin ||
+                    backendOrigin !== origin ||
                     !origin.startsWith('https://') || (origin !== trusted && deps.allowCustomHttpsOrigin !== true) ||
                     !PLATFORM_POLICIES[platform].authorize(settings, 'attempts', payload).ok)
                     return { ok: false, status: 400 };
@@ -219,9 +233,8 @@
 
         async function resume() {
             await restored;
-            const jobs = (await local.get(OUTBOX))[OUTBOX];
-            if (!jobs?.length) return;
-            await schedule(jobs);
+            if (!(await local.get(OUTBOX))[OUTBOX]?.length) return;
+            const jobs = await updateQueue(queue => queue);
             for (const job of jobs) if (job.after <= Date.now()) await deliver(job);
         }
         const alarm = event => {

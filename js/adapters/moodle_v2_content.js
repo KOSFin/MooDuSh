@@ -485,11 +485,8 @@
                     )
                 )
                     return;
-                if (e.key === 'Escape' || e.code === 'Escape') {
-                    rememberHidden(true);
-                    ui.setHidden(true);
-                    return;
-                }
+                // StickUI owns Escape, even when legacy settings assign it to insertion.
+                if (e.key === 'Escape' || e.code === 'Escape') return;
                 const matches =
                     facade?.hotkeyMatches?.(e, opts.hotkey) ??
                     (e.altKey && e.code === 'KeyS' && !e.ctrlKey && !e.metaKey && !e.shiftKey);
