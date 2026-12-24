@@ -20,14 +20,14 @@ test('unknown envelope, parse triggers, session dedup, flags and cooldowns',asyn
   enabled=false;api.capture(el,'unsupported_xblock',config);await api.flush('unknown-tasks',config);assert.equal(calls.length,0);
   enabled=true;api.inspectParsed(el,[],config);await api.flush('unknown-tasks',config);
   assert.equal(calls.length,1);assert.equal(calls[0].events,undefined);assert.equal(calls[0].items[0].reason,'parse_failed');assert.ok(calls[0].items[0].sanitizedDom);assert.equal(calls[0].items[0].extensionVersion,'3.5.4');
-  assert.equal(w.sessionStorage.length,status===429?0:1);
+  assert.equal(w.sessionStorage.length,0);
   // Re-evaluate the module to reset memory, while retaining sessionStorage.
   w.eval(fs.readFileSync('js/openedu_unknown_capture.js','utf8'));
-  w.ParamExtOpeneduUnknownCapture.capture(el,'parse_failed',config);await w.ParamExtOpeneduUnknownCapture.flush('unknown-tasks',config);assert.equal(calls.length,status===429?2:1);
+  w.ParamExtOpeneduUnknownCapture.capture(el,'parse_failed',config);await w.ParamExtOpeneduUnknownCapture.flush('unknown-tasks',config);assert.equal(calls.length,2);
   // Existing module's cooldown must suppress a different structure.
   const other=w.document.createElement('section');other.innerHTML='<select><option>A</option></select>';el.append(other);
   api.inspectParsed(other,[{root:other,options:[{}],parseConfidence:0.2}],config);await api.flush('unknown-tasks',config);
-  assert.equal(calls.length,status===401?1:2);if(status===200)assert.equal(calls[1].items[0].reason,'low_confidence');d.window.close();
+  assert.equal(calls.length,status===200?3:2);if(status===200)assert.equal(calls[2].items[0].reason,'low_confidence');d.window.close();
  }
 });
 test('apply wrapper reports real partial counters, source and manual/auto envelopes',async()=>{
@@ -117,6 +117,10 @@ test('popup live-refreshes server rules version and dark-mode CSS tokens exist',
  d.window.close();
 });
 test('auto navigation stops after partial application on current question',()=>{
- const vm=require('vm');let queried=false;const ctx=vm.createContext({lastRenderedQuestions:[{questionKey:'q',correct:false}],failedApplyQuestionKeys:new Set(['q']),isTopFrame:true,document:{querySelector:()=>{queried=true;return null;}}});
- vm.runInContext(fragment('maybeClickNextOnSequencePage'),ctx);ctx.maybeClickNextOnSequencePage();assert.equal(queried,false);ctx.failedApplyQuestionKeys.clear();ctx.maybeClickNextOnSequencePage();assert.equal(queried,true);
+ const vm=require('vm');let queried=false;const ctx=vm.createContext({pendingChecks:new Map(),frameChecks:new Map(),lastRenderedQuestions:[{questionKey:'q',correct:false}],failedApplyQuestionKeys:new Set(['q']),isTopFrame:true,document:{querySelector:()=>{queried=true;return null;}}});
+ vm.runInContext(fragment('hasPendingChecks'),ctx);
+ vm.runInContext(fragment('maybeClickNextOnSequencePage'),ctx);
+ ctx.maybeClickNextOnSequencePage();assert.equal(queried,false);ctx.failedApplyQuestionKeys.clear();
+ ctx.pendingChecks.set('q',{});ctx.maybeClickNextOnSequencePage();assert.equal(queried,false);
+ ctx.pendingChecks.clear();ctx.maybeClickNextOnSequencePage();assert.equal(queried,true);
 });

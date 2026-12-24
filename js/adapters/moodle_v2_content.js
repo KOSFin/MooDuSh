@@ -105,7 +105,7 @@
         const path = u.pathname.match(/^(.*?)\/mod\/quiz\/review\.php$/);
         if (!path) return;
         const ctx = parser.context(u) || { origin: u.origin, prefix: path[1], stage: 'review' };
-        const key = 'moodush.empty.' + await parser.digest([u.pathname, u.searchParams.get('attempt') || u.search]);
+        const key = 'moodush.empty.' + await parser.digest([u.pathname, u.searchParams.get('attempt') || u.search, u.searchParams.get('page'), u.searchParams.get('showall')]);
         if (loggedReviews.get(doc) === key || doc.URL !== u.href) return;
         const win = doc.defaultView;
         try { if (win.sessionStorage.getItem(key)) return; } catch {}
@@ -132,14 +132,17 @@
         const doc = deps.document || root.document,
             win = doc.defaultView;
         const telemetry = deps.telemetry || root.ParamExtTelemetry;
-        if (telemetry && typeof telemetry.installGlobalHandlers === 'function') {
-            telemetry.installGlobalHandlers('moodle-content');
-        }
         const chrome = deps.chrome || root.chrome,
             storage = chrome.storage.local;
         const facade = deps.facade || root.MoodushSettingsFacade;
         const key = facade?.STORAGE_KEY || 'paramExtPlatformSettingsV2';
         const claim = gate.createGate(deps.loadLegacy);
+        let refreshPreferences, sessionKey, reloadId = 0, hidden = false;
+        try { hidden = win.sessionStorage.getItem('moodush.moodle.hidden') === '1'; } catch {}
+        function rememberHidden(value) {
+            hidden = value;
+            try { win.sessionStorage.setItem('moodush.moodle.hidden', value ? '1' : '0'); } catch {}
+        }
         let session,
             disposed = false,
             deniedRevision,
@@ -184,6 +187,7 @@
                 reply({ ok: !start || !!activeUI?.canSolve, autoSolving: active });
             } else if (message?.type === 'MOODUSH_SHOW_STICK') {
                 if (canShow) {
+                    rememberHidden(false);
                     activeUI.ui.setHidden(false);
                     if (activeUI.mode === 'sidebar') openSidebar(activeUI.ui);
                 }
@@ -219,17 +223,35 @@
             });
         }
         async function reload() {
-            session?.abort();
-            runtime?.documents.delete(doc);
-            if (disposed) return;
-            const controller = (session = new AbortController()),
-                signal = controller.signal;
+            const request = ++reloadId;
             const data = await storage.get([key, 'moodushConsentV1']);
-            if (signal.aborted) return;
+            if (disposed || request !== reloadId) return;
             const raw = data[key] || {};
             const opts = gate.publicOptions(raw, facade, data.moodushConsentV1);
             const revision = raw?.meta?.connectionRevision || 0;
             if (deniedRevision === revision) opts.connected = false;
+            const { hotkey, insertHotkey, displayMode, ...sessionOptions } = opts;
+            const signature = JSON.stringify([doc.URL, revision, sessionOptions, raw.backend?.openedu]);
+            if (sessionKey === signature && !session?.signal.aborted) {
+                refreshPreferences?.(opts, raw.ui);
+                return;
+            }
+            session?.abort();
+            runtime?.documents.delete(doc);
+            const controller = (session = new AbortController()), signal = controller.signal;
+            sessionKey = signature;
+            refreshPreferences = (next, themeSettings) => {
+                const previousMode = opts.displayMode;
+                Object.assign(opts, next);
+                raw.ui = themeSettings;
+                const ui = activeUI?.ui;
+                if (!ui) return;
+                ui.setTheme?.(raw.ui?.theme || 'auto');
+                ui.setHotkeyHint?.(opts.hotkey);
+                activeUI.mode = opts.displayMode;
+                ui.setDisplayMode?.(opts.displayMode);
+                if (!hidden && previousMode !== opts.displayMode && opts.displayMode === 'sidebar') openSidebar(ui);
+            };
             enabled = opts.enabled;
             const wasAutoSolve = autoSolveMode;
             autoSolveMode = enabled && opts.mode === 'autoSolve';
@@ -242,12 +264,18 @@
             const sync = opts.providerMode === 'syncshare';
             const collect = opts.collectEnabled;
             const shouldParse = opts.connected;
-            if (shouldParse && !sync) await runtime?.configure(doc, 'moodle', signal);
+            if (shouldParse) await runtime?.configure(doc, 'moodle', signal);
             if (signal.aborted || doc.URL !== url) return;
             const ctx = parser.context(url);
             const stage = parser.matchPage(url, doc);
             const empty = (...args) => collect && shouldParse && !signal.aborted && doc.URL === url &&
                 logEmptyReview(doc, telemetry, ...args).catch(() => {});
+            if (stage) telemetry?.installGlobalHandlers?.('moodle-content');
+            if (!stage && ctx?.stage === 'review' && shouldParse && collect && !parser.foreignReason(doc, ctx)) {
+                const client = (deps.createClient || transport.createClient)({ storage });
+                try { await submissions.processPage(doc, storage, revision, opts, 'review', client, signal); }
+                finally { client.dispose(); }
+            }
             if (!stage) return empty(ctx && !parser.nodes(doc).length ? 'no_questions' : 'match_page');
             const initial = shouldParse ? await parser.parseQuestions(doc) : [];
             if (signal.aborted || doc.URL !== url) return;
@@ -255,8 +283,20 @@
             if (owner === 'legacy') legacyActive = true;
             const uiOwner = owner === 'moodush' && stage === 'attempt';
             if (signal.aborted || !opts.connected || (!collect && !uiOwner)) return;
-            const readDrafts = async () => recent((await storage.get(DRAFTS))[DRAFTS]);
+            const readDrafts = async () => {
+                try { return recent((await storage.get(DRAFTS))[DRAFTS]); }
+                catch { return []; }
+            };
             let drafts = collect ? await readDrafts() : [];
+            async function saveDrafts() {
+                try { await storage.set({ [DRAFTS]: drafts }); }
+                catch (error) {
+                    if (/quota/i.test(String(error?.name) + error?.message)) {
+                        drafts = drafts.slice(-10);
+                        try { await storage.set({ [DRAFTS]: drafts }); } catch {}
+                    }
+                }
+            }
             const scope = parser.extractScope(url, doc, drafts);
             if (signal.aborted) return;
             if (!scope) return empty('no_scope', initial.filter(q => q.question).length, drafts);
@@ -266,7 +306,7 @@
             const salt = draft?.salt || parser.uuid();
             if (collect && stage === 'review' && !draft) {
                 drafts = [...drafts, { ...ctx, ...scope, salt, time: Date.now() }].slice(-50);
-                await storage.set({ [DRAFTS]: drafts });
+                await saveDrafts();
             }
             const ref = await parser.attemptRef(ctx, [salt, revision, scope]);
             if (signal.aborted) return;
@@ -445,10 +485,9 @@
                     )
                 )
                     return;
-                if (facade?.hotkeyMatches?.(e, opts.insertHotkey) ??
-                    (e.altKey && e.code === 'KeyA' && !e.ctrlKey && !e.shiftKey && !e.metaKey)) {
-                    e.preventDefault();
-                    runAuto();
+                if (e.key === 'Escape' || e.code === 'Escape') {
+                    rememberHidden(true);
+                    ui.setHidden(true);
                     return;
                 }
                 const matches =
@@ -457,8 +496,13 @@
                 if (matches) {
                     e.preventDefault();
                     const nextHidden = !ui.isHidden();
+                    rememberHidden(nextHidden);
                     ui.setHidden(nextHidden);
                     if (!nextHidden && opts.displayMode === 'sidebar') openSidebar(ui);
+                } else if (facade?.hotkeyMatches?.(e, opts.insertHotkey) ??
+                    (e.altKey && e.code === 'KeyA' && !e.ctrlKey && !e.shiftKey && !e.metaKey)) {
+                    e.preventDefault();
+                    runAuto();
                 }
             }
             async function apply({ questionId, answer, bulk = false, automatic = false, canWrite = () => true }) {
@@ -688,6 +732,7 @@
                         document: doc,
                         theme: raw?.ui?.theme || 'auto',
                         displayMode: opts.displayMode,
+                        initialHidden: hidden,
                         inlineOnly: false,
                         screenshotButtonEnabled: opts.screenshotButtonEnabled === true,
                         onScreenshotQuestion,
@@ -698,7 +743,7 @@
                             const curY = Number(win.scrollY ?? win.pageYOffset ?? doc.documentElement?.scrollTop ?? 0) || 0;
                             const nextY = Math.max(0, Math.round(curY + r.top - 96));
                             try {
-                                win.scrollTo({ top: nextY, behavior: 'smooth' });
+                                win.scrollTo({ top: nextY, behavior: win.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
                             } catch (_) {
                                 try { win.scrollTo(0, nextY); } catch (__) {}
                             }
@@ -715,7 +760,7 @@
                     });
                     activeUI = { ui, mode: opts.displayMode, toggleSolve, canSolve: opts.mode === 'autoSolve',
                         solving: () => solving };
-                    if (opts.displayMode === 'sidebar') openSidebar(ui);
+                    if (!hidden && opts.displayMode === 'sidebar') openSidebar(ui);
                     if (opts.screenshotButtonEnabled === true) ensureMoodleCaptureClient();
                     doc.addEventListener('keydown', onKey, true);
                 }
@@ -801,6 +846,7 @@
                     controller.abort();
                     return;
                 }
+                record?.(parsed);
                 const previousRefs = [...questions.keys()];
                 questions.clear();
                 const queries = [],
@@ -809,18 +855,16 @@
                 for (const q of parsed) {
                     if (q.unknown) {
                         const id = q.unknown.ref + q.unknown.structureHash;
-                        if (collect && !sync && stage === 'review' && !quarantined.has(q.unknown.ref)) {
+                        if (collect && stage === 'review' && !quarantined.has(q.unknown.ref)) {
                             try {
                                 const entry = parser.quarantineItem(q.unknown, ref);
                                 if (entry) {
                                     quarantine.push(entry);
-                                    quarantined.add(entry.ref);
                                 }
                             } catch { /* Incomplete or unsafe diagnostics must never interrupt the UI. */ }
                         }
-                        if (collect && !sync && !reported.has(id)) {
+                        if (collect && !reported.has(id)) {
                             unknown.push({ ...q.unknown, eventId: parser.uuid() });
-                            reported.add(id);
                         }
                         continue;
                     }
@@ -856,7 +900,7 @@
                         slots[q.ref] = { questionKey: q.question.questionKey, selected: q.selected };
                     const next = { ...ctx, ...scope, salt, time: Date.now(), slots };
                     drafts = [...drafts.filter((d) => !sameAttempt(d, ctx)), next].slice(-50);
-                    await storage.set({ [DRAFTS]: drafts });
+                    await saveDrafts();
                 }
                 // Queue in exposure order, but let UI render without waiting for ingestion retries.
                 if (uiOwner && queries.length && !queryPending) {
@@ -867,14 +911,21 @@
                     }
                 }
                 if (stage === 'review') {
-                    if (attempts.length) reviewCollected = true;
-                    if (!reviewCollected) await empty(questions.size ? 'no_evidence' : 'no_questions', questions.size, drafts);
+                    if (!attempts.length && !reviewCollected) await empty(questions.size ? 'no_evidence' : 'no_questions', questions.size, drafts);
                 }
                 const queryPromise = send('query', queries);
-                send('attempts', attempts).catch(() => {});
-                send('unknown_tasks', unknown).catch(() => {});
+                const deliver = (op, items) => submissions.deliver(part => send(op, part), items, signal);
+                void deliver('attempts', attempts).then(results => {
+                    if (stage === 'review' && results.length) reviewCollected = true;
+                });
+                void deliver('unknown_tasks', unknown).then(results => {
+                    for (const item of unknown)
+                        if (results.some(r => r.ref === item.ref)) reported.add(item.ref + item.structureHash);
+                });
                 if (quarantine.length && parser.matchPage(url, doc) === 'review')
-                    send('quarantine', quarantine).catch(() => {});
+                    send('quarantine', quarantine).then(() => {
+                        for (const item of quarantine) quarantined.add(item.ref);
+                    }).catch(() => {});
                 if (uiOwner && opts.mode === 'autoSolve' && queryPending) render();
                 const [query] = await Promise.allSettled([queryPromise]);
                 check();
@@ -892,10 +943,6 @@
                 check();
                 queryPending = false;
                 win.clearTimeout(waitTimer);
-                if (stage === 'attempt' && submissions.enabled(opts) && client.supportsSelectionStats === true) {
-                    record ||= await submissions.recorder(doc, storage, revision, opts, scope, ref, signal);
-                    record?.(parsed);
-                }
                 render();
                 if (uiOwner && (solving || (opts.mode === 'autoInsert' && opts.autoInsertOnLoad))) {
                     const fresh = [...questions.values()].filter(q => !attempted.has(q.ref + q.question.questionKey));
@@ -996,6 +1043,11 @@
                 },
                 { once: true },
             );
+            if (stage === 'attempt' && submissions.enabled(opts)) {
+                for (const q of initial) if (q.question) questions.set(q.ref, q);
+                record = await submissions.recorder(doc, storage, revision, opts, scope, ref, signal).catch(() => null);
+                persist();
+            }
             if (uiOwner && opts.mode === 'autoSolve') {
                 const command = solveCommand;
                 const state = await worker('get');
@@ -1004,10 +1056,13 @@
                 if (solving) waitForAnswers();
             }
             if (stage === 'review' && submissions.enabled(opts))
-                await submissions.processPage(doc, storage, revision, opts, stage, client, signal, scope).catch(() => {});
+                void submissions.processPage(doc, storage, revision, opts, stage, client, signal, scope).catch(() => {});
             await scan(initial);
         }
         win.addEventListener('pagehide', dispose);
+        win.addEventListener('pagehide', event => {
+            if (event.persisted) win.addEventListener('pageshow', () => void start(deps), { once: true });
+        }, { once: true });
         chrome.runtime?.onMessage?.addListener(onMessage);
         chrome.storage.onChanged?.addListener(changed);
         try {
@@ -1020,9 +1075,6 @@
     const api = { start, readHit, decide, applyMoodleAnswer: parser.applyMoodleAnswer };
     if (common) module.exports = api;
     else if (!root.MoodushMoodleV2Content) {
-        if (root.ParamExtTelemetry && typeof root.ParamExtTelemetry.installGlobalHandlers === 'function') {
-            root.ParamExtTelemetry.installGlobalHandlers('moodle-content');
-        }
         root.MoodushMoodleV2Content = api;
         api.ready = start();
     }

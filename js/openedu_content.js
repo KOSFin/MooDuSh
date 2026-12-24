@@ -100,7 +100,7 @@
         '[data-state]'
     ].join(', ');
 
-    if (!HOST_RE.test(location.hostname)) {
+    if (location.protocol !== 'https:' || !HOST_RE.test(location.hostname)) {
         return;
     }
 
@@ -180,7 +180,9 @@
     let lastAutoAdvanceAt = 0;
     let lastActiveTabRefreshAt = 0;
     let lastSubmitActionAt = 0;
-    let cycleInFlight = false;
+    let cycleInFlight = false, queuedNetworkCycle = false;
+    const MAX_HIERARCHY_RETRIES = 5;
+    let hierarchyRetries = 0, hierarchyTimer = null, hierarchyPath = '', lastDiscoveryFetch = 0;
     let lastCycleAt = 0;
     let consecutiveCycleFailures = 0;
     let cyclesStopped = false;
@@ -238,7 +240,7 @@
     let topFrameIframeStats = null;
     let topFrameIframeSyncAt = 0;
     let topFrameIframeSnapshotSeq = 0;
-    const topFrameIframeSourceIds = new Map();
+    const topFrameIframeSourceIds = new WeakMap();
     const topFrameIframeSnapshots = new Map();
     let topFrameOnlineState = { online: false, text: 'Wait...' };
     window.__PARAMEXT_TOPFRAME_ONLINE_STATE = topFrameOnlineState;
@@ -496,6 +498,26 @@
         }));
     }
 
+    function trustedOrigin(value) {
+        try {
+            const url = new URL(value);
+            if (url.protocol === 'https:' && HOST_RE.test(url.hostname)) return url.origin;
+        } catch (_) {}
+        return null;
+    }
+    function frameOrigin(frame) {
+        const value = frame ? frame.src || location.href : location.ancestorOrigins?.[location.ancestorOrigins.length - 1] || document.referrer;
+        const origin = trustedOrigin(value);
+        if (!origin) throw new Error('Untrusted OpenEdu frame');
+        return origin;
+    }
+    function safeCourseUrl(value) {
+        const url = new URL(value, location.href);
+        const block = url.searchParams.get('activate_block_id');
+        return url.origin + url.pathname + (/^block-v1:[\w.+-]+\+type@[\w-]+\+block@[\w.-]{1,128}$/.test(block)
+            ? '?activate_block_id=' + encodeURIComponent(block) : '');
+    }
+
     function requestTopContext(force) {
         if (isTopFrame) return Promise.resolve(null);
         if (!force && window.__PARAMEXT_TOP_CONTEXT) return Promise.resolve(window.__PARAMEXT_TOP_CONTEXT);
@@ -503,7 +525,7 @@
         _topContextPromise = new Promise(resolve => {
             let handled = false;
             const listener = (event) => {
-                if (event.data && event.data.type === 'PARAMEXT_OPENEDU_CONTEXT_REPLY') {
+                if (event.source === window.top && trustedOrigin(event.origin) && event.data?.type === 'PARAMEXT_OPENEDU_CONTEXT_REPLY') {
                     window.removeEventListener('message', listener);
                     window.__PARAMEXT_TOP_CONTEXT = event.data.context;
                     handled = true;
@@ -512,7 +534,7 @@
                 }
             };
             window.addEventListener('message', listener);
-            try { window.top.postMessage({ type: 'PARAMEXT_OPENEDU_CONTEXT_REQUEST' }, '*'); } catch (e) {}
+            try { window.top.postMessage({ type: 'PARAMEXT_OPENEDU_CONTEXT_REQUEST' }, frameOrigin()); } catch (e) {}
             setTimeout(() => {
                 if (!handled) {
                     window.removeEventListener('message', listener);
@@ -524,7 +546,8 @@
         return _topContextPromise;
     }
 
-    window.addEventListener('message', (event) => {
+    function onFrameMessage(event) {
+        if (!trustedOrigin(event.origin) || !isOpeneduPlatformEnabled()) return;
         if (!event.data || typeof event.data.type !== 'string') return;
 
         if (event.data.type === 'paramext-openedu-apply-result') {
@@ -575,37 +598,21 @@
             return;
         }
 
-        if (!isOpeneduPlatformEnabled()) {
-            if (event.data.type === 'PARAMEXT_APPLY_ANSWERS' || event.data.type === 'PARAMEXT_APPLY_ANSWER') {
-                const requestId = String(event.data.requestId || '').trim();
-                if (requestId && event.source && typeof event.source.postMessage === 'function') {
-                    try {
-                        event.source.postMessage({
-                            type: 'paramext-openedu-apply-result',
-                            requestId,
-                            frameId: frameSyncId,
-                            ok: false
-                        }, '*');
-                    } catch (_) {}
-                }
-            } else if (event.data.type === 'PARAMEXT_UNDO_APPLY') {
-                const requestId = String(event.data.requestId || '').trim();
-                if (requestId && event.source && typeof event.source.postMessage === 'function') {
-                    try {
-                        event.source.postMessage({
-                            type: 'paramext-openedu-undo-result',
-                            requestId,
-                            frameId: frameSyncId,
-                            ok: false,
-                            reason: 'disabled'
-                        }, '*');
-                    } catch (_) {}
-                }
+        if (isTopFrame && event.data.type === 'PARAMEXT_OPENEDU_CHECK_PENDING') {
+            if (event.data.pending) {
+                frameChecks.set(event.source, Date.now());
+                if (frameChecks.size > 64) frameChecks.delete(frameChecks.keys().next().value);
             }
+            else frameChecks.delete(event.source);
             return;
         }
-
+        if (event.data.type === 'PARAMEXT_OPENEDU_PROBLEM_CHECK') {
+            if (event.source === window && event.origin === location.origin && event.data.status >= 200 && event.data.status < 300)
+                flushCheckedProblem(event.data.blockId);
+            return;
+        }
         if (event.data.type === 'PARAMEXT_OPENEDU_COURSE_PAYLOAD') {
+            if (event.source !== window || event.origin !== location.origin) return;
             ingestCapturedOpeneduCoursePayload(event.data.url, event.data.payload);
             return;
         }
@@ -622,7 +629,7 @@
                     event.source.postMessage({
                         type: 'PARAMEXT_OPENEDU_CONTEXT_REPLY',
                         context: getTopContextPayload()
-                    }, '*');
+                    }, event.origin);
                 } catch (e) {}
             } else if (event.data.type === 'PARAMEXT_OPENEDU_QUESTIONS_SYNC') {
                 updateTopFrameIframeSnapshot(event);
@@ -689,7 +696,7 @@
                         found,
                         offsetTopInFrame: found ? Number(outcome.offsetTopInFrame || 0) : 0,
                         targetHeight: found ? Number(outcome.targetHeight || 0) : 0
-                    }, '*');
+                    }, event.origin);
                 } catch (_) {}
             };
             const reference = event.data.question || {
@@ -724,7 +731,7 @@
                         message: (outcome && outcome.message) || '',
                         restoredQuestionIds: Array.isArray(outcome?.restoredQuestionIds) ? outcome.restoredQuestionIds : [],
                         failedCount: Number.isFinite(Number(outcome?.failedCount)) ? Number(outcome.failedCount) : 0
-                    }, '*');
+                    }, event.origin);
                 } catch (_) {}
             };
             const frameUndoToken = String(event.data.frameUndoToken || '').trim();
@@ -776,7 +783,7 @@
                         replacedExisting: Boolean(extra.replacedExisting),
                         appliedTargets: Array.isArray(extra.appliedTargets) ? extra.appliedTargets : [],
                         appliedAnswerIds: Array.isArray(extra.appliedAnswerIds) ? extra.appliedAnswerIds : []
-                    }, '*');
+                    }, event.origin);
                 } catch (_) {}
             };
 
@@ -908,7 +915,7 @@
                 replyToApplySource(forwarded === true);
             }
         }
-    });
+    }
 
     function textOf(node) {
         if (!node) {
@@ -1086,31 +1093,18 @@
         });
     }
 
-    function getParticipantKey() {
-        if (participantKeyCache) {
-            return participantKeyCache;
-        }
-
+    let clientIdCache = '';
+    async function initClientIds() {
         try {
-            const existing = String(localStorage.getItem(PARTICIPANT_KEY_STORAGE) || '').trim();
-            if (existing) {
-                participantKeyCache = existing;
-                return participantKeyCache;
-            }
-
-            const generated = 'p_' + hash(
-                location.host + '|' +
-                (navigator.userAgent || '') + '|' +
-                String(Date.now()) + '|' +
-                String(Math.random())
-            );
-            localStorage.setItem(PARTICIPANT_KEY_STORAGE, generated);
-            participantKeyCache = generated;
-            return participantKeyCache;
-        } catch (_) {
-            participantKeyCache = 'p_' + hash(location.host + '|' + String(Date.now()));
-            return participantKeyCache;
-        }
+            const ids = await chrome.storage.local.get([PARTICIPANT_KEY_STORAGE, 'paramExtClientId']);
+            participantKeyCache = ids[PARTICIPANT_KEY_STORAGE] || getParticipantKey();
+            clientIdCache = ids.paramExtClientId || getClientId();
+            if (!ids[PARTICIPANT_KEY_STORAGE] || !ids.paramExtClientId)
+                await chrome.storage.local.set({ [PARTICIPANT_KEY_STORAGE]: participantKeyCache, paramExtClientId: clientIdCache });
+        } catch (_) { /* Keep isolated frame-local IDs when storage is unavailable. */ }
+    }
+    function getParticipantKey() {
+        return participantKeyCache ||= 'p_' + hash(pageId);
     }
 
     function canUseContentFallback() {
@@ -1170,16 +1164,7 @@
     }
 
     function getClientId() {
-        try {
-            let value = localStorage.getItem('paramExtClientId') || '';
-            if (!value) {
-                value = 'client_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
-                localStorage.setItem('paramExtClientId', value);
-            }
-            return value;
-        } catch (_) {
-            return 'client_ephemeral';
-        }
+        return clientIdCache ||= 'client_' + pageId;
     }
 
     function getExtensionVersion() {
@@ -1287,6 +1272,8 @@
             return;
         }
         try {
+            if (lastDiscoveryFetch && now - lastDiscoveryFetch < 15000) return;
+            lastDiscoveryFetch = now;
             const result = await window.ParamExtOpeneduCourseApi.discoverCurrentCourse();
             setDiscoveredCourseVerticals(result?.verticals, 'fallback-fetch');
             debugSync('course_discovery_complete', {
@@ -1388,7 +1375,7 @@
             verticalId: matched.verticalId || verticalId,
             verticalTitle: matched.verticalTitle || '',
             problemId: question?.domId || '',
-            frameUrl: source
+            frameUrl: safeCourseUrl(source)
         };
     }
 
@@ -1619,6 +1606,7 @@
                     data: null
                 };
 
+                if (bgResponse.isTimeout || bgResponse.error === 'Platform disabled') return result;
                 if (result.status === 0) {
                     bgStatus0Hint = result.error || String(bgResponse.responseType || 'status_0');
                     debugSync('http_background_status_0_fallback', {
@@ -1687,6 +1675,8 @@
                 method,
                 headers: globalThis.MoodushSettingsFacade?.installHeaders
                     ? await globalThis.MoodushSettingsFacade.installHeaders(baseUrl, getAuthHeaders(body !== null)) : getAuthHeaders(body !== null),
+                credentials: 'omit',
+                referrerPolicy: 'no-referrer',
                 redirect: 'error',
                 body: body !== null ? JSON.stringify(body) : undefined,
                 signal: controller.signal
@@ -1926,12 +1916,12 @@
             try {
                 document.querySelectorAll('iframe').forEach((frame) => {
                     if (excludeSource && frame.contentWindow === excludeSource) return;
-                    try { frame.contentWindow?.postMessage(msg, '*'); } catch (_) {}
+                    try { frame.contentWindow?.postMessage(msg, frameOrigin(frame)); } catch (_) {}
                 });
             } catch (_) {}
         } else {
             if (excludeSource && window.top === excludeSource) return;
-            try { window.top?.postMessage(msg, '*'); } catch (_) {}
+            try { window.top?.postMessage(msg, frameOrigin()); } catch (_) {}
         }
     }
 
@@ -2035,6 +2025,7 @@
     }
 
     function quickRerender() {
+        if (!isOpeneduPlatformEnabled()) return;
         if (!lastMergedStatsByQuestion) {
             return;
         }
@@ -2153,18 +2144,19 @@
 
     function getCourseContext(forceTop = false) {
         if (!forceTop && !isTopFrame && window.__PARAMEXT_TOP_CONTEXT) {
-            return window.__PARAMEXT_TOP_CONTEXT;
+            const context = window.__PARAMEXT_TOP_CONTEXT;
+            return { ...context, fullUrl: safeCourseUrl(context.fullUrl || location.href) };
         }
 
         let path = location.pathname;
-        let fullUrl = location.href;
+        let fullUrl = safeCourseUrl(location.href);
 
         if (document.referrer && !extractOpeneduBlockId(location.href)) {
             try {
                 const ref = new URL(document.referrer);
                 if (HOST_RE.test(ref.hostname)) {
                     path = ref.pathname;
-                    fullUrl = ref.href;
+                    fullUrl = safeCourseUrl(ref.href);
                 }
             } catch (_) {
                 // Keep current frame URL.
@@ -6954,6 +6946,16 @@
             const batch = { ...payload, questions };
             if (payload.questionKeys) batch.questionKeys = questions.map(q => q.questionKey);
             const result = await postWithRetry(path, batch, retries);
+            if (result.status === 422 && questions.length > 1) {
+                const mid = Math.floor(questions.length / 2);
+                for (const part of [questions.slice(0, mid), questions.slice(mid)]) {
+                    if (hasRuntimeGuards && !isRuntimeCurrent(startGen, startConn)) break;
+                    const subset = await postQuestionBatches(path, { ...batch, questions: part }, retries);
+                    Object.assign(data.statsByQuestion, subset.data.statsByQuestion);
+                    if (!subset.ok) failure = subset;
+                }
+                continue;
+            }
             if (!result.ok) {
                 failure = result;
                 if (result.error === 'aborted_stale_connection' || result.error === 'openedu_disabled') {
@@ -6967,8 +6969,7 @@
         return { ...(failure || { ok: chunks.length > 0, status: 200 }), data, isolated };
     }
 
-    async function pushAttemptSnapshot(questions) {
-        const context = getCourseContext();
+    async function pushAttemptSnapshot(questions, context = getCourseContext()) {
         const mappedQuestions = questions.map((question) => {
             const answerTexts = question.options.map((option) => sanitizeAnswerText(option.answerText));
             const prompt = sanitizeQuestionPromptText(question.prompt, answerTexts);
@@ -7385,7 +7386,7 @@
         frames.forEach((frame) => {
             try {
                 if (frame.contentWindow && typeof frame.contentWindow.postMessage === 'function') {
-                    frame.contentWindow.postMessage({ type: 'PARAMEXT_OPENEDU_CLOSE_POPOVERS' }, '*');
+                    frame.contentWindow.postMessage({ type: 'PARAMEXT_OPENEDU_CLOSE_POPOVERS' }, frameOrigin(frame));
                 }
             } catch (_) {}
         });
@@ -7393,14 +7394,14 @@
 
     function installCrossDocumentPopoverCloseBridge() {
         if (!isTopFrame) return;
-        document.addEventListener('pointerdown', (event) => {
+        monitor(document, 'pointerdown', (event) => {
             if (!isOpeneduPlatformEnabled()) return;
             const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
             const insideMooDuSh = path.some(node => node?.matches?.(PARAMEXT_WIDGET_SELECTOR));
             if (insideMooDuSh) return;
             broadcastClosePopoversToChildFrames();
         }, true);
-        document.addEventListener('keydown', (event) => {
+        monitor(document, 'keydown', (event) => {
             if (!isOpeneduPlatformEnabled()) return;
             if (event.key !== 'Escape' || event.repeat || event.isComposing) return;
             const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
@@ -7493,7 +7494,7 @@
                         requestId,
                         frameId: targetFrameId,
                         frameUndoToken
-                    }, '*');
+                    }, frameOrigin(frame));
                     sentWindows.add(frame.contentWindow);
                 }
             } catch (_) {}
@@ -7578,7 +7579,7 @@
         frames.forEach((frame) => {
             try {
                 if (frame.contentWindow) {
-                    frame.contentWindow.postMessage(payload, '*');
+                    frame.contentWindow.postMessage(payload, frameOrigin(frame));
                     posted = true;
                 }
             } catch (_) {
@@ -7603,7 +7604,7 @@
         frames.forEach((frame) => {
             try {
                 if (frame.contentWindow && typeof frame.contentWindow.postMessage === 'function') {
-                    frame.contentWindow.postMessage(outboundPayload, '*');
+                    frame.contentWindow.postMessage(outboundPayload, frameOrigin(frame));
                     sentWindows.add(frame.contentWindow);
                 }
             } catch (_) {
@@ -10240,9 +10241,10 @@
     }
 
     function requestNextSequencePage() {
+        if (hasPendingChecks()) return false;
         if (!isTopFrame) {
             try {
-                window.top.postMessage({ type: 'PARAMEXT_OPENEDU_NEXT_REQUEST' }, '*');
+                window.top.postMessage({ type: 'PARAMEXT_OPENEDU_NEXT_REQUEST' }, frameOrigin());
             } catch (_) {
                 // Ignore postMessage failures.
             }
@@ -10502,7 +10504,7 @@
             targetFrames.forEach((frame) => {
                 try {
                     if (frame.contentWindow && typeof frame.contentWindow.postMessage === 'function') {
-                        frame.contentWindow.postMessage(payload, '*');
+                        frame.contentWindow.postMessage(payload, frameOrigin(frame));
                         sentWindows.add(frame.contentWindow);
                     }
                 } catch (_) {}
@@ -11275,6 +11277,7 @@
                 return;
             }
             lastAutoSubmitByProblem.set(problemKey, now);
+            if (lastAutoSubmitByProblem.size > 200) lastAutoSubmitByProblem.delete(lastAutoSubmitByProblem.keys().next().value);
             lastSubmitActionAt = now;
             submitButton.click();
             requestActiveTabPostSubmitRefresh('auto-submit');
@@ -11353,6 +11356,7 @@
             }
 
             lastAutoCheckByProblem.set(problemKey, now);
+            if (lastAutoCheckByProblem.size > 200) lastAutoCheckByProblem.delete(lastAutoCheckByProblem.keys().next().value);
             lastSubmitActionAt = now;
             checkButton.click();
             requestActiveTabPostSubmitRefresh('auto-check');
@@ -12469,9 +12473,9 @@
         cachedSavedPanelSize = sanitized;
         try {
             if (!sanitized) {
-                chrome.storage.local.remove?.(PANEL_SIZE_STORAGE_KEY);
+                chrome.storage.local.remove?.(PANEL_SIZE_STORAGE_KEY)?.catch?.(() => {});
             } else {
-                chrome.storage.local.set?.({ [PANEL_SIZE_STORAGE_KEY]: sanitized });
+                chrome.storage.local.set?.({ [PANEL_SIZE_STORAGE_KEY]: sanitized })?.catch?.(() => {});
             }
         } catch (_) {}
     }
@@ -12561,6 +12565,10 @@
     }
 
     function syncShadowStickPreferences() {
+        if (settings?.openedu?.screenshotButtonEnabled !== true && capturePortClient) {
+            capturePortClient.disconnect();
+            capturePortClient = null;
+        }
         if (!shadowStickUI) return;
         const themePref = settings?.ui?.theme;
         if ((themePref === 'auto' || themePref === 'light' || themePref === 'dark') && typeof shadowStickUI.setTheme === 'function') {
@@ -12811,6 +12819,7 @@
     }
 
     function ensureCapturePortClient() {
+        if (settings?.openedu?.screenshotButtonEnabled !== true) return null;
         if (capturePortClient) {
             capturePortClient.connect();
             return capturePortClient;
@@ -13111,7 +13120,7 @@
                         questionId: String(questionId || ''),
                         questionKey: String(questionKey || questionId || ''),
                         domId: String(domId || '')
-                    }, '*');
+                    }, frameOrigin());
                 } catch (_) {}
             } : undefined,
             onScreenshotQuestion: (ref) => requestQuestionScreenshot(ref),
@@ -14943,12 +14952,12 @@
                 result: shadowResult, cachedAt: shadowCachedAt, rateLimitUntil,
                 unsupported: Boolean(openeduShared.findUnsupportedTasks(document).length || window.ParamExtOpeneduReminders?.hasSavedUnsupportedTask()),
                 questions: simplifiedQuestions
-            }, '*');
+            }, frameOrigin());
             window.top.postMessage({
                 type: 'PARAMEXT_OPENEDU_STICK_ONLINE',
                 online: Boolean(onlineState?.online),
                 text: String(onlineState?.text || '')
-            }, '*');
+            }, frameOrigin());
             debugSync('iframe_posted_sync_to_top', {
                 questionCount: simplifiedQuestions.length,
                 mergedKeys: statsByQuestion && typeof statsByQuestion === 'object'
@@ -14973,11 +14982,11 @@
         }
 
         const now = Date.now();
-        if (!Boolean(force) && (now - lastCycleAt) < MIN_CYCLE_GAP_MS) {
+        if (cycleInFlight) {
+            queuedNetworkCycle ||= allowNetwork;
             return;
         }
-
-        if (cycleInFlight) {
+        if (!Boolean(force) && (now - lastCycleAt) < MIN_CYCLE_GAP_MS) {
             return;
         }
 
@@ -14986,14 +14995,14 @@
         const cycleGen = runtimeGeneration;
         const cycleConn = connectionEpoch;
         try {
-            if (allowNetwork) {
+            if (allowNetwork && !openeduCourseVerticals.length && !openeduCapturedCourseVerticals.length) {
                 await refreshCourseDiscovery(false);
                 if (!isRuntimeCurrent(cycleGen, cycleConn)) {
                     return;
                 }
             }
             ensureShadowStickUI()?.setState("parsing");
-            const questions = parseQuestions();
+            let questions = parseQuestions();
             iframeQuestionsCache = questions;
             lastParsedQuestionCount = questions.length;
             const debugOverlayEnabled = isDebugOverlayEnabled();
@@ -15110,8 +15119,12 @@
             }
 
             if (allowNetwork) {
+                if (hierarchyPath !== location.href) {
+                    hierarchyPath = location.href;
+                    hierarchyRetries = 0;
+                }
                 let hierarchyReadiness = getCourseHierarchyReadiness(questions);
-                if (!hierarchyReadiness.ready) {
+                if (!hierarchyReadiness.ready && hierarchyReadiness.incomplete.length === questions.length) {
                     if (isTopFrame) {
                         await refreshCourseDiscovery(true);
                     } else {
@@ -15123,6 +15136,31 @@
                     hierarchyReadiness = getCourseHierarchyReadiness(questions);
                 }
 
+                if (hierarchyReadiness.ready) {
+                    hierarchyRetries = 0;
+                    if (hierarchyTimer) {
+                        clearTimeout(hierarchyTimer);
+                        trackedTimers.delete(hierarchyTimer);
+                        hierarchyTimer = null;
+                    }
+                }
+                else {
+                    if (!hierarchyTimer && hierarchyRetries < MAX_HIERARCHY_RETRIES) {
+                        hierarchyTimer = scheduleTrackedTimeout(() => {
+                            hierarchyTimer = null;
+                            scheduleCycle(true, 'course-hierarchy-wait', { allowNetwork: true });
+                        }, 1500 * 2 ** hierarchyRetries++);
+                    }
+                    if (hierarchyReadiness.incomplete.length < questions.length) {
+                        if (isTopFrame) void refreshCourseDiscovery(true);
+                        else void requestTopContext(true);
+                    }
+                    const ready = questions.filter(q => hasCompleteCourseHierarchy(q.course));
+                    if (ready.length) {
+                        questions = ready;
+                        hierarchyReadiness.ready = true;
+                    }
+                }
                 if (!hierarchyReadiness.ready) {
                     debugSync('cycle_waiting_for_course_hierarchy', {
                         source,
@@ -15156,9 +15194,6 @@
                         syncIframeStateToTop(mergedStatsByQuestion, questions, onlineState);
                     }
 
-                    scheduleTrackedTimeout(() => {
-                        scheduleCycle(true, 'course-hierarchy-wait', { allowNetwork: true });
-                    }, 1200);
                     return;
                 }
             }
@@ -15420,6 +15455,10 @@
             }
         } finally {
             cycleInFlight = false;
+            if (queuedNetworkCycle) {
+                queuedNetworkCycle = false;
+                scheduleCycle(true, 'queued-network', { allowNetwork: true });
+            }
         }
     }
 
@@ -15441,7 +15480,7 @@
                 window.top.postMessage({
                     type: 'PARAMEXT_OPENEDU_REFRESH_ACTIVE_TAB_REQUEST',
                     source: String(source || 'post-submit')
-                }, '*');
+                }, frameOrigin());
             } catch (_) {
                 // Ignore postMessage failures.
             }
@@ -15576,6 +15615,7 @@
                     return;
                 }
 
+                if (hasPendingChecks()) return;
                 lastActiveTabRefreshAt = Date.now();
                 activeTab.click();
                 markSequenceNavigation('active-tab-post-submit-refresh', getActiveSequenceTabKey(activeTab.parentElement, activeTab));
@@ -15630,7 +15670,12 @@
         });
     }
 
+    function hasPendingChecks() {
+        for (const [source, time] of frameChecks) if (Date.now() - time > 30000) frameChecks.delete(source);
+        return pendingChecks.size > 0 || frameChecks.size > 0;
+    }
     function maybeClickNextOnSequencePage() {
+        if (hasPendingChecks()) return;
         if (typeof isOpeneduPlatformEnabled === 'function' && !isOpeneduPlatformEnabled()) return;
         if (lastRenderedQuestions.some(q => !q.correct && failedApplyQuestionKeys.has(q.questionKey))) return;
         if (!isTopFrame) {
@@ -15724,7 +15769,97 @@
         }
     }
 
+    let monitorController = null;
+    const pendingChecks = new Map(), frameChecks = new Map();
+    function reportChecking() {
+        if (isTopFrame) return;
+        try {
+            window.top.postMessage({ type: 'PARAMEXT_OPENEDU_CHECK_PENDING', frameId: frameSyncId,
+                pending: pendingChecks.size > 0 }, frameOrigin());
+        } catch (_) {}
+    }
+    function checkBlock(node) {
+        return node?.closest?.('.problems-wrapper,[data-problem-id],.xblock-student_view-problem') ||
+            node?.closest?.('.problem,form');
+    }
+    function snapshotCheck(target) {
+        if (!isOpeneduPlatformEnabled() || !hasOpeneduApiToken() || isDebugOverlayEnabled()) return;
+        const block = checkBlock(target);
+        if (!block || target.closest(PARAMEXT_WIDGET_SELECTOR)) return;
+        const questions = parseQuestions().filter(q => (block.contains(q.root) || q.root?.contains(block)) &&
+            q.options.some(o => o.selected));
+        if (!questions.length) return;
+        getCourseHierarchyReadiness(questions);
+        const url = decodeUrlTextSafe(block.dataset.url || '');
+        const id = url.match(/(?:block@|\/)([\w.-]+)\/handler\//)?.[1] ||
+            (block.dataset.problemId || block.id || '').split('block@').pop().replace(/^problem_/, '');
+        const snapshot = { id, questions, context: getCourseContext(), url: location.href };
+        if (pendingChecks.size >= 32 && !pendingChecks.has(block)) pendingChecks.delete(pendingChecks.keys().next().value);
+        pendingChecks.set(block, snapshot);
+        reportChecking();
+        scheduleTrackedTimeout(() => {
+            if (pendingChecks.get(block) === snapshot) flushCheckedProblem(id, block);
+        }, 1500);
+        scheduleTrackedTimeout(() => {
+            if (pendingChecks.get(block) === snapshot) {
+                pendingChecks.delete(block);
+                reportChecking();
+            }
+        }, 30000);
+    }
+    function flushCheckedProblem(id, target) {
+        if (!pendingChecks.size || !isOpeneduPlatformEnabled()) return;
+        const block = target || [...pendingChecks.keys()].find(node => pendingChecks.get(node).id === id)
+            || (pendingChecks.size === 1 && !pendingChecks.values().next().value.id ? pendingChecks.keys().next().value : null);
+        const snapshot = pendingChecks.get(block);
+        if (!snapshot || location.href !== snapshot.url) return;
+        if (snapshot.sending) {
+            snapshot.dirty = true;
+            return;
+        }
+        const live = parseQuestions();
+        const ready = [];
+        for (const q of snapshot.questions) {
+            const current = live.find(item => item.questionKey === q.questionKey);
+            const selection = item => JSON.stringify(item.options.filter(o => o.selected).map(o => [o.answerKey, o.answerText]));
+            const same = current && selection(current) === selection(q);
+            const item = same ? current : { ...q, correct: false, hasVerifiedAnswer: false,
+                options: q.options.map(o => ({ ...o, correct: false, incorrect: false })) };
+            item.course = resolveCourseRefForQuestion(item);
+            if (hasCompleteCourseHierarchy(item.course)) ready.push(item);
+        }
+        if (!ready.length) {
+            scheduleCycle(true, 'check-hierarchy', { allowNetwork: true });
+            return;
+        }
+        // Submit independently of the stats cycle so a slow query cannot swallow a grade.
+        snapshot.sending = true;
+        void pushAttemptSnapshot(ready, snapshot.context).then(result => {
+            if (pendingChecks.get(block) !== snapshot) return;
+            if (result.ok && !snapshot.dirty) {
+                pendingChecks.delete(block);
+                reportChecking();
+            }
+        }).catch(() => {}).finally(() => {
+            snapshot.sending = false;
+            if (snapshot.dirty && pendingChecks.get(block) === snapshot) {
+                snapshot.dirty = false;
+                flushCheckedProblem(id, block);
+            }
+        });
+    }
+    function monitor(target, type, listener, capture = false) {
+        target.addEventListener(type, listener, capture);
+        monitorController.signal.addEventListener('abort', () => target.removeEventListener(type, listener, capture), { once: true });
+    }
     function installPageMonitors() {
+        monitorController ||= new AbortController();
+        monitor(window, 'message', onFrameMessage);
+        monitor(document, 'submit', event => snapshotCheck(event.submitter || event.target), true);
+        monitor(document, 'keydown', event => {
+            if (event.key === 'Enter' && !event.repeat && !event.isComposing && event.target.matches?.('input,select'))
+                snapshotCheck(event.target);
+        }, true);
         const handleManualAnswerInput = (event) => {
             const target = event.target instanceof Element ? event.target : null;
             if (target && !target.closest(PARAMEXT_WIDGET_SELECTOR) && target.matches('input, textarea, select')) {
@@ -15739,10 +15874,11 @@
             scheduleContinueAfterManualAnswer(event.type);
         };
 
-        document.addEventListener('input', handleManualAnswerInput, true);
-        document.addEventListener('change', handleManualAnswerInput, true);
+        monitor(document, 'input', handleManualAnswerInput, true);
+        monitor(document, 'change', handleManualAnswerInput, true);
 
-        document.addEventListener('click', (event) => {
+        monitor(document, 'click', (event) => {
+            if (!isOpeneduPlatformEnabled()) return;
             const source = event.target instanceof Element ? event.target : null;
             if (!source) {
                 return;
@@ -15758,7 +15894,7 @@
             }
 
             if (isTopFrame && isAutoAdvanceEnabled() && actionable.matches('.sequence-navigation-tabs button, .next-btn, .next-button')) {
-                setTimeout(() => {
+                scheduleTrackedTimeout(() => {
                     maybeClickNextOnSequencePage();
                 }, 180);
             }
@@ -15768,8 +15904,9 @@
                 || (actionable.matches('.problem button') && /(провер|submit|check|save|отправ|answer)/.test(actionText));
             if (isSubmit) {
                 lastSubmitActionAt = Date.now();
+                snapshotCheck(actionable);
                 flushPreNavigationAttempt('manual-submit');
-                setTimeout(() => {
+                scheduleTrackedTimeout(() => {
                     flushPreNavigationAttempt('manual-submit-late');
                 }, 0);
                 requestActiveTabPostSubmitRefresh('manual-submit');
@@ -15778,23 +15915,24 @@
                     rerenderAttempts++;
                     quickRerender();
                     if (rerenderAttempts < 8) {
-                        setTimeout(tryRerender, 150);
+                        scheduleTrackedTimeout(tryRerender, 150);
                     }
                 };
-                setTimeout(tryRerender, 200);
+                scheduleTrackedTimeout(tryRerender, 200);
                 scheduleCycle(false, 'submit-preview', { allowNetwork: false });
                 schedulePostSubmitSyncs();
                 return;
             }
 
             if (shouldHandleDomRefreshTrigger()) {
-                setTimeout(() => {
+                scheduleTrackedTimeout(() => {
                     scheduleCycle(false, 'click', { allowNetwork: false });
                 }, 250);
             }
         }, true);
 
-        window.addEventListener('message', (event) => {
+        monitor(window, 'message', (event) => {
+            if (!trustedOrigin(event.origin)) return;
             const data = event.data;
             if (!data) {
                 return;
@@ -15886,6 +16024,14 @@
         };
 
         const observer = new MutationObserver((mutations) => {
+            if (pendingChecks.size) for (const mutation of mutations) {
+                const node = mutation.target;
+                if (node.matches?.('.status,.feedback,.correct,.incorrect') ||
+                    [...mutation.addedNodes].some(n => n.matches?.('.status,.feedback') || n.querySelector?.('.status,.feedback'))) {
+                    const block = checkBlock(node);
+                    if (block) flushCheckedProblem(null, block);
+                }
+            }
             for (const mutation of mutations) {
                 if (isAdvAppMountMutation(mutation)) {
                     if (!hasAnyLoadingAdvApp()) {
@@ -15921,7 +16067,7 @@
             }
         });
 
-        document.addEventListener('visibilitychange', () => {
+        monitor(document, 'visibilitychange', () => {
             const now = Date.now();
             tickAllAdvAppLoadingTimers(now);
             if (isDocumentHidden(document)) {
@@ -15936,6 +16082,7 @@
             }
         });
 
+        monitorController.signal.addEventListener('abort', () => observer.disconnect(), { once: true });
         observer.observe(document.documentElement || document.body, {
             subtree: true,
             childList: true,
@@ -15949,7 +16096,7 @@
 
     function syncMainWorldProbe(enabled) {
         try {
-            const targetOrigin = (typeof location !== 'undefined' && location.origin && location.origin !== 'null') ? location.origin : '*';
+            const targetOrigin = location.origin;
             window.postMessage({
                 type: 'PARAMEXT_OPENEDU_PROBE_CONTROL',
                 enabled: Boolean(enabled)
@@ -15974,6 +16121,13 @@
         activeTabPostSubmitRefreshGeneration += 1;
         resetManualAnswerContinuationState();
         clearAllTrackedTimers();
+        queuedNetworkCycle = false;
+        hierarchyRetries = 0;
+        hierarchyTimer = null;
+        pendingChecks.clear();
+        frameChecks.clear();
+        lastAutoSubmitByProblem.clear();
+        lastAutoCheckByProblem.clear();
         abortAllInFlightRequests();
         window.ParamExtOpeneduUnknownCapture?.resetConnection?.();
         window.ParamExtTelemetry?.resetConnection?.();
@@ -15993,12 +16147,24 @@
     }
 
     function deactivateOpeneduRuntime() {
+        monitorController?.abort();
+        monitorController = null;
+        lastMergedStatsByQuestion = null;
+        if (iframeSnapshotPushTimer) clearTimeout(iframeSnapshotPushTimer);
+        iframeSnapshotPushTimer = null;
         runtimeGeneration += 1;
         autoActionsRunId += 1;
         activeTabPostSubmitRefreshGeneration += 1;
         cyclesStopped = true;
         resetManualAnswerContinuationState();
         clearAllTrackedTimers();
+        queuedNetworkCycle = false;
+        hierarchyRetries = 0;
+        hierarchyTimer = null;
+        pendingChecks.clear();
+        frameChecks.clear();
+        lastAutoSubmitByProblem.clear();
+        lastAutoCheckByProblem.clear();
         abortAllInFlightRequests();
         syncMainWorldProbe(false);
         if (scheduledCycleTimer) {
@@ -16021,16 +16187,24 @@
         }
         if (capturePortClient) {
             capturePortClient.disconnect();
+            capturePortClient = null;
         }
         applyWandsVisibilityToDocument(document, false);
     }
 
     function activateOpeneduRuntime() {
         registerTelemetryGate();
+        void initClientIds();
         syncMainWorldProbe(true);
         void window.ParamExtOpeneduRules?.start(settings?.backend?.openedu?.apiBaseUrl || window.ParamExtBuildConfig.openeduApiBaseUrl);
         window.ParamExtOpeneduReminders?.start?.();
 
+        if (!monitorController) {
+            monitorController = new AbortController();
+            installKeyboardToggle();
+            installCrossDocumentPopoverCloseBridge();
+            installPageMonitors();
+        }
         if (!openeduBootstrapped) {
             openeduBootstrapped = true;
 
@@ -16045,14 +16219,11 @@
             }
 
             ensureStickUi();
-            ensureCapturePortClient();
+            if (settings?.openedu?.screenshotButtonEnabled === true) ensureCapturePortClient();
             setWandsHidden(wandsHidden, false);
-            installKeyboardToggle();
-            installCrossDocumentPopoverCloseBridge();
-            installPageMonitors();
             scheduleBootstrapSyncs();
         } else {
-            ensureCapturePortClient();
+            if (settings?.openedu?.screenshotButtonEnabled === true) ensureCapturePortClient();
             syncShadowStickPreferences();
             setWandsHidden(wandsHidden, false);
         }
@@ -16126,7 +16297,7 @@
     }
 
     function installKeyboardToggle() {
-        document.addEventListener('keydown', (event) => {
+        monitor(document, 'keydown', (event) => {
             if (!isOpeneduPlatformEnabled()) {
                 return;
             }
@@ -16161,7 +16332,7 @@
     async function reloadSettingsAndApply(reason, rawNewHint) {
         const seq = ++storageSyncSeq;
         const previousSettings = settings;
-        const wasEnabled = previousSettings?.platforms?.openedu?.enabled !== false;
+        const wasEnabled = isOpeneduPlatformEnabled();
         const rawNew = rawNewHint && typeof rawNewHint === 'object' ? rawNewHint : null;
         const syncDisabled = Boolean(rawNew && rawNew.platforms?.openedu?.enabled === false);
         const syncBackendChanged = Boolean(rawNew && (
@@ -16210,10 +16381,14 @@
             return;
         }
 
-        void window.ParamExtOpeneduRules?.start(settings?.backend?.openedu?.apiBaseUrl || window.ParamExtBuildConfig.openeduApiBaseUrl);
-        if (backendChanged) {
-            void syncShadowUpdateNotice();
+        if (!backendChanged) {
+            if (previousSettings?.openedu?.mode !== settings?.openedu?.mode)
+                scheduleCycle(true, 'mode', { allowNetwork: false });
+            if (settings?.openedu?.screenshotButtonEnabled === true && !capturePortClient) ensureCapturePortClient();
+            return;
         }
+        void window.ParamExtOpeneduRules?.start(settings?.backend?.openedu?.apiBaseUrl || window.ParamExtBuildConfig.openeduApiBaseUrl);
+        void syncShadowUpdateNotice();
         clearSyncBlock();
         consecutiveCycleFailures = 0;
         cyclesStopped = false;

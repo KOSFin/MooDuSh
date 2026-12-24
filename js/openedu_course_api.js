@@ -253,7 +253,7 @@
     }
 
     async function fetchJson(url, options) {
-        const response = await fetch(url, Object.assign({ credentials: 'include' }, options || {}));
+        const response = await fetch(url, Object.assign({ credentials: 'include', signal: AbortSignal.timeout(15000) }, options || {}));
         if (!response.ok) {
             throw new Error('openedu_api_' + response.status);
         }
@@ -275,7 +275,7 @@
         if (!url) {
             return { verticalId, url: '', html: '' };
         }
-        const response = await fetch(url, { credentials: 'include', cache: 'no-store' });
+        const response = await fetch(url, { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(15000) });
         if (!response.ok) {
             throw new Error('openedu_xblock_' + response.status);
         }

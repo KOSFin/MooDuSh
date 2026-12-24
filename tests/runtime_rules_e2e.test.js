@@ -30,7 +30,7 @@ test('unknown and apply queues retry 500 once and acknowledge only successful de
  const d=setup('<input>'),w=d.window;w.eval(source('rules_client'));w.eval(source('unknown_capture'));w.setTimeout=()=>0;let calls=0;
  w.ParamExtOpeneduRules.request=async()=>({status:++calls===1?500:200});const api=w.ParamExtOpeneduUnknownCapture,config={apiBaseUrl:'https://api'};
  if(endpoint==='unknown-tasks')api.capture(w.document.body,'parse_failed',config);else api.enqueue(endpoint,{status:'failed'},config);
- await api.flush(endpoint,config);assert.equal(w.sessionStorage.length,0);await api.flush(endpoint,config);await api.flush(endpoint,config);assert.equal(calls,2);if(endpoint==='unknown-tasks')assert.equal(w.sessionStorage.length,1);d.window.close();
+ await api.flush(endpoint,config);assert.equal(w.sessionStorage.length,0);await api.flush(endpoint,config);await api.flush(endpoint,config);assert.equal(calls,2);if(endpoint==='unknown-tasks'){assert.equal(w.sessionStorage.length,0);api.capture(w.document.body,'parse_failed',config);await api.flush(endpoint,config);assert.equal(calls,2);}d.window.close();
  }
 });
 test('runtime prompt, table and question selectors work with invalid selectors',()=>{

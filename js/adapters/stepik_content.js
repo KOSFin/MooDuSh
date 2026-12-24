@@ -336,6 +336,20 @@
         let activeRun = null;
         let configuration;
         const diagnostics = new Set();
+        function rememberDiagnostic(key) {
+            diagnostics.add(key);
+            if (diagnostics.size > 200) diagnostics.delete(diagnostics.values().next().value);
+        }
+        let hidden = false;
+        try { hidden = win.sessionStorage.getItem('moodush.stepik.hidden') === '1'; } catch {}
+        function rememberHidden(value) {
+            hidden = value;
+            try { win.sessionStorage.setItem('moodush.stepik.hidden', value ? '1' : '0'); } catch {}
+        }
+        let routeGeneration = 0, routeUrl = win.location.href;
+        let collection = new AbortController();
+        const earlyEvents = [];
+        const pendingPosts = new Map();
         const staleRouteRoots = new WeakMap(); // rootEl -> routePath that owned it before navigation
         let evalTimer = null;
         let mutationObserver = null;
@@ -363,7 +377,7 @@
         /**
          * Tear down the currently mounted run.
          * Only bump `consentGeneration` (and notify MAIN to clear its caches) on real consent,
-         * account, route, or pagehide changes — NEVER when mounting the first UI run on the
+         * account, or pagehide changes — NEVER when mounting the first UI run on the
          * same route & consent (P1-A)!
          */
         function teardownActiveRun(options = {}) {
@@ -377,10 +391,17 @@
             }
             const run = activeRun;
             activeRun = null;
-            if (resetAllJoinerState) {
-                joiner.resetAll();
-            } else {
-                joiner.reset();
+            if (markStaleForRouteChange || bumpConsentGeneration || resetAllJoinerState) {
+                if (markStaleForRouteChange) {
+                    routeGeneration++;
+                    routeUrl = win.location.href;
+                }
+                earlyEvents.length = 0;
+                pendingPosts.clear();
+                collection.abort();
+                collection = new AbortController();
+                if (resetAllJoinerState) joiner.resetAll();
+                else joiner.reset();
             }
             if (run) {
                 if (markStaleForRouteChange && run.roots?.rootEl && run.route?.canonicalPath) {
@@ -419,6 +440,8 @@
             mutationObserver.observe(doc.body, {
                 childList: true,
                 subtree: true,
+                attributes: true,
+                attributeFilter: ['class', 'style', 'hidden', 'aria-hidden'],
             });
         }
 
@@ -484,8 +507,8 @@
                 if (!opts.observeAllowed && !opts.screenshotAllowed) return;
                 if (isRateLimitedMainMessage()) return;
                 const nextRoute = parser.parseRoute(win.location.href);
-                if (!nextRoute || (activeRun && activeRun.url !== win.location.href)) {
-                    teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: true, resetAllJoinerState: false });
+                if (!nextRoute || routeUrl !== win.location.href) {
+                    teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: true, resetAllJoinerState: false });
                 }
                 scheduleEvaluate(60);
                 return;
@@ -505,12 +528,33 @@
 
             if (resource === 'submissions') {
                 if (!opts.collectAllowed) return;
-                void handleSubmissionsEvent(method, items, data.generation).catch(() => {});
+                const route = parser.parseRoute(win.location.href);
+                if (!route || (data.routeKey && data.routeKey !== route.lessonId + ':' + route.position)) return;
+                if (routeUrl !== win.location.href)
+                    teardownActiveRun({ markStaleForRouteChange: true });
+                if (!activeRun?.client && !joiner.binding(items[0]?.id) && !pendingPosts.has(items[0]?.id)) {
+                    if (method === 'POST' || earlyEvents.some(e => e.items[0].id === items[0]?.id)) {
+                        earlyEvents.push({ method, items, generation: data.generation, time: Date.now() });
+                        if (earlyEvents.length > 16) earlyEvents.shift();
+                        const queued = earlyEvents.at(-1);
+                        win.setTimeout(() => {
+                            const index = earlyEvents.indexOf(queued);
+                            if (index >= 0) earlyEvents.splice(index, 1);
+                        }, 5000);
+                        scheduleEvaluate(20);
+                    }
+                    return;
+                }
+                dispatchSubmission(method, items, data.generation);
                 return;
             }
 
             if (['lessons', 'units', 'sections', 'steps', 'attempts'].includes(resource)) {
                 const changed = store.ingest(resource, items);
+                if (changed && resource === 'attempts') for (const { step } of items) {
+                    const active = [...store.attempts.values()].filter(a => a.step === step && a.status === 'active');
+                    if (active.length > 1) joiner.invalidateStep(step);
+                }
                 if (changed) scheduleEvaluate(40);
             }
         }
@@ -546,13 +590,23 @@
             return freshRoots;
         }
 
+        function dispatchSubmission(method, items, generation) {
+            const id = items[0]?.id;
+            const prior = pendingPosts.get(id);
+            const epoch = routeGeneration;
+            const process = () => epoch === routeGeneration && generation === consentGeneration &&
+                handleSubmissionsEvent(method, items, generation);
+            const task = Promise.resolve(prior ? prior.then(process) : process()).catch(() => {});
+            pendingPosts.set(id, task);
+            task.finally(() => { if (pendingPosts.get(id) === task) pendingPosts.delete(id); });
+        }
+
         async function sendAttemptWithBusyRetry(run, capturedGen, entry) {
             const payload = parser.batch(run.scope, [entry.item]);
             for (let attempt = 0; attempt <= MAX_BUSY_RETRIES; attempt += 1) {
                 if (
                     disposed ||
                     !opts.collectAllowed ||
-                    run !== activeRun ||
                     run.controller.signal.aborted ||
                     consentGeneration !== capturedGen ||
                     win.location.href !== run.url
@@ -567,7 +621,6 @@
                 }
                 if (
                     disposed ||
-                    run !== activeRun ||
                     run.controller.signal.aborted ||
                     consentGeneration !== capturedGen
                 ) {
@@ -595,19 +648,23 @@
 
         async function handleSubmissionsEvent(method, submissions, eventGen) {
             if (disposed || !opts.collectAllowed) return;
-            const run = activeRun;
-            if (!run || !run.built?.ok || !run.scope || !run.client) return;
-            if (eventGen !== consentGeneration || run.generation !== consentGeneration) return;
-            if (win.location.href !== run.url || run.controller.signal.aborted) {
-                teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: true, resetAllJoinerState: false });
-                return;
+            const bound = method === 'GET' && joiner.binding(submissions[0]?.id);
+            const run = bound || activeRun;
+            if (!run?.built?.ok || !run.scope || run.url !== win.location.href ||
+                eventGen !== consentGeneration || run.generation !== consentGeneration) return;
+            const controller = collection;
+            let freshRoots;
+            if (!bound) {
+                if (method !== 'POST' || !run.client || submissions[0].attempt !== run.attemptId) return;
+                freshRoots = await reverifyLiveRunDom(run);
+                if (!freshRoots || run !== activeRun || controller.signal.aborted) return;
+            } else {
+                const attempt = store.attempts.get(bound.attemptId);
+                const scope = parser.resolveScope(parser.parseRoute(run.url), store);
+                if (!scope.ready || parser.canonical(scope.scope) !== parser.canonical(run.scope) ||
+                    !attempt || attempt.step !== run.step.id || !['active', 'completed'].includes(attempt.status) ||
+                    [...store.attempts.values()].some(a => a.step === run.step.id && a.status === 'active' && a.id !== run.attemptId)) return;
             }
-            // Re-resolve live DOM roots, unique active attempt & identity before accepting submission (P1-C & P1-3)
-            const freshRoots = await reverifyLiveRunDom(run);
-            if (!freshRoots || run !== activeRun || run.controller.signal.aborted || consentGeneration !== eventGen) {
-                return;
-            }
-            run.roots = freshRoots;
 
             const emitted = await joiner.processSubmissions({
                 method,
@@ -616,11 +673,11 @@
                 deferSettle: true,
                 diagnostics: true,
             });
-            if (!emitted.length || run !== activeRun || run.controller.signal.aborted || consentGeneration !== eventGen) {
+            if (!emitted.length || controller.signal.aborted || consentGeneration !== eventGen) {
                 return;
             }
             if (win.location.href !== run.url) {
-                teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: true, resetAllJoinerState: false });
+                teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: true, resetAllJoinerState: false });
                 return;
             }
             for (const entry of emitted) {
@@ -629,16 +686,22 @@
                 if (rules && runtime.someString(item.selected, text => rules.blocked(text, false))) continue;
                 const reason = entry.diagnosticReason || run.diagnosticReason;
                 if (reason) {
+                    if (!freshRoots || !run.client) continue;
                     const key = item.attemptFingerprint;
                     if (diagnostics.has(key)) continue;
-                    diagnostics.add(key);
+                    rememberDiagnostic(key);
                     joiner.markSettled(entry.submissionId, entry.questionKey, entry.revisionMs);
                     const dto = runtime.quarantine(item, item.selected, parser.PROFILE, reason, freshRoots.rootEl);
                     if (dto) run.client.send('quarantine', parser.batch(run.scope, [dto]),
                         { signal: run.controller.signal }).catch(() => {});
                     continue;
                 }
-                void sendAttemptWithBusyRetry(run, eventGen, entry);
+                // The form may disappear at completion. Transport follows consent and route, not UI lifetime.
+                const client = (deps.createClient || transport.createClient)({
+                    storage, cachePartition: 'stepik:rev_' + opts.connectionRevision,
+                });
+                void sendAttemptWithBusyRetry({ ...run, controller, client }, eventGen, entry)
+                    .finally(() => client.dispose());
             }
         }
 
@@ -672,7 +735,7 @@
                             win.location.href !== run.url ||
                             !parser.parseRoute(win.location.href)
                         ) {
-                            teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: true, resetAllJoinerState: false });
+                            teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: true, resetAllJoinerState: false });
                             return {
                                 ok: false,
                                 reason: 'url_changed',
@@ -739,7 +802,7 @@
                                 run.controller.signal.aborted ||
                                 win.location.href !== run.url
                             ) {
-                                teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: true, resetAllJoinerState: false });
+                                teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: true, resetAllJoinerState: false });
                                 return { ok: false, reason: 'url_changed', message: 'Адрес страницы изменился' };
                             }
                             union = computeUnionRect(
@@ -804,6 +867,7 @@
             if (!run.ui) {
                 run.ui = factory({
                     document: doc,
+                    initialHidden: hidden,
                     theme: opts.theme,
                     displayMode: opts.displayMode,
                     inlineOnly: false,
@@ -818,7 +882,7 @@
                             win.location.href !== run.url ||
                             !parser.parseRoute(win.location.href)
                         ) {
-                            teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: true, resetAllJoinerState: false });
+                            teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: true, resetAllJoinerState: false });
                             return { ok: false, reason: 'unsupported_url', message: 'Скриншот доступен только на странице теста' };
                         }
                         if (qEvent?.isTrusted !== true) {
@@ -847,7 +911,7 @@
                             res?.reason === 'unsupported_url' ||
                             win.location.href !== run.url
                         ) {
-                            teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: true, resetAllJoinerState: false });
+                            teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: true, resetAllJoinerState: false });
                         }
                         return res;
                     },
@@ -858,7 +922,7 @@
                         const curY = Number(win.scrollY ?? win.pageYOffset ?? doc.documentElement?.scrollTop ?? 0) || 0;
                         const nextY = Math.max(0, Math.round(curY + r.top - 96));
                         try {
-                            win.scrollTo({ top: nextY, behavior: 'smooth' });
+                            win.scrollTo({ top: nextY, behavior: win.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
                         } catch (_) {
                             try { win.scrollTo(0, nextY); } catch (__) {}
                         }
@@ -933,7 +997,7 @@
                         }
                     },
                 });
-                if (opts.displayMode === 'sidebar') openSidebar(run.ui);
+                if (!hidden && opts.displayMode === 'sidebar') openSidebar(run.ui);
                 if (opts.screenshotAllowed) ensureCaptureClient(run);
 
                 run.keydownHandler = (e) => {
@@ -956,6 +1020,7 @@
                     if (matches && run.ui) {
                         e.preventDefault();
                         const nextHidden = !run.ui.isHidden();
+                        rememberHidden(nextHidden);
                         run.ui.setHidden(nextHidden);
                         if (!nextHidden && opts.displayMode === 'sidebar') openSidebar(run.ui);
                     }
@@ -1004,14 +1069,14 @@
             if (!opts.screenshotAllowed || !hasClearlyEligibleDomWidget(roots.controlsEl)) {
                 // When screenshot is disabled and the run lost eligibility/unique active attempt, tear down completely (P1-C)!
                 if (activeRun) {
-                    teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: true });
+                    teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: false });
                 }
                 return;
             }
             const staleOwnerPath = staleRouteRoots.get(roots.rootEl);
             if (staleOwnerPath && staleOwnerPath !== route.canonicalPath) {
                 if (activeRun) {
-                    teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: true });
+                    teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: false });
                 }
                 return;
             }
@@ -1020,7 +1085,7 @@
                 return;
             }
             const promptRes = parser.extractPromptSegments(roots.promptEl);
-            teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: true });
+            teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: false });
             const controller = new AbortController();
             const run = {
                 generation: consentGeneration,
@@ -1052,12 +1117,13 @@
                 return;
             }
             if (!doc.documentElement || !doc.body) return;
+            if (routeUrl !== win.location.href) teardownActiveRun({ markStaleForRouteChange: true });
             ensureMutationObserver();
 
             const url = win.location.href;
             const route = parser.parseRoute(url);
             if (!route) {
-                if (activeRun) teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: true, resetAllJoinerState: false });
+                if (activeRun) teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: true, resetAllJoinerState: false });
                 return;
             }
 
@@ -1200,10 +1266,14 @@
                 },
             });
 
+            for (const e of earlyEvents.splice(0)) {
+                if (Date.now() - e.time <= 5000 && e.items[0].attempt === run.attemptId)
+                    dispatchSubmission(e.method, e.items, e.generation);
+            }
             if (run.diagnosticReason) {
                 const { qtype, questionKey } = built.question;
                 if (!diagnostics.has(questionKey)) {
-                    diagnostics.add(questionKey);
+                    rememberDiagnostic(questionKey);
                     const item = { ref: built.ref, qtype, reason: run.diagnosticReason, eventId: parser.uuid(),
                         structureHash: await parser.digest([qtype, built.question.slots.length, built.question.options.length]),
                         fieldSchema: { options: built.question.options.length },
@@ -1317,8 +1387,11 @@
             ensureMutationObserver();
 
             if (uiChanged && activeRun) {
-                teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: false, resetAllJoinerState: false });
-                scheduleEvaluate(30);
+                const ui = activeRun.ui;
+                ui?.setTheme?.(opts.theme);
+                ui?.setHotkeyHint?.(opts.hotkey);
+                ui?.setDisplayMode?.(opts.displayMode);
+                if (ui && !hidden && opts.displayMode !== prev.displayMode && opts.displayMode === 'sidebar') openSidebar(ui);
                 return;
             }
 
@@ -1358,6 +1431,7 @@
             }
             if (message?.type === 'MOODUSH_SHOW_STICK') {
                 if (canShow) {
+                    rememberHidden(false);
                     activeRun.ui.setHidden(false);
                     if (opts.displayMode === 'sidebar') openSidebar(activeRun.ui);
                 }
@@ -1376,8 +1450,8 @@
 
         function onPopState() {
             if (!opts.observeAllowed && !opts.screenshotAllowed) return;
-            if (activeRun && win.location.href !== activeRun.url) {
-                teardownActiveRun({ bumpConsentGeneration: true, markStaleForRouteChange: true, resetAllJoinerState: false });
+            if (routeUrl !== win.location.href) {
+                teardownActiveRun({ bumpConsentGeneration: false, markStaleForRouteChange: true, resetAllJoinerState: false });
             }
             scheduleEvaluate(50);
         }

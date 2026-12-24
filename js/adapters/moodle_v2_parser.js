@@ -999,7 +999,8 @@
             Boolean(n && box.contains(n) && !isExcludedTextRoot(n, box) && (!strictRecovery || isOwnChoiceLabelNode(n, el)));
         const ids = (el.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean);
         if (ids.length) {
-            const ariaNodes = ids.map((k) => el.ownerDocument.getElementById(k)).filter(acceptNode);
+            const ariaNodes = ids.filter(id => !strictRecovery || !all(box, 'input[type=radio][aria-labelledby],input[type=checkbox][aria-labelledby]')
+                .some(other => other !== el && other.getAttribute('aria-labelledby').split(/\s+/).includes(id))).map((k) => el.ownerDocument.getElementById(k)).filter(acceptNode);
             const parts = [];
             for (const node of ariaNodes) {
                 if (ariaNodes.some((other) => other !== node && other.contains(node))) continue;
@@ -1157,7 +1158,13 @@
         return blankToken ? { el, elements, kind, options, blankToken } : { el, elements, kind, options };
     }
     function valueOf(f) {
-        if (f.kind === 'drag') return f.placed || f.options.get(f.el.value) || null;
+        if (f.kind === 'drag') {
+            if (!f.target) return f.options.get(f.el.value) || null;
+            const control = f.target.querySelector('select,input[type=hidden][name*="_sub"]');
+            const chip = f.target.querySelector('.matchdrag');
+            if (control?.value && control.value !== '0') return f.options.get(control.value) || null;
+            return chip ? readText(chip, null, 'option', f.box) : null;
+        }
         if (f.kind === 'order') return all(f.el, ':scope > li').map(readText);
         if (!f.options.size) return validInput(f.el.value) && !rulesFor(f.el)?.blocked(f.el.value, false)
             ? normalize(f.el.value) : null;
@@ -1257,7 +1264,7 @@
                 ensure([...options.values()].includes(label), 'parse_bad_control');
                 ensure(!el.value || el.value === '0' || options.get(el.value) === label, 'parse_bad_control');
             }
-            fields.push({ kind: 'drag', el, elements: [el], options, context, placed: label });
+            fields.push({ kind: 'drag', el, elements: [el], options, context, placed: label, target, box });
         }
         fields.sort((a, b) => compare(a.context, b.context));
         ensure(new Set(fields.map((f) => f.context)).size === fields.length, 'parse_dup_rows');
@@ -1576,7 +1583,10 @@
     async function parseQuestion(node, index = 0) {
         const qtype = typeOf(node);
         if (skip.has(qtype)) return null;
-        const ref = 's' + (node.id.match(/^question-\d+-(\d{1,20})$/)?.[1] || index + 1);
+        const slot = node.id.match(/^question-\d+-(\d{1,20})$/)?.[1] ||
+            node.querySelector('[name^="q"][name*=":"]')?.name?.match(/^q\d+:(\d{1,20})_/)?.[1];
+        const page = new URL(node.ownerDocument.URL).searchParams.get('page') || '0';
+        let ref = slot ? 's' + slot : 'p' + page.replace(/\D/g, '').slice(0, 10) + '_' + (index + 1);
         const failed = async (reason, candidate) => {
             const diagnostic = await unknown(node, qtype, ref, reason);
             failures.set(diagnostic, { node, candidate });
@@ -1629,6 +1639,7 @@
                 variant,
             ]);
             const questionKey = 'mq2_' + (await digest([fingerprint, null]));
+            if (!slot) ref += "_" + questionKey.slice(4, 28);
             const question = { qtype, segments, options, slots, multi, variant, fingerprint, questionKey };
             const q = { node, ref, fields, question, promptHash: await digest(segments) };
             q.selected = selectedOf(q);

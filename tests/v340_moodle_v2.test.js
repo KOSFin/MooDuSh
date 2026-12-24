@@ -542,7 +542,7 @@ test('review stays read-only and unified consent supersedes old collection setti
             assert.equal(doc.body.innerHTML, before);
             assert.deepEqual(
                 m.ops.map((o) => o.op),
-                mode === 'syncshare' ? ['attempts'] : ['attempts', 'unknown_tasks'],
+                ['attempts', 'unknown_tasks'],
             );
             if (mode === 'moodush') assert.equal(m.loaded.length, 0);
             m.instance.dispose();
@@ -1113,7 +1113,7 @@ test('failed query retries on scan and settings listener survives a transient dr
     assert.equal(onChanged.listeners.size, 1);
     local.get = read;
     await reload();
-    assert.equal(m.ops.length, 3);
-    assert.equal(m.uis.length, 2);
+    assert.equal(m.ops.length, 2);
+    assert.equal(m.uis.length, 1);
     m.instance.dispose();
 });

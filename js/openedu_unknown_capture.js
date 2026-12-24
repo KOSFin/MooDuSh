@@ -21,6 +21,7 @@
         scheduledTimers.set(endpoint, timerId);
     }
 
+    const exhaustedHashes = new Set();
     function resetConnection() {
         connectionEpoch += 1;
         for (const endpoint of Array.from(scheduledTimers.keys())) {
@@ -30,6 +31,7 @@
         cooldown.clear();
         inFlight.clear();
         seen.clear();
+        exhaustedHashes.clear();
     }
 
     function isCaptureAllowed() {
@@ -42,7 +44,7 @@
         }
         return true;
     }
-    const scrub = value => String(value || '').replace(/[\w.+-]+@[\w.-]+\.[a-z]+/gi, '[email]').replace(/\+?\d[\d ()-]{8,}\d/g, '[number]').replace(/[a-f0-9]{16,}|\d{6,}/gi, '[id]').replace(/(?:token|csrf|session|bearer)[^\s]*/gi, '[secret]').slice(0, 120);
+    const scrub = value => String(value || '').replace(/eyJ[\w-]+\.[\w-]+\.[\w-]+|[a-zA-Z0-9_-]{40,}/g, '[secret]').replace(/[\w.+-]+@[\w.-]+\.[a-z]+/gi, '[email]').replace(/\+?\d[\d ()-]{8,}\d/g, '[number]').replace(/[a-f0-9]{16,}|\d{6,}/gi, '[id]').replace(/(?:token|csrf|session|bearer)[^\s]*/gi, '[secret]').slice(0, 120);
     const OPENEDU_ALLOWED_HOST_RE = /^(?:(?:[a-z0-9-]+\.)*openedu\.ru|(?:[a-z0-9-]+\.)+edx\.org)$/i;
     const SAFE_LOCATOR_PART_RE = /^[a-z0-9][a-z0-9._-]{0,39}$/i;
     const SAFE_WIDGET_FILE_RE = /^[a-z0-9][a-z0-9._-]{0,63}\.(?:html?|js|svg)$/i;
@@ -184,23 +186,28 @@
             const response = await root.ParamExtOpeneduRules.request({ url: config.apiBaseUrl.replace(/\/$/, '') + '/v2/openedu/' + endpoint, method: 'POST', headers: { 'Content-Type': 'application/json', ...(config.apiToken ? { Authorization: 'Bearer ' + config.apiToken } : {}) }, body: JSON.stringify({ [endpoint === 'unknown-tasks' ? 'items' : 'events']: batch }) });
             if (epoch !== connectionEpoch) return;
             responseStatus = Number(response?.status || 0);
-            acknowledged = responseStatus >= 200 && responseStatus < 300 || responseStatus >= 400 && responseStatus < 500 && responseStatus !== 429;
+            acknowledged = responseStatus >= 200 && responseStatus < 300;
             if ([401, 429].includes(responseStatus)) cooldown.set(endpoint, Date.now() + (responseStatus === 401 ? 300000 : 60000));
-        } catch (_) {} finally { inFlight.delete(endpoint); }
+        } catch (_) {} finally { if (epoch === connectionEpoch) inFlight.delete(endpoint); }
         if (epoch !== connectionEpoch) return;
         if (acknowledged) for (const entry of batch) if (entry.structureHash) {
             seen.add(entry.structureHash);
-            try { root.sessionStorage?.setItem('moodush-unknown-' + entry.structureHash, '1'); } catch (_) {}
+            if (seen.size > 500) seen.delete(seen.values().next().value);
         }
         const remaining = (queues.get(endpoint) || []).filter(entry => {
             if (!batch.includes(entry)) return true;
             if (acknowledged) return false;
             const count = (attempts.get(entry) || 0) + 1; attempts.set(entry, count);
-            // Retain exhausted entries for deduplication, without scheduling more sends.
-            return true;
+            if (count < 2) return true;
+            if (entry.structureHash) exhaustedHashes.add(entry.structureHash);
+            if (exhaustedHashes.size > 200) exhaustedHashes.delete(exhaustedHashes.values().next().value);
+            return false;
         });
         queues.set(endpoint, remaining);
-        if (!acknowledged && batch.some(entry => attempts.get(entry) < 2)) scheduleFlush(endpoint, config, 300000, epoch);
+        if (remaining.length && !scheduledTimers.has(endpoint) && !inFlight.has(endpoint)) {
+            const delay = remaining.some(entry => !attempts.has(entry)) ? 1000 : 300000;
+            scheduleFlush(endpoint, config, Math.max(delay, (cooldown.get(endpoint) || 0) - Date.now()), epoch);
+        }
     }
 
     function enqueue(endpoint, entry, config) {
@@ -210,7 +217,7 @@
         const epoch = connectionEpoch;
         if (entry && typeof entry === 'object') entryEpochs.set(entry, epoch);
         if (!queues.has(endpoint)) queues.set(endpoint, []);
-        if (!queues.get(endpoint).length) scheduleFlush(endpoint, config, 1000, epoch);
+        if (!scheduledTimers.has(endpoint) && !inFlight.has(endpoint)) scheduleFlush(endpoint, config, 1000, epoch);
         if (queues.get(endpoint).length < 20) queues.get(endpoint).push(entry);
     }
     const KNOWN_MANUAL_XBLOCKS = new Set(['openassessment', 'peerinstruction']);
@@ -224,7 +231,7 @@
         config = { ...config, ...context };
         const snapshot = buildSanitizedDomSnapshot(el, (root.ParamExtOpeneduRules?.get().limits?.unknownCaptureMaxBytes || 24000));
         if (seen.has(snapshot.structureHash) || (queues.get('unknown-tasks') || []).some(entry => entry.structureHash === snapshot.structureHash)) return;
-        try { if (root.sessionStorage?.getItem('moodush-unknown-' + snapshot.structureHash)) return; } catch (_) {}
+        if (exhaustedHashes.has(snapshot.structureHash)) return;
         enqueue('unknown-tasks', {
             structureHash: snapshot.structureHash, platform: 'openedu', courseId: config.courseId || '',
             verticalId: config.verticalId || '', testKey: config.testKey || '', blockType: scrub(el.getAttribute('data-block-type') || ''),

@@ -1153,7 +1153,7 @@
         if (event.composedPath().some(node => node?.matches?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])'))) return;
 
         if (window.ParamExtSettings) {
-            if (window.ParamExtSettings.hotkeyMatches(event, settings.insertHotkey)) {
+            if (!(window.ParamExtSettings.hotkeyMatches(event, settings.wandHotkey)) && (window.ParamExtSettings.hotkeyMatches(event, settings.insertHotkey))) {
                 event.preventDefault();
                 applyQueuedAnswers();
                 return;
@@ -1167,7 +1167,7 @@
             return;
         }
 
-        if (event.code === settings.insertHotkey || event.key === settings.insertHotkey) {
+        if (!(event.code === settings.wandHotkey || event.key === settings.wandHotkey) && (event.code === settings.insertHotkey || event.key === settings.insertHotkey)) {
             event.preventDefault();
             applyQueuedAnswers();
             return;

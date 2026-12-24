@@ -614,6 +614,19 @@ test('v3.5.0 Stepik UI #4: stepik_content enforces account/consent isolation, sc
     assert.equal(controller.getGeneration(), genBeforeFirstMount, 'first UI mount on same route/consent MUST NOT bump consentGeneration (P1-A)');
     assert.equal(sentOps.filter((x) => x.op === 'query').length, 1);
 
+    const originalRun = controller.getActiveRun();
+    doc.body.dispatchEvent(new win.KeyboardEvent('keydown', { bubbles: true, altKey: true, code: 'KeyS' }));
+    assert.ok(originalRun.ui.isHidden());
+    const themed = structuredClone(store[SettingsFacade.STORAGE_KEY]);
+    themed.ui = { ...themed.ui, theme: 'dark', lastTab: 'moodle' };
+    store[SettingsFacade.STORAGE_KEY] = themed;
+    changeListeners.forEach(fn => fn({ [SettingsFacade.STORAGE_KEY]: { newValue: themed } }, 'local'));
+    await new Promise(resolve => setTimeout(resolve, 80));
+    assert.equal(controller.getActiveRun(), originalRun);
+    assert.ok(originalRun.ui.isHidden());
+    assert.equal(sentOps.filter(x => x.op === 'query').length, 1);
+    doc.body.dispatchEvent(new win.KeyboardEvent('keydown', { bubbles: true, altKey: true, code: 'KeyS' }));
+
     // P2 + P1-A: Trigger submission immediately on SAME generation (without re-sending steps/attempts!) -> HTTP 200 'busy' retries and settles!
     emitApi('submissions', [{ id: 801, attempt: 5001, status: 'correct', score: 1, time: '2026-12-19T12:00:00Z', reply: c.reply }], 'POST', genBeforeFirstMount);
     await waitUntil(() => sentOps.filter((x) => x.op === 'attempts').length >= 2);
@@ -677,10 +690,19 @@ test('v3.5.0 Stepik UI #4: stepik_content enforces account/consent isolation, sc
     emitApi('attempts', [{ id: 5002, step: 18269, status: 'completed', dataset: null, statusOnly: true }], 'GET');
     await new Promise((r) => setTimeout(r, 150));
     assert.ok(controller.getActiveRun(), 'run restored once 5002 completed and 5001 is uniquely active again');
+    const pending = { id: 802, attempt: 5001, status: 'evaluation', reply: c.reply };
+    emitApi('submissions', [pending], 'POST');
     emitApi('attempts', [{ id: 5001, step: 18269, status: 'completed', dataset: c.dataset }], 'GET');
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(controller.getActiveRun(), null, 'completed attempt tore down active run when camera is off (P1-C)');
     assert.equal(doc.querySelectorAll(hostSelector(doc)).length, 0, '0 UI hosts left after attempt completed');
+    const final = { ...pending, status: 'correct', score: 1, time: '2026-12-19T12:01:00Z', reply: null };
+    emitApi('submissions', [final]);
+    await waitUntil(() => attemptSendCount === 3);
+    assert.equal(attemptSendCount, 3, 'bound GET survives completed and UI teardown');
+    emitApi('submissions', [{ ...final, id: 803 }]);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(attemptSendCount, 3, 'unbound history is ignored');
     // Re-enable screenshot for subsequent tests
     const reCamSettings = JSON.parse(JSON.stringify(noCamSettings));
     reCamSettings.stepik.screenshotButtonEnabled = true;

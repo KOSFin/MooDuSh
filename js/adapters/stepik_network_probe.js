@@ -375,12 +375,14 @@
             }
         }
         for (const [subId, bInfo] of context.boundSubmissions.entries()) {
-            if (bInfo.stepId === stepId && bInfo.attemptId !== uniqueActiveId) {
+            const completed = !activeEntries.length && stepInfo?.blockName === bInfo.blockName &&
+                perStep?.get(bInfo.attemptId)?.status === 'completed';
+            if (bInfo.stepId === stepId && bInfo.attemptId !== uniqueActiveId && !completed) {
                 context.boundSubmissions.delete(subId);
             }
         }
         if (uniqueActiveId !== null) {
-            context.eligibleAttempts.set(uniqueActiveId, { stepId, blockName: stepInfo.blockName });
+            context.eligibleAttempts.set(uniqueActiveId, { stepId, ...stepInfo });
             while (context.eligibleAttempts.size > 32) {
                 context.eligibleAttempts.delete(context.eligibleAttempts.keys().next().value);
             }
@@ -483,7 +485,6 @@
                     context.eligibleSteps &&
                     context.route &&
                     lesson === context.route.lessonId &&
-                    position === context.route.position &&
                     ALLOWED_BLOCK_NAMES.has(blockName) &&
                     variation !== null &&
                     isStepPositivelyGradedRaw(item)
@@ -525,6 +526,7 @@
                     if (!perStep) {
                         perStep = new Map();
                         context.stepAttempts.set(step, perStep);
+                        if (context.stepAttempts.size > 64) context.stepAttempts.delete(context.stepAttempts.keys().next().value);
                     }
                     const prevEntry = perStep.get(id);
                     perStep.set(id, {
@@ -559,7 +561,8 @@
             const attempt = toSafePosInt(item.attempt);
             if (!id || !attempt) return null;
 
-            const attemptInfo = context.eligibleAttempts.get(attempt);
+            const attemptInfo = context.method === 'GET' ? context.boundSubmissions.get(id) : context.eligibleAttempts.get(attempt);
+            if (attemptInfo?.lesson !== context.route.lessonId || attemptInfo?.position !== context.route.position) return null;
             if (!attemptInfo || !ALLOWED_BLOCK_NAMES.has(attemptInfo.blockName)) return null;
 
             const status = typeof item.status === 'string' && item.status.length <= 32
@@ -579,18 +582,19 @@
             }
 
             if (context.method === 'POST') {
-                context.boundSubmissions.set(id, {
+                context.boundSubmissions.set(id, Object.freeze({
+                    lesson: attemptInfo.lesson, position: attemptInfo.position, createdAt: Date.now(),
                     attemptId: attempt,
                     stepId: attemptInfo.stepId,
                     blockName: attemptInfo.blockName,
                     generation: context.generation,
-                });
+                }));
                 while (context.boundSubmissions.size > 16) {
                     context.boundSubmissions.delete(context.boundSubmissions.keys().next().value);
                 }
             } else if (context.method === 'GET') {
                 const bound = context.boundSubmissions.get(id);
-                if (!bound || bound.attemptId !== attempt || bound.stepId !== attemptInfo.stepId || bound.generation !== context.generation) {
+                if (!bound || Date.now() - bound.createdAt > 120000 || bound.attemptId !== attempt || bound.stepId !== attemptInfo.stepId || bound.generation !== context.generation) {
                     return null;
                 }
             } else {
@@ -700,6 +704,7 @@
         let collectEnabled = false;
         let routeWatchEnabled = false;
         let generation = 0;
+        let routeGeneration = 0;
         let currentRouteKey = parseLessonRoute(targetWin.location.pathname)?.key || null;
 
         // Route-scoped MAIN caches for strict submission gating (P0-2 & P1-C)
@@ -723,7 +728,10 @@
             const nextKey = parseLessonRoute(targetWin.location.pathname)?.key || null;
             if (nextKey !== currentRouteKey) {
                 currentRouteKey = nextKey;
-                clearRouteState();
+                routeGeneration++;
+                // Keep bounded step metadata for preloaded positions. Only a POST on
+                // the live route can bind a submission, never a prefetch or history GET.
+                clearSubmissionBindings();
                 return true;
             }
             return false;
@@ -780,7 +788,8 @@
             syncRouteIfChanged();
             const liveRoute = parseLessonRoute(targetWin.location.pathname);
             if (!probeEnabled || generation !== captured.generation) return;
-            if ((liveRoute?.key || null) !== (captured.route?.key || null)) return;
+            if (meta.resource === 'submissions' && (captured.routeGeneration !== routeGeneration ||
+                (liveRoute?.key || null) !== (captured.route?.key || null))) return;
             if (meta.resource === 'submissions') {
                 if (!collectEnabled || !liveRoute) return;
             }
@@ -799,6 +808,7 @@
                 type: API_EVENT,
                 v: PROTOCOL_VERSION,
                 generation: captured.generation,
+                routeKey: liveRoute?.key,
                 resource: meta.resource,
                 method: meta.method,
                 items,
@@ -864,7 +874,7 @@
                 syncRouteIfChanged();
                 const enabledAtStart = probeEnabled;
                 const collectAtStart = collectEnabled;
-                const genAtStart = generation;
+                const genAtStart = generation, routeGenAtStart = routeGeneration;
                 const routeAtStart = parseLessonRoute(targetWin.location.pathname);
                 const reqMeta = enabledAtStart ? parseAllowlistedApi(reqUrl, reqMethod) : null;
                 const shouldObserve = Boolean(
@@ -878,7 +888,7 @@
                     return promise;
                 }
 
-                const captured = { generation: genAtStart, route: routeAtStart };
+                const captured = { generation: genAtStart, routeGeneration: routeGenAtStart, route: routeAtStart };
                 promise.then((response) => {
                     if (!probeEnabled || generation !== captured.generation) return;
                     if (!response || !response.ok || response.redirected) return;
@@ -930,7 +940,7 @@
                 syncRouteIfChanged();
                 const enabledAtStart = probeEnabled;
                 const collectAtStart = collectEnabled;
-                const genAtStart = generation;
+                const genAtStart = generation, routeGenAtStart = routeGeneration;
                 const routeAtStart = parseLessonRoute(targetWin.location.pathname);
                 const reqMeta = enabledAtStart && info.expectedHref
                     ? parseAllowlistedApi(info.expectedHref, info.method)
@@ -943,7 +953,7 @@
                 );
 
                 if (shouldObserve) {
-                    const captured = { generation: genAtStart, route: routeAtStart, expectedHref: info.expectedHref };
+                    const captured = { generation: genAtStart, routeGeneration: routeGenAtStart, route: routeAtStart, expectedHref: info.expectedHref };
                     this.addEventListener('loadend', function onLoadEnd() {
                         if (!probeEnabled || generation !== captured.generation) return;
                         const status = Number(this.status || 0);

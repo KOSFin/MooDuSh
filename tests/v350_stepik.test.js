@@ -531,7 +531,7 @@ test('v3.5.0 Stepik #5: MAIN probe enforces start-to-end consent generation, rou
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(posted.length, beforeNoCt, 'response missing application/json Content-Type rejected');
 
-    // P1-C: MAIN drops eligibleAttempts & boundSubmissions when attempt becomes completed OR 2nd active arrives!
+    // P1-C: Completion preserves only the pending submission. Ambiguity still revokes eligibility.
     const mainSteps = new Map();
     const mainStepAttempts = new Map();
     const mainEligAtt = new Map();
@@ -543,12 +543,13 @@ test('v3.5.0 Stepik #5: MAIN probe enforces start-to-end consent generation, rou
     // Bind an evaluation POST
     Probe.projectResource('submissions', { submissions: [{ id: 601, attempt: 5001, status: 'evaluation', score: null, reply: { choices: [false, true] } }] }, { route: routeCtx, method: 'POST', generation: 1, eligibleAttempts: mainEligAtt, boundSubmissions: mainBound });
     assert.equal(mainBound.has(601), true);
-    // Transition 5001 to completed -> MUST clear eligibleAttempts & boundSubmissions!
+    // Completion disables fresh POSTs but keeps the already bound GET.
     Probe.projectResource('attempts', { attempts: [{ id: 5001, step: 18269, status: 'completed', dataset: { is_multiple_choice: false, options: ['pink', 'blue'] } }] }, { route: routeCtx, eligibleSteps: mainSteps, stepAttempts: mainStepAttempts, eligibleAttempts: mainEligAtt, boundSubmissions: mainBound });
     assert.equal(mainEligAtt.has(5001), false, 'completed attempt evicted from MAIN eligibleAttempts');
-    assert.equal(mainBound.has(601), false, 'completed attempt invalidated MAIN boundSubmissions');
-    // Subsequent GET correct for 601 MUST be dropped in MAIN!
-    assert.equal(Probe.projectResource('submissions', { submissions: [{ id: 601, attempt: 5001, status: 'correct', score: 1, time: '2026-12-19T12:00:00Z', reply: null }] }, { route: routeCtx, method: 'GET', generation: 1, eligibleAttempts: mainEligAtt, boundSubmissions: mainBound }), null);
+    assert.equal(mainBound.has(601), true, 'completed attempt keeps the fresh POST');
+    // Only the final GET for 601 may pass once.
+    assert.ok(Probe.projectResource('submissions', { submissions: [{ id: 601, attempt: 5001, status: 'correct', score: 1, time: '2026-12-19T12:00:00Z', reply: null }] }, { route: routeCtx, method: 'GET', generation: 1, eligibleAttempts: mainEligAtt, boundSubmissions: mainBound }));
+    assert.equal(mainBound.has(601), false);
     // Two active attempts for same step -> BOTH evicted!
     Probe.projectResource('attempts', { attempts: [{ id: 5002, step: 18269, status: 'active', dataset: { is_multiple_choice: false, options: ['pink', 'blue'] } }] }, { route: routeCtx, eligibleSteps: mainSteps, stepAttempts: mainStepAttempts, eligibleAttempts: mainEligAtt, boundSubmissions: mainBound });
     assert.equal(mainEligAtt.has(5002), true);

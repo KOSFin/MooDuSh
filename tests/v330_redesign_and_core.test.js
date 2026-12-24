@@ -1839,17 +1839,18 @@ test('Round-2 P1-10: Moodle Esc hides even when focus is inside <dialog><input t
                 platforms: { openedu: { enabled: true }, moodle: { enabled: true } },
                 openedu: { mode: 'stick', collapsedMode: 'hidden' }
             });
+            installPageMonitors();
             window.__o10 = { ensureShadowStickUI };`
         );
         ow.eval(contentCode);
 
         const ui = ow.__o10.ensureShadowStickUI();
         ui.openPanel();
-        ow.dispatchEvent(new ow.MessageEvent('message', { data: { type: 'PARAMEXT_OPENEDU_WANDS_VISIBILITY', hidden: true } }));
+        ow.dispatchEvent(new ow.MessageEvent('message', { origin: ow.location.origin, data: { type: 'PARAMEXT_OPENEDU_WANDS_VISIBILITY', hidden: true } }));
         assert.equal(ui.isHidden(), true);
         assert.equal(ui.getState().isOpen, false);
 
-        ow.dispatchEvent(new ow.MessageEvent('message', { data: { type: 'PARAMEXT_OPENEDU_WANDS_VISIBILITY', hidden: false } }));
+        ow.dispatchEvent(new ow.MessageEvent('message', { origin: ow.location.origin, data: { type: 'PARAMEXT_OPENEDU_WANDS_VISIBILITY', hidden: false } }));
         assert.equal(ui.isHidden(), false);
         assert.equal(ui.getState().isOpen, true, 'child visibility restore in collapsedMode=hidden MUST explicitly open top panel');
     } finally {

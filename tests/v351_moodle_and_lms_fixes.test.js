@@ -477,7 +477,7 @@ test('v3.5.1 OpenEdu & Stepik #6: openassessment noise suppressed; Stepik string
 
     // 6B. Stepik MAIN probe accepts live decimal string score "1" / "1.00" and normalizes to numeric 1
     const routeCtx = { lessonId: 9171, position: 2, key: '9171:2' };
-    const eligibleAttempts = new Map([[5001, { stepId: 18269, blockName: 'choice' }]]);
+    const eligibleAttempts = new Map([[5001, { stepId: 18269, blockName: 'choice', lesson: 9171, position: 2 }]]);
     const boundSubmissions = new Map();
     const postProj = stepikProbe.projectResource(
         'submissions',

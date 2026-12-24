@@ -329,7 +329,7 @@ test('Telemetry: handles missing chrome.runtime.getURL safely, seeds OpenEdu pre
         hOptOut.dom.window.close();
     }
 
-    // Synchronous moodle-content scope set by moodle_v2_content.js before async startup resolves
+    // An unrelated page must never acquire the Moodle telemetry scope
     const hSyncScope = createTelemetryHarness({
         url: 'https://lms.custom.edu/custom/path.php',
         loadMoodleParser: true,
@@ -342,10 +342,11 @@ test('Telemetry: handles missing chrome.runtime.getURL safely, seeds OpenEdu pre
         },
     });
     try {
-        assert.equal(
+        await hSyncScope.w.MoodushMoodleV2Content.ready;
+        assert.notEqual(
             hSyncScope.w.ParamExtTelemetry.getActiveScope(),
             'moodle-content',
-            'moodle_v2_content.js must set moodle-content synchronously at boot',
+            'moodle_v2_content.js must validate the page before registering handlers',
         );
     } finally {
         hSyncScope.dom.window.close();

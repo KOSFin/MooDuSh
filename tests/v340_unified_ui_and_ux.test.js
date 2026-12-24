@@ -552,7 +552,7 @@ test('v3.4.0 #5: Sidebar -> Question scroll in tall apps.openedu.ru iframe scrol
         postMessage(msg) {
             if (msg && msg.type === 'PARAMEXT_OPENEDU_SCROLL_QUESTION') {
                 setTimeout(() => {
-                    tw.dispatchEvent(new tw.MessageEvent('message', {
+                    tw.dispatchEvent(new tw.MessageEvent('message', { origin: 'https://courses.openedu.ru',
                         source: childWin,
                         data: {
                             type: 'paramext-openedu-scroll-result',
@@ -586,7 +586,7 @@ test('v3.4.0 #5: Sidebar -> Question scroll in tall apps.openedu.ru iframe scrol
 
     try {
         // Sync iframe question #12 into top frame
-        tw.dispatchEvent(new tw.MessageEvent('message', {
+        tw.dispatchEvent(new tw.MessageEvent('message', { origin: 'https://courses.openedu.ru',
             source: childWin,
             data: {
                 type: 'PARAMEXT_OPENEDU_QUESTIONS_SYNC',
@@ -622,7 +622,7 @@ test('v3.4.0 #5: Sidebar -> Question scroll in tall apps.openedu.ru iframe scrol
         // Also test reverse direction: iframe sends PARAMEXT_OPENEDU_OPEN_PANEL -> opens sidebar & focuses q2_iframe_q12!
         const card = sr.querySelector('.ms-card[data-question-id="q2_iframe_q12"]');
         assert.equal(card.classList.contains('ms-question-focused'), false);
-        tw.dispatchEvent(new tw.MessageEvent('message', {
+        tw.dispatchEvent(new tw.MessageEvent('message', { origin: 'https://courses.openedu.ru',
             source: childWin,
             data: {
                 type: 'PARAMEXT_OPENEDU_OPEN_PANEL',
@@ -1434,7 +1434,7 @@ test('v3.4.0 #9: Parent pointerdown/Esc closes child iframe popover (respecting 
             .replace('const isTopFrame = window === window.top;', 'const isTopFrame = false;')
             .replace(
                 '    boot();',
-                '    dataConsent = true; settings = window.ParamExtSettings.normalizeSettings({ platforms: { openedu: { enabled: true } }, openedu: { mode: "stick", displayMode: "popover" } }); installRuntimeMessageBridge(); ensureStickUi(); window.__childTest = { getUi: () => shadowStickUI, getSettings: () => settings };'
+                '    dataConsent = true; settings = window.ParamExtSettings.normalizeSettings({ platforms: { openedu: { enabled: true } }, openedu: { mode: "stick", displayMode: "popover" } }); installRuntimeMessageBridge(); installPageMonitors(); ensureStickUi(); window.__childTest = { getUi: () => shadowStickUI, getSettings: () => settings };'
             );
         w.eval(contentCode);
 
@@ -1448,12 +1448,12 @@ test('v3.4.0 #9: Parent pointerdown/Esc closes child iframe popover (respecting 
         const dlg = w.document.createElement('dialog');
         dlg.setAttribute('open', '');
         w.document.body.appendChild(dlg);
-        w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'PARAMEXT_OPENEDU_CLOSE_POPOVERS' } }));
+        w.dispatchEvent(new w.MessageEvent('message', { origin: 'https://apps.openedu.ru', data: { type: 'PARAMEXT_OPENEDU_CLOSE_POPOVERS' } }));
         assert.equal(ui.isPopoverOpen(), true, 'LMS open dialog preserves popover');
         dlg.remove();
 
         // 2. Without open dialog/input focus, PARAMEXT_OPENEDU_CLOSE_POPOVERS closes child popover!
-        w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'PARAMEXT_OPENEDU_CLOSE_POPOVERS' } }));
+        w.dispatchEvent(new w.MessageEvent('message', { origin: 'https://apps.openedu.ru', data: { type: 'PARAMEXT_OPENEDU_CLOSE_POPOVERS' } }));
         assert.equal(ui.isPopoverOpen(), false, 'parent cross-doc close message closes child popover');
 
         // 3. Forged window.postMessage screenshot trigger must be completely ignored (zero response)!

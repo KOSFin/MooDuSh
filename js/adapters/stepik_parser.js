@@ -1764,13 +1764,19 @@
             if (settledIds.has(subId)) return emitted;
 
             if (method === 'POST') {
+                if (pending.has(subId)) return emitted;
+                if (pending.size >= 16) pending.delete(pending.keys().next().value);
                 pending.set(subId, {
                     submissionId: subId,
                     attemptId: subAttemptId,
-                    built: activeRun.built,
-                    scope: activeRun.scope,
+                    built: structuredClone(activeRun.built),
+                    dataset: structuredClone(activeRun.dataset),
+                    scope: structuredClone(activeRun.scope),
+                    url: activeRun.url,
+                    step: activeRun.step,
+                    diagnosticReason: activeRun.diagnosticReason,
                     generation: activeRun.generation,
-                    reply: sub.reply || null,
+                    reply: structuredClone(sub.reply || null),
                     createdAt: now(),
                 });
             } else if (method !== 'GET') {
@@ -1779,7 +1785,9 @@
 
             const bound = pending.get(subId);
             if (!bound) return emitted;
-            if (bound.attemptId !== subAttemptId || bound.generation !== activeRun.generation) {
+            if (bound.attemptId !== subAttemptId || bound.generation !== activeRun.generation ||
+                bound.built.question.questionKey !== activeRun.built.question.questionKey ||
+                canonical(bound.scope) !== canonical(activeRun.scope)) {
                 pending.delete(subId);
                 return emitted;
             }
@@ -1849,6 +1857,13 @@
 
         return {
             processSubmissions,
+            binding(id) {
+                pruneExpired();
+                return pending.get(id);
+            },
+            invalidateStep(stepId) {
+                for (const [id, entry] of pending) if (entry.step?.id === stepId) pending.delete(id);
+            },
             markSettled,
             reset,
             resetAll,

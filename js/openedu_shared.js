@@ -852,8 +852,9 @@
         const seen = new Set(), keys = new Set();
         return (options || []).filter(o => !attempts || o.selected || o.correct || o.incorrect)
             .filter(o => {
-                const key = normalizeText(o.answerText || '');
-                if (!key || seen.has(key) || (o.answerKey && keys.has(o.answerKey))) return false;
+                const text = normalizeText(o.answerText || '');
+                const key = attempts ? JSON.stringify([o.slot, o.position, o.answerKey, text]) : text;
+                if (!text || seen.has(key) || (!attempts && o.answerKey && keys.has(o.answerKey))) return false;
                 seen.add(key);
                 if (o.answerKey) keys.add(o.answerKey);
                 return true;

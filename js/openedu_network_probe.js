@@ -33,6 +33,18 @@
     const EVENT_TYPE = 'PARAMEXT_OPENEDU_COURSE_PAYLOAD';
     const TARGET_RE = /\/api\/(?:courses\/v2\/blocks\/|courseware\/course\/|courseware\/sequence\/)/;
 
+    function reportCheck(url, status) {
+        try {
+            const target = new URL(url, location.href);
+            if (!probeEnabled || target.origin !== location.origin) return;
+            const path = decodeURIComponent(target.pathname);
+            const match = path.match(/\/(?:block-v1:[\w.+:@-]+?\+block@)?([\w.-]{1,128})\/handler\/xmodule_handler\/problem_check\/?$/);
+            if (match) window.postMessage({
+                type: 'PARAMEXT_OPENEDU_PROBLEM_CHECK', blockId: match[1], status: Number(status)
+            }, location.origin);
+        } catch (_) {}
+    }
+
     function shouldCapture(url) {
         return probeEnabled && TARGET_RE.test(String(url || ''));
     }
@@ -45,7 +57,7 @@
             type: EVENT_TYPE,
             url: String(url || ''),
             payload
-        }, '*');
+        }, location.origin);
     }
 
     function responseUrl(response, fallback) {
@@ -56,12 +68,13 @@
         window.__PARAMEXT_OPENEDU_FETCH_PROBED = true;
         const nativeFetch = window.fetch.bind(window);
         window.fetch = function paramExtOpeneduFetch(input, init) {
-            const requestUrl = typeof input === 'string' ? input : String(input?.url || '');
+            const requestUrl = typeof input === 'string' ? input : String(input?.url || input || '');
             return nativeFetch(input, init).then((response) => {
                 if (!probeEnabled) {
                     return response;
                 }
                 const finalUrl = responseUrl(response, requestUrl);
+                reportCheck(finalUrl, response.status);
                 if (shouldCapture(finalUrl)) {
                     try {
                         response.clone().json().then((payload) => {
@@ -92,6 +105,7 @@
                     return;
                 }
                 const finalUrl = String(this.responseURL || this.__PARAMEXT_OPENEDU_URL || '');
+                reportCheck(finalUrl, this.status);
                 if (!shouldCapture(finalUrl)) {
                     return;
                 }
@@ -100,7 +114,7 @@
                     if (!probeEnabled) return;
                     postPayload(finalUrl, payload);
                 } catch (_) {}
-            });
+            }, { once: true });
             return nativeSend.apply(this, arguments);
         };
     }

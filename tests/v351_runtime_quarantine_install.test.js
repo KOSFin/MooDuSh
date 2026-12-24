@@ -354,7 +354,7 @@ test('P1-1 Moodle quarantine rejects duplicate labels and hybrid plugins, skips 
     assert.equal(await fallback('<textarea></textarea>'), null);
 });
 
-test('P1-2 Moodle query-only attempts normalize keys and unbind live rules on SyncShare or disable', async t => {
+test('P1-2 Moodle attempts keep live rules for passive SyncShare collection until disabled', async t => {
     const previous = global.MoodushSettingsFacade;
     t.after(() => { global.MoodushSettingsFacade = previous; });
     let calls = 0;
@@ -385,14 +385,14 @@ test('P1-2 Moodle query-only attempts normalize keys and unbind live rules on Sy
             assert.deepEqual(ops[0].payload.items[0].segments, ['x + 2']);
             Object.assign(raw.moodle, next);
             await changed({ [key]: { newValue: { ...raw, moodle: { ...raw.moodle, ...next } } } }, 'local');
-            assert.equal(runtime.documents.has(doc), false);
+            assert.equal(runtime.documents.has(doc), next.providerMode === 'syncshare');
             assert.equal(ops.length, 1);
         } finally {
             session.dispose();
             doc.defaultView.close();
         }
     }
-    assert.equal(calls, 2);
+    assert.equal(calls, 3);
 });
 
 test('P1-3 whole-stem rules precede length validation and segmentation, including quarantine', async () => {

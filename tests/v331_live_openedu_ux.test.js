@@ -62,6 +62,7 @@ function mountOpenEduHarness(html, options = {}) {
     const mock = options.mockStorage || createMockStorage();
     const dom = new JSDOM(`<!doctype html><html><body style="background:#ffffff">${html}</body></html>`, {
         url: options.url || 'https://courses.openedu.ru/xblock/block-v1:urfu+T+2026+type@vertical+block@v331',
+        referrer: 'https://courses.openedu.ru/',
         runScripts: 'outside-only'
     });
     const w = dom.window;
@@ -108,8 +109,9 @@ function mountOpenEduHarness(html, options = {}) {
     contentCode = contentCode.replace(
         '    boot();',
         `dataConsent = true; settings = window.ParamExtSettings.normalizeSettings(${settingsInit});
+         monitorController = new AbortController();
          installKeyboardToggle();
-         ${options.withPageMonitors ? 'installPageMonitors();' : ''}
+         ${options.withPageMonitors ? 'installPageMonitors();' : "monitor(window, 'message', onFrameMessage);"}
          window.__v331 = {
              parseQuestions,
              renderShadowStick,
@@ -910,12 +912,12 @@ test('P0-2 + P1-1 + P1-7 + P2-4: real cross-frame postMessage Replace All, PARAM
 
         const parentProxy = {
             postMessage(data) {
-                parent.w.dispatchEvent(new parent.w.MessageEvent('message', { data, source: childProxy }));
+                parent.w.dispatchEvent(new parent.w.MessageEvent('message', { data, origin: child.w.location.origin, source: childProxy }));
             }
         };
         const childProxy = {
             postMessage(data) {
-                child.w.dispatchEvent(new child.w.MessageEvent('message', { data, source: parentProxy }));
+                child.w.dispatchEvent(new child.w.MessageEvent('message', { data, origin: parent.w.location.origin, source: parentProxy }));
             }
         };
         Object.defineProperty(childIframe, 'contentWindow', { value: childProxy, configurable: true });
@@ -1533,12 +1535,12 @@ test('Round 3 P0-1: VideoErrorsApp is excluded from ALL bulk ops (local & iframe
         const vidIframe = parent.w.document.getElementById('vid-frame');
         const parentProxy = {
             postMessage(data) {
-                parent.w.dispatchEvent(new parent.w.MessageEvent('message', { data, source: childProxy }));
+                parent.w.dispatchEvent(new parent.w.MessageEvent('message', { data, origin: child.w.location.origin, source: childProxy }));
             }
         };
         const childProxy = {
             postMessage(data) {
-                child.w.dispatchEvent(new child.w.MessageEvent('message', { data, source: parentProxy }));
+                child.w.dispatchEvent(new child.w.MessageEvent('message', { data, origin: parent.w.location.origin, source: parentProxy }));
             }
         };
         Object.defineProperty(vidIframe, 'contentWindow', { value: childProxy, configurable: true });
@@ -1589,12 +1591,12 @@ test('Round 3 P1-6: topFrameLocalStats stays isolated from iframe stats, iframe 
         const parentProxy = {
             postMessage(data) {
                 if (data?.type === 'paramext-openedu-apply-result') replies.push(data);
-                parent.w.dispatchEvent(new parent.w.MessageEvent('message', { data, source: childProxy }));
+                parent.w.dispatchEvent(new parent.w.MessageEvent('message', { data, origin: child.w.location.origin, source: childProxy }));
             }
         };
         const childProxy = {
             postMessage(data) {
-                child.w.dispatchEvent(new child.w.MessageEvent('message', { data, source: parentProxy }));
+                child.w.dispatchEvent(new child.w.MessageEvent('message', { data, origin: parent.w.location.origin, source: parentProxy }));
             }
         };
         Object.defineProperty(ifr, 'contentWindow', { value: childProxy, configurable: true });
@@ -2011,6 +2013,7 @@ test('Round 4 P1-1: VideoErrorsApp and DragMatchingTable never mint an unreliabl
         const replies = [];
         const fakeParent = { postMessage(data) { replies.push(data); } };
         child.w.dispatchEvent(new child.w.MessageEvent('message', {
+            origin: 'https://courses.openedu.ru',
             data: {
                 type: 'PARAMEXT_APPLY_ANSWERS',
                 requestId: 'vid-iframe-single-1',
@@ -2052,12 +2055,12 @@ test('Round 4 P1-2: child iframe rejects PARAMEXT_APPLY_ANSWERS fail-closed with
         const parentProxy = {
             postMessage(data) {
                 if (data?.type === 'paramext-openedu-apply-result') childReplies.push(data);
-                parent.w.dispatchEvent(new parent.w.MessageEvent('message', { data, source: childProxy }));
+                parent.w.dispatchEvent(new parent.w.MessageEvent('message', { data, origin: child.w.location.origin, source: childProxy }));
             }
         };
         const childProxy = {
             postMessage(data) {
-                child.w.dispatchEvent(new child.w.MessageEvent('message', { data, source: parentProxy }));
+                child.w.dispatchEvent(new child.w.MessageEvent('message', { data, origin: parent.w.location.origin, source: parentProxy }));
             }
         };
         Object.defineProperty(ifr, 'contentWindow', { value: childProxy, configurable: true });

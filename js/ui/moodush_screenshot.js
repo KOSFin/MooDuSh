@@ -356,7 +356,6 @@
 
         let port = null;
         let activeRestoreFn = null;
-        let reconnectTimer = null;
         let reqSeq = 0;
         const pendingRequests = new Map();
 
@@ -461,12 +460,6 @@
                             } catch (_) {}
                         });
                         pendingRequests.clear();
-                        if (!reconnectTimer && (!doc || doc.visibilityState !== 'hidden')) {
-                            reconnectTimer = setTimeout(() => {
-                                reconnectTimer = null;
-                                connect();
-                            }, 1200);
-                        }
                     });
                 }
                 nextPort.postMessage({
@@ -590,11 +583,6 @@
         }
 
         function disconnect() {
-            if (reconnectTimer) {
-                clearTimeout(reconnectTimer);
-                reconnectTimer = null;
-            }
-            restoreLocalUi();
             if (port) {
                 try { port.disconnect(); } catch (_) {}
                 port = null;

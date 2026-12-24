@@ -1316,6 +1316,8 @@ test('P1 #1: Cross-frame requestApplyAnswers / onApplyAll uses request/response 
     try {
         parent.api.setCrossFrameApplyTimeoutMs(60);
 
+        parent.api.installPageMonitors();
+        child.api.installPageMonitors();
         // Wire parent <-> child postMessage bridge
         const iframeEl = parent.w.document.getElementById('child-frame');
         const childWin = child.w;
@@ -1324,12 +1326,12 @@ test('P1 #1: Cross-frame requestApplyAnswers / onApplyAll uses request/response 
         // Forward messages posted to childWin into child's message event listener with source = parentProxy
         const parentProxy = {
             postMessage: (data) => {
-                parentWin.dispatchEvent(new parentWin.MessageEvent('message', { data, source: childProxy }));
+                parentWin.dispatchEvent(new parentWin.MessageEvent('message', { data, origin: childWin.location.origin, source: childProxy }));
             }
         };
         const childProxy = {
             postMessage: (data) => {
-                childWin.dispatchEvent(new childWin.MessageEvent('message', { data, source: parentProxy }));
+                childWin.dispatchEvent(new childWin.MessageEvent('message', { data, origin: parentWin.location.origin, source: parentProxy }));
             }
         };
         Object.defineProperty(iframeEl, 'contentWindow', { value: childProxy, configurable: true });
