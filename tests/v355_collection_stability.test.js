@@ -50,7 +50,8 @@ test('Moodle records during a blocked query and survives quota, hotkey collision
         }
         await set(data);
     };
-    const started = Promise.withResolvers(), query = Promise.withResolvers();
+    const deferred = () => { let resolve; return { promise: new Promise(r => { resolve = r; }), resolve }; };
+    const started = deferred(), query = deferred();
     const running = content.start({ document: doc,
         chrome: { storage: { local, onChanged: { addListener(fn) { change = fn; }, removeListener() {} } } },
         facade: { hotkeyMatches: (e, k) => k === 'Alt+' + e.code && e.altKey },
