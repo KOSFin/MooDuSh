@@ -1,6 +1,6 @@
 (function (global) {
     const MAX_QUEUE_SIZE = 20;
-    const RECOVERY_FLAG_KEY = '__moodush_context_recovery_ts';
+    let recoveryAt = 0, clientId = '';
     const AUTH_BLOCK_MS = 120000;
     const ERROR_BLOCK_MS = 15000;
     const MOODLE_PARSER_VERSION = 'moodle-parser-v2.1.0';
@@ -158,12 +158,12 @@
             }
 
             const now = Date.now();
-            const last = Number(sessionStorage.getItem(RECOVERY_FLAG_KEY) || '0');
+            const last = recoveryAt;
             if (Number.isFinite(last) && now - last < 10000) {
                 return;
             }
 
-            sessionStorage.setItem(RECOVERY_FLAG_KEY, String(now));
+            recoveryAt = now;
             setTimeout(() => {
                 location.reload();
             }, 150);
@@ -300,16 +300,7 @@
     function getClientMeta(scope) {
         const buildConfig = global.ParamExtBuildConfig || {};
         const platform = getPlatformFromScope(scope);
-        let clientId = '';
-        try {
-            clientId = localStorage.getItem('paramExtClientId') || '';
-            if (!clientId) {
-                clientId = 'client_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
-                localStorage.setItem('paramExtClientId', clientId);
-            }
-        } catch (_) {
-            clientId = 'client_ephemeral';
-        }
+        clientId ||= 'client_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
         return {
             platform,
             extensionVersion: safeGetExtensionVersion(),
@@ -328,7 +319,7 @@
             userAgent: navigator.userAgent,
             language: navigator.language,
             platform: navigator.platform,
-            url: location.href,
+            url: location.origin + location.pathname,
             timestamp: new Date().toISOString()
         };
     }
@@ -470,6 +461,8 @@
                                 ? await globalThis.MoodushSettingsFacade.installHeaders(baseUrl, buildHeaders(token))
                                 : buildHeaders(token),
                             redirect: 'error',
+                            credentials: 'omit',
+                            referrerPolicy: 'no-referrer',
                             body: JSON.stringify(packet),
                             signal: controller.signal
                         });
@@ -534,6 +527,8 @@
     }
 
     function resetConnection() {
+        recoveryAt = 0;
+        clientId = '';
         queue.length = 0;
         rejectedToken = null;
         blockedUntil = 0;
@@ -559,6 +554,8 @@
             }
 
             const stack = event.error && event.error.stack ? String(event.error.stack) : '';
+            if (errMessage.trim() === 'Script error.' && !stack.trim() && !event.filename &&
+                !event.lineno && !event.colno) return;
             if (isStrictlyPageOnlyError(stack, event.filename)) {
                 return;
             }
@@ -606,6 +603,10 @@
                     return;
                 }
                 const nextRaw = changes[key]?.newValue;
+                if (!nextRaw?.backend?.openedu?.apiToken) {
+                    clientId = '';
+                    recoveryAt = 0;
+                }
                 cachedSettings = (global.ParamExtSettings && typeof global.ParamExtSettings.normalizeSettings === 'function')
                     ? global.ParamExtSettings.normalizeSettings(nextRaw)
                     : (nextRaw || null);
@@ -619,7 +620,8 @@
     }
 
     if (typeof window !== 'undefined') {
-        installGlobalHandlers(inferInitialScopeFromLocation(global.location));
+        const scope = inferInitialScopeFromLocation(global.location);
+        if (scope !== 'bootstrap') installGlobalHandlers(scope);
     }
 
     global.ParamExtTelemetry = {

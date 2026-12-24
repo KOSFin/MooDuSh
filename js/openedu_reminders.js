@@ -35,7 +35,8 @@
     }
 
     async function scan() {
-        if (!active || inFlight) return;
+        if (!globalThis.chrome?.runtime?.id) return stop();
+        if (!active || inFlight || document.hidden) return;
         const signature = taskSignature();
         if (!signature) { lastSignature = ''; savedSignature = ''; return; }
         if (signature === lastSignature && Date.now() < retryAt) return;
@@ -47,7 +48,8 @@
             lastSignature = signature;
             savedSignature = result?.ok ? signature : '';
             retryAt = result?.ok ? Infinity : Date.now() + 30000;
-        } catch (_) {
+        } catch (error) {
+            if (/extension context invalidated/i.test(error?.message)) return stop();
             if (!active) return;
             retryAt = Date.now() + 30000;
             lastSignature = signature;

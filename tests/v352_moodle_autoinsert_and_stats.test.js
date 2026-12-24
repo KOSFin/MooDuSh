@@ -148,7 +148,7 @@ test('legacy update message is dismissible and reserved once per service version
 test('all four page registrations isolate legacy boot before any webpack entry point', async () => {
     for (const stage of ['attempt', 'review', 'view', 'summary']) {
         const scripts = require('../manifest.json').content_scripts.find(cs =>
-            cs.include_globs?.includes('*mod/quiz/' + stage + '.php*')).js;
+            cs.matches?.includes('*://*/*mod/quiz/' + stage + '.php*')).js;
         assert.ok(scripts.indexOf('js/core/moodle_auto_policy.js') < scripts.indexOf('js/adapters/moodle_legacy_gate.js'));
         assert.ok(!scripts.some(s => /commons|quiz_(board|attempt|overview)/.test(s)));
         for (const opts of [{ enabled: false }, { providerMode: 'moodush' }]) {

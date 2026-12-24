@@ -27,7 +27,7 @@ test('v3.4.0 integration #1: manifest.json wires Moodle V2 content scripts, web_
     assert.deepEqual(manifest.host_permissions, ['<all_urls>']);
 
     const moodleEntry = manifest.content_scripts.find(
-        (cs) => Array.isArray(cs.include_globs) && cs.include_globs.includes('*mod/quiz/attempt.php*')
+        (cs) => Array.isArray(cs.matches) && cs.matches.includes('*://*/*mod/quiz/attempt.php*')
     );
     assert.ok(moodleEntry, 'Moodle attempt/review content script registration exists');
     assert.deepEqual(moodleEntry.js, [
@@ -49,10 +49,12 @@ test('v3.4.0 integration #1: manifest.json wires Moodle V2 content scripts, web_
     ]);
     assert.equal(moodleEntry.run_at, 'document_idle');
 
-    const war = manifest.web_accessible_resources?.[0];
+    const war = manifest.web_accessible_resources[1];
+    assert.deepEqual(manifest.web_accessible_resources[0].matches, ['https://openedu.ru/*', 'https://*.openedu.ru/*']);
+    assert.deepEqual(manifest.web_accessible_resources[0].resources, ['css/widgets/openedu_stick.css']);
     assert.ok(war, 'web_accessible_resources exists');
     assert.equal(war.use_dynamic_url, true);
-    for (const res of ['css/widgets/openedu_stick.css', 'js/commons.js', 'js/quiz_attempt.js', 'js/content_logic.js']) {
+    for (const res of ['js/commons.js', 'js/quiz_attempt.js', 'js/content_logic.js']) {
         assert.ok(war.resources.includes(res), `web_accessible_resources includes ${res}`);
     }
 
@@ -291,7 +293,7 @@ test('v3.4.0 integration #2: background_worker.js co-hosts moodush.settings.v3, 
     assert.deepEqual(reply.rules.defaults.stripTextPatterns, ['Noise']);
     assert.equal((await getRules('stepik')).ok, true);
     raw.moodle.providerMode = 'syncshare';
-    assert.equal((await getRules('moodle')).ok, false);
+    assert.equal((await getRules('moodle')).ok, true);
     raw.moodle.providerMode = 'moodush';
     raw.platforms.moodle.enabled = false;
     assert.equal((await getRules('moodle')).ok, false);

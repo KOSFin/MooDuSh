@@ -115,13 +115,13 @@ test('only the reminders page can remove a saved link', async () => {
 });
 
 test('saves silently once and clears saved-task state on navigation', async () => {
-    const dom = new JSDOM('<div class="problems-wrapper"><div class="jsinput"></div></div>', { url: base, runScripts: 'outside-only' });
+    const dom = new JSDOM('<div class="problems-wrapper"><div class="jsinput"></div></div>', { pretendToBeVisual: true, url: base, runScripts: 'outside-only' });
     const scheduled = [], intervals = [];
     let sends = 0;
     dom.window.setTimeout = fn => { scheduled.push(fn); return scheduled.length; };
     dom.window.clearTimeout = () => {};
     dom.window.setInterval = fn => { intervals.push(fn); };
-    dom.window.chrome = { runtime: {
+    dom.window.chrome = { runtime: { id: 'test',
         onMessage: { addListener() {} },
         async sendMessage() { sends++; return { ok: true }; }
     } };

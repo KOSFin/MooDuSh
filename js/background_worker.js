@@ -619,8 +619,7 @@ async function handleWorkerSettingsMutate(message) {
             const data = await chrome.storage.local.get([key, 'moodushConsentV1']);
             const settings = data[key];
             if (data.moodushConsentV1?.accepted !== true || settings?.platforms?.[platform]?.enabled !== true ||
-                settings[platform]?.enabled === false ||
-                (platform === 'moodle' && settings.moodle?.providerMode === 'syncshare'))
+                settings[platform]?.enabled === false)
                 return { ok: false };
             const origin = new URL(ParamExtBuildConfig.openeduApiBaseUrl).origin;
             return { ok: true, rules: await MoodushLmsRuntime.load(chrome.storage.local, fetch.bind(self), origin) };
@@ -858,10 +857,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     getLocalStorage([PARAMEXT_SETTINGS_KEY, 'moodushConsentV1']).then(data => {
-        const platform = resolveCapturePlatform(sender?.url) || 'openedu';
+        const popup = sender?.url === chrome.runtime.getURL('html/popup/popup_new.html');
+        const platform = popup ? 'openedu' : resolveCapturePlatform(sender?.url);
+        if (!platform || sender.id !== chrome.runtime.id || (!popup && !sender.tab)) throw Error('Invalid sender');
         const settings = data[PARAMEXT_SETTINGS_KEY];
         if (data.moodushConsentV1?.accepted !== true || settings?.platforms?.[platform]?.enabled !== true ||
             settings[platform]?.enabled === false) throw Error('Platform disabled');
+        const target = new URL(request.url);
+        const base = new URL(settings.backend?.openedu?.apiBaseUrl || globalThis.ParamExtBuildConfig?.openeduApiBaseUrl);
+        if (target.origin !== base.origin || target.username || target.password ||
+            target.hostname.replace(/\.$/, '') === 'syncshare.naloaty.me' ||
+            !(target.protocol === 'https:' || (target.protocol === 'http:' &&
+                ['localhost', '127.0.0.1'].includes(target.hostname)))) throw Error('Invalid backend');
         return MoodushSettingsFacade.installHeaders(request.url, request.headers);
     }).then(headers => fetch(request.url, {
         method: typeof request.method === 'string' ? request.method : 'GET',
@@ -870,7 +877,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         mode: 'cors',
         credentials: 'omit',
         cache: 'no-store',
-        redirect: headers['X-Install-Id'] ? 'error' : 'follow',
+        redirect: 'error',
         referrerPolicy: 'no-referrer',
         signal: controller.signal
     })).then(async (response) => {

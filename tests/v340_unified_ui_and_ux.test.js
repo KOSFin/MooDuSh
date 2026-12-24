@@ -174,7 +174,7 @@ test('v3.4.0 #1: DESIGN.md exists, manifest is v3.5.4 without extra permissions,
     assert.deepEqual(manifest.permissions, ['storage', 'contextMenus', 'alarms'], 'zero new scary permissions');
     assert.deepEqual(manifest.host_permissions, ['<all_urls>'], 'MV3 captureVisibleTab requires <all_urls>');
     const openeduScriptEntry = manifest.content_scripts.find(
-        (entry) => Array.isArray(entry.include_globs) && entry.include_globs.includes('*://*.openedu.ru/*') && entry.world !== 'MAIN'
+        (entry) => Array.isArray(entry.matches) && entry.matches.includes('https://*.openedu.ru/*') && entry.world !== 'MAIN'
     );
     assert.ok(openeduScriptEntry, 'OpenEdu content script entry exists');
     assert.ok(openeduScriptEntry.js.includes('js/ui/moodush_screenshot.js'), 'moodush_screenshot.js registered for OpenEdu');

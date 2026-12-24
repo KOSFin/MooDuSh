@@ -771,7 +771,7 @@
     let installPromise;
     async function getInstallId() {
         if (!isRunningInServiceWorker()) {
-            const result = await mutateViaWorkerPort('getInstallId', {}, 1500);
+            const result = await mutateViaWorkerPort('getInstallId', {}, 4000);
             return result.installId;
         }
         if (!installPromise) installPromise = (async () => {
@@ -859,9 +859,8 @@
         }
         if (port.onDisconnect && typeof port.onDisconnect.addListener === 'function') {
             port.onDisconnect.addListener(() => {
-                if (settingsPort === port) {
-                    settingsPort = null;
-                }
+                if (settingsPort !== port) return;
+                settingsPort = null;
                 const lastErr = chrome.runtime?.lastError?.message;
                 rejectAllPendingPortRequests(
                     'worker_port_disconnected',
@@ -879,7 +878,17 @@
      * the legacy Bus onMessage handler in commons.js.
      * NEVER falls back to local storage.local.set after connecting/sending via port!
      */
-    function mutateViaWorkerPort(op, payload, timeoutMs) {
+    async function mutateViaWorkerPort(op, payload, timeoutMs) {
+        try {
+            return await sendWorkerRequest(op, payload, timeoutMs);
+        } catch (error) {
+            if (error.code !== 'worker_port_disconnected' &&
+                !(op === 'getInstallId' && error.code === 'worker_port_timeout')) throw error;
+            return sendWorkerRequest(op, payload, timeoutMs);
+        }
+    }
+
+    function sendWorkerRequest(op, payload, timeoutMs) {
         const effectiveTimeout = Math.max(1000, toNumberOrFallback(timeoutMs, WORKER_PORT_TIMEOUT_MS));
         return new Promise((resolve, reject) => {
             let port;
@@ -895,6 +904,11 @@
                 pendingPortRequests.delete(requestId);
                 const err = new Error('Таймаут записи настроек в фоновый процесс');
                 err.code = 'worker_port_timeout';
+                if (settingsPort === port) {
+                    settingsPort = null;
+                    rejectAllPendingPortRequests('worker_port_disconnected');
+                    try { port.disconnect(); } catch {}
+                }
                 reject(err);
             }, effectiveTimeout);
             pendingPortRequests.set(requestId, { resolve, reject, timer });
@@ -1937,6 +1951,8 @@
                     [LEGACY_KEY]: toLegacySettings(normalized)
                 }, opts.storage);
                 const keysToClear = PRIVATE_OPENEDU_CACHE_KEYS.concat(
+                    'moodush.v3.sent_fingerprints', 'moodush.v3.moodle.drafts', 'moodushLmsRulesV1',
+                    'moodushAnnouncementsCache', 'openeduRulesCache', 'moodush.v3.lms.outbox', 'paramExtClientId',
                     Array.isArray(opts.privateCacheKeys) ? opts.privateCacheKeys : []
                 );
                 await storageRemove(keysToClear, opts.storage);

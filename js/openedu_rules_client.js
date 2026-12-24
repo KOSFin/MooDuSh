@@ -23,7 +23,8 @@
     }
     async function request(request) {
         if (root.chrome?.runtime?.sendMessage) return root.chrome.runtime.sendMessage({ type: 'PARAMEXT_HTTP', request });
-        const response = await fetch(request.url, request);
+        const response = await fetch(request.url, { ...request, signal: AbortSignal.timeout(7000),
+            credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer' });
         return { status: response.status, json: response.status === 304 ? null : await response.json(), etag: response.headers.get('etag') };
     }
     async function refresh(url = baseUrl) {
@@ -38,7 +39,14 @@
                 const result = await request({ url: url.replace(/\/$/, '') + '/v2/openedu/rules', headers: cache?.etag ? { 'If-None-Match': cache.etag } : {} });
                 if (stopped) return;
                 if (!result || typeof result.status !== 'number') throw new Error('Invalid rules response');
-                if (result.status === 304 && cache) cache.fetchedAt = Date.now();
+                if (result.status === 304 && cache) {
+                    failures = 0; retryAt = 0;
+                    if (Date.now() - cache.fetchedAt < 300000) {
+                        rules = validate(cache.rules);
+                        return;
+                    }
+                    cache = { ...cache, fetchedAt: Date.now() };
+                }
                 else if (result.status === 200 && (result.json?.rules?.schemaVersion === 1 || result.json?.schemaVersion === 1)) cache = { etag: result.etag || '', rulesVersion: result.json.rulesVersion || '', fetchedAt: Date.now(), updatedAt: result.json.updatedAt || null, rules: validate(result.json.rules || result.json) };
                 else throw new Error('rules HTTP ' + result.status);
                 rules = validate(cache.rules);
@@ -95,7 +103,6 @@
         cache = changes[key].newValue || null;
         rules = cache ? validate(cache.rules) : defaults;
         changed();
-        if (!cache && baseUrl && active && !stopped) void refresh();
     });
     async function forceRefresh(url = baseUrl) {
         if (!stopped) active = true;

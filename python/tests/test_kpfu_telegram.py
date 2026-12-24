@@ -55,7 +55,11 @@ def test_host_rejection_stored_before_filter(monkeypatch, sent, message, stack, 
     assert result.status_code == 200 and result.json() == {'ok': True}
     stored, = [args for sql, args in conn.executed if 'INSERT INTO client_logs' in sql]
     assert stored[1:3] == ('unhandledrejection', severity)
-    assert json.loads(stored[9]) == payload
+    stored_payload = json.loads(stored[9])
+    assert stored_payload['message'] == message
+    assert SCRIPT in stored_payload['stack']
+    assert 'attempt=42' not in stored_payload['stack']
+    assert stored[8] == PAGE.split('?')[0]
     sent.assert_not_awaited()
     assert not telegram._forward_cache
 

@@ -12,10 +12,13 @@
 
     function baseOf(data) {
         if (data[CONSENT]?.accepted !== true) return '';
+        const settings = data[SETTINGS];
+        if (settings?.platforms && !['openedu', 'stepik', 'moodle'].some(name =>
+            settings.platforms[name]?.enabled === true && settings[name]?.enabled !== false)) return '';
         const value = data[SETTINGS]?.backend?.openedu?.apiBaseUrl || root.ParamExtBuildConfig?.openeduApiBaseUrl;
         try {
             const url = new URL(value);
-            if (url.username || url.password || url.search || url.hash ||
+            if (url.hostname.replace(/\.$/, '') === 'syncshare.naloaty.me' || url.username || url.password || url.search || url.hash ||
                 (url.protocol !== 'https:' && !(url.protocol === 'http:' &&
                     ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) return '';
             return url.href.replace(/\/+$/, '');

@@ -25,7 +25,7 @@ from .runtime_rules import (
     validate_runtime_rules,
 )
 from .schemas import UNKNOWN_TASK_REASONS, UNKNOWN_TASK_STATUSES, V2_ANSWER_LIMIT, V2_PROMPT_LIMIT
-from .telegram import _SECRET_RE
+from .telegram import _SECRET_RE, sanitize_log
 
 logger = logging.getLogger(__name__)
 
@@ -4196,6 +4196,7 @@ class Database:
 
     async def write_client_log_v2(self, payload: dict[str, Any], user_id: int | None = None) -> None:
         assert self.pool is not None
+        payload = sanitize_log(payload)
         client = payload.get('client') or {}
         system = payload.get('system') or {}
         async with self.pool.acquire() as conn:

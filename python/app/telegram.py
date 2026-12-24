@@ -6,10 +6,12 @@ import logging
 import re
 import time
 from typing import Any, Coroutine
+from urllib.parse import urlsplit
 
 import httpx
 
 from .config import settings
+from .lms_privacy import redact
 
 logger = logging.getLogger(__name__)
 
@@ -35,11 +37,59 @@ _http_client_proxy: str | None = None
 
 
 def _redact(value: Any) -> str:
-    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
-    text = _SECRET_RE.sub(r'\1=<redacted>', text)
+    if isinstance(value, str):
+        # Gecko uses function@URL in stack traces. Protect that delimiter from the email matcher.
+        text = re.sub(r'@(?=https?://)', ' @ ', value)
+        text = _LOG_IDENTIFIER.sub(r'\1=<redacted>', text)
+        text = redact(_SECRET_RE.sub(r'\1=<redacted>', text))
+        text = re.sub(r' @ (?=https?://)', '@', text).replace('[redacted]', '<redacted>')
+    else:
+        text = json.dumps(sanitize_log(value), ensure_ascii=False, default=str)
     if len(text) > 2200:
         text = text[:2200] + '... <truncated>'
     return text
+
+
+_LOG_IDENTIFIER = re.compile(
+    r'\b(user[_-]?id|attempt(?:[_-]?id)?|x-install-id|session[_-]?id)\s*[:=]\s*[^,;\s]+', re.I,
+)
+_PRIVATE_FIELD = re.compile(
+    r'token|secret|password|cookie|authorization|api[_-]?key|session[_-]?id|install[_-]?id|'
+    r'email|phone|full[_-]?name|first[_-]?name|last[_-]?name|user[_-]?(?:name|id)|attempt(?:[_-]?id)?$',
+    re.I,
+)
+_LOG_URL = re.compile(r'https?://[^\s"\'<>()]+', re.I)
+
+
+def _is_opaque_script_error(payload: dict) -> bool:
+    return (str(payload.get('message') or '').strip() == 'Script error.'
+            and not any(str(payload.get(key) or '').strip() for key in ('stack', 'source', 'filename'))
+            and all(payload.get(key) in (None, '', 0, '0') for key in ('line', 'column', 'lineno', 'colno', 'col')))
+
+
+def _log_url(value: Any) -> str:
+    try:
+        parts = urlsplit(str(value or ''))
+        if parts.scheme not in ('http', 'https', 'chrome-extension', 'moz-extension') or not parts.hostname:
+            return ''
+        return _redact(f"{parts.scheme}://{parts.netloc.rsplit('@', 1)[-1]}{parts.path}")
+    except ValueError:
+        return ''
+
+
+def sanitize_log(value: Any, depth: int = 0) -> Any:
+    if depth > 16:
+        return '<redacted>'
+    if isinstance(value, dict):
+        return {sanitize_log(str(k), depth + 1): (
+            '<redacted>' if _PRIVATE_FIELD.search(str(k)) else
+            _log_url(v) if str(k).lower() in ('url', 'href') else sanitize_log(v, depth + 1)
+        ) for k, v in value.items()}
+    if isinstance(value, list):
+        return [sanitize_log(v, depth + 1) for v in value]
+    if isinstance(value, str):
+        return _redact(_LOG_URL.sub(lambda m: _log_url(m[0]), value))
+    return value
 
 
 def cleanup_forward_cache(now: float | None = None, ttl: int = _FORWARD_CACHE_TTL_DEFAULT) -> int:
@@ -144,6 +194,8 @@ def _spawn_task(coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
 
 
 async def forward_log_to_telegram(kind: str, payload: dict, system: dict) -> None:
+    if _is_opaque_script_error(payload):
+        return
     if not _should_forward(kind):
         return
 
@@ -162,7 +214,7 @@ async def forward_log_to_telegram(kind: str, payload: dict, system: dict) -> Non
     text = (
         f"MooDuSh log: {kind}\n"
         f"scope: {system.get('scope', 'unknown')}\n"
-        f"url: {system.get('url', 'n/a')}\n"
+        f"url: {_log_url(system.get('url')) or 'n/a'}\n"
         f"payload: {_redact(payload)}"
     )
     await _send_telegram_message(text, context_label=f'v1:{kind}')
@@ -221,6 +273,8 @@ def _kpfu_drawer_rejection(payload: dict, system: dict) -> bool:
 
 
 async def forward_log_to_telegram_v2(kind: str, payload: dict, system: dict, client: dict, actor: dict) -> None:
+    if _is_opaque_script_error(payload):
+        return
     if not _should_forward(kind) and str(actor.get('severity') or '') not in {'error', 'critical'}:
         return
     if not settings.telegram_bot_token or not settings.telegram_chat_id:
@@ -247,7 +301,7 @@ async def forward_log_to_telegram_v2(kind: str, payload: dict, system: dict, cli
         f"extension: {client.get('extensionVersion', 'unknown')} build={client.get('buildId', 'unknown')}\n"
         f"parser: {client.get('parserVersion', 'unknown')}\n"
         f"scope: {system.get('scope', 'unknown')}\n"
-        f"url: {system.get('url', 'n/a')}\n"
+        f"url: {_log_url(system.get('url')) or 'n/a'}\n"
         f"payload: {_redact(payload)}"
     )
     await _send_telegram_message(text, context_label=f'v2:{kind}')

@@ -80,7 +80,7 @@
                 function cancel() {
                     done();
                     try {
-                        channel.postMessage({ id, cancel: true });
+                        if (op !== 'attempts') channel.postMessage({ id, cancel: true });
                     } catch {}
                     reject(signal.reason || error(408));
                 }
@@ -212,9 +212,12 @@
                     results.set(part[i], result);
                 });
                 while (sent.size > 2000) sent.delete(sent.keys().next().value);
-                if (persistent) await storage?.set({ [CACHE]: [...sent] }).catch(() => {});
+                if (persistent && !signal.aborted && results.size && sent.size) await storage?.set({ [CACHE]: [...sent] }).catch(() => {});
             }
-            for (const part of chunks({ ...payload, items }, oversized)) await send(part);
+            // Hand every attempts batch to the worker before waiting for the first network response.
+            const batches = chunks({ ...payload, items }, oversized);
+            if (op === 'attempts') await Promise.all(batches.map(send));
+            else for (const part of batches) await send(part);
             return items.map((item) => results.get(item));
         }
         return {
