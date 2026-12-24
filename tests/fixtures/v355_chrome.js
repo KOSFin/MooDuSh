@@ -16,7 +16,7 @@ function fixture() {
     });
     const chrome = {
         runtime: { id: 'ext', onMessage: event(), onConnect: event(), onStartup: event(), onInstalled: event(),
-            getURL: path => 'chrome-extension://ext/' + path, getManifest: () => ({ version: '3.5.4' }) },
+            getURL: path => 'chrome-extension://ext/' + path, getManifest: () => ({ version: '3.5.5' }) },
         storage: { local: storage(data), session: storage({}), onChanged: event() },
         alarms: { onAlarm: event(), create() {}, clear() {} },
         i18n: { getMessage: name => name },

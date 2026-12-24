@@ -23,7 +23,7 @@ async function popup(t, moodle = {}) {
     };
     w.ParamExtOpeneduRules = { start: () => rules.push('start'), refresh: () => rules.push('refresh') };
     w.chrome = {
-        runtime: { getManifest: () => ({ version: '3.5.4' }), getURL: path => path },
+        runtime: { getManifest: () => ({ version: '3.5.5' }), getURL: path => path },
         storage: { local: { get: async () => ({}) } }
     };
     w.fetch = async () => ({ ok: true });

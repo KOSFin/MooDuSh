@@ -38,7 +38,7 @@ async def run():
                 upload.raise_for_status()
                 result = await client.post('/api/admin/announcements', json={
                     'title': 'Новости Moodle', 'body': 'Новая версия доступна.',
-                    'imageId': upload.json()['id'], 'minVersion': '3.5.4', 'maxVersion': '3.5.4',
+                    'imageId': upload.json()['id'], 'minVersion': '3.5.5', 'maxVersion': '3.5.5',
                 })
                 result.raise_for_status()
                 assert result.json()['status'] == 'active'

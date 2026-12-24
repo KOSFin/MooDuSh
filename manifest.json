@@ -169,7 +169,7 @@
       "alarms"
    ],
    "update_url": "https://clients2.google.com/service/update2/crx",
-   "version": "3.5.4",
+   "version": "3.5.5",
    "web_accessible_resources": [
       {
          "matches": [
