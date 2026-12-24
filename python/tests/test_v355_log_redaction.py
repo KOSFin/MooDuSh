@@ -3,15 +3,16 @@ from unittest.mock import AsyncMock
 
 import asyncpg
 import pytest
-
 from app import telegram
 from app.database import Database
 
-
 URL = 'https://login:pw@campus.test/mod/quiz/review.php?attempt=452&token=topsecret#fragment'
 SAFE = 'https://campus.test/mod/quiz/review.php'
-LOG = dict(message='Bearer abcdefgh contact student@example.org user_id=34712 X-Install-Id: device-secret', stack='at ' + URL,
-           nested=[{'apiToken': 'rawtoken', 'user_id': 478, 'fullName': 'Private Name'}])
+LOG = {
+    'message': 'Bearer abcdefgh contact student@example.org user_id=34712 X-Install-Id: device-secret',
+    'stack': 'at ' + URL,
+    'nested': [{'apiToken': 'rawtoken', 'user_id': 478, 'fullName': 'Private Name'}],
+}
 
 
 @pytest.mark.asyncio
@@ -21,7 +22,7 @@ async def test_telegram_drops_opaque_only_and_scrubs_urls(monkeypatch):
     send = AsyncMock()
     monkeypatch.setattr(telegram, '_send_telegram_message', send)
     for fn, extra in [(telegram.forward_log_to_telegram, ()), (telegram.forward_log_to_telegram_v2, ({}, {}))]:
-        opaque = dict(message='Script error.', source='', stack='', line=0, column=0)
+        opaque = {'message': 'Script error.', 'source': '', 'stack': '', 'line': 0, 'column': 0}
         await fn('error', opaque, {'url': URL}, *extra)
         send.assert_not_awaited()
         await fn('error', dict(opaque, line=12, details=LOG), {'url': URL}, *extra)
@@ -45,7 +46,7 @@ async def test_persisted_log_is_redacted():
         await pool.execute("""CREATE TEMP TABLE client_logs (user_id bigint, kind text, severity text,
             platform text, extension_version text, build_id text, parser_version text, scope text,
             url text, payload jsonb, system jsonb)""")
-        await db.write_client_log_v2(dict(kind='error', system=dict(url=URL), payload=LOG))
+        await db.write_client_log_v2({'kind': 'error', 'system': {'url': URL}, 'payload': LOG})
         row = await pool.fetchrow('SELECT * FROM client_logs')
         assert row['url'] == SAFE
         verify(str(dict(row)))

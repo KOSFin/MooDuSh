@@ -225,7 +225,10 @@ test('only quiz reports outside questions and report links in summaries block co
 test('manifest loads runtime rules before Moodle parser and submission tracker on all four pages', () => {
     const { content_scripts } = require('../manifest.json');
     for (const stage of ['attempt', 'review', 'summary', 'view']) {
-        const { js } = content_scripts.find(entry => entry.include_globs?.includes('*mod/quiz/' + stage + '.php*'));
+        const entries = content_scripts.filter(entry => entry.matches.includes('*://*/*mod/quiz/' + stage + '.php*'));
+        assert.equal(entries.length, 1, stage);
+        const [{ js, include_globs }] = entries;
+        assert.equal(include_globs, undefined);
         const runtimeIndex = js.indexOf('js/core/lms_runtime.js');
         assert.ok(runtimeIndex >= 0);
         assert.ok(runtimeIndex < js.indexOf('js/adapters/moodle_v2_parser.js'));

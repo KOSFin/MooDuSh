@@ -51,14 +51,14 @@ def _redact(value: Any) -> str:
 
 
 _LOG_IDENTIFIER = re.compile(
-    r'\b(user[_-]?id|attempt(?:[_-]?id)?|x-install-id|session[_-]?id)\s*[:=]\s*[^,;\s]+', re.I,
+    r'\b(user[_-]?id|attempt(?:[_-]?id)?|x-install-id|session[_-]?id)\s*[:=]\s*[^,;\s]+', re.IGNORECASE,
 )
 _PRIVATE_FIELD = re.compile(
     r'token|secret|password|cookie|authorization|api[_-]?key|session[_-]?id|install[_-]?id|'
     r'email|phone|full[_-]?name|first[_-]?name|last[_-]?name|user[_-]?(?:name|id)|attempt(?:[_-]?id)?$',
-    re.I,
+    re.IGNORECASE,
 )
-_LOG_URL = re.compile(r'https?://[^\s"\'<>()]+', re.I)
+_LOG_URL = re.compile(r'https?://[^\s"\'<>()]+', re.IGNORECASE)
 
 
 def _is_opaque_script_error(payload: dict) -> bool:
